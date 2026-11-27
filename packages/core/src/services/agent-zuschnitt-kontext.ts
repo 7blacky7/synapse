@@ -71,7 +71,9 @@ export function zaehle(art: string): void {
 export function hinweisAktiv(schluessel: string, agentId?: string | null): boolean {
   const s = aktuellerZuschnittSnapshot();
   if (!s || !s.anpassung) return true;
-  if (agentId !== undefined && agentId !== null && agentId !== s.agent_id) return true;
+  // P22-T287 B2: derselbe Aufrufer in anderer Schreibweise (Gross/Klein, Leerraum, identity_id statt agent_id) ist KEIN fremder
+  // Empfaenger - sonst wuerde vor dem Claim nicht gefiltert und erst die Endprojektion entfernte das Feld (Claim schon verbraucht).
+  if (agentId !== undefined && agentId !== null && !istSelberAufrufer(agentId, s)) return true;
   if (s.zeiten.erster_hinweis === null) s.zeiten.erster_hinweis = performance.now();
   const e = hinweisEintrag(schluessel);
   if (!e) {
@@ -84,6 +86,12 @@ export function hinweisAktiv(schluessel: string, agentId?: string | null): boole
   const an = typeof ausdruecklich === 'boolean' ? ausdruecklich : standardFuerStufe(e, s.stufe);
   if (!an) s.entscheidungen[schluessel] = e.pflichtanteile?.length ? 'pflichtanteil' : 'aus';
   return an;
+}
+
+/** P22-T287 B2: agentId bezeichnet den Aufrufer des Snapshots (agent_id oder identity_id, normalisiert). */
+function istSelberAufrufer(agentId: string, s: ZuschnittSnapshot): boolean {
+  const a = agentId.trim().toLowerCase();
+  return a === s.agent_id.trim().toLowerCase() || a === s.identity_id.trim().toLowerCase();
 }
 
 /** claimHinweis-Arten ueber ihre Katalog-ID; unbekannte Arten werden nie unterdrueckt. */

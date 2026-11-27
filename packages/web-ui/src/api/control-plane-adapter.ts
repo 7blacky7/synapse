@@ -240,6 +240,12 @@ export async function loadChannelMessageViewModels(
   }
 }
 
+/** P22-T254: ältere Beiträge desselben Channels über den bestehenden REST-Feed. */
+export async function loadAeltereChannelMessages(project: string, channel: string, beforeId: number): Promise<ChannelMessageViewModel[]> {
+  const rows = await getChannelFeed(project, channel, 100, beforeId);
+  return rows.map(row => ({ id: row.id, sender: channelAbsender(row.sender, row.metadata), senderAnzeige: archivAnzeige(row.absenderArchiv), content: row.content, createdAt: row.createdAt, source: 'api' as const }));
+}
+
 async function apiJson<T>(path: string, label: string): Promise<T> {
   const response = await apiFetch(path);
   const data = await response.json().catch(() => ({})) as T & {
@@ -273,6 +279,13 @@ function herkunftAus(value: unknown): AgentHerkunftViewModel {
   const roh = (value && typeof value === 'object' ? value : {}) as { art?: unknown; ort?: unknown };
   const art = HERKUNFTS_ARTEN.find((item) => item === roh.art) ?? 'unbekannt';
   return { art, ort: typeof roh.ort === 'string' && roh.ort ? roh.ort : null };
+}
+
+/** P22-T113: Startort aus agenten-team (start_ort.bezeichnung kommt fertig vom Server). */
+function startOrtAus(value: unknown): { bezeichnung: string; vorgabe: boolean; quelle: string } | undefined {
+  const roh = objekt(value);
+  const bezeichnung = roh && typeof roh.bezeichnung === 'string' ? roh.bezeichnung : '';
+  return bezeichnung ? { bezeichnung, vorgabe: roh?.vorgabe === true, quelle: typeof roh?.quelle === 'string' ? roh.quelle : '' } : undefined;
 }
 
 /** P8-T25: kurzes Kennzeichen, wo ein Agent laeuft. */
@@ -478,6 +491,7 @@ export async function loadProjectTeamViewModels(project: string): Promise<Projec
       anmeldungAnlass: text(anmeldung?.anlass),
       anmeldungAus: art === 'identitaet' && anmeldungAus,
       herkunft: herkunftAus(row.herkunft),
+      startOrt: startOrtAus(row.start_ort),
       source: 'api' as const,
     };
   }).sort((a, b) => (b.lastActivity || '').localeCompare(a.lastActivity || ''));
@@ -591,7 +605,8 @@ export async function loadPersonalMemoryContent(name: string): Promise<string> {
 }
 
 interface ArtefakteResponse {
-  artefakte?: Array<{ id?: unknown; title?: unknown; revision?: unknown; htmlZeichen?: unknown; createdBy?: unknown; sessionId?: unknown; updatedAt?: unknown }>;
+  artefakte?: Array<{ id?: unknown; title?: unknown; revision?: unknown; htmlZeichen?: unknown; createdBy?: unknown; sessionId?: unknown; updatedAt?: unknown;
+    modus?: unknown; hatVorlage?: unknown; standardProject?: unknown }>;
 }
 
 // P8-T25: HTML-Artefakte des Hauptagenten (agent_artifacts, artefakt-Tool).
@@ -605,6 +620,9 @@ export async function loadPersonalArtifacts(): Promise<PersonalArtifactViewModel
     createdBy: text(row.createdBy) || 'Hauptagent',
     sessionId: text(row.sessionId),
     updatedAt: zeit(row.updatedAt),
+    modus: text(row.modus) || 'fest',
+    hatVorlage: row.hatVorlage === true,
+    standardProject: text(row.standardProject) || null,
     source: 'api' as const,
   }));
 }
@@ -619,8 +637,10 @@ export async function sendChannelMessage(
   channel: string,
   content: string,
   sender = 'synapse-web-ui',
+  /** P22-T170: Zitate/Pins des Channel-Entwurfs (Block im Post). */
+  zitate?: readonly unknown[],
 ): Promise<void> {
-  await postChannelMessage(project, channel, content, sender);
+  await postChannelMessage(project, channel, content, sender, zitate);
 }
 
 interface ToolCallResponseRow {

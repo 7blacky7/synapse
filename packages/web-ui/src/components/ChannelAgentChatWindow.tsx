@@ -1,7 +1,11 @@
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
 import type { ChannelMessageViewModel } from '../control-plane/view-model';
 import { AttachmentPicker, handleAttachmentDrop, istSendeTaste } from './ChatAttachments';
-import { VerweisText } from './Lesefenster';
+import { NachrichtBilder, VerweisText } from './Lesefenster';
+// P22-T172: Name + aktuelle Task im Fensterkopf.
+import { AgentTaskMarke } from './AgentTaskMarke';
+import { LaufHerkunftMarke } from './LaufHerkunftMarke';
+import { AgentHeartbeatRegler } from './AgentHeartbeatRegler';
 
 export interface ChannelAgentWindowState {
   key: string;
@@ -64,7 +68,7 @@ export function ChannelAgentChatWindow({
   };
 
   const startDrag = (event: ReactPointerEvent<HTMLDivElement>) => {
-    if ((event.target as HTMLElement).closest('button')) return;
+    if ((event.target as HTMLElement).closest('button, [data-heartbeat-identity]')) return;
     onActivate();
     dragRef.current = {
       pointerId: event.pointerId,
@@ -131,13 +135,14 @@ export function ChannelAgentChatWindow({
       >
         <div>
           <i className={windowState.status} />
-          <strong>{windowState.agentName}</strong>
+          <strong>{windowState.agentName}<AgentTaskMarke project={project} identityId={windowState.identityId} name={windowState.agentName} /><LaufHerkunftMarke project={project} identityId={windowState.identityId} name={windowState.agentName} /></strong>
           <small>#{windowState.channelName} · {windowState.role} · Beiträge und Erwähnungen</small>
         </div>
         <span>
           <button type="button" onClick={() => setMinimized((value) => !value)}>{minimized ? '□' : '—'}</button>
           <button type="button" onClick={onClose}>×</button>
         </span>
+        {!minimized && windowState.identityId && <AgentHeartbeatRegler key={windowState.identityId} identityId={windowState.identityId} />}
       </div>
       {!minimized && <>
         <div className="agent-terminal-stream" ref={streamRef}>
@@ -148,6 +153,7 @@ export function ChannelAgentChatWindow({
                 <strong>{message.senderAnzeige ?? message.sender}</strong>
               </header>
               <pre><VerweisText project={project} text={message.content} /></pre>
+              <NachrichtBilder project={project} text={message.content} />
             </article>
           ))}
           {!messages.length && <p>Keine Beiträge von oder an {windowState.agentName} in #{windowState.channelName}.</p>}

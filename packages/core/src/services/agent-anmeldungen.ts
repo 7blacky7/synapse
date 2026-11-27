@@ -46,7 +46,7 @@ export const AGENT_ANMELDUNGEN_ADMIN_PARAMETER: Record<string, Record<string, un
   anmeldung_seit: { type: 'string', description: 'anmeldungen: nur Anmeldungen ab diesem Zeitpunkt (ISO)' },
   anmeldung_limit: { type: 'number', description: `anmeldungen: juengste N je Agent (1..${ANMELDUNG_LIMIT_MAX}, Standard ${ANMELDUNG_LIMIT_STANDARD})` },
   anmeldung_nur_letzte: { type: 'boolean', description: 'anmeldungen: je Agent nur die juengste Anmeldung' },
-  anmeldung_weg: { type: 'string', enum: [...ANMELDUNG_WEGE], description: 'anmeldungen: ausweis (Standard) | legacy (chat register / index_stats sitzung ohne Ausweis) | beide' },
+  anmeldung_weg: { type: 'string', enum: [...ANMELDUNG_WEGE], description: 'anmeldungen: ausweis (Standard) | legacy (chat register / index_stats sitzung ohne Kennung) | beide' },
   anmeldung_debug: { type: 'boolean', description: 'anmeldungen: Debug-Felder je Zeile (audit_id, beginn_art, Zuordnung)' },
 };
 

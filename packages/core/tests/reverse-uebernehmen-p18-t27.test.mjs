@@ -8,6 +8,7 @@ import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {randomUUID,createHash} from 'node:crypto';
 import {createRequire} from 'node:module';
+import {zieheSpaltenNach} from './_helfer/privatschema-spalten.mjs';
 const {Pool}=createRequire(import.meta.url)('pg');
 test('RV17: Revision, Herkunft, Manifest, Fake-Daemon und verweigerte Übernahmen',async()=>{
  const url=new URL(process.env.DATABASE_URL);assert.equal(url.pathname,'/synapse_test');assert.equal(url.port,'5433');
@@ -26,6 +27,8 @@ test('RV17: Revision, Herkunft, Manifest, Fake-Daemon und verweigerte Übernahme
   await db.query(REVERSE_SCHEMA_SQL);
   // Retention table only; links are unrelated to the transfer.
   await db.query("CREATE TABLE reverse_ansicht_retention(ref_key text PRIMARY KEY,eintrag_id text,sha256 text,expires_at timestamptz,released_at timestamptz,created_at timestamptz DEFAULT now(),updated_at timestamptz DEFAULT now())");
+  // (angepasst P25-T10, Handliste ohne spaetere Spalten, z. B. reverse_bindungen.binder_identity_id aus agent-bezug-schema P22): Spalten aus public nachziehen.
+  await zieheSpaltenNach(raw,schema);
   await db.query("INSERT INTO projects(name,hostname,path,enabled) VALUES($1,'fixture','/synthetic/p18_rv17',true)",[project]);
   await db.query("INSERT INTO agent_sessions(id,project,status,sitzung_seit) VALUES($1,$2,'active',now())",[agent,project]);
   await db.query("INSERT INTO reverse_eintraege(id,titel,status) VALUES($1,'RV17','bestaetigt')",[rid]);
@@ -57,7 +60,27 @@ test('RV17: Revision, Herkunft, Manifest, Fake-Daemon und verweigerte Übernahme
   const chunks=[];for await(const b of download.stream)chunks.push(b);assert.deepEqual(Buffer.concat(chunks),bytes);
   assert.deepEqual(await readFile(join(cfg.speicher.root,project,'assets',input.ziel_pfad)),bytes);
   const occupied=await call('uebernehmen',input);assert.equal(occupied.fehlercode,'ziel_belegt');assert.equal(occupied.vorhandene_revision,'1');
-  const overwrite=await call('uebernehmen',{...input,ueberschreiben:true});assert.equal(overwrite.success,true,JSON.stringify(overwrite));assert.equal(overwrite.revision,'2');
+  // (angepasst P22-T274: seit P22-T252 ist gleicher Inhalt am Ziel ein Gleichstand ohne neue Revision; vorher interner_fehler.)
+  const overwrite=await call('uebernehmen',{...input,ueberschreiben:true});assert.equal(overwrite.success,true,JSON.stringify(overwrite));assert.equal(overwrite.revision,'1');assert.equal(overwrite.unveraendert,true);
+  // P22-T274 B1: datei ist Alias für file_path, auch bei verschachtelten PNG-Pfaden (vorher pfad_gefahr).
+  await db.query("INSERT INTO reverse_assets(eintrag_id,datei_id,pfad,sha256,groesse,storage_key,format,mime) VALUES($1,$2,'gfx/s3/boden-00000.png',$3,$4,$5,'png','image/png')",[rid,d,sha,bytes.length,key]);
+  const alias=await call('uebernehmen',{datei:'gfx/s3/boden-00000.png',ziel_pfad:'assets/s3/boden-00000.png'});
+  assert.equal(alias.success,true,JSON.stringify(alias));assert.equal(alias.revision,'1');assert.equal(alias.datei,'gfx/s3/boden-00000.png');assert.equal(alias.nicht_verwendet,undefined);
+  assert.equal((await call('uebernehmen',{file_path:'gfx/s3/boden-00000.png',ziel_pfad:'assets/s3/boden-file.png'})).success,true,'file_path gleich geprüft');
+  assert.equal((await call('uebernehmen',{datei:'gfx/s3/boden-00000.png',file_path:'derived.png',ziel_pfad:'x/y.png'})).fehler,'parameter_ungueltig');
+  assert.equal((await call('uebernehmen',{datei:'../boden.png',ziel_pfad:'x/y.png'})).fehlercode,'pfad_gefahr');
+  // P22-T274 B7: parallele Übernahmen in dasselbe Projekt teilen die Bereichssperre der Ablage; keine meldet ziel_belegt.
+  const parallel=await Promise.all(['par/a.png','par/b.png','par/c.png'].map(z=>call('uebernehmen',{file_path:'derived.png',ziel_pfad:z,ueberschreiben:false})));
+  for(const p of parallel){assert.equal(p.success,true,JSON.stringify(p));assert.equal(p.revision,'1');}
+  // Fremde Sperre (z. B. Daemon-Upload): wiederholbar melden statt ziel_belegt; wird sie frei, klappt der nächste Versuch.
+  const sperrOrdner=join(cfg.speicher.root,project,'.intern','locks'),sperre=join(sperrOrdner,'publish');
+  await mkdir(sperrOrdner,{recursive:true});await writeFile(sperre,'fremde-operation');
+  const gesperrt=await call('uebernehmen',{file_path:'derived.png',ziel_pfad:'par/d.png'});
+  assert.equal(gesperrt.fehlercode,'werkzeug_fehler',JSON.stringify(gesperrt));assert.equal(gesperrt.fehler,'veroeffentlichung_gesperrt');assert.equal(gesperrt.wiederholbar,true);
+  assert.equal((await db.query('SELECT count(*)::int AS n FROM asset_files WHERE project=$1 AND file_path=$2',[project,'par/d.png'])).rows[0].n,0);
+  setTimeout(()=>{rm(sperre,{force:true}).catch(()=>undefined);},200);
+  const frei=await call('uebernehmen',{file_path:'derived.png',ziel_pfad:'par/d.png'});
+  assert.equal(frei.success,true,JSON.stringify(frei));assert(frei.versuche>=2,JSON.stringify(frei));
   for(const layer of ['S1','S2','S3'])assert.equal((await call('uebernehmen',{...input,file_path:'game.exe@'+layer+'/f.c'})).fehlercode,'keine_berechtigung');
   await db.query("INSERT INTO reverse_dateien(eintrag_id,medium_id,pfad,art) VALUES($1,$2,'game.exe','binaer')",[rid,m]);
   assert.equal((await call('uebernehmen',{...input,file_path:'game.exe',ziel_pfad:'game.exe'})).fehlercode,'keine_berechtigung');

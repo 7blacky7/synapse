@@ -14,6 +14,8 @@ import { rolleFuerAgent, rollenQuelleKlartext, baueOnboardingRegelwerk, baueRege
 import { w12ZustellKontext, w12ProfilBlock, markiereZugestellt, typRegelnFuer } from './agent-lauf.js';
 import { markiereWerkzeugRegelnZugestellt } from './werkzeug-regeln.js';
 import { TEXT_NEUINSTANZ } from './agent-profil-vertrag.js';
+// P22-T131: Neuinstanz-Hinweis schalterabhaengig (agent_kennung_werbung).
+import { kennungsText } from './agent-kennung-texte.js';
 import { getPool } from '../db/client.js';
 import type { RegelVerzeichnis } from './agent-rollen.js';
 
@@ -284,7 +286,23 @@ async function baueAgentKurz(project: string, agentId: string, identityId: strin
 /** P22-T43 (D5): Begruessung bei Anmeldung/Fortsetzung einer bestehenden Identitaet (kein 'neuer Agent'). */
 const TEXT_FORTSETZUNG = '📋 FORTSETZUNG: Bestehende Identität, neuer Kontext – Projekt-Regeln zur Auffrischung (offene Events, Channels, ACKs und Bindungen bleiben erhalten):';
 /** P22-T50: chat(anmelden) mit Ausweis = Neuanmeldung (neuer Lauf), auch nach Kontextverlust. */
-const TEXT_ANMELDUNG = '📋 ANMELDUNG (Ausweis, neuer Lauf): Projekt-Regeln:';
+const TEXT_ANMELDUNG = '📋 ANMELDUNG (Kennung, neuer Lauf): Projekt-Regeln:';
+
+/** P22-T313 B1: eine Zeile fuer Besucher mit Ausweis (Visum) - Projekt, Koordinator, Regelnamen, Abrufzeile. */
+async function besuchsZeile(project: string, heimat: string, rolle: string): Promise<Record<string, unknown>> {
+  let koordinator: string | null = null;
+  try {
+    koordinator = (await getPool().query<{ agent_id: string }>(
+      `SELECT agent_id FROM agent_identitaeten WHERE project=$1 AND rolle='koordinator' AND status='aktiv'
+        ORDER BY zuletzt_aktiv DESC NULLS LAST LIMIT 1`, [project])).rows[0]?.agent_id ?? null;
+  } catch { /* Koordinator ist Zugabe */ }
+  const regelwerk = baueOnboardingRegelwerk(await getOnboardingMemories(project), project, rolle as Parameters<typeof baueOnboardingRegelwerk>[2]);
+  const namen = [...new Set(regelwerk.rules.map((r) => r.name))];
+  const zeile = 'BESUCH (Visum, Heimat ' + heimat + ') in ' + project + ': Koordinator ' + (koordinator ?? 'keiner') + '; Regeln (' + namen.length + '): '
+    + (namen.slice(0, 40).join(', ') || 'keine') + (namen.length > 40 ? ', ...' : '') + '. Abruf: memory(action:"read", project:"' + project
+    + '", name:"<regel>"); volles Onboarding nur ausdruecklich: admin(action:"index_stats", project:"' + project + '", onboarding:true).';
+  return { isFirstVisit: true, besuch: true, project, message: zeile };
+}
 
 export async function holeAgentOnboarding(e: {
   project: string; agentId: string; role?: string; serverInstanceId: string;
@@ -297,7 +315,25 @@ export async function holeAgentOnboarding(e: {
   const { project, agentId } = e;
   // P22-T50: '*' (jev abwesend: alle Projekte) ist nie ein Projekt - kein Onboarding, keine Registrierung.
   if (project === '*') return null;
+  // P22-T131: Neuinstanz-Hinweis nennt agent_kennung nur bei Schalter agent_kennung_werbung EIN.
+  const neuinstanzText = await kennungsText(TEXT_NEUINSTANZ, project);
   const { rolle, quelle } = rolleFuerAgent(agentId, e.role);
+  // P22-T313 B1 (Befund 08.11.2026, ~50k Zeichen beim channel post per Visum): Besucher MIT Ausweis im fremden Projekt bekommen
+  // beim ersten Besuch hoechstens EINE Zeile (Projekt, Koordinator, Regelnamen, Abrufzeile), nie den Volltext; danach nichts.
+  // Volles Onboarding nur ausdruecklich (admin index_stats onboarding:true bzw. explizit).
+  if (!e.explizit) {
+    const { aktuellerAgentPrincipal, aktuellerAgentAufruf } = await import('./agent-bezug.js');
+    const p = aktuellerAgentPrincipal();
+    // Gegenpruefung (claude-buche): im ECHTEN Visum-Weg ist der principal 'legacy' im Projekt B und die Heimat steht in
+    // aufruf.fremdprojekt (P22-T44, agent-bezug.ts:32-33). Der identity-Fall bleibt fuer Wege, die den Heimat-principal tragen.
+    const fremd = aktuellerAgentAufruf()?.fremdprojekt;
+    const heimat = fremd && fremd.project === project && fremd.heimat !== project ? fremd.heimat
+      : p?.art === 'identity' && p.project && p.project !== project ? p.project : null;
+    if (heimat) {
+      const geliefert = await registerAgent(project, agentId, e.serverInstanceId, rolle, quelle, false);
+      return geliefert ? await besuchsZeile(project, heimat, rolle).catch(() => null) : null;
+    }
+  }
   // W12-B: null = Bestandsverhalten (kein Token-Agent mit Lauf, Kern AUS oder Lesefehler).
   const w12 = await w12ZustellKontext(project, agentId, !!e.explizit).catch(() => null);
   const folge = w12 && !e.explizit ? w12 : null;
@@ -318,6 +354,15 @@ export async function holeAgentOnboarding(e: {
   // P22-T48: Ausweis-Agent mit wirksamem Typ (Schalter profilverwaltung + typkatalog EIN) -> nur Typ-Regeln voll, Rest als Namen.
   const typ = w12 ? await typRegelnFuer(w12.identity_id, project).catch(() => null) : null;
   if (typ) regelwerk = wendeTypRegelnAn(regelwerk, memories, typ);
+  // P22-T315: Schalter regeln_mit_inhalt -> zu den nur als Namen gelieferten Regeln je eine Kurzfassung (regel-kurzinhalt.ts).
+  if (regelwerk.regel_verzeichnis.regeln?.length) {
+    const { leseRegelnMitInhalt, regelKurzfassungen } = await import('./regel-kurzinhalt.js');
+    if (await leseRegelnMitInhalt(project)) {
+      const k = regelKurzfassungen(regelwerk.regel_verzeichnis.regeln, memories);
+      regelwerk = { ...regelwerk, regel_verzeichnis: { ...regelwerk.regel_verzeichnis, regeln_kurz: k.regeln_kurz,
+        regeln_kurz_quelle: { schalter: true, anzahl: k.regeln_kurz.length, aus_tag: k.aus_tag, aus_text: k.aus_text } } };
+    }
+  }
   const typDiag = regelwerk.regel_verzeichnis.typ_regeln;
   const regelDiagnose = typDiag?.aus_typ.length
     ? { regeln_quelle: 'typ' as const, aus_typ: typDiag.aus_typ, als_verzeichnis: typDiag.als_verzeichnis }
@@ -351,7 +396,7 @@ export async function holeAgentOnboarding(e: {
         ...regelwerk.regel_verzeichnis,
         regeln: regelwerk.regel_verzeichnis.regeln ?? regelwerk.rules.filter(r => !r.vollstaendig).map(r => r.name) } } : {}),
       ...(profil ? { profil } : {}),
-      neuinstanz_hinweis: TEXT_NEUINSTANZ,
+      neuinstanz_hinweis: neuinstanzText,
       zustellung: { ...zustellAnzeige(folge.umfang), lauf_id: folge.lauf_id, ...regelDiagnose },
     };
     if (!pflicht && !profil) {
@@ -379,6 +424,10 @@ export async function holeAgentOnboarding(e: {
   }
   // P22-T53 (3): per Name im Profil verwiesene Memories/Tasks als EINE Zeile (ohne Volltext).
   const kontextVerweise = w12 ? await kontextVerweiseFuer(w12.identity_id, project).catch(() => null) : null;
+  // P22-T312 (SOLL 2): zugewiesene Persona als System-Prompt in den Start des Laufs (nur Schalter persona EIN; wirft nie).
+  const personaTeil = w12 ? await (await import('./persona-generator.js')).personaStartTeil(w12.identity_id, agentId, project) : null;
+  // P22-T141: eine Zeile zu den Design-Vorlieben des Users (Schalter artefakt_bewertung, nur mit Eintraegen; sonst nichts).
+  const design = await import('./artefakt-bewertung.js').then((m) => m.designVorliebenZeile()).catch(() => null);
   // P22-T49: Koordinator mit Ausweis bei chat(anmelden) -> kurze Ausgabe (Handoff, aktiver Plan, Top 3, Regelnamen).
   if (e.koordinatorKurz && e.explizit && w12 && rolle === 'koordinator') {
     const kurz = await baueKoordinatorKurz(project, agentId, w12.identity_id, regelwerk, regelDiagnose.regeln_quelle === 'typ').catch(() => null);
@@ -387,7 +436,7 @@ export async function holeAgentOnboarding(e: {
       const profilErg = await profilTeilFuer(w12.principal, rolle, regelDiagnose.regeln_quelle === 'typ');
       const block = {
         isFirstVisit: !w12.bestehend,
-        message: '📋 KOORDINATOR (Ausweis, kurz): Handoff, aktiver Plan, Top 3, Regelnamen. Volles Onboarding: admin(action:"index_stats", onboarding:true).',
+        message: '📋 KOORDINATOR (Kennung, kurz): Handoff, aktiver Plan, Top 3, Regelnamen. Volles Onboarding: admin(action:"index_stats", onboarding:true).',
         project, rolle, rolle_quelle: quelle,
         ...(kurz.handoff ? { handoff: kurz.handoff } : {}),
         // Nachtrag 27979: abgeschlossener aktiver Plan -> statt aktiver_plan nur die Aktivieren-Zeile.
@@ -395,11 +444,12 @@ export async function holeAgentOnboarding(e: {
         ...(kurz.top3.length ? { top3: kurz.top3 } : {}),
         regeln: kurz.regeln,
         ...(kurz.channels ? { channels: kurz.channels } : {}),
-        ...profilErg.teil,
+        ...profilErg.teil, ...(personaTeil ? { persona: personaTeil } : {}),
         ...(skills ? { skills } : {}), ...(kontextVerweise ? { kontext_verweise: kontextVerweise } : {}),
         ...(kurz.skills_andere.length ? { skills_andere: kurz.skills_andere } : {}),
+        ...(design ? { design_vorlieben: design } : {}),
         statistik_abruf: 'Statistiken, Jev, Erklaerungsfaelle, Entscheidungs-Durchsicht: admin(action:"index_stats", onboarding:true)',
-        neuinstanz_hinweis: TEXT_NEUINSTANZ,
+        neuinstanz_hinweis: neuinstanzText,
         zustellung: { ...zustellAnzeige(w12.umfang), profilblock: profilErg.zugestellt, lauf_id: w12.lauf_id, ...regelDiagnose, koordinator_kurz: true },
       };
       const geliefert = await registerAgent(project, agentId, e.serverInstanceId, rolle, quelle, e.explizit);
@@ -427,11 +477,12 @@ export async function holeAgentOnboarding(e: {
         rules: regelwerk.rules,
         regel_verzeichnis: { ...(namen.length ? { regeln: namen } : {}), abruf: regelwerk.regel_verzeichnis.abruf },
         ...(kurz.channels.length ? { channels: kurz.channels } : {}),
-        ...profilErg.teil,
+        ...profilErg.teil, ...(personaTeil ? { persona: personaTeil } : {}),
         ...(kurz.eigene_tasks.length ? { eigene_tasks: kurz.eigene_tasks } : {}),
         ...(skills ? { skills } : {}), ...(kontextVerweise ? { kontext_verweise: kontextVerweise } : {}),
         ...(faelle ? { erklaerung_faelle: faelle } : {}),
-        neuinstanz_hinweis: TEXT_NEUINSTANZ,
+        ...(design ? { design_vorlieben: design } : {}),
+        neuinstanz_hinweis: neuinstanzText,
       };
       const geliefert = await registerAgent(project, agentId, e.serverInstanceId, rolle, quelle, e.explizit);
       if (geliefert) {
@@ -471,10 +522,11 @@ export async function holeAgentOnboarding(e: {
     ...(faelle ? { erklaerung_faelle: faelle } : {}),
     ...(durchsicht ? { entscheidungen_durchsicht: durchsicht } : {}),
     ...(plaene.length ? { plaene } : {}),
+    ...(design ? { design_vorlieben: design } : {}),
     // W12-B: nur fuer Token-Agenten mit Lauf bei Kern EIN (sonst Bestandsform unveraendert).
-    ...profilErg.teil,
+    ...profilErg.teil, ...(personaTeil ? { persona: personaTeil } : {}),
     ...(skills ? { skills } : {}), ...(kontextVerweise ? { kontext_verweise: kontextVerweise } : {}),
-    ...(w12 ? { neuinstanz_hinweis: TEXT_NEUINSTANZ, zustellung: { ...zustellAnzeige(w12.umfang), profilblock: profilErg.zugestellt, lauf_id: w12.lauf_id, ...regelDiagnose } } : {}),
+    ...(w12 ? { neuinstanz_hinweis: neuinstanzText, zustellung: { ...zustellAnzeige(w12.umfang), profilblock: profilErg.zugestellt, lauf_id: w12.lauf_id, ...regelDiagnose } } : {}),
   };
   const geliefert = await registerAgent(project, agentId, e.serverInstanceId, rolle, quelle, e.explizit);
   if (geliefert && w12) {

@@ -78,6 +78,9 @@ var (
 	menuMutex            sync.Mutex
 	projects             []Project
 	connected            bool
+	// P22-T343: Fehlproben in Folge und letzter Projektstand fuer die OFFLINE-Hysterese (refresh).
+	offlineProben        int
+	letzteProjekte       []Project
 	port                 int
 	sseActive            atomic.Bool
 	refreshChan          = make(chan struct{}, 1)
@@ -629,22 +632,47 @@ func channelsUrlFuer(port int, projekt string) string {
 	return u
 }
 
+// P22-T343: Die Channel-Liste holt der Daemon ueber die zentrale API (seit dem Umzug auf den Mini-PC oft >1 s oder 502).
+// Frueher ergab jeder Timeout eine LEERE Liste -> andere Signatur -> kompletter Menue-Neuaufbau (ResetMenu + ~60
+// LayoutUpdated) alle paar Sekunden; das Symbol flackerte bzw. verschwand kurz aus der Leiste ("nicht auffindbar").
+// Jetzt gilt bei Fehler/Timeout/Nicht-200 der letzte bekannte Stand des Projekts (channelNamenCache); nur eine
+// erfolgreiche Antwort aendert die Signatur. Debug: Zaehler channelAbrufFehler im Log.
+var (
+	channelNamenCache  = map[string][]string{}
+	channelAbrufFehler int
+)
+
 func getChannelSignature(projs []Project, p int) string {
-	client := &http.Client{Timeout: 1 * time.Second}
+	client := &http.Client{Timeout: 2 * time.Second}
 	parts := make([]string, 0, len(projs))
+	fehler := 0
 	for _, proj := range projs {
 		channelsUrl := channelsUrlFuer(p, proj.Name)
-		var names []string
+		names, bekannt := channelNamenCache[proj.Name]
 		if chResp, err := client.Get(channelsUrl); err == nil {
 			var chData ChannelsResponse
-			if json.NewDecoder(chResp.Body).Decode(&chData) == nil {
+			if chResp.StatusCode == 200 && json.NewDecoder(chResp.Body).Decode(&chData) == nil {
+				names = names[:0:0]
 				for _, ch := range chData.Channels {
 					names = append(names, ch.Name)
 				}
+				channelNamenCache[proj.Name] = names
+				bekannt = true
+			} else {
+				fehler++
 			}
 			chResp.Body.Close()
+		} else {
+			fehler++
+		}
+		if !bekannt {
+			names = nil
 		}
 		parts = append(parts, proj.Name+"#"+strings.Join(names, ","))
+	}
+	if fehler > 0 {
+		channelAbrufFehler += fehler
+		log.Printf("[tray] Channel-Abruf: %d von %d Projekten ohne Antwort, letzter Stand bleibt (gesamt %d)", fehler, len(projs), channelAbrufFehler)
 	}
 	return strings.Join(parts, "|")
 }
@@ -723,6 +751,14 @@ func rebuildMenu(projs []Project) {
 			go func() {
 				for range mGPU.ClickedCh {
 					fyne.Do(zeigeGPUFenster)
+				}
+			}()
+		case menueCliVerlauf:
+			// P22-T133: lokale Claude-Code-Sitzungen mit Ausweis im Agenten-Chat der Web-UI zeigen (cli_verlauf.aktiv).
+			mCli := systray.AddMenuItem(cliVerlaufLabel(cliVerlaufAktiv()), "Lokale Claude-Code-Sitzungen mit Synapse-Ausweis im Agenten-Chat der Web-UI zeigen")
+			go func() {
+				for range mCli.ClickedCh {
+					cliVerlaufUmschalten(mCli)
 				}
 			}()
 		case menueWorkspaces:
@@ -1015,20 +1051,38 @@ func refresh() {
 	client := &http.Client{Timeout: 3 * time.Second}
 	resp, err := client.Get(u)
 
+	// P22-T343: Eine einzelne verpasste Probe (Daemon kurz blockiert, z. B. waehrend langsamer API-Aufrufe zum Mini-PC)
+	// macht den Daemon nicht mehr sofort OFFLINE. Erst OFFLINE_SCHWELLE Fehlproben in Folge (bei 1-s-Takt ca. 3-4 s Stille
+	// plus Timeout) gelten als Ausfall; bis dahin bleibt der letzte Projektstand stehen. Ein wirklich beendeter Daemon
+	// (Port zu, sofortiger Verbindungsfehler) ist so nach wenigen Sekunden OFFLINE. Debug: Log-Zeile je Wechsel.
 	var projs []Project
-	if err != nil {
-		connected = false
-	} else {
+	probeOk := false
+	if err == nil {
 		defer resp.Body.Close()
 		if resp.StatusCode == 200 {
 			var apiResp ProjectsResponse
 			if err := json.NewDecoder(resp.Body).Decode(&apiResp); err == nil {
-				connected = true
+				probeOk = true
 				projs = apiResp.Projekte
-			} else {
-				connected = false
 			}
+		}
+	}
+	if probeOk {
+		if offlineProben > 0 {
+			log.Printf("[tray] Daemon antwortet wieder nach %d Fehlprobe(n)", offlineProben)
+		}
+		offlineProben = 0
+		connected = true
+		letzteProjekte = projs
+	} else {
+		offlineProben++
+		if connected && offlineProben < offlineSchwelle {
+			log.Printf("[tray] Daemon-Probe %d/%d ohne Antwort (%v), Status bleibt online", offlineProben, offlineSchwelle, err)
+			projs = letzteProjekte
 		} else {
+			if connected {
+				log.Printf("[tray] Daemon nach %d Fehlproben OFFLINE (%v)", offlineProben, err)
+			}
 			connected = false
 		}
 	}
@@ -1900,7 +1954,7 @@ func bauGPUFenster(fenster fyne.Window) func() {
 		widget.NewLabel("GPU-Auswahl"), gpuSelect, pruefButton,
 		widget.NewLabel("Modell-Zielpfad (vor Download prüfen)"), modelDir,
 		container.NewHBox(toggleButton, stopButton),
-		lanCheck, adressStatus)))
+		lanCheck, pruefknotenCheck(status), agentenRuntimeCheck(status), adressStatus)))
 	// Der 5-s-Pruefktakt (gpuHelferEinstellungenBeobachten) fuehrt Haekchen und Adressstatus nach,
 	// solange das Fenster offen ist - auch wenn KI/Daemon gpu-helfer.json geaendert haben.
 	fensterNr := meldeGPUFensterAn(func(e gpuHelferEinstellungen, text string) {

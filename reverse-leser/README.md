@@ -1,5 +1,30 @@
 # Externe Reverse-Leser (Schnittstelle 1)
 
+P18-T97 Legacy-Abbau: Der allgemeine externe Siedler-Leser ersetzt den eingebauten Decoder.
+reverse_siedler3 ist stillgelegt und kann weder Produkt noch intern aktivieren; alte PG-Werte
+und Legacy-Ergebnisbestände bleiben als Belege erhalten. Neue Leserstände bleiben versioniert
+und werden ausschließlich über den allgemeinen Manifest-/Registry-/Runtimevertrag verwaltet.
+Vor Image-/Runtimewechsel muss der globale Admission-Halt stehen, inklusive Drain aller
+lokalen API-Aufträge/Leases und WorkJobs sowie gesondertem physischen Containerende.
+Der Koordinator führt Wechsel und Rollback gemeinsam mit passendem Runtime-Pin aus;
+diese Implementierung setzt keine Schalter und baut/deployt kein Image.
+
+
+### Zulauf vor einem Reverse-Image-Wechsel (P18-T97)
+
+`reverse_pipeline_halt` ist ein dauerhafter globaler Produkt-Schalter (Standard AUS, nur ausdrücklich; keine intern-/Env-Übersteuerung).
+EIN sperrt neue Fachzulassungen. Setter und Fachpfade teilen einen PG-Transaktionslock: der Setter-Commit ist der Cut.
+Vorher atomar gebundene Pending dürfen weiter geclaimt werden; laufende Eltern veröffentlichen ihr Ergebnis, legen aber keine Folgeaufträge an.
+Ungebundene Jobs des generischen P20-Endpunkts laufen nie und bleiben im Drain-Zähler sichtbar. Das gilt auch bei Halt AUS.
+`reverse status` zeigt nach Projektbindung `zulauf.halt`, globale Pending/Running-Zähler und begrenzte Bindungsdiagnosen.
+Die Zähler sind nur das logische Tor; physisches Containerende muss der Koordinator zusätzlich belegen.
+
+Betriebsfolge: Halt-Vorlauf-API deployen, Halt EIN mit Auditgrund setzen, Pending/Running auf 0 drainen und physisches Ende belegen,
+dann `reverse_siedler3` global AUS auditieren, erst danach Legacy-Abbau/Image/Runtime wechseln. Rollback behält diese Halt-fähige API.
+Explizite isolierte Leser-Testläufe bleiben ein gesondert autorisierter Weg; während des Drains werden keine Tests gestartet.
+Diese Implementierung setzt selbst keinen Schalter und startet weder Deploy noch Container.
+
+
 Autorenvertrag: packages/core/src/services/reverse-leser-vertrag.ts.
 Ausführung und unabhängige Prüfung: docker/synapse-reverse/leser.py und
 packages/rest-api/src/services/reverse-leser-executor.ts. Manifest und Quellen
@@ -107,7 +132,17 @@ bleiben roh mit Grund; kein geratenes Rendering. SND liefert PCM-WAVs, bei
 unvollständigem PCM-Frame zusätzlich den ganzen Rohrecord; unbekannte Codecs
 nur roh mit Grund. fertig bedeutet vollständig durchlaufene Containerstruktur,
 nicht vollständige semantische Dekodierung jedes Rohobjekts.
-Keine PNG/GIF-/Vorschauerzeugung; Darstellung folgt im späteren Link-Schritt.
+Seit Paketversion1.1.0 liefert das externe Siedler-Paket bekannte GFX-Bilder
+zusätzlich als verlustfreie PNG-Dekodierartefakte (typ bild). Freigabe:
+P18-T97 Schritt2, Entwurf cf2ea9d7, User-Kriterium F1/T89. Rohrecord bleibt
+unverändert; sein bild_member und das roh_member des PNG verknüpfen beide.
+dekodierung.py ist eine eigene gepinnte Paketdatei, kein Legacy-Import.
+Rohrecord und PNG bilden EINE Cursor-/Budgetgrenze: vor dem Schreiben zählen
+beide Dateien/Metadaten plus Segment; erst danach wird der Frame bestätigt.
+PNG-Quelle nennt die tatsächlich verbrauchten RLE-Bytes, Rohquelle den ganzen
+belegten Recordbereich. Nullframes bleiben ausschließlich roh. Defektes RLE
+meldet Fehler, unbekannte Varianten einen Rohgrund. Kein GIF, Thumbnail oder
+Skalieren; allgemeine Anzeigeumwandlung bleibt der spätere Link-Schritt.
 
 ## PAK-Paket und Probe
 
@@ -122,4 +157,31 @@ Reine lokale Prozessprobe: uv run --no-project python -B reverse-leser/tests/tes
 Alle Fixturebytes entstehen selbst im Test, keine fremden Spiel-/Live-Daten.
 Keine Docker-/SSH-Probe. In V6 erst: echte Sandbox, Resume-Integration und
 Siedler-Regressionsbestand (00=235,03=448,06=1430; SND00=208 WAV+45 Roh)
-semantisch gegen Altbestand prüfen. Legacy wird erst nach V6 entfernt.
+semantisch gegen Altbestand prüfen. V6 ist inzwischen belegt (34259dda/4814afe2); P18-T97 entfernt den eingebauten Legacy-Decoder. Die produktiven externen Siedler-/PAK-Pakete bleiben dabei bytegleich.
+
+## Schritt2: gezielte Entwicklungstests und spätere Live-Abnahme
+
+Eigene Fixtures: uv run --no-project python -B reverse-leser/tests/test_leser.py
+und uv run --no-project python -B reverse-leser/tests/test_regression.py.
+Integration: mise exec -- node --test packages/core/tests/reverse-leser-p18-t97-schritt2.test.mjs
+(DATABASE_URL muss synapse_test auf Port5433 sein, privates Testschema).
+Die Dekodierprobe verwendet ausschließlich eigene Fixturebytes und einen festen, versionierten Erwartungsindex (tests/fixtures/siedler3-golden-v1.json). Kein Legacy-Modul wird geladen. Feste PNG-Dateihashes, unabhängige Pixel/CRC-Prüfung und WAV/Rohbytes werden strikt verglichen. Synthetische235/448/1430-Bild- und208WAV/45BIN-Proben
+sind KEIN Live-Beleg für die Originale.
+
+Erst nach Freigabe: stand:nachher für beide Python-Paketdateien plus Manifest
+registrieren, unveränderten Runtime-Pin003f2285… nutzen; keine Aktivierung.
+Echte Originale verbleiben auf dem Reverse-Share und werden ausschließlich in
+autorisierten leser_testen-Fenstern gelesen. Dort alle PNG-Pixel/Metadaten,
+WAV-/BIN-Hashes und physischen Enden gegen den gepinnten Legacybestand prüfen.
+Testläufe sind im assets_tree absichtlich unsichtbar. Reale Artefaktbelege
+brauchen einen lesenden serverseitigen Weg, sonst ist die Abnahme offen.
+Der Live-Executor weist Recordcursor noch ab; lokale Cursorproben beweisen
+keinen Live-Resume. Teilweise bleibt teilweise; keine Wiederholung mit neuen
+Schlüsseln als vorgetäuschte Fortsetzung. Blockübernahme bleibt AUS.
+
+R1-Nachtrag (Review42a24525): Der Encoder komprimiert wie Legacy sämtliche
+Filter-0-Zeilen in genau einem zlib-Aufruf (Standardlevel), mit identischem
+IHDR/IDAT/IEND-Aufbau. Der PG-RAM-Preflight reserviert den zusätzlichen
+Zeilenpuffer bereits vor Allokation. Die Regression enthält Shadow17x6
+(zwei Spans8+9 je Zeile) und120 deterministische Gruppen-/RGB-/Offsetfälle.
+Die feste Shadow17x6-Referenz stammt aus dem unabhängigen Legacy-Beleg42a24525 (78B/SHA256e3c4cf6a). Zusätzlich sind die fünf kleinen Gruppen-/RGBA-Verträge eingefroren. Die120 Zufallsfälle behalten unabhängige Pixel-/Verbrauchs-/Offsetprüfungen; ohne ausführbares Legacy-Oracle wird für diese Matrix keine neue allgemeine Byte-Paritätsbehauptung erhoben. Jede Abweichung eines festen PNG-Goldens ist ROT. Die abgeschlossene V6-Originalprüfung ist separat in34259dda/4814afe2 belegt.

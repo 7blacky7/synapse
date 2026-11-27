@@ -1,0 +1,115 @@
+{
+  "inspect": {
+    "datei": {
+      "file_path": "assets/model.glb",
+      "format": "glb",
+      "asset_type": "model3d",
+      "status": "ok",
+      "inspector": "fixture",
+      "parser_version": 1,
+      "file_size": 100,
+      "n_objects": 1,
+      "n_references": 2,
+      "objekte_gekappt": false,
+      "extracted_at": "2026-01-01T00:00:00.000Z",
+      "sha256": null,
+      "mtime": null,
+      "inspiziert_von": null,
+      "metadata": {
+        "width": 64
+      },
+      "format_specific": {},
+      "warnings": []
+    },
+    "objektarten": [
+      {
+        "kind": "mesh",
+        "n": 1
+      }
+    ],
+    "objekte": [
+      {
+        "ordnung": 0,
+        "kind": "mesh",
+        "name": "A12Mesh",
+        "data": {
+          "triangles": 12
+        }
+      }
+    ],
+    "objekte_total": 1,
+    "objekte_gekappt": false,
+    "verweise": [
+      {
+        "kind": "texture",
+        "target": "image.png",
+        "ziel_pfad": "assets/image.png",
+        "aufloesung": "datei",
+        "ordnung": 0
+      },
+      {
+        "kind": "texture",
+        "target": "missing.png",
+        "ziel_pfad": "assets/missing.png",
+        "aufloesung": "fehlt",
+        "ordnung": 1
+      }
+    ],
+    "verweise_total": 2,
+    "verweise_gekappt": false
+  },
+  "objects": {
+    "objekte": [
+      {
+        "ordnung": 0,
+        "kind": "mesh",
+        "name": "A12Mesh",
+        "data": {
+          "triangles": 12
+        },
+        "file_path": "assets/model.glb"
+      }
+    ],
+    "total": 1,
+    "gekappt": false
+  },
+  "references": {
+    "datei": "assets/model.glb",
+    "verweise": [
+      {
+        "kind": "texture",
+        "target": "image.png",
+        "ziel_pfad": "assets/image.png",
+        "aufloesung": "datei",
+        "ordnung": 0
+      },
+      {
+        "kind": "texture",
+        "target": "missing.png",
+        "ziel_pfad": "assets/missing.png",
+        "aufloesung": "fehlt",
+        "ordnung": 1
+      }
+    ],
+    "total": 2,
+    "gekappt": false,
+    "je_aufloesung": {
+      "datei": 1,
+      "fehlt": 1
+    }
+  },
+  "missing": {
+    "fehlend": [
+      {
+        "kind": "texture",
+        "target": "missing.png",
+        "ziel_pfad": "assets/missing.png",
+        "aufloesung": "fehlt",
+        "file_path": "assets/model.glb"
+      }
+    ],
+    "total": 1,
+    "gekappt": false,
+    "ziele_total": 1
+  }
+}

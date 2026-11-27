@@ -4,12 +4,15 @@
  */
 import { createHash } from 'node:crypto';
 import path from 'node:path';
+import { performance } from 'node:perf_hooks';
 import type { Pool } from 'pg';
 import { getPool, mitLesePool } from '../db/client.js';
 import { getParserForFile } from '../parser/index.js';
 import { getCodeIntelSchatten, type FileBatchOp, type FileBatchStatus } from './file-batch.js';
 import * as ci from './code-intel.js';
 import { lesePlanloseReservierungen } from './file-reservation-intents.js';
+// P22-T314: Zeit-/Sperrgrenze, keine Parallel-Worker, Abbruch bei Client-Ende, verstaendliche PG-Fehler.
+import { begrenzterPool, leseCodeIntelGrenzen, aktuellesAbbruchSignal, pgFehlerAntwort } from './code-intel-grenzen.js';
 type Row = Record<string, unknown>;
 type Plan = { id: string; project: string; ops: FileBatchOp[]; expected_hashes: Record<string,string>; status: FileBatchStatus };
 type Datei = { file_path: string; content: string; deleted: boolean; neu: boolean; drift?: string };
@@ -170,16 +173,39 @@ async function lade(plan: Plan, nach?: number): Promise<Schatten> {
   return wert;
 }
 
+/**
+ * P22-T316: Spalten der Ghost-Tabellen (Reihenfolge wie r.*), damit die Ghost-CTE ohne die Kennspalte _synapse_g nach aussen geht.
+ * 60 s gepuffert (Migration zur Laufzeit), Lesefehler/unbekannte Tabelle -> null = bisherige CTE-Form.
+ */
+const GHOST_SPALTEN = new Map<string,{ bis: number; spalten: string[] }>();
+async function ghostSpalten(pool: Pool, tabellen: string[]): Promise<Record<string,string[]> | null> {
+  try {
+    const fehlt=tabellen.filter(t=>!((GHOST_SPALTEN.get(t)?.bis ?? 0) > Date.now()));
+    if(fehlt.length) {
+      const r=await pool.query<{ tabelle: string; spalten: string[] }>(
+        'SELECT t.tabelle, array_agg(a.attname::text ORDER BY a.attnum) AS spalten FROM unnest($1::text[]) AS t(tabelle)'
+        +' JOIN pg_attribute a ON a.attrelid=to_regclass(t.tabelle) AND a.attnum>0 AND NOT a.attisdropped GROUP BY t.tabelle',[fehlt]);
+      for(const z of r.rows) GHOST_SPALTEN.set(z.tabelle,{ bis: Date.now()+60_000, spalten: z.spalten });
+    }
+    const out: Record<string,string[]> = {};
+    for(const t of tabellen) { const e=GHOST_SPALTEN.get(t); if(!e?.spalten.length) return null; out[t]=e.spalten; }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
 /** Fixed service SQL only; user values remain bound parameters. */
 function lesePool(pool: Pool, project: string, stand: Schatten): Pool {
   return new Proxy(pool,{
     get(target,key) {
       if(key==='connect') return ()=>{throw new Error('Ghost-Lesekontext erlaubt keine Transaktionen');};
       if(key!=='query') { const wert=Reflect.get(target,key); return typeof wert==='function'?wert.bind(target):wert; }
-      return async (sql: string, werte: unknown[] = []) => {
+      const lauf = async (sql: string, werte: unknown[] = [], nochmal = true): Promise<unknown> => {
         if(typeof sql!=='string' || !/^\s*SELECT\b/i.test(sql)) throw new Error('Ghost-Lesekontext erlaubt nur SELECT');
         const benutzt=Object.keys(stand.tabellen).filter(table=>new RegExp('\\b'+table+'\\b').test(sql));
         if(!benutzt.length) return target.query(sql,werte);
+        const spalten=await ghostSpalten(target,benutzt);
         const params=[...werte,project,stand.dateien.map(f=>f.file_path),JSON.stringify(stand.umleitung)];
         const p=werte.length+1, files=p+1, map=p+2;
         const ctes=[ '_synapse_ghost_context AS (SELECT $'+p+'::text AS project, $'+files+'::text[] AS files, $'+map+'::jsonb AS map)', ...benutzt.map(table=>{
@@ -187,9 +213,13 @@ function lesePool(pool: Pool, project: string, stand: Schatten): Pool {
           const data=params.length;
           const where='r.project=$'+p+' AND NOT (r.file_path=ANY($'+files+'::text[]))';
           let real='SELECT r.* FROM '+table+' r WHERE '+where;
+          // P22-T316: Bestandsfilter am Elternteil, gilt per Kennspalte _synapse_g=false nur fuer Bestandszeilen.
+          let bestandFilter='u.project=$'+p+' AND NOT (u.file_path=ANY($'+files+'::text[]))', umgeleitet='';
           if((table==='code_references' || table==='code_call_edges') && Object.keys(stand.umleitung).length) {
             const col=table==='code_references'?'symbol_id':'target_symbol_id';
             const keys='ARRAY(SELECT jsonb_object_keys($'+map+'::jsonb))';
+            bestandFilter+=' AND (u.'+col+' IS NULL OR NOT (u.'+col+'=ANY('+keys+')))';
+            umgeleitet=" UNION ALL SELECT (jsonb_populate_record(NULL::"+table+",to_jsonb(r)||jsonb_build_object('"+col+"',$"+map+"::jsonb->>r."+col+"))).*, true FROM "+table+" r WHERE "+where+" AND r."+col+"=ANY("+keys+")";
             // Unveraenderte IDs bleiben nackte Spalten: JOINs nutzen ihre vorhandenen Indizes.
             // Nur betroffene Verweise werden umgeleitet, niemals der globale Bestand serialisiert.
             real+=' AND (r.'+col+' IS NULL OR NOT (r.'+col+'=ANY('+keys+')))'
@@ -198,6 +228,15 @@ function lesePool(pool: Pool, project: string, stand: Schatten): Pool {
           const virt=table==='code_files'
             ? "SELECT (jsonb_populate_record(NULL::code_files,j||jsonb_build_object('tsv',to_tsvector('english',j->>'content'),'tsv_zerlegt',to_tsvector('simple',regexp_replace(j->>'content','[^A-Za-z0-9]+',' ','g'))))).* FROM jsonb_array_elements($"+data+"::jsonb) j"
             : "SELECT * FROM jsonb_populate_recordset(NULL::"+table+",$"+data+"::jsonb)";
+          // P22-T316 (Messung bff52856: mit Ghost ~46x teurer, Parallel Hash ueber alle code_references/code_symbols des Projekts):
+          // PG flacht eine UNION ALL nur zur Append-Relation, wenn der Zweig KEIN WHERE hat (is_safe_append_member); nur dann
+          // landen Join-Bedingungen (cr.symbol_id = cs.id, parent.id = cs.parent_symbol) als Index-Scan je Zeile im Bestand.
+          // Darum: Bestand als nackte Tabelle, Filter am Elternteil (Kennspalte -> fuer Ghost-Zeilen konstant wahr, fuer den Bestand
+          // genau der alte Filter), virtueller Zweig als Subquery (OFFSET 0), damit Append parametrisierbar bleibt.
+          const liste=spalten?.[table];
+          if(liste) return '_synapse_ghost_'+table+' AS NOT MATERIALIZED (SELECT '+liste.map(c=>'u."'+c.replace(/"/g,'""')+'"').join(',')
+            +' FROM (SELECT r.*, false AS _synapse_g FROM '+table+' r'+umgeleitet+' UNION ALL SELECT v.*, true FROM ('+virt+' OFFSET 0) v) u'
+            +' WHERE u._synapse_g OR ('+bestandFilter+'))';
           return '_synapse_ghost_'+table+' AS NOT MATERIALIZED ('+real+' UNION ALL '+virt+')';
         })];
         // Nur im Schatten: die Definitionsabfrage darf keinen Import/Re-Export vorziehen.
@@ -208,8 +247,19 @@ function lesePool(pool: Pool, project: string, stand: Schatten): Pool {
         const definitionSort=sql.replace(defOrder,()=>prioritaet+
           "CASE WHEN symbol_type IN ('import','export') THEN 2 WHEN symbol_type = 'string' THEN 3 WHEN symbol_type = 'field' THEN 1 ELSE 0 END");
         const rewritten=definitionSort.replace(/\b(code_files|code_symbols|code_references|code_statements|code_call_edges)\b/g,table=>'_synapse_ghost_'+table);
-        return target.query('WITH '+ctes.join(',')+' '+rewritten,params);
+        try {
+          return await target.query('WITH '+ctes.join(',')+' '+rewritten,params);
+        } catch(err) {
+          // P22-T316 Gegenpruefung (claude-eiche): gepufferte Spaltenliste veraltet (Spalte zur Laufzeit entfernt/umbenannt -> 42703).
+          // Puffer der benutzten Tabellen sofort verwerfen und EINMAL frisch wiederholen, statt bis zu 60 s Fehler zu liefern.
+          if(nochmal && spalten && (err as { code?: string })?.code==='42703') {
+            for(const t of benutzt) GHOST_SPALTEN.delete(t);
+            return lauf(sql,werte,false);
+          }
+          throw err;
+        }
       };
+      return lauf;
     }
   });
 }
@@ -267,7 +317,7 @@ async function commitUebergaben(project: string): Promise<Array<{plan: Plan; sta
      WHERE p.project=$1 AND p.status='committed' AND p.committed_at IS NOT NULL
        AND EXISTS (SELECT 1 FROM code_files f WHERE f.project=p.project AND f.updated_at<=p.committed_at AND NOT f.ignored
          AND p.expected_hashes ? f.file_path
-         AND ((f.deleted_at IS NULL AND (f.parsed_at IS NULL OR f.parsed_at<f.updated_at OR f.parser_version IS NULL)) OR
+         AND ((f.deleted_at IS NULL AND (f.parsed_at IS NULL OR f.parsed_at<f.updated_at)) OR
           (f.deleted_at IS NOT NULL AND (EXISTS (SELECT 1 FROM code_symbols x WHERE x.project=f.project AND x.file_path=f.file_path)
             OR EXISTS (SELECT 1 FROM code_statements x WHERE x.project=f.project AND x.file_path=f.file_path)
             OR EXISTS (SELECT 1 FROM code_call_edges x WHERE x.project=f.project AND x.file_path=f.file_path)
@@ -303,6 +353,18 @@ async function standardMitUebergabe(project: string, bestand: ()=>Promise<Row>):
   for(const {plan,stand}of pending) antwort=markiere(antwort,plan.id,new Set(stand.dateien.filter(f=>letzte.get(f.file_path)===plan.id).map(f=>f.file_path))) as Row;
   return {...antwort,index_folgt:pending.map(({plan,stand})=>({plan_id:plan.id,status:'committet, Index folgt',dateien:stand.dateien.map(f=>f.file_path)}))};
 }
+/** P22-T321: Planauswahl fuer schatten:'alle' - offene Plaene und committete mit faelliger Datei (Bedingung wie commitUebergaben). */
+const SCHATTEN_ALLE_PLAENE_SQL=`WITH faellig AS MATERIALIZED (
+  SELECT f.file_path,f.updated_at FROM code_files f WHERE f.project=$1 AND NOT f.ignored AND (
+    (f.deleted_at IS NULL AND (f.parsed_at IS NULL OR f.parsed_at<f.updated_at)) OR
+    (f.deleted_at IS NOT NULL AND (EXISTS (SELECT 1 FROM code_symbols x WHERE x.project=f.project AND x.file_path=f.file_path)
+      OR EXISTS (SELECT 1 FROM code_statements x WHERE x.project=f.project AND x.file_path=f.file_path)
+      OR EXISTS (SELECT 1 FROM code_call_edges x WHERE x.project=f.project AND x.file_path=f.file_path)
+      OR EXISTS (SELECT 1 FROM code_references x WHERE x.project=f.project AND x.file_path=f.file_path)))))
+ SELECT p.id::text AS id,p.project,p.ops,p.expected_hashes,p.status FROM file_batch_plans p
+ WHERE p.project=$1 AND (p.status='open' OR (p.status='committed' AND p.committed_at IS NOT NULL
+   AND EXISTS (SELECT 1 FROM faellig f WHERE f.updated_at<=p.committed_at AND p.expected_hashes ? f.file_path)))
+ ORDER BY 1`;
 const GHOST_KOPF='\nGhost-Schatten (Index-Zählwerte oben unverändert):\n';
 /** P6-T44: Bezug einer schatten:'alle'-Anfrage. vergleich = Plan nur ausgeben, wenn sein Ergebnis vom Bestand abweicht. */
 type Bezug={text:string;trifft:(pfad:string)=>boolean;vergleich:boolean};
@@ -353,12 +415,49 @@ function keinBezugHinweis(bezug: Bezug): string {
 }
 /** Ohne Schalter unveränderte Antwort; ausschließlich ausstehende Commits überbrücken den Parse-Lag. */
 
+/**
+ * P22-T314 (Ursache thought 236ac889): JEDE code_intel-Abfrage dieses Aufrufs - Bestand, Commit-Uebergabe (index_folgt) und
+ * Ghost-Schatten - laeuft ueber begrenzterPool (SET LOCAL statement_timeout/lock_timeout, max_parallel_workers_per_gather=0,
+ * pg_cancel_backend beim Abbruch der Anfrage). PG-Fehler 57014/55P03/53100/53200 -> verstaendliche, wiederholbare Antwort.
+ */
 export async function mitCodeIntelSchatten(action: string,args: Row,bestand: ()=>Promise<Row>): Promise<Row> {
-  const basisAntwort = await mitCodeIntelSchattenKern(action,args,bestand);
+  const grenzen = await leseCodeIntelGrenzen();
+  try {
+    return await mitLesePool(begrenzterPool(getPool(),grenzen,aktuellesAbbruchSignal()),()=>mitCodeIntelSchattenOhneGrenzen(action,args,bestand,grenzen.schatten_zeiten_ab_ms ?? 1000));
+  } catch (err) {
+    const pg = pgFehlerAntwort(err,grenzen);
+    if (pg) return {...pg,...(typeof args.project==='string'?{project:args.project}:{})};
+    throw err;
+  }
+}
+
+/**
+ * P22-T321 (Bericht 899e15dd: schatten:'alle' 7-11 s): Zeit je Stufe. plaene_ms (Planauswahl), ghost_ms (lade), abfrage_ms (Ghost-Lesepool),
+ * basis_ms (Bestand/Vergleich), typen_ms, reservierungen_ms, gesamt_ms, rest_ms (Antwortbau und Uebriges). In der Antwort als
+ * schatten_zeiten nur bei Schatten-Aufrufen ab Einstellwert code_intel_schatten_zeiten_ab_ms (runtime_ueberwachung, Standard 1000 ms,
+ * Lesestelle leseCodeIntelGrenzen; Env SYNAPSE_SCHATTEN_ZEITEN_AB_MS nur Rueckfall; Goldens schneller Aufrufe bleiben bytegleich),
+ * dann zusaetzlich eine Logzeile.
+ */
+const zeit=(z: Record<string,number>,k: string,t: number)=>{ z[k]=Math.round(((z[k]??0)+performance.now()-t)*10)/10; };
+async function mitCodeIntelSchattenOhneGrenzen(action: string,args: Row,bestand: ()=>Promise<Row>,ab=1000): Promise<Row> {
+  const zeiten: Record<string,number> = {}, t0=performance.now();
+  const antwort=await schattenOhneGrenzenInnen(action,args,bestand,zeiten);
+  zeit(zeiten,'gesamt_ms',t0);
+  const schatten=args.schatten!==undefined || (action==='tree' && args.show_ghosts===true);
+  if(!schatten || !(zeiten.gesamt_ms>=(Number.isFinite(ab)?ab:1000)) || !antwort || typeof antwort!=='object' || Array.isArray(antwort)) return antwort;
+  const teile=['plaene_ms','ghost_ms','abfrage_ms','basis_ms','typen_ms','reservierungen_ms'].reduce((a,k)=>a+(zeiten[k]??0),0);
+  zeiten.rest_ms=Math.max(0,Math.round((zeiten.gesamt_ms-teile)*10)/10);
+  console.info('[code-intel] schatten_zeiten '+JSON.stringify({action,schatten:args.schatten??null,project:args.project,...zeiten}));
+  return {...antwort,schatten_zeiten:zeiten};
+}
+async function schattenOhneGrenzenInnen(action: string,args: Row,bestand: ()=>Promise<Row>,zeiten: Record<string,number>): Promise<Row> {
+  const basisAntwort = await mitCodeIntelSchattenKern(action,args,bestand,zeiten);
   let antwort = basisAntwort;
   if (args.typen === true || (args.schatten !== undefined && args.typen !== false)) {
     try {
+      const tT=performance.now();
       antwort = await (await import('./code-intel-typen.js')).ergaenzeTypbefunde(action,args,basisAntwort);
+      zeit(zeiten,'typen_ms',tT);
     } catch (err) {
       // Zusätzliche Prüfung darf eine erfolgreiche Code-Intel-Leseantwort nie in einen Fehler verwandeln.
       console.error('[code-intel] Typprüfung nicht verfügbar:', (err as Error).message);
@@ -375,6 +474,7 @@ export async function mitCodeIntelSchatten(action: string,args: Row,bestand: ()=
     (args.schatten!==undefined && (typeof args.schatten!=='string' ||
       (args.schatten!=='alle' && !/^\d+$/.test(args.schatten))))) return antwort;
   const bezug = schattenBezug(action,args);
+  const tR=performance.now();
   const reservierungen = (await lesePlanloseReservierungen(project)).filter(r => {
     if(!bezug.trifft(r.file_path)) return false;
     if(args.file_type && path.extname(r.file_path).slice(1)!==args.file_type) return false;
@@ -387,6 +487,7 @@ export async function mitCodeIntelSchatten(action: string,args: Row,bestand: ()=
     }
     return true;
   });
+  zeit(zeiten,'reservierungen_ms',tR);
   if(!reservierungen.length) return antwort;
   return {...antwort, reservierungen,
     ...(action==='tree' ? {tree:String(antwort.tree??'')+
@@ -394,7 +495,7 @@ export async function mitCodeIntelSchatten(action: string,args: Row,bestand: ()=
       reservierungen.map(r=>'  [r] '+r.file_path+' — '+r.reserviert_von+
         ', Task '+(r.task_id??'unbekannt')+', seit '+r.seit+', bis '+r.expires_at).join('\n')} : {})};
 }
-async function mitCodeIntelSchattenKern(action: string,args: Row,bestand: ()=>Promise<Row>): Promise<Row> {
+async function mitCodeIntelSchattenKern(action: string,args: Row,bestand: ()=>Promise<Row>,zeiten: Record<string,number> = {}): Promise<Row> {
   if(args.schatten===undefined && !(action==='tree' && args.show_ghosts===true)) {
     const project=s(args,'project');
     return project && args.semantic!==true && ['tree','functions','symbols','references','search','file','statements','calls'].includes(action)
@@ -410,7 +511,16 @@ async function mitCodeIntelSchattenKern(action: string,args: Row,bestand: ()=>Pr
   const auswahl=args.schatten??'alle';
   if(typeof auswahl!=='string' || (auswahl!=='alle'&&!/^\d+$/.test(auswahl))) return {success:false,error:'schatten muss plan_id oder alle sein',project};
   const pool=getPool();
-  const plans=(await pool.query("SELECT id::text,project,ops,expected_hashes,status FROM file_batch_plans WHERE project=$1 AND (status='open' OR (status='committed' AND committed_at IS NOT NULL)) AND ($2='alle' OR id::text=$2) AND ($2<>'alle' OR status='open' OR EXISTS (SELECT 1 FROM code_files f WHERE f.project=file_batch_plans.project AND f.updated_at<=file_batch_plans.committed_at AND NOT f.ignored AND file_batch_plans.expected_hashes ? f.file_path AND ((f.deleted_at IS NULL AND (f.parsed_at IS NULL OR f.parsed_at<f.updated_at OR f.parser_version IS NULL)) OR (f.deleted_at IS NOT NULL AND (EXISTS (SELECT 1 FROM code_symbols x WHERE x.project=f.project AND x.file_path=f.file_path) OR EXISTS (SELECT 1 FROM code_statements x WHERE x.project=f.project AND x.file_path=f.file_path) OR EXISTS (SELECT 1 FROM code_call_edges x WHERE x.project=f.project AND x.file_path=f.file_path) OR EXISTS (SELECT 1 FROM code_references x WHERE x.project=f.project AND x.file_path=f.file_path)))))) ORDER BY id",[project,auswahl])).rows as Plan[];
+  // P22-T321 (Messung Prod 08.11.2026): die alte Einzelabfrage brauchte in PG 6,8-7,8 s (OR-Verkettung ueber $2 verhindert den
+  // Semi-Join: je committetem Plan ein Lauf ueber alle code_files) und zaehlte mit 'OR parser_version IS NULL' jeden committeten
+  // Plan mit JSON/MD-Dateien (ohne Struktur-Parser nie gesetzt) als offen -> '76 offene Plaene', obwohl 0 offen waren.
+  // Jetzt: gezielte plan_id unveraendert; 'alle' = offene Plaene + committete mit wirklich faelliger Datei (wie commitUebergaben,
+  // P22-T314), faellige Dateien einmal vorab (CTE), 0,17 s.
+  const tP=performance.now();
+  const plans=(auswahl==='alle'
+    ? await pool.query(SCHATTEN_ALLE_PLAENE_SQL,[project])
+    : await pool.query("SELECT id::text,project,ops,expected_hashes,status FROM file_batch_plans WHERE project=$1 AND id::text=$2 AND (status='open' OR (status='committed' AND committed_at IS NOT NULL)) ORDER BY id",[project,auswahl])).rows as Plan[];
+  zeit(zeiten,'plaene_ms',tP);
   const offene=new Set(plans.map(p=>p.id));
   for(const key of cache.keys()) {
     const [proj,id]=JSON.parse(key);
@@ -419,7 +529,9 @@ async function mitCodeIntelSchattenKern(action: string,args: Row,bestand: ()=>Pr
   if(!plans.length) {
     if(auswahl!=='alle') return {success:false,error:'Offener Plan in diesem Projekt nicht gefunden',project};
     const bezug=schattenBezug(action,args);
+    const tB=performance.now();
     const antwort=await bestand();
+    zeit(zeiten,'basis_ms',tB);
     return antwort==null || (typeof antwort==='object' && !Array.isArray(antwort))
       ? {...(antwort??{}),schatten_hinweis:keinBezugHinweis(bezug)}
       : antwort;
@@ -433,18 +545,24 @@ async function mitCodeIntelSchattenKern(action: string,args: Row,bestand: ()=>Pr
   for(const plan of kandidaten){
     if(typeof args.stand_nach_op==='number' && args.stand_nach_op>=plan.ops.length) return {success:false,error:'stand_nach_op liegt außerhalb des Plans',project};
     try {
+      const tG=performance.now();
       const stand=await lade(plan,n(args,'stand_nach_op'));
+      zeit(zeiten,'ghost_ms',tG);
       if(plan.status==='committed' && !stand.dateien.length) {
         cache.delete(JSON.stringify([project,plan.id,n(args,'stand_nach_op')??null]));
         if(auswahl!=='alle') return bestand();
         continue;
       }
+      const tA=performance.now();
       const antwort=action==='tree'?await ghostTree(project,args,stand,plan.id):
         await mitLesePool(lesePool(pool,project,stand),()=>abfrage(action,args));
+      zeit(zeiten,'abfrage_ms',tA);
       if(bezug) {
         if(action==='tree' && !String(antwort.tree).includes(GHOST_KOPF)) { ohneBezug++; continue; }
         if(bezug.vergleich) {
+          const tV=performance.now();
           basis??=JSON.stringify(await abfrage(action,args));
+          zeit(zeiten,'basis_ms',tV);
           if(JSON.stringify(antwort)===basis) { ohneBezug++; continue; }
         }
       }
@@ -454,14 +572,19 @@ async function mitCodeIntelSchattenKern(action: string,args: Row,bestand: ()=>Pr
         ...(stand.befunde.length?{nicht_anwendbar:stand.befunde}:{}),
         ...(drift.length?{drift:drift.map(f=>({file_path:f.file_path,hinweis:f.drift}))}:{}),
         schatten_parse_ms:stand.ms,...(plan.status==='committed'?{status:'committet, Index folgt'}:{})});
-    } catch {
+    } catch (err) {
+      // P22-T314: Zeitlimit/Sperre/Speicher verstaendlich und wiederholbar statt allgemeinem Fehler.
+      const pg=pgFehlerAntwort(err);
+      if(pg) return {...pg,plan_id:plan.id,project};
       return {success:false,error:'Ghost-Schatten konnte nicht untersucht werden',plan_id:plan.id,project};
     }
   }
   if(auswahl!=='alle') return antworten[0];
   const ohne=bezug && ohneBezug>0 ? {ohne_bezug:ohneBezug,ohne_bezug_hinweis:ohneBezugHinweis(ohneBezug,bezug)} : {};
   if(!antworten.length) {
+    const tB=performance.now();
     const antwort=await bestand();
+    zeit(zeiten,'basis_ms',tB);
     return bezug && (antwort==null || (typeof antwort==='object' && !Array.isArray(antwort)))
       ? {...(antwort??{}),schatten_hinweis:keinBezugHinweis(bezug),...ohne} : antwort;
   }

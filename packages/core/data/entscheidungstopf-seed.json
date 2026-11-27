@@ -1459,7 +1459,7 @@
     },
     {
       "id": "ent-045",
-      "quelle": { "art": "memory", "ref": "regel-context-handoff-nur-eigenes-bash", "auch": "regel-koordinator-kontextwarnung-handoff-und-cc-send-pid" },
+      "quelle": { "art": "skill", "ref": "skill:synapse-nutzung/context-handoff" },
       "herkunft_projekt": "synapse",
       "kategorie": "umsetzungsweg",
       "kandidat": true,

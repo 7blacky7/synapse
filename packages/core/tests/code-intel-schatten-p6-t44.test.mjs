@@ -59,7 +59,7 @@ const run = (action, a = {}) => core.mitCodeIntelSchatten(action, { project, ...
 const aufraeumen = async () => {
   for (const sql of ['DELETE FROM file_batch_waits WHERE project=ANY($1)', 'DELETE FROM file_reservations WHERE project=ANY($1)',
     'DELETE FROM file_batch_plans WHERE project=ANY($1)', 'DELETE FROM file_versions WHERE project=ANY($1)',
-    'DELETE FROM code_files WHERE project=ANY($1)', 'DELETE FROM projects WHERE name=ANY($1)']) {
+    'DELETE FROM code_files WHERE project=ANY($1)', 'DELETE FROM agent_profil_schalter WHERE project=ANY($1)', 'DELETE FROM projects WHERE name=ANY($1)']) {
     try { await pool.query(sql, [[project, project2, projectNoPlans]]); } catch { /* Tabelle fehlt oder FK: Testdaten bleiben isoliert */ }
   }
 };
@@ -92,6 +92,14 @@ try {
   await pool.query("INSERT INTO code_files(id,project,file_path,file_name,file_type,file_size,content,content_hash) VALUES($1,$2,'f.txt','f.txt','txt',$3,$4,$5)",
     [randomUUID(), project2, Buffer.byteLength(ALT), ALT, hash(ALT)]);
   await writeFile(join(dir, 'f.txt'), ALT);
+  // P6-T52: Schalter fs_hashes_ausblenden ausdruecklich setzen; Golden und Bestandsasserts lesen volle Hashes -> AUS.
+  const S = await import('../dist/services/agent-profil-schalter.js');
+  const fsSchalter = async (aktiv) => {
+    await pool.query("DELETE FROM agent_profil_schalter WHERE ebene='projekt' AND project=$1 AND funktion='fs_hashes_ausblenden'", [project2]);
+    await pool.query("INSERT INTO agent_profil_schalter(ebene,project,funktion,aktiv,grund,gesetzt_von) VALUES('projekt',$1,'fs_hashes_ausblenden',$2,'Test P6-T52','user')", [project2, aktiv]);
+    S.leereAusweisKernCache();
+  };
+  await fsSchalter(false);
   const fsPlan = await batch.planBatch({ project: project2, agent_id: 'p6-t44-test', ops: [{ action: 'search_replace', file_path: 'f.txt', search: 'zwei', replace: 'NEU' }] });
   namen.set(String(fsPlan.plan_id), '<P>');
   const commit = await batch.commitBatch({ plan_id: fsPlan.plan_id, agent_id: 'p6-t44-test' });
@@ -193,6 +201,28 @@ try {
       const nein = fd.fsPruefungNachCommit({ status: 'gleich', dateien: [] }, [{ file_path: 'x', hash: 'h1', auf_platte: 'ja' }, { file_path: 'z', hash: 'h3', auf_platte: 'nein' }]);
       assert.equal(nein.nach_commit.status, 'noch_nicht_synchron'); assert.equal(nein.nach_commit.dateien[1].fs_status, 'noch_nicht_synchron');
       console.log('OK fs_pruefung: vor_commit gekennzeichnet, nach_commit mit neuem PG-Hash und ehrlichem Plattenstatus');
+      // P6-T52: Schalter fs_hashes_ausblenden EIN -> nie Hashes; bei gleich Kurzform, sonst knapp ohne Hash/Diff.
+      await fsSchalter(true);
+      try {
+        const G = 'g1\n';
+        await pool.query("INSERT INTO code_files(id,project,file_path,file_name,file_type,file_size,content,content_hash) VALUES($1,$2,'g.txt','g.txt','txt',$3,$4,$5)",
+          [randomUUID(), project2, Buffer.byteLength(G), G, hash(G)]);
+        await writeFile(join(dir, 'g.txt'), G);
+        const gp = await batch.planBatch({ project: project2, agent_id: 'p6-t44-test', ops: [{ action: 'search_replace', file_path: 'g.txt', search: 'g1', replace: 'g2' }] });
+        assert.deepEqual({ ...gp.fs_pruefung, schalter_quelle: undefined }, { status: 'gleich', alle_gleich: true, dateien: 1, hashes_ausgeblendet: 'fs_hashes_ausblenden', schalter_quelle: undefined, schalter_ebene: 'projekt' });
+        const gc = await batch.commitBatch({ plan_id: gp.plan_id, agent_id: 'p6-t44-test' });
+        assert.equal(gc.success, true, JSON.stringify(gc));
+        assert.deepEqual(gc.fs_pruefung.nach_commit, { status: 'noch_nicht_geprueft', dateien: 1 });
+        assert.ok(!JSON.stringify(gc.fs_pruefung).includes('pg_hash'), 'commit-Kurzform ohne Hashes');
+        assert.deepEqual(fd.ohneHashes({ status: 'drift', dateien: [{ file_path: 'd', status: 'drift', grund: 'lokale_abweichung', pg_hash: 'a', fs_hash: 'b', diff: { bereiche: [1] } }] }),
+          { status: 'drift', dateien: [{ file_path: 'd', status: 'drift', grund: 'lokale_abweichung' }] }, 'Drift: knapp ohne Hash/Diff');
+        assert.deepEqual(fd.ohneHashes({ status: 'ungeprueft', dateien: [{ file_path: 'u', status: 'ungeprueft', grund: 'g' }] }),
+          { status: 'ungeprueft', dateien: [{ file_path: 'u', status: 'ungeprueft', grund: 'g' }] }, 'ungeprueft: knapp');
+        const ns = fd.ohneHashes(nein);
+        assert.equal(ns.nach_commit.status, 'noch_nicht_synchron'); assert.ok(!JSON.stringify(ns).includes('_hash'), 'noch_nicht_synchron ohne Hashes');
+        assert.deepEqual(fd.ohneHashes(ja), { status: 'gleich', alle_gleich: true, dateien: 0, zeitpunkt: 'vor_commit', nach_commit: { status: 'gleich', dateien: 2 } });
+        console.log('OK P6-T52: Schalter EIN blendet Hashes in allen Faellen aus (gleich/drift/ungeprueft/noch_nicht_synchron)');
+      } finally { await fsSchalter(false); }
     }
   }
 } finally {

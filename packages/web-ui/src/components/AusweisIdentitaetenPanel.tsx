@@ -12,6 +12,7 @@ import {
   rollbackProfil,
   rufeAusweisAb,
   setzeIdentitaetStatus,
+  benenneIdentitaetUm,
   speichereProfil,
   stelleAus,
   type HinweisKatalogZeile,
@@ -28,6 +29,9 @@ import { PERSOENLICHES_PROJEKT } from '../api/control-plane-adapter';
 import type { AusweisZiel } from '../ausweis-deeplink';
 import { KlartextText } from './Lesefenster';
 import { AusweisPersonaBindung } from './AusweisPersonaBindung';
+// P22-T172: Name + aktuelle Task in der Identitaetenliste (die Ausweisnummer bleibt nur im Detail).
+import { AgentTaskMarke } from './AgentTaskMarke';
+import { LaufHerkunftMarke } from './LaufHerkunftMarke';
 import { AusweisHinweiseEditor } from './AusweisHinweiseEditor';
 import { AusweisKatalogeVerwaltung } from './AusweisKatalogeVerwaltung';
 import { hinweiseAus, hinweiseZuBool, type HinweisWahl } from './ausweis-inhalt';
@@ -103,7 +107,7 @@ function patchAus(basis: ProfilWerte, e: Entwurf, startrezept: Record<string, un
 const umschalten = (liste: string[], wert: string): string[] => (liste.includes(wert) ? liste.filter((x) => x !== wert) : [...liste, wert]);
 
 type Ausweisansicht = { phase: 'zu' } | { phase: 'frage' } | { phase: 'offen'; wert: string; rest: number };
-type Rueckfrage = null | 'loeschen' | 'neu' | 'deaktivieren' | 'reaktivieren';
+type Rueckfrage = null | 'loeschen' | 'neu' | 'deaktivieren' | 'reaktivieren' | 'umbenennen';
 
 export function AusweisIdentitaetenPanel({ project: aktuellesProjekt, ziel }: { project: string; ziel?: AusweisZiel | null }) {
   const [hauptagentBereich, setHauptagentBereich] = React.useState(ziel?.project === PERSOENLICHES_PROJEKT);
@@ -127,6 +131,7 @@ export function AusweisIdentitaetenPanel({ project: aktuellesProjekt, ziel }: { 
   const [frage, setFrage] = React.useState<Rueckfrage>(null);
   const [bestaetigung, setBestaetigung] = React.useState('');
   const [neuerName, setNeuerName] = React.useState('');
+  const [umbenennenName, setUmbenennenName] = React.useState('');
   const [neueRolle, setNeueRolle] = React.useState('subagent');
   const [filter, setFilter] = React.useState('');
   const [rollbackZiel, setRollbackZiel] = React.useState<number | null>(null);
@@ -230,7 +235,7 @@ export function AusweisIdentitaetenPanel({ project: aktuellesProjekt, ziel }: { 
     setFehler('');
     try {
       const wert = await rufeAusweisAb(project, detail.identityId);
-      if (!wert) throw new Error('Kein Ausweis erhalten.');
+      if (!wert) throw new Error('Keine Kennung erhalten.');
       setAusweis({ phase: 'offen', wert, rest: ANZEIGE_SEKUNDEN });
     } catch (e) {
       setAusweis({ phase: 'zu' });
@@ -244,9 +249,9 @@ export function AusweisIdentitaetenPanel({ project: aktuellesProjekt, ziel }: { 
     if (ausweis.phase !== 'offen') return;
     try {
       await navigator.clipboard.writeText(ausweis.wert);
-      setMeldung('Ausweis in die Zwischenablage kopiert.');
+      setMeldung('Kennung in die Zwischenablage kopiert.');
     } catch {
-      setFehler('Kopieren nicht moeglich; den Ausweis markieren und von Hand kopieren.');
+      setFehler('Kopieren nicht moeglich; die Kennung markieren und von Hand kopieren.');
     }
   };
 
@@ -260,7 +265,7 @@ export function AusweisIdentitaetenPanel({ project: aktuellesProjekt, ziel }: { 
     await setzeIdentitaetStatus(project, detail.identityId, false, grund);
     setFrage(null);
     setBestaetigung('');
-    return 'Ausweis geloescht und Identitaet deaktiviert. Historie, Verlauf und Verbrauch bleiben.';
+    return 'Kennung geloescht und Identitaet deaktiviert. Historie, Verlauf und Verbrauch bleiben.';
   });
 
   const neuAusstellen = () => ausfuehren(async () => {
@@ -272,14 +277,25 @@ export function AusweisIdentitaetenPanel({ project: aktuellesProjekt, ziel }: { 
     }
     await stelleAus(project, { identityId: detail.identityId, grund });
     setFrage(null);
-    return 'Neuer Ausweis ausgestellt. Mit "Ausweis anzeigen" abrufen.';
+    return 'Neue Kennung ausgestellt. Mit "Kennung anzeigen" abrufen.';
   });
 
   const aendereStatus = (aktiv: boolean) => ausfuehren(async () => {
     if (!detail) return;
     await setzeIdentitaetStatus(project, detail.identityId, aktiv, grund);
     setFrage(null);
-    return aktiv ? 'Identitaet reaktiviert. Es gibt noch keinen neuen Ausweis: "Neuen Ausweis ausstellen".' : 'Identitaet deaktiviert.';
+    return aktiv ? 'Identitaet reaktiviert. Es gibt noch keine neue Kennung: "Neue Kennung ausstellen".' : 'Identitaet deaktiviert.';
+  });
+
+  // P22-T173: Name aendern, Ausweis bleibt; der alte Name bleibt als Alias auffindbar.
+  const umbenennen = () => ausfuehren(async () => {
+    if (!detail) return;
+    const alt = detail.agentId;
+    const wunsch = umbenennenName.trim();
+    const neu = await benenneIdentitaetUm(project, detail.identityId, wunsch, grund);
+    setFrage(null);
+    setUmbenennenName('');
+    return 'Umbenannt: ' + alt + ' -> ' + (neu || wunsch) + '. Kennung, Verlauf und Task-Bindungen bleiben; der alte Name bleibt als Alias auffindbar.';
   });
 
   const patch = detail && entwurf ? patchAus(detail.werte, entwurf, detail.startrezept, detail.rolle === 'main', detail.zuschnitt, detail.hinweise) : {};
@@ -305,7 +321,7 @@ export function AusweisIdentitaetenPanel({ project: aktuellesProjekt, ziel }: { 
     await stelleAus(project, { name: neuerName.trim(), rolle: neueRolle, grund });
     const name = neuerName.trim();
     setNeuerName('');
-    return 'Ausweis fuer "' + name + '" vorbereitet. In der Liste auswaehlen und "Ausweis anzeigen" nutzen.';
+    return 'Kennung fuer "' + name + '" vorbereitet. In der Liste auswaehlen und "Kennung anzeigen" nutzen.';
   }, async () => undefined);
 
   const ausgeschaltet = BENOETIGT_SCHALTER.filter((f) => schalter.length > 0 && schalter.find((s) => s.funktion === f)?.aktiv === false);
@@ -319,8 +335,8 @@ export function AusweisIdentitaetenPanel({ project: aktuellesProjekt, ziel }: { 
 
   return <div className="ausweis-verwaltung">
     <header>
-      <div><span>AGENTEN-AUSWEISE UND PROFILE</span><h3>Identitaeten · {project}</h3>
-        <p>Ausweis ausstellen, anzeigen und loeschen, Profil bearbeiten, Identitaet deaktivieren. Jede Aenderung braucht einen Grund und wird im Backend auditiert.</p></div>
+      <div><span>AGENTEN-KENNUNGEN UND PROFILE</span><h3>Identitaeten · {project}</h3>
+        <p>Kennung ausstellen, anzeigen und loeschen, Profil bearbeiten, Identitaet deaktivieren. Jede Aenderung braucht einen Grund und wird im Backend auditiert.</p></div>
       <div className="av-kopf-knoepfe">
         <button type="button" className={hauptagentBereich ? 'aktiv' : ''} onClick={() => setHauptagentBereich((v) => !v)}>{hauptagentBereich ? 'Zurueck zum Projekt' : 'Hauptagent-Bereich'}</button>
         <button type="button" disabled={laden} onClick={() => void ladeListe()}>Neu laden</button>
@@ -339,14 +355,14 @@ export function AusweisIdentitaetenPanel({ project: aktuellesProjekt, ziel }: { 
         {gefiltert.map((z) => {
           const w = wrapper[z.agentId];
           return <button type="button" key={z.identityId} className={'av-zeile' + (z.identityId === auswahl ? ' aktiv' : '') + (z.status === 'deaktiviert' ? ' aus' : '')} onClick={() => setAuswahl(z.identityId)}>
-            <strong>{z.agentId}</strong>
+            <strong>{z.agentId}<AgentTaskMarke project={project} identityId={z.identityId} name={z.agentId} /><LaufHerkunftMarke project={project} identityId={z.identityId} name={z.agentId} /></strong>
             <span className={'av-chip av-' + z.status}>{z.status}</span>
-            <small>{[z.rolle, z.ausweisZustand ? 'Ausweis ' + z.ausweisZustand : z.tokenAbrufbar ? 'Ausweis abrufbar' : 'kein Ausweis', z.laufAktiv ? 'Lauf aktiv' : '', w?.status ? 'Wrapper ' + w.status : '', modellName(z.modellBestaetigt || w?.model || z.modellSelbstauskunft), z.zuletztAktiv ? 'zuletzt ' + z.zuletztAktiv : ''].filter(Boolean).join(' · ')}</small>
+            <small>{[z.rolle, z.ausweisZustand ? 'Kennung ' + z.ausweisZustand : z.tokenAbrufbar ? 'Kennung abrufbar' : 'keine Kennung', z.laufAktiv ? 'Lauf aktiv' : '', w?.status ? 'Wrapper ' + w.status : '', modellName(z.modellBestaetigt || w?.model || z.modellSelbstauskunft), z.zuletztAktiv ? 'zuletzt ' + z.zuletztAktiv : ''].filter(Boolean).join(' · ')}</small>
           </button>;
         })}
         {!gefiltert.length && <p className="av-leer">{laden ? 'Identitaeten werden geladen …' : fehler ? '' : 'Keine Identitaeten in diesem Projekt.'}</p>}
         <div className="av-neu">
-          <b>Neuen Ausweis ausstellen</b>
+          <b>Neue Kennung ausstellen</b>
           <input value={neuerName} onChange={(e) => setNeuerName(e.target.value)} placeholder="Name der neuen Identitaet" />
           <select value={neueRolle} onChange={(e) => setNeueRolle(e.target.value)}>{ROLLEN.map((r) => <option key={r} value={r}>{r}</option>)}</select>
           <button type="button" disabled={arbeit || !grundOk || !neuerName.trim()} onClick={() => void neueIdentitaet()}>Ausstellen</button>
@@ -368,38 +384,43 @@ export function AusweisIdentitaetenPanel({ project: aktuellesProjekt, ziel }: { 
             <div><dt>Erstellt</dt><dd>{detail.erstelltAm} von {detail.erstelltVon}</dd></div>
             <div><dt>Zuletzt aktiv</dt><dd>{detail.zuletztAktiv || '–'}</dd></div>
             <div><dt>Persona</dt><dd>{detail.persona || 'keine'}</dd></div>
+            <div><dt>Fruehere Namen</dt><dd>{detail.aliase.length ? detail.aliase.map((x) => x.alterName + ' (bis ' + x.umbenanntAm + ')').join(', ') : '–'}</dd></div>
           </dl>
 
-          <h5>Ausweis</h5>
-          {detail.tokens.length === 0 && <p className="av-leer">Kein Ausweis vorhanden.</p>}
+          <h5>Kennung</h5>
+          {detail.tokens.length === 0 && <p className="av-leer">Keine Kennung vorhanden.</p>}
           {detail.tokens.map((t) => <p className="av-token" key={t.id}><b>{t.praefix}…</b><span>{[t.startArt, t.widerrufen ? 'widerrufen ' + t.widerrufen + (t.widerrufGrund ? ' (' + t.widerrufGrund + ')' : '') : t.gueltigBis ? 'gueltig bis ' + t.gueltigBis : 'dauerhaft', t.zuletztBenutzt ? 'zuletzt benutzt ' + t.zuletztBenutzt : 'nie benutzt', t.abrufbar ? 'abrufbar' : ''].filter(Boolean).join(' · ')}</span></p>)}
           <div className="av-aktionen">
-            <button type="button" disabled={arbeit} onClick={() => setAusweis({ phase: 'frage' })}>Ausweis anzeigen</button>
+            <button type="button" disabled={arbeit} onClick={() => setAusweis({ phase: 'frage' })}>Kennung anzeigen</button>
             <button type="button" disabled={arbeit || !grundOk} onClick={() => setFrage('neu')}>Neu ausstellen</button>
             {detail.status === 'aktiv'
               ? <button type="button" disabled={arbeit || !grundOk} onClick={() => setFrage('deaktivieren')}>Deaktivieren</button>
               : <button type="button" disabled={arbeit || !grundOk} onClick={() => setFrage('reaktivieren')}>Reaktivieren</button>}
+            <button type="button" disabled={arbeit || !grundOk || hauptagent} onClick={() => { setUmbenennenName(detail.agentId); setFrage('umbenennen'); }}>Umbenennen …</button>
             <button type="button" className="gefahr" disabled={arbeit || !grundOk} onClick={() => { setBestaetigung(''); setFrage('loeschen'); }}>Loeschen …</button>
           </div>
-          {!grundOk && <p className="av-leer">Fuer Neu ausstellen, Deaktivieren, Reaktivieren und Loeschen oben einen Grund eintragen.</p>}
+          {!grundOk && <p className="av-leer">Fuer Neu ausstellen, Deaktivieren, Reaktivieren, Umbenennen und Loeschen oben einen Grund eintragen.</p>}
 
-          {ausweis.phase === 'frage' && <div className="av-frage"><b>Ausweis wirklich anzeigen?</b><span>Der Ausweis wird nur hier und nur {ANZEIGE_SEKUNDEN} Sekunden lang gezeigt, der Abruf wird im Backend protokolliert (ohne Wert). Nie in Channel, Thought oder Log ablegen.</span>
+          {ausweis.phase === 'frage' && <div className="av-frage"><b>Kennung wirklich anzeigen?</b><span>Die Kennung wird nur hier und nur {ANZEIGE_SEKUNDEN} Sekunden lang gezeigt, der Abruf wird im Backend protokolliert (ohne Wert). Nie in Channel, Thought oder Log ablegen.</span>
             <div><button type="button" disabled={arbeit} onClick={() => void zeigeAusweis()}>Ja, anzeigen</button><button type="button" onClick={ausweisVerwerfen}>Abbrechen</button></div></div>}
-          {ausweis.phase === 'offen' && <div className="av-frage av-offen"><b>Ausweis (noch {ausweis.rest} s)</b><code>{ausweis.wert}</code>
+          {ausweis.phase === 'offen' && <div className="av-frage av-offen"><b>Kennung (noch {ausweis.rest} s)</b><code>{ausweis.wert}</code>
             <div><button type="button" onClick={() => void kopiere()}>Kopieren</button><button type="button" onClick={ausweisVerwerfen}>Schliessen</button></div></div>}
 
-          {frage === 'neu' && <div className="av-frage"><b>Neuen Ausweis ausstellen?</b><span>Der bisherige Ausweis wird geloescht, der Agent bekommt einen neuen. Laufende Agenten mit dem alten Ausweis verlieren den Zugang.</span>
+          {frage === 'neu' && <div className="av-frage"><b>Neue Kennung ausstellen?</b><span>Die bisherige Kennung wird geloescht, der Agent bekommt eine neue. Laufende Agenten mit der alten Kennung verlieren den Zugang.</span>
             <div><button type="button" disabled={arbeit} onClick={() => void neuAusstellen()}>Ja, neu ausstellen</button><button type="button" onClick={() => setFrage(null)}>Abbrechen</button></div></div>}
           {frage === 'deaktivieren' && <div className="av-frage"><b>Identitaet deaktivieren?</b><span>Der laufende Lauf wird abgeloest, der Agent kann sich nicht mehr anmelden. Historie, Verlauf und Verbrauch bleiben.</span>
             <div><button type="button" disabled={arbeit} onClick={() => void aendereStatus(false)}>Ja, deaktivieren</button><button type="button" onClick={() => setFrage(null)}>Abbrechen</button></div></div>}
-          {frage === 'reaktivieren' && <div className="av-frage"><b>Identitaet reaktivieren?</b><span>Es entsteht weder ein Lauf noch ein Ausweis. Danach "Neu ausstellen" benutzen.</span>
+          {frage === 'reaktivieren' && <div className="av-frage"><b>Identitaet reaktivieren?</b><span>Es entsteht weder ein Lauf noch eine Kennung. Danach "Neu ausstellen" benutzen.</span>
             <div><button type="button" disabled={arbeit} onClick={() => void aendereStatus(true)}>Ja, reaktivieren</button><button type="button" onClick={() => setFrage(null)}>Abbrechen</button></div></div>}
-          {frage === 'loeschen' && <div className="av-frage av-gefahr"><b>Ausweis loeschen und Identitaet deaktivieren (zweite Rueckfrage)</b><span>Der Ausweis wird unwiderruflich geloescht und die Identitaet deaktiviert. Historie, Verlauf und Verbrauch bleiben, eine Reaktivierung braucht einen neuen Ausweis. Zur Bestaetigung den Namen <code>{detail.agentId}</code> eintippen.</span>
+          {frage === 'umbenennen' && <div className="av-frage"><b>Identitaet umbenennen?</b><span>Kennung, Verlauf, Pins und Task-Bindungen bleiben. Bisherige Inhalte stehen weiter unter "{detail.agentId}" und bleiben ueber den alten und den neuen Namen auffindbar; der alte Name bleibt fuer diese Identitaet reserviert. Der Agent sieht den neuen Namen beim naechsten Aufruf.</span>
+            <input value={umbenennenName} onChange={(e) => setUmbenennenName(e.target.value)} placeholder="neuer Name, z. B. claude-p22-t169" />
+            <div><button type="button" disabled={arbeit || !grundOk || !umbenennenName.trim() || umbenennenName.trim() === detail.agentId} onClick={() => void umbenennen()}>Ja, umbenennen</button><button type="button" onClick={() => setFrage(null)}>Abbrechen</button></div></div>}
+          {frage === 'loeschen' && <div className="av-frage av-gefahr"><b>Kennung loeschen und Identitaet deaktivieren (zweite Rueckfrage)</b><span>Die Kennung wird unwiderruflich geloescht und die Identitaet deaktiviert. Historie, Verlauf und Verbrauch bleiben, eine Reaktivierung braucht eine neue Kennung. Zur Bestaetigung den Namen <code>{detail.agentId}</code> eintippen.</span>
             <input value={bestaetigung} onChange={(e) => setBestaetigung(e.target.value)} placeholder={detail.agentId} />
             <div><button type="button" className="gefahr" disabled={arbeit || bestaetigung !== detail.agentId} onClick={() => void loeschenUndDeaktivieren()}>Endgueltig loeschen</button><button type="button" onClick={() => setFrage(null)}>Abbrechen</button></div></div>}
 
           <h5>Profil bearbeiten</h5>
-          {detail.kontextVorhanden && <p className="av-leer">Der freie Arbeitskontext (kann Ausweise enthalten) wird hier bewusst nicht angezeigt und nicht veraendert.</p>}
+          {detail.kontextVorhanden && <p className="av-leer">Der freie Arbeitskontext (kann Kennungen enthalten) wird hier bewusst nicht angezeigt und nicht veraendert.</p>}
           <div className="av-formular">
             <label>Modell{detail.herkunft.modell && <small>aus {detail.herkunft.modell}</small>}
               <input list="av-modelle" value={entwurf.modell} onChange={(e) => setEntwurf({ ...entwurf, modell: e.target.value })} placeholder="leer = Standard" />

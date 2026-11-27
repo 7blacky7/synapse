@@ -65,7 +65,7 @@ try{
   const legacy=id=>({principal:{art:'legacy',project:P,agent_id:id},bezug:bez});
   const hinweise=(id,ctx=legacy(id))=>B.mitAgentAufrufKontext(ctx,()=>H.haengeAusloeserHinweiseAn({success:true},'thought',{project:P,action:'get'},id));
   const zeilen=r=>(r&&r.ausloeser_hinweise)||[];
-  const bereit=r=>zeilen(r).filter(z=>z.includes('Agenten-Ausweis ist bereit'));
+  const bereit=r=>zeilen(r).filter(z=>z.includes('Agenten-Kennung ist bereit'));
   const tokenAufruf=(tool,args,arbeit,optionen)=>T.mitAgentToolAufruf(tool,args,SRV,arbeit,undefined,undefined,optionen);
 
   // ---- Legacy-Agent leg1: Anmeldung, Onboarding, Channel, Lesestand, offene DM
@@ -122,7 +122,7 @@ try{
   const lauf1=(await pool.query('SELECT * FROM agent_identitaet_laeufe WHERE id=$1',[k1.principal.lauf_id])).rows[0];
   check(lauf1?.beginn_art==='uebernahme'&&lauf1.uebernommen_aus?.agent_id==='leg1'&&lauf1.uebernommen_aus?.schattenprofil_id===s.id,'beginn_art uebernahme, uebernommen_aus = leg1/Schatten');
   check((await pool.query('SELECT 1 FROM agent_identitaet_sitzungen WHERE identity_id=$1',[iid])).rowCount===1,'Identitaets-Sitzung angelegt (kein hinweis_identitaet_sitzung_fehlt)');
-  check(zeilen(erst.hz).filter(z=>z.includes('Agenten-Ausweis')).length===0,'Token-Aufruf: kein TOKEN_BEREIT');
+  check(zeilen(erst.hz).filter(z=>z.includes('Agenten-Kennung')).length===0,'Token-Aufruf: kein TOKEN_BEREIT');
   check(erst.ob===null||(Array.isArray(erst.ob.rules)&&erst.ob.rules.length===0),'keine erneuten Projektregeln nach Uebernahme');
   check(!!lauf1?.zugestellt_regeln_stand,'Regelstand aus Legacy-Onboarding uebernommen');
   check((await pool.query('SELECT 1 FROM agent_identitaet_onboardings WHERE identity_id=$1',[iid])).rowCount>=1,'Onboarding-Nachweis uebernommen');

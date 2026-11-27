@@ -13,13 +13,18 @@
 import { getPool } from '../db/client.js';
 import { NETZWERK_ADMIN_PARAMETER, fuehreNetzwerkAdminAus } from './agentennetzwerk.js';
 import {REVERSE_ADMIN_ACTIONS,REVERSE_ADMIN_PARAMETER,fuehreReverseAdminAus} from './reverse-einstellungen.js';
+import {ARTEFAKT_ADMIN_PARAMETER,fuehreArtefaktAdminAus} from './artefakt-dateien-admin.js';
+// P22-T341: Einstellwerte des Embedding-Auftragswegs (User, Main, Koordinator).
+import {EMBEDDING_AUFTRAG_ADMIN_PARAMETER,fuehreEmbeddingAuftragAdminAus} from './embedding-auftrag-einstellungen.js';
 import {HEX_ADMIN_ACTIONS, HEX_ADMIN_PARAMETER, fuehreHexAdminAus} from './hex-einstellungen.js';
+import {SHELL_AUSGABE_ADMIN_ACTIONS, SHELL_AUSGABE_ADMIN_PARAMETER, fuehreShellAusgabeAdminAus} from './shell-ausgabe.js';
 import {
-  W1B_DIENSTE, W12_DIENSTE, W1bNichtUmgesetzt, SCHATTEN_ZUSTAENDE, MAIN_ROLLE, darfProfilAendern, type W1bAkteur, type AusweisAkteur, type Startart, type SchattenZustand, type ProfilInhalt, type TaskBindung,
+  W1B_DIENSTE, W12_DIENSTE, W1bNichtUmgesetzt, SCHATTEN_ZUSTAENDE, MAIN_ROLLE, darfProfilAendern, TASK_BINDUNG_LOESEN_HINWEIS, type GebundeneTask, type W1bAkteur, type AusweisAkteur, type Startart, type SchattenZustand, type ProfilInhalt, type TaskBindung,
 } from './agent-profil-vertrag.js';
 import { rolleFuerAgent } from './agent-rollen.js';
 import {
   PROFIL_PRODUKT_FUNKTIONEN, ALT_AUSWEIS_FUNKTIONEN, leseProfilProduktSchalter, setzeProfilProduktSchalter, leseAusweisKern, ausweisSchattenAktiv, type ProfilProduktFunktion,
+  schalterKatalog, leseSchalterVerlauf,
 } from './agent-profil-schalter.js';
 import {
   ProfilVerwaltungFehler, aktuellerW1bAkteur, pflichtText, pruefeProfilVerwalter, userAuftragFuer,
@@ -30,15 +35,28 @@ import { HAUPTAGENT_ADMIN_ACTIONS, HAUPTAGENT_ADMIN_PARAMETER, istHauptagentAdmi
 import { API_AGENT_ADMIN_ACTIONS, API_AGENT_ADMIN_PARAMETER, istApiAgentAdminAction, fuehreApiAgentAdminAus } from './api-agent-dienst.js';
 import { markiereEntfernteProfile } from './agent-entfernung.js';
 import { AGENT_ENTFERNUNG_ADMIN_ACTIONS, AGENT_ENTFERNUNG_ADMIN_PARAMETER, istAgentEntfernungAdminAction, fuehreAgentEntfernungAdminAus } from './agent-entfernung.js';
+import { WS_ALTBESTAND_ADMIN_ACTIONS, WS_ALTBESTAND_ADMIN_PARAMETER, istWsAltbestandAdminAction, fuehreWsAltbestandAdminAus } from './warteschlangen-altbestand.js';
 import { CONTAINER_ADMIN_ACTIONS, CONTAINER_ADMIN_PARAMETER, istContainerAdminAction, fuehreContainerAdminAus } from './agent-container.js';
+import { KOORDINATOR_HEARTBEAT_ADMIN_ACTIONS, istKoordinatorHeartbeatAdminAction, fuehreKoordinatorHeartbeatAdminAus } from './koordinator-heartbeat.js';
 import { AGENT_ANMELDUNGEN_ADMIN_ACTIONS, AGENT_ANMELDUNGEN_ADMIN_PARAMETER, istAgentAnmeldungenAdminAction, fuehreAgentAnmeldungenAdminAus } from './agent-anmeldungen.js';
+// P10-T90: Zwangs-Pins verwalten (admin zwangs_pins; status/setzen/entfernen, eigener Rechtepfad in zwangs-pin.ts).
+import { ZWANGS_PIN_ADMIN_ACTIONS, ZWANGS_PIN_ADMIN_PARAMETER, istZwangsPinAdminAction, fuehreZwangsPinAdminAus } from './zwangs-pin.js';
+// P22-T288 W6: einmaliger Nachzug api_agent_verlauf -> hauptagent_verlauf (Vorschau Standard; User/Koordinator).
+import { API_VERLAUF_NACHZUG_ADMIN_ACTIONS, API_VERLAUF_NACHZUG_ADMIN_PARAMETER, istApiVerlaufNachzugAdminAction, fuehreApiVerlaufNachzugAdminAus } from './api-verlauf-nachzug.js';
 import { RUNTIME_UEBERWACHUNG_ADMIN_ACTIONS, RUNTIME_UEBERWACHUNG_ADMIN_PARAMETER, istRuntimeUeberwachungAdminAction, fuehreRuntimeUeberwachungAdminAus } from './runtime-ueberwachung.js';
-import { AUSWEIS_FRIST_NAMEN, leseAusweisFristen, setzeAusweisFristen } from './agent-ausweis-fristen.js';
+import { AUSWEIS_FRIST_NAMEN, AUSWEIS_FRIST_DEFINITIONEN, AusweisFristenFehler, leseAusweisFristen, setzeAusweisFristen } from './agent-ausweis-fristen.js';
 import { leseFilesPlanAblaufSchalter, setzeFilesPlanAblaufSchalter } from './files-plan-ablauf-schalter.js';
 import { listeAusweisVisa, erteileArbeitsfreigabe, entzieheArbeitsfreigabe } from './agent-ausweis-projekte.js';
 import { aktuellerAgentAufruf } from './agent-bezug.js';
 import { deaktiviereAgentIdentitaet, reaktiviereAgentIdentitaet } from './agent-identitaet.js';
+import { benenneIdentitaetUm } from './agent-umbenennung.js';
+import { aliaseDerIdentitaet } from './agent-namens-alias.js';
 import { HINWEIS_KATALOG } from './hinweis-katalog.js';
+// P22-T287: Produkt-Schalter je Agent (Ebenen identitaet/agent/typ).
+import { setzeZielSchalter, listeZielSchalter, istSchalterZielEbene, SCHALTER_ZIEL_EBENEN, type SchalterZiel, type ZielSetzer } from './agent-profil-schalter-ziel.js';
+// P22-T287 S4: Fristen-Teilmenge je Agent (gemeinsamer admin-Weg der Einstellwerte).
+import { zielEinstellungAngabe, zielEinstellungSicht, fuehreZielWerteAus, ZIEL_EINSTELLUNG_BEREICHE, type ZielEinstellungAngabe } from './agent-profil-schalter-ziel.js';
+import { ADMIN_SUCHE_PARAMETER } from './admin-katalog-suche.js';
 
 const W1B_KERN_AKTIONEN = [
   'profil_schalter_status', 'profil_schalter_setzen', 'profil_uebersicht',
@@ -46,6 +64,8 @@ const W1B_KERN_AKTIONEN = [
   'typ_liste', 'typ_anlegen', 'typ_aendern', 'typ_revision_lesen',
   'profil_aendern', 'profil_historie', 'profil_rollback',
   'persona_liste', 'persona_versionen', 'persona_anlegen', 'persona_neue_version', 'persona_zuweisen', 'persona_entfernen',
+  // P22-T312: Persona-Generator (Beschreibung -> Persona nach agent-hub-Vorlage; Vorschau, Bibliothek, optional zuweisen).
+  'persona_generieren',
   'agent_vorbereiten', 'token_abrufen', 'token_loeschen', 'web_ui_koordinator_token',
   'task_bindung_lesen', 'task_bindung_festlegen', 'task_bindung_aendern', 'task_bindung_entblocken',
   // P22-T45: Ausweis-Fristen als Einstellung (modus status|setzen|entfernen).
@@ -54,14 +74,17 @@ const W1B_KERN_AKTIONEN = [
   'ausweis_visa', 'arbeitsfreigabe_erteilen', 'arbeitsfreigabe_entziehen',
   // P22-T68: Web-UI-Ausweisverwaltung - Detail lesen, Identitaet deaktivieren/reaktivieren.
   'profil_lesen', 'identitaet_deaktivieren', 'identitaet_reaktivieren',
+  // P22-T173: Identitaet umbenennen (Name aendern, Ausweis bleibt; alter Name wird Alias).
+  'identitaet_umbenennen',
 ] as const;
 /** P22-T36: hauptagent_* additiv im selben admin-Weg; eigene Rechtepruefung (User + Main selbst) in hauptagent-dienst.ts. */
-export const W1B_ADMIN_ACTIONS = ['agentennetzwerk', ...HEX_ADMIN_ACTIONS, ...REVERSE_ADMIN_ACTIONS, ...W1B_KERN_AKTIONEN, ...HAUPTAGENT_ADMIN_ACTIONS, ...API_AGENT_ADMIN_ACTIONS, ...RUNTIME_UEBERWACHUNG_ADMIN_ACTIONS, ...AGENT_ENTFERNUNG_ADMIN_ACTIONS, ...CONTAINER_ADMIN_ACTIONS, ...AGENT_ANMELDUNGEN_ADMIN_ACTIONS] as const;
+export const W1B_ADMIN_ACTIONS = ['artefakt_einstellungen', 'embedding_auftrag_einstellungen', 'agentennetzwerk', ...HEX_ADMIN_ACTIONS, ...SHELL_AUSGABE_ADMIN_ACTIONS, ...REVERSE_ADMIN_ACTIONS, ...W1B_KERN_AKTIONEN, ...HAUPTAGENT_ADMIN_ACTIONS, ...API_AGENT_ADMIN_ACTIONS, ...RUNTIME_UEBERWACHUNG_ADMIN_ACTIONS, ...AGENT_ENTFERNUNG_ADMIN_ACTIONS, ...WS_ALTBESTAND_ADMIN_ACTIONS, ...CONTAINER_ADMIN_ACTIONS, ...AGENT_ANMELDUNGEN_ADMIN_ACTIONS, ...KOORDINATOR_HEARTBEAT_ADMIN_ACTIONS, ...ZWANGS_PIN_ADMIN_ACTIONS, ...API_VERLAUF_NACHZUG_ADMIN_ACTIONS] as const;
 export type W1bAdminAction = typeof W1B_KERN_AKTIONEN[number];
 
 /** Nur NEUE Parameternamen; bestehende (project, aktiv, grund, ebene, agent_id) bleiben byte-stabil unveraendert. */
 export const W1B_ADMIN_PARAMETER: Record<string, Record<string, unknown>> = {
-  profil_funktion: { type: 'string', enum: [...PROFIL_PRODUKT_FUNKTIONEN, ...ALT_AUSWEIS_FUNKTIONEN, 'alle'], description: 'Profilverwaltung: Produkt-Schalter-Funktion (profil_schalter_setzen)' },
+  // P23-T10: freier Name statt enum (~170 Werte); unbekannt -> aehnliche Treffer (admin-schlank.ts), REST-Dispatcher prueft wie bisher.
+  profil_funktion: { type: 'string', description: 'Profilverwaltung: Produkt-Schalter-Funktion (profil_schalter_setzen), freier Name; suchen mit profil_schalter_status query' },
   ziel_identity_id: { type: 'string', description: 'Profilverwaltung: Identitaets-ID des Zielprofils' },
   schattenprofil_id: { type: 'string', description: 'Profilverwaltung: ID des Schattenprofils' },
   zustand: { type: 'string', enum: [...SCHATTEN_ZUSTAENDE], description: 'Profilverwaltung: Filter schattenprofil_liste' },
@@ -78,6 +101,13 @@ export const W1B_ADMIN_PARAMETER: Record<string, Record<string, unknown>> = {
   persona_inhalt: { type: 'object', additionalProperties: true, description: 'Persona (nur auf User-Wunsch): Inhalt der Vorlage/Version' },
   persona_vorlage_id: { type: 'string', description: 'Persona: Vorlagen-ID' },
   persona_version: { type: 'number', description: 'Persona: zugewiesene Bibliotheksversion' },
+  // P22-T312 (SOLL 4, Option beim Erstellen eines Agenten: Persona an/aus; Beschreibung oder Vorlage):
+  persona_beschreibung: { type: 'string', description: 'persona_generieren: kurze Beschreibung des Agenten (Generator nach agent-hub-Vorlage)' },
+  persona_aufgabe: { type: 'string', description: 'persona_generieren: Aufgabe/Einsatzzweck fuer den System-Prompt (Standard = Beschreibung)' },
+  persona_vorschau: { type: 'boolean', description: 'persona_generieren: true = nur Vorschau (Persona + System-Prompt), nichts gespeichert' },
+  persona_zuweisen: { type: 'boolean', description: 'persona_generieren: gespeicherte Vorlage gleich ziel_identity_id zuweisen' },
+  persona_an: { type: 'boolean', description: 'agent_vorbereiten: Persona beim Erstellen an (Standard aus); dazu persona_beschreibung (Generator) oder persona_vorlage_id (+persona_version), user_auftrag' },
+  persona_kostentraeger_id: { type: 'string', description: 'persona_generieren/agent_vorbereiten: Identitaet mit API-Freigabe, die den Generator-Aufruf traegt (User-Aufruf; Standard ziel_identity_id)' },
   user_auftrag: { type: 'string', description: 'Persona/Profil: dokumentierter User-Auftrag (Wortlaut) fuer Koordinator-Aufrufe' },
   user_zustimmung: { type: 'string', description: 'Schattenprofil: Nachweis der User-Zustimmung bzw. Freigabe zum Alleinbestaetigen' },
   anlass: { type: 'string', description: 'token_abrufen: Anlass des Abrufs (Audit, ohne Tokenwert)' },
@@ -85,26 +115,39 @@ export const W1B_ADMIN_PARAMETER: Record<string, Record<string, unknown>> = {
   rolle: { type: 'string', description: 'agent_vorbereiten: Rolle der neuen Identitaet (Standard subagent; koordinator durch User oder Koordinator)' },
   startart: { type: 'string', enum: ['subagent', 'spezialist', 'codex', 'hauptagent', 'sonstiges'], description: 'agent_vorbereiten: Startart fuer die Startkonfiguration' },
   bindung_task_id: { type: 'string', description: 'Task-Bindung: Task-ID (UUID oder P<n>-T<m>)' },
-  bindung_art: { type: 'string', enum: ['identitaet', 'team'], description: 'Task-Bindung: Einzelidentitaet oder Team (offen = entblocken)' },
+  bindung_art: { type: 'string', enum: ['identitaet', 'team', 'offen'], description: 'Task-Bindung: identitaet (genau eine ID), team (Mitglieder) oder offen = Bindung loesen (nur task_bindung_aendern, ohne bindung_identity_ids, grund Pflicht; wie task_bindung_entblocken)' },
   bindung_identity_ids: { type: 'array', items: { type: 'string' }, description: 'Task-Bindung: Identitaets-IDs (identitaet: genau eine; team: frei gewaehlte, desselben Projekts)' },
   schatten_stunden: { type: 'number', description: 'ausweis_fristen setzen: Schattenfrist in Stunden (1..720, Standard 24)' },
-  erstnutzung_minuten: { type: 'number', description: 'ausweis_fristen setzen: Erstnutzungsfrist vorbereiteter Ausweise in Minuten (1..1440, Standard 10)' },
+  erstnutzung_minuten: { type: 'number', description: 'ausweis_fristen setzen: Erstnutzungsfrist vorbereiteter Kennungen in Minuten (1..1440, Standard 10)' },
   visum_minuten: { type: 'number', description: 'ausweis_fristen setzen: Visum in Minuten (1..1440, Standard 30; Agenten anderer Projekte lesen hier)' },
   arbeitsfreigabe_stunden: { type: 'number', description: 'ausweis_fristen setzen: Arbeitsfreigabe in Stunden (1..720, Standard 24; arbeitsfreigabe_erteilen)' },
   anmeldung_plaene_minuten: { type: 'number', description: 'ausweis_fristen setzen: Fenster eigener offener files-Plaene in chat(anmelden) in Minuten (1..1440, Standard 30)' },
   files_plan_stunden: { type: 'number', description: 'ausweis_fristen setzen: offene files-Plaene ohne Aktivitaet laufen nach so vielen Stunden ab (1..720, Standard 48; P6-T49)' },
   shell_hinweis_minuten: { type: 'number', description: 'ausweis_fristen setzen: beendete Shell-Jobs aller Agenten erscheinen so viele Minuten nach Abschluss in shell_activity (1..1440, Standard 60; P23-T3)' },
+  coedit_aktiv_sekunden: { type: 'number', description: 'ausweis_fristen setzen: Co-Edit Ready-Gate, so viele Sekunden haelt Tool-Aktivitaet einen nicht bereiten Beitragenden aktiv (10..3600; ohne Wert wie bisher Env SYNAPSE_COEDIT_AKTIV_MIN bzw. 300; User-Entscheidung E5: 60 setzen; nur Schalter coedit_ohne_gate AUS; P22-T199)' },
   files_plan_ablauf_aktiv: { type: 'boolean', description: 'ausweis_fristen: Produkt-Schalter Fristablauf offener files-Plaene (Standard EIN; P6-T49). modus setzen: true|false auf ebene; modus entfernen + Parameter vorhanden: Wert dieser ebene entfernen' },
   frist_namen: { type: 'array', items: { type: 'string', enum: [...AUSWEIS_FRIST_NAMEN] }, description: 'ausweis_fristen modus entfernen: Werte dieser ebene entfernen (Rueckfall global bzw. Standard)' },
+  neuer_name: { type: 'string', description: 'identitaet_umbenennen: neuer Name der Identitaet ziel_identity_id (Kennung bleibt, alter Name wird Alias)' },
+  // P22-T287: Produkt-Schalter je Agent ueber projekt/global (nur mit Schalter schalter_identitaet; modus entfernen = wieder erben).
+  ziel_ebene: { type: 'string', enum: ['identitaet', 'agent', 'typ'], description: 'profil_schalter_setzen/status, shell_ausgabe_einstellungen, runtime_ueberwachung, ausweis_fristen je Agent: identitaet (ziel_identity_id) | agent (ziel = agent_id oder Muster luna-*, ohne Kennung) | typ (typ_id); modus entfernen = erben' },
   ...NETZWERK_ADMIN_PARAMETER,
+  ...API_VERLAUF_NACHZUG_ADMIN_PARAMETER,
   ...HEX_ADMIN_PARAMETER,
+  ...SHELL_AUSGABE_ADMIN_PARAMETER,
+  ...ARTEFAKT_ADMIN_PARAMETER,
+  ...EMBEDDING_AUFTRAG_ADMIN_PARAMETER,
   ...REVERSE_ADMIN_PARAMETER,
   ...HAUPTAGENT_ADMIN_PARAMETER,
   ...API_AGENT_ADMIN_PARAMETER,
   ...RUNTIME_UEBERWACHUNG_ADMIN_PARAMETER,
   ...AGENT_ENTFERNUNG_ADMIN_PARAMETER,
+  ...WS_ALTBESTAND_ADMIN_PARAMETER,
   ...CONTAINER_ADMIN_PARAMETER,
   ...AGENT_ANMELDUNGEN_ADMIN_PARAMETER,
+  // P10-T90: zwangs_pins (pin_stamm, pin_memory, pin_kurzfassung).
+  ...ZWANGS_PIN_ADMIN_PARAMETER,
+  // P23-T10: Katalogsuche (query, nur_aktiv, nur_abweichend, fehlend_gegenueber_projekt, voll, limit, offset).
+  ...ADMIN_SUCHE_PARAMETER,
 };
 
 export function istW1bAdminAction(action: string | undefined): boolean {
@@ -117,7 +160,7 @@ const GRUPPE: Record<W1bAdminAction, ProfilProduktFunktion | null> = {
   profil_uebersicht: 'profilverwaltung', profil_aendern: 'profilverwaltung', profil_historie: 'profilverwaltung', profil_rollback: 'profilverwaltung',
   schattenprofil_liste: 'agenten_ausweis', schattenprofil_korrigieren: 'agenten_ausweis', schattenprofil_bestaetigen: 'agenten_ausweis', schattenprofil_ablehnen: 'agenten_ausweis',
   typ_liste: 'typkatalog', typ_anlegen: 'typkatalog', typ_aendern: 'typkatalog', typ_revision_lesen: 'typkatalog',
-  persona_liste: 'persona', persona_versionen: 'persona', persona_anlegen: 'persona', persona_neue_version: 'persona', persona_zuweisen: 'persona', persona_entfernen: 'persona',
+  persona_liste: 'persona', persona_versionen: 'persona', persona_anlegen: 'persona', persona_neue_version: 'persona', persona_zuweisen: 'persona', persona_entfernen: 'persona', persona_generieren: 'persona',
   // W12 V7: Ausweis-Aktionen haengen am Ausweis-Kern (leseAusweisKern), nicht mehr am Produkt-Schalter token_abruf.
   agent_vorbereiten: null, token_abrufen: null, token_loeschen: null, web_ui_koordinator_token: null,
   task_bindung_lesen: 'task_bindung', task_bindung_festlegen: 'task_bindung', task_bindung_aendern: 'task_bindung', task_bindung_entblocken: 'task_bindung',
@@ -127,6 +170,8 @@ const GRUPPE: Record<W1bAdminAction, ProfilProduktFunktion | null> = {
   ausweis_visa: null, arbeitsfreigabe_erteilen: null, arbeitsfreigabe_entziehen: null,
   // P22-T68: Lesen haengt an profilverwaltung; (De-)Aktivieren wie die Ausweis-Aktionen am Ausweis-Kern (freigabe() im Dienst).
   profil_lesen: 'profilverwaltung', identitaet_deaktivieren: null, identitaet_reaktivieren: null,
+  // P22-T173: eigener Produkt-Schalter agent_umbenennung (Standard AUS, nur ausdruecklich).
+  identitaet_umbenennen: 'agent_umbenennung',
 };
 
 type Args = Record<string, unknown>;
@@ -174,7 +219,8 @@ async function vorlageImProjekt(project: string, id: string | undefined): Promis
 async function bindungAus(project: string, a: Args): Promise<TaskBindung> {
   const art = s(a, 'bindung_art');
   const ids = Array.isArray(a.bindung_identity_ids) ? [...new Set((a.bindung_identity_ids as unknown[]).filter((x): x is string => typeof x === 'string' && !!x.trim()).map(x => x.trim()))] : [];
-  if (art !== 'identitaet' && art !== 'team') throw new ProfilVerwaltungFehler('bindung_ungueltig');
+  // P22-T139: 'offen' (loesen) gibt es nur bei task_bindung_aendern ohne Identitaeten; die Meldung nennt den Loese-Weg.
+  if (art !== 'identitaet' && art !== 'team') throw new ProfilVerwaltungFehler('bindung_ungueltig', { hinweis: TASK_BINDUNG_LOESEN_HINWEIS });
   if (art === 'identitaet' && ids.length !== 1) throw new ProfilVerwaltungFehler('bindung_ungueltig');
   if (!ids.length) throw new ProfilVerwaltungFehler('team_leer');
   const r = await getPool().query<{ n: number }>('SELECT count(*)::int AS n FROM agent_identitaeten WHERE id=ANY($1::text[]) AND project=$2', [ids, project]);
@@ -214,13 +260,17 @@ async function leseIdentitaetDetail(project: string, ziel: string, akteur: W1bAk
        FROM agent_identitaeten WHERE id=$1 AND project=$2`, [ziel, project]);
   const zeile = ident.rows[0];
   if (!zeile) throw new ProfilVerwaltungFehler('identitaet_unbekannt');
-  const [lauf, tokens, auditZeilen, persona, bindungen] = await Promise.all([
+  const [lauf, tokens, auditZeilen, persona, bindungen, aliase] = await Promise.all([
     db.query('SELECT id, context_epoch, erstellt_am FROM agent_identitaet_laeufe WHERE identity_id=$1 AND status=$2 ORDER BY erstellt_am DESC LIMIT 1', [ziel, 'aktiv']),
     db.query(`SELECT id, token_praefix, start_art, gueltig_bis, erstellt_am, zuletzt_benutzt, widerrufen_am, widerrufen_grund, (token_offen IS NOT NULL) AS abrufbar
                 FROM agent_identitaet_tokens WHERE identity_id=$1 ORDER BY erstellt_am DESC LIMIT 10`, [ziel]),
     db.query('SELECT wer, wann, aktion, grund FROM agent_identitaet_audit WHERE identity_id=$1 ORDER BY wann DESC, id DESC LIMIT 20', [ziel]),
     db.query('SELECT vorlage_id, version FROM agent_persona_zuweisungen WHERE identity_id=$1', [ziel]),
-    db.query('SELECT task_id, art FROM plan_task_bindungen WHERE project=$1 AND position($2 in identity_ids::text) > 0 ORDER BY task_id LIMIT 50', [project, ziel]).catch(() => ({ rows: [] as unknown[] })),
+    // P22-T139: dieselbe Abfrage wie die Anmeldung (gebundeneTasks), offene und erledigte Tasks getrennt.
+    import('./agent-profil-update.js').then((m) => m.gebundeneTasksGetrennt(project, ziel))
+      .catch((): { offen: GebundeneTask[]; erledigt: GebundeneTask[] } => ({ offen: [], erledigt: [] })),
+    // P22-T173: fruehere Namen (Aliase) der Identitaet; ohne Schema 159 leer.
+    aliaseDerIdentitaet(ziel),
   ]);
   let wirksam: unknown = null;
   try {
@@ -235,7 +285,13 @@ async function leseIdentitaetDetail(project: string, ziel: string, akteur: W1bAk
     tokens: tokens.rows,
     audit: auditZeilen.rows,
     persona: persona.rows[0] ?? null,
-    gebundene_tasks: bindungen.rows,
+    aliase: aliase.map((x) => ({ alter_name: x.alter_name, neuer_name: x.neuer_name, umbenannt_am: x.umbenannt_am, umbenannt_von: x.umbenannt_von, grund: x.grund })),
+    gebundene_tasks: bindungen.offen.slice(0, 50),
+    erledigte_gebundene_tasks: {
+      anzahl: bindungen.erledigt.length,
+      tasks: bindungen.erledigt.slice(0, 20).map((t) => ({ task_id: t.task_id, kurz_id: t.kurz_id })),
+      ...(bindungen.erledigt.length ? { hinweis: TASK_BINDUNG_LOESEN_HINWEIS } : {}),
+    },
     // P22-T68: Hinweisarten fuer das Formular (an/aus je Art; Pflichtarten sind nicht abschaltbar).
     hinweis_katalog: HINWEIS_KATALOG.map((e) => ({ schluessel: e.schluessel, klasse: e.klasse, zweck: e.zweck, standard: e.standard })),
   };
@@ -254,7 +310,7 @@ function legacyKoordinatorAus(args: Args): AusweisAkteur | null {
   return agent && rolleFuerAgent(agent).rolle === 'koordinator' ? { art: 'legacy_koordinator', agent_id: agent } : null;
 }
 
-const AUSWEIS_HINWEIS = 'Ausweis nur direkt anzeigen oder weitergeben; nie in Channel, Thought, Log, URL oder Startrezept ablegen.';
+const AUSWEIS_HINWEIS = 'Kennung nur direkt anzeigen oder weitergeben; nie in Channel, Thought, Log, URL oder Startrezept ablegen.';
 
 /** W12-A (V2/V4): vorbereiten / abrufen / loeschen. Rechte (User, Koordinator, Legacy-Koordinator) pruefen die Dienste selbst. */
 async function fuehreAusweisAktionAus(action: AusweisAktion, args: Args, akteur: W1bAkteur | null): Promise<Record<string, unknown>> {
@@ -263,12 +319,21 @@ async function fuehreAusweisAktionAus(action: AusweisAktion, args: Args, akteur:
   if (!wer) throw new ProfilVerwaltungFehler('recht_fehlt');
   switch (action) {
     case 'agent_vorbereiten': {
+      // P22-T312 SOLL 4 (User 08.11.2026 'beim Erstellen eines Agenten optional Persona an oder Persona aus'): Standard aus. Die Option
+      // wird VOR dem Anlegen geprueft (Schalter, Beschreibung XOR Vorlage, User-Auftrag) und NACH dem Anlegen angewendet (wirft nie).
+      const personaAn = args.persona_an === true;
+      const personaOpt = { beschreibung: s(args, 'persona_beschreibung'), aufgabe: s(args, 'persona_aufgabe'), name: s(args, 'persona_name'),
+        vorlage_id: s(args, 'persona_vorlage_id'), version: typeof args.persona_version === 'number' ? args.persona_version : null,
+        kostentraeger_identity_id: s(args, 'persona_kostentraeger_id') };
+      const pg = personaAn ? await import('./persona-generator.js') : null;
+      if (pg) await pg.pruefePersonaOption(personaOpt, project, wer, args.user_auftrag);
       const r = await W12_DIENSTE.ausweis.agentVorbereiten({
         project, name: s(args, 'agent_name'), identity_id: s(args, 'ziel_identity_id'), rolle: s(args, 'rolle'),
         typ_id: args.typ_id === null ? null : s(args, 'typ_id'), profil: o(args, 'profil_patch') as Partial<ProfilInhalt> | undefined,
         startart: s(args, 'startart') as Startart | undefined, grund: pflichtText(args.grund, 'grund_fehlt'), user_auftrag: s(args, 'user_auftrag'),
       }, wer);
-      return { ...r, hinweis: AUSWEIS_HINWEIS };
+      const persona = pg ? await pg.personaBeimErstellen({ ...personaOpt, project: r.project, identity_id: r.identity_id }, wer, s(args, 'user_auftrag')) : null;
+      return { ...r, ...(persona ? { persona } : {}), hinweis: AUSWEIS_HINWEIS };
     }
     case 'token_abrufen': {
       const ziel = pflicht(s(args, 'ziel_identity_id'), 'ziel_identity_id_fehlt');
@@ -282,14 +347,106 @@ async function fuehreAusweisAktionAus(action: AusweisAktion, args: Args, akteur:
   }
 }
 
+/** P22-T253: Status zeigt den befristeten Debug-Override nur bei aktivem intern-Tool. */
+export async function leseUiProduktSchalter(f: Parameters<typeof leseProfilProduktSchalter>[0], project: string, ziel: SchalterZiel | null = null) {
+  // P22-T287: Verwaltungssicht ohne Ziel = Projektsicht (nicht der Stand des aufrufenden Agenten).
+  const produkt = await leseProfilProduktSchalter(f, project, ziel);
+  if (f !== 'web_ui_arbeitsbereich' && f !== 'web_ui_channel_suche' && f !== 'web_ui_netzwerk_details' && f !== 'web_ui_live_artefakte' && f !== 'editor_modul') return produkt;
+  const { internToolAktiv } = await import('./intern-tool-aktiv.js');
+  if (!internToolAktiv()) return produkt;
+  try {
+    const r = await getPool().query<{aktiv: boolean; bis: Date}>("SELECT aktiv, bis FROM intern_schalter WHERE name=$1 AND modus='freigegeben' AND bis > NOW()", [f]);
+    return r.rows[0] ? { ...produkt, aktiv: r.rows[0].aktiv, quelle: 'intern', bis: r.rows[0].bis } : produkt;
+  } catch (e) { return { ...produkt, letzter_fehler: e instanceof Error ? e.message : String(e) }; }
+}
+
+/**
+ * P22-T287: Sicht eines Agenten fuer profil_schalter_status/-setzen. Ohne ziel_ebene und ohne ziel_identity_id = Projektsicht wie
+ * bisher. identitaet: wirksamer Stand dieser Identitaet (inkl. agent/typ); agent mit exaktem Namen: Stand dieses Namens; Muster/typ:
+ * nur die Regeln (kein einzelner Agent).
+ */
+async function zielSicht(project: string, a: Args): Promise<{ ziel: SchalterZiel | null; antwort: Record<string, unknown> }> {
+  const ebene = s(a, 'ziel_ebene') ?? (s(a, 'ziel_identity_id') ? 'identitaet' : undefined);
+  if (ebene === undefined) return { ziel: null, antwort: {} };
+  if (!istSchalterZielEbene(ebene)) throw new ProfilVerwaltungFehler('ziel_ebene_ungueltig', { erlaubt: [...SCHALTER_ZIEL_EBENEN] });
+  let ziel: SchalterZiel | null = null;
+  let zielText: string | undefined;
+  if (ebene === 'identitaet') {
+    zielText = s(a, 'ziel_identity_id');
+    if (zielText) {
+      const r = await getPool().query('SELECT 1 FROM agent_identitaeten WHERE id=$1 AND project=$2', [zielText, project]);
+      if (!r.rows[0]) throw new ProfilVerwaltungFehler('identitaet_unbekannt');
+      // P4 (9ff7ab0f): Ausweis-Identitaet nur ueber identitaet/typ, nicht ueber Name/Muster.
+      ziel = { identity_id: zielText };
+    }
+  } else if (ebene === 'agent') {
+    zielText = s(a, 'ziel');
+    if (zielText && !zielText.includes('*')) ziel = { agent_id: zielText };
+  } else {
+    zielText = s(a, 'typ_id');
+  }
+  return { ziel, antwort: {
+    ziel_ansicht: { ebene, ziel: zielText ?? null, wirksam_fuer: ziel ? (ziel.identity_id ?? ziel.agent_id ?? null) : null },
+    ziel_regeln: await listeZielSchalter(project, { ebene, ...(zielText ? { ziel: zielText } : {}) }),
+  } };
+}
+
+/** P22-T287: Setzen/Entfernen je Agent (Akteur der Profilverwaltung oder Agent ohne Ausweis, Pruefung in setzeZielSchalter). */
+async function zielSetzenAntwort(project: string, a: Args, setzer: ZielSetzer): Promise<Record<string, unknown>> {
+  const zielEbene = s(a, 'ziel_ebene') ?? '';
+  const zf = pflicht(s(a, 'profil_funktion'), 'profil_funktion_fehlt');
+  const ziel = zielEbene === 'identitaet' ? s(a, 'ziel_identity_id') : zielEbene === 'typ' ? s(a, 'typ_id') : s(a, 'ziel');
+  const aenderung = await setzeZielSchalter({ ebene: zielEbene, project, ziel, funktion: zf,
+    aktiv: a.modus === 'entfernen' ? null : a.aktiv as boolean, grund: String(a.grund ?? '') }, setzer);
+  const sicht = await zielSicht(project, a);
+  const wirksam = sicht.ziel ? await leseUiProduktSchalter(zf as ProfilProduktFunktion, project, sicht.ziel) : null;
+  return { project, ziel_ebene: zielEbene, ziel: aenderung.ziel, aenderung, ...(wirksam ? { wirksam } : {}), ...sicht.antwort };
+}
+
+/** P22-T287 S4: ausweis_fristen je Agent (nur ZIEL_EINSTELLUNG_BEREICHE.ausweis_fristen; Grenzen wie die Frist, Rechte/Audit in setzeZielWerte). */
+async function fristenZielAntwort(project: string, modus: string, za: ZielEinstellungAngabe, a: Args, akteur: AusweisAkteur): Promise<Record<string, unknown>> {
+  let werte: Record<string, number | null> | null = null;
+  if (modus !== 'status') {
+    if (modus !== 'setzen' && modus !== 'entfernen') throw new ProfilVerwaltungFehler('modus_ungueltig', { erlaubt: ['status', 'setzen', 'entfernen'] });
+    werte = {};
+    if (modus === 'setzen') {
+      for (const name of AUSWEIS_FRIST_NAMEN) {
+        const v = a[name];
+        if (v === undefined || v === null) continue;
+        const d = AUSWEIS_FRIST_DEFINITIONEN[name];
+        if (typeof v !== 'number' || !Number.isInteger(v) || v < d.min || v > d.max) throw new AusweisFristenFehler('frist_ungueltig', { name, min: d.min, max: d.max, einheit: d.einheit });
+        werte[name] = v;
+      }
+    } else {
+      for (const n of Array.isArray(a.frist_namen) ? a.frist_namen as unknown[] : []) {
+        if (typeof n !== 'string') throw new AusweisFristenFehler('frist_name_ungueltig', { erlaubt: [...AUSWEIS_FRIST_NAMEN] });
+        werte[n] = null;
+      }
+    }
+    if (!Object.keys(werte).length) throw new AusweisFristenFehler('fristen_fehlen', { erlaubt: [...ZIEL_EINSTELLUNG_BEREICHE.ausweis_fristen] });
+  }
+  const z = await fuehreZielWerteAus('ausweis_fristen', project, za, werte, a.grund, akteur);
+  const sicht = zielEinstellungSicht(za);
+  return { project, modus, ...z, ...(sicht ? { ausweis_fristen: await leseAusweisFristen(project, { frisch: true, ziel: sicht }) } : {}) };
+}
+
 async function ausfuehren(action: Exclude<W1bAdminAction, AusweisAktion>, project: string, a: Args, akteurRoh: AusweisAkteur): Promise<Record<string, unknown>> {
   // P22-T34: der Legacy-Koordinator ohne Ausweis gilt fuer ALLE Aktionen wie Koordinator mit Ausweis (Rechtepruefung in den Diensten bzw.
   // pruefeProfilVerwalter; 'nur User' bleibt: web_ui_koordinator_token, globale Kataloge; globale Produkt-Schalter seit P22-T57 auch Koordinator). Die Dienste pruefen den Akteur zur Laufzeit.
   const akteur = akteurRoh as W1bAkteur;
   switch (action) {
-    case 'profil_schalter_status':
-      return { project, schalter: await Promise.all([...PROFIL_PRODUKT_FUNKTIONEN, ...ALT_AUSWEIS_FUNKTIONEN].map(f => leseProfilProduktSchalter(f, project))), ausweis_kern: await leseAusweisKern(project) };
+    case 'profil_schalter_status': {
+      // P22-T287: mit ziel_identity_id bzw. ziel_ebene (+ ziel/typ_id) wirksamer Stand dieses Agenten samt Zielregeln (Debug).
+      const sicht = await zielSicht(project, a);
+      return { project, schalter: await Promise.all([...PROFIL_PRODUKT_FUNKTIONEN, ...ALT_AUSWEIS_FUNKTIONEN].map(f => leseUiProduktSchalter(f, project, sicht.ziel))),
+        ausweis_kern: await leseAusweisKern(project), ...sicht.antwort,
+        // P22-T311 (fuer die Web-UI-Historie): Katalog freigegeben/Standard aktive Projekte und die letzten Aenderungen projekt+global.
+        schalter_katalog: schalterKatalog(), schalter_verlauf: await leseSchalterVerlauf(project, 50) };
+    }
     case 'profil_schalter_setzen': {
+      // P22-T287: Ebene je Agent (Rechte wie Profilverwaltung, Schalter schalter_identitaet, Audit in setzeZielSchalter).
+      const zielEbene = s(a, 'ziel_ebene');
+      if (zielEbene !== undefined) return zielSetzenAntwort(project, a, akteurRoh);
       const ebene = (s(a, 'ebene') ?? 'projekt') as 'global' | 'projekt';
       const funktion = pflicht(s(a, 'profil_funktion'), 'profil_funktion_fehlt') as ProfilProduktFunktion | 'alle';
       await setzeProfilProduktSchalter(
@@ -297,7 +454,7 @@ async function ausfuehren(action: Exclude<W1bAdminAction, AusweisAktion>, projec
         akteurRoh.art === 'user' ? { system: 'user' }
           : akteurRoh.art === 'legacy_koordinator' ? { legacy_koordinator: akteurRoh.agent_id, aufruf_project: project }
           : { identity_id: akteurRoh.art === 'identitaet' ? akteurRoh.principal.identity_id : undefined, aufruf_project: project });
-      return { project, schalter: await Promise.all([...PROFIL_PRODUKT_FUNKTIONEN, ...ALT_AUSWEIS_FUNKTIONEN].map(f => leseProfilProduktSchalter(f, project))), ausweis_kern: await leseAusweisKern(project) };
+      return { project, schalter: await Promise.all([...PROFIL_PRODUKT_FUNKTIONEN, ...ALT_AUSWEIS_FUNKTIONEN].map(f => leseUiProduktSchalter(f, project))), ausweis_kern: await leseAusweisKern(project) };
     }
     case 'profil_uebersicht': {
       // Tokenfrei: nur Profil-/Teamdaten und ob ein Token abrufbar ist, nie ein Tokenwert.
@@ -402,6 +559,15 @@ async function ausfuehren(action: Exclude<W1bAdminAction, AusweisAktion>, projec
       }, akteur, a.user_auftrag as string);
       return { version };
     }
+    case 'persona_generieren': {
+      // P22-T312: Rechte (User-Auftrag, global nur User), Schalter persona und Kostenweg in persona-generator.ts.
+      const { generierePersona } = await import('./persona-generator.js');
+      const ziel = s(a, 'ziel_identity_id') ? await zielIdentitaet(project, s(a, 'ziel_identity_id')) : null;
+      return { project, ...(await generierePersona({ project, beschreibung: s(a, 'persona_beschreibung') as string, aufgabe: s(a, 'persona_aufgabe'),
+        name: s(a, 'persona_name'), scope: (s(a, 'profil_scope') ?? 'projekt') as 'global' | 'projekt', vorschau: a.persona_vorschau === true,
+        ziel_identity_id: ziel, zuweisen: a.persona_zuweisen === true,
+        kostentraeger_identity_id: s(a, 'persona_kostentraeger_id') ? await zielIdentitaet(project, s(a, 'persona_kostentraeger_id')) : null }, akteur, a.user_auftrag as string)) };
+    }
     case 'persona_neue_version': {
       const id = await vorlageImProjekt(project, s(a, 'persona_vorlage_id'));
       return { version: await W1B_DIENSTE.persona.neueVersion(id, o(a, 'persona_inhalt') as Record<string, unknown>, akteur, a.user_auftrag as string) };
@@ -424,6 +590,10 @@ async function ausfuehren(action: Exclude<W1bAdminAction, AusweisAktion>, projec
     }
     case 'task_bindung_aendern': {
       const task = pflicht(s(a, 'bindung_task_id'), 'bindung_task_id_fehlt');
+      // P22-T139: bindung_art 'offen' ohne Identitaeten = Bindung loesen, derselbe Weg wie task_bindung_entblocken (Grund Pflicht, Audit entblocken).
+      if (s(a, 'bindung_art') === 'offen' && !(Array.isArray(a.bindung_identity_ids) && a.bindung_identity_ids.length > 0)) {
+        return { project, task_id: task, bindung: await W1B_DIENSTE.taskBindung.entblocke(project, task, akteur, pflichtText(a.grund, 'grund_fehlt')), geloest_wie: 'task_bindung_entblocken' };
+      }
       return { project, task_id: task, bindung: await W1B_DIENSTE.taskBindung.aendere(project, task, await bindungAus(project, a), akteur, pflichtText(a.grund, 'grund_fehlt')) };
     }
     case 'task_bindung_entblocken': {
@@ -434,6 +604,9 @@ async function ausfuehren(action: Exclude<W1bAdminAction, AusweisAktion>, projec
       // P22-T45: EINE Lesestelle agent-ausweis-fristen.ts. Projekt- UND globale Ebene: User oder Koordinator des aufrufenden Projekts,
       // auch Legacy-Koordinator (Grundsatz 3a, Vorbild jev_schalten); Subagent/Spezialist/Daemon nie. Antwort: wert + quelle je Frist.
       const modus = s(a, 'modus') ?? 'status';
+      // P22-T287 S4: Teilmenge je Agent ueber ziel_ebene + ziel_identity_id | ziel | typ_id (sonst Bestand).
+      const za = zielEinstellungAngabe(a);
+      if (za) return fristenZielAntwort(project, modus, za, a, akteurRoh);
       if (modus !== 'status') {
         if (modus !== 'setzen' && modus !== 'entfernen') throw new ProfilVerwaltungFehler('modus_ungueltig', { erlaubt: ['status', 'setzen', 'entfernen'] });
         const ebene = s(a, 'ebene') ?? 'projekt';
@@ -448,7 +621,7 @@ async function ausfuehren(action: Exclude<W1bAdminAction, AusweisAktion>, projec
         if (fristenDa || !schalterDa) await setzeAusweisFristen({
           ebene, project: ebene === 'projekt' ? project : null, grund: a.grund,
           ...(modus === 'setzen'
-            ? { werte: { schatten_stunden: a.schatten_stunden, erstnutzung_minuten: a.erstnutzung_minuten, visum_minuten: a.visum_minuten, arbeitsfreigabe_stunden: a.arbeitsfreigabe_stunden, anmeldung_plaene_minuten: a.anmeldung_plaene_minuten, files_plan_stunden: a.files_plan_stunden, shell_hinweis_minuten: a.shell_hinweis_minuten } }
+            ? { werte: { schatten_stunden: a.schatten_stunden, erstnutzung_minuten: a.erstnutzung_minuten, visum_minuten: a.visum_minuten, arbeitsfreigabe_stunden: a.arbeitsfreigabe_stunden, anmeldung_plaene_minuten: a.anmeldung_plaene_minuten, files_plan_stunden: a.files_plan_stunden, shell_hinweis_minuten: a.shell_hinweis_minuten, coedit_aktiv_sekunden: a.coedit_aktiv_sekunden } }
             : { entfernen: a.frist_namen ?? [] }),
         }, { wer: recht.wer, setter_identity_id: recht.actor_identity_id });
         if (schalterDa) await setzeFilesPlanAblaufSchalter({
@@ -485,6 +658,12 @@ async function ausfuehren(action: Exclude<W1bAdminAction, AusweisAktion>, projec
       const ziel = await zielIdentitaet(project, s(a, 'ziel_identity_id'));
       await reaktiviereAgentIdentitaet(project, ziel, identitaetsPrincipal(akteurRoh), pflichtText(a.grund, 'grund_fehlt'));
       return { project, ziel_identity_id: ziel, status: 'aktiv', hinweis: 'Kein neuer Ausweis: bei Bedarf agent_vorbereiten mit ziel_identity_id.' };
+    }
+    case 'identitaet_umbenennen': {
+      // P22-T173: Verwalter laut pruefeProfilVerwalter im Dispatcher, Schalter agent_umbenennung (GRUPPE); der Dienst prueft das Recht erneut.
+      const ziel = await zielIdentitaet(project, s(a, 'ziel_identity_id'));
+      return { project, ...(await benenneIdentitaetUm({ project, identity_id: ziel, neuer_name: a.neuer_name, grund: pflichtText(a.grund, 'grund_fehlt'),
+        user_auftrag: s(a, 'user_auftrag') ?? null }, akteurRoh)) };
     }
     case 'web_ui_koordinator_token': {
       const t = await rufeWebUiKoordinatorTokenAb(project, akteur, s(a, 'ziel_identity_id'));
@@ -536,7 +715,11 @@ export async function fuehreW1bAdminAus(action: string, args: Args, opt: { akteu
   const akteur = opt.akteur !== undefined ? opt.akteur : aktuellerW1bAkteur();
   if (action === 'agentennetzwerk') return fuehreNetzwerkAdminAus(args, akteur ?? legacyKoordinatorAus(args));
   if (action === 'reverse_einstellungen') return fuehreReverseAdminAus(args, akteur ?? legacyKoordinatorAus(args));
+  if (action === 'artefakt_einstellungen') return fuehreArtefaktAdminAus(args, akteur ?? legacyKoordinatorAus(args));
+  if (action === 'embedding_auftrag_einstellungen') return fuehreEmbeddingAuftragAdminAus(args, akteur ?? legacyKoordinatorAus(args));
   if (action === 'hex_einstellungen') return fuehreHexAdminAus(args, akteur ?? legacyKoordinatorAus(args));
+  // P22-T243: Grenzen der Shell-Ausgabe (Koordinator/User, projekt > global > Standard).
+  if (action === 'shell_ausgabe_einstellungen') return fuehreShellAusgabeAdminAus(args, akteur ?? legacyKoordinatorAus(args));
   // P22-T36: Hauptagent-Verwaltung (User + Main selbst; Koordinatoren nur Kommunikation) – eigener Rechtepfad.
   // P22-T7: hauptagent_heartbeat (auf User-Anweisung) und agent_verbrauch kennen auch den Legacy-Koordinator; die uebrigen
   // hauptagent_*-Aktionen lehnen ihn wie bisher mit recht_fehlt ab.
@@ -547,24 +730,60 @@ export async function fuehreW1bAdminAus(action: string, args: Args, opt: { akteu
   if (istRuntimeUeberwachungAdminAction(action)) return fuehreRuntimeUeberwachungAdminAus(action, args, akteur ?? legacyKoordinatorAus(args));
   // P22-T80: alte Agenten weich entfernen (User und Koordinator inkl. Legacy-Koordinator) – eigener Rechtepfad in agent-entfernung.ts.
   if (istAgentEntfernungAdminAction(action)) return fuehreAgentEntfernungAdminAus(action, args, akteur ?? legacyKoordinatorAus(args));
+  // P27-T11: Altbestand in Warteschlangen ausblenden (nie loeschen) - eigener Rechtepfad wie agenten_aufraeumen.
+  if (istWsAltbestandAdminAction(action)) return fuehreWsAltbestandAdminAus(action, args, akteur ?? legacyKoordinatorAus(args));
   // P22-T82: Kontingent fuer Spezialisten im Runtime-Container (status: User + Koordinator inkl. Legacy; setzen: nur User).
   if (istContainerAdminAction(action)) return fuehreContainerAdminAus(action, args, akteur ?? legacyKoordinatorAus(args));
+  // P22-T107: Heartbeat der Koordinatoren (User; Koordinator/Main nur mit user_auftrag) – eigener Rechtepfad in koordinator-heartbeat.ts.
+  if (istKoordinatorHeartbeatAdminAction(action)) return fuehreKoordinatorHeartbeatAdminAus(action, args, akteur ?? legacyKoordinatorAus(args));
   // P22-T87 S1: Anmelde-Uebersicht (lesend: User, Koordinator inkl. Legacy, Main) – eigener Rechtepfad in agent-anmeldungen.ts.
   if (istAgentAnmeldungenAdminAction(action)) return fuehreAgentAnmeldungenAdminAus(action, args, akteur ?? legacyKoordinatorAus(args));
+  // P10-T90: Zwangs-Pins (status: User, Koordinator inkl. Legacy, Main; setzen/entfernen: User, Koordinator) – Rechtepfad in zwangs-pin.ts.
+  if (istZwangsPinAdminAction(action)) return fuehreZwangsPinAdminAus(action, args, akteur ?? legacyKoordinatorAus(args));
+  // P22-T288 W6: Nachzug der API-Zuege in den Agenten-Verlauf (User, Koordinator inkl. Legacy des Projekts) - Rechtepfad in api-verlauf-nachzug.ts.
+  if (istApiVerlaufNachzugAdminAction(action)) return fuehreApiVerlaufNachzugAdminAus(action, args, akteur ?? legacyKoordinatorAus(args));
   if (istAusweisAktion(action)) {
     // Auch der Legacy-Koordinator ohne Ausweis darf vorbereiten/abrufen/loeschen (Vorgabe 27920).
     try {
       return { success: true, action, ...(await fuehreAusweisAktionAus(action, args, akteur)) };
     } catch (e) {
-      return fehlerAntwort(action, e);
+      // P22-T334 K6/K10 (Schalter agentenverwaltung_stand / aufruf_hilfen, Std AUS): Stand der Agentenverwaltung bzw. Beispielaufruf.
+      const { ergaenzeFehlerHilfen } = await import('./agenten-anlage-hilfen.js');
+      return ergaenzeFehlerHilfen(fehlerAntwort(action, e), { tool: 'admin', action, project: args.project });
     }
   }
   // P22-T34 (User 19.10., memory entscheidung-agenten-ausweis-2026-10-19 Punkt 3a): EINE Stelle fuer die Akteur-Ermittlung. Ohne Ausweis und ohne
   // User-Eingang gilt der Legacy-Koordinator (Rolle/Namensmuster, Name gehoert keiner Token-Identitaet) fuer ALLE Aktionen wie ein Koordinator.
   const wer: AusweisAkteur | null = akteur ?? legacyKoordinatorAus(args);
+  // P22-T287 (User-Korrektur 27f9c071): Agent nach alter Methode OHNE Ausweis darf NUR Schalter je Agent setzen. Sicherung in
+  // setzeZielSchalter (Schalter schalter_setzen_ohne_ausweis, Projekt der Anfrage, Grund Pflicht, Audit herkunft ohne_ausweis).
+  if (!wer && action === 'profil_schalter_setzen' && s(args, 'ziel_ebene') !== undefined) {
+    try {
+      const project = pflicht(s(args, 'project'), 'project_fehlt');
+      return { success: true, action, ...(await zielSetzenAntwort(project, args, { art: 'ohne_ausweis', agent_id: s(args, 'agent_id') ?? '' })) };
+    } catch (e) {
+      return fehlerAntwort(action, e);
+    }
+  }
+  // P22-T311 Notfall-Recht (User 'immer nur mit grund'): ohne Ausweis auch Ebene projekt (eigenes/fremdes Projekt) und global.
+  // Sicherung in setzeProfilProduktSchalter (schalter_setzen_ohne_ausweis + schalter_standard_aktive_projekte, Grund >= 10, Audit).
+  if (!wer && action === 'profil_schalter_setzen' && s(args, 'ziel_ebene') === undefined && s(args, 'agent_id')) {
+    try {
+      const project = pflicht(s(args, 'project'), 'project_fehlt');
+      const ebene = (s(args, 'ebene') ?? 'projekt') as 'global' | 'projekt';
+      // Fremdes Projekt: project = Zielprojekt (Rechte-Projekt bei ebene projekt ist das Schalterprojekt selbst).
+      const ziel = ebene === 'projekt' ? project : null;
+      const funktion = pflicht(s(args, 'profil_funktion'), 'profil_funktion_fehlt') as ProfilProduktFunktion | 'alle';
+      const stand = await setzeProfilProduktSchalter({ ebene, project: ziel, funktion, aktiv: args.aktiv as boolean, grund: String(args.grund ?? '') },
+        { ohne_ausweis: s(args, 'agent_id') ?? '', aufruf_project: project });
+      return { success: true, action, project, weg: 'ohne_ausweis', schalter: stand, schalter_verlauf: await leseSchalterVerlauf(ziel ?? project, 5) };
+    } catch (e) {
+      return fehlerAntwort(action, e);
+    }
+  }
   if (!wer) {
     return { success: false, action, error: 'recht_fehlt',
-      message: 'Profilverwaltung nur durch den User (authentifizierter User-Eingang), einen Koordinator mit persoenlichem Ausweis oder einen Legacy-Koordinator ohne Ausweis.' };
+      message: 'Profilverwaltung nur durch den User (authentifizierter User-Eingang), einen Koordinator mit persoenlicher Kennung oder einen Legacy-Koordinator ohne Kennung.' };
   }
   try {
     if (!istW1bAdminAction(action)) throw new ProfilVerwaltungFehler('aktion_unbekannt');

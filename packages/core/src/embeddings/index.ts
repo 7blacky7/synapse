@@ -23,6 +23,7 @@
  */
 
 import { getConfig } from '../config.js';
+import { embeddingKlasse, EMBEDDING_RANG, type EmbeddingKlasse } from '../services/embedding-rang.js';
 import {computeAdmissionAktiv,mitComputeAdmissionKontext} from '../services/compute-admission.js';
 import { SynapseConfig } from '../types/index.js';
 import { EmbeddingProvider } from './types.js';
@@ -240,6 +241,8 @@ export interface EmbedOptions {
    * die Modelle messbar an Treffsicherheit.
    */
   art?: EmbedArt;
+  /** P22-T341: Projekt des Textes fuer pc_gpu_ausgeschlossen (sonst Projekt des Aufrufers). */
+  project?: string;
 }
 
 export interface EmbeddingQueueStats {
@@ -258,11 +261,13 @@ export interface EmbeddingQueueStats {
 }
 
 interface EmbedLease {
+  klasse: EmbeddingKlasse;
   priority: EmbedPriority;
   startedAt: number;
 }
 
 interface QueueEntry {
+  klasse: EmbeddingKlasse;
   priority: EmbedPriority;
   queuedAt: number;
   resolve: (lease: EmbedLease) => void;
@@ -273,6 +278,7 @@ interface QueueEntry {
 const zeroCounts = (): Record<EmbedPriority, number> => ({ interactive: 0, background: 0 });
 
 let activeEmbedCalls = 0;
+let activeQueries = 0;
 let lastEmbedFinishMs = 0;
 let averageCallMs = INITIAL_ESTIMATED_CALL_MS;
 const activeByPriority = zeroCounts();
@@ -286,6 +292,16 @@ const backgroundQueue: QueueEntry[] = [];
 /** P5-T15: laufende Hintergrund-Aufrufe, die ein interaktiver Auftrag abbrechen darf. */
 const laufendeHintergrund = new Set<AbortController>();
 let verdraengtHintergrund = 0;
+
+// P27-T4 (Review 3345014e): getrennte Zaehler je fachlicher Klasse. completedByPriority zaehlt Slot-Freigaben (auch
+// releaseLocal, Fehler, Verdraengung) und ist KEIN Fortschritt. Erfolg = Operation lieferte ein Ergebnis.
+interface LaufenderEmbedAuftrag { klasse: EmbeddingKlasse; seit: number; phase: 'modellaufruf' | 'compute_zulassung' }
+const laufendeEmbedAuftraege = new Set<LaufenderEmbedAuftrag>();
+const klassenNull = (): Record<EmbeddingKlasse, number> => ({ interaktiv: 0, code: 0, wissen: 0, verlauf: 0 });
+const erfolgJeKlasse = klassenNull();
+const fehlerJeKlasse = klassenNull();
+const verdraengtJeKlasse = klassenNull();
+const letzterErfolgJeKlasse: Record<EmbeddingKlasse, number | null> = { interaktiv: null, code: null, wissen: null, verlauf: null };
 
 /** Laeuft oder wartet gerade ein interaktiver Auftrag? Dann startet kein Hintergrund. */
 function interaktivBeschaeftigt(): boolean {
@@ -365,27 +381,27 @@ function queueFullError(
   return new EmbeddingQueueFullError(priority, ahead, Math.round(estimateWaitMs(ahead)));
 }
 
-function startLease(priority: EmbedPriority, queuedAt: number): EmbedLease {
+function startLease(priority: EmbedPriority, queuedAt: number, klasse: EmbeddingKlasse): EmbedLease {
   const now = Date.now();
   const waitMs = now - queuedAt;
   activeEmbedCalls++;
+  if (klasse === 'interaktiv') activeQueries++;
   activeByPriority[priority]++;
   startedByPriority[priority]++;
   longestWaitByPriority[priority] = Math.max(longestWaitByPriority[priority], waitMs);
-  return { priority, startedAt: now };
+  return { priority, startedAt: now, klasse };
 }
 
 function dispatchNext(): void {
   while (activeEmbedCalls < MAX_CONCURRENT_EMBED) {
-    let entry = interactiveQueue.shift();
-    if (!entry) {
-      // P5-T15: Hintergrund erst, wenn kein interaktiver Auftrag mehr laeuft
-      if (activeByPriority.interactive > 0) return;
-      entry = backgroundQueue.shift();
-    }
-    if (!entry) return;
+    // P22-T193: nur tatsaechlich wartende Arbeit zaehlt, kein globaler PG-Rueckstandsblock.
+    const entry = [...interactiveQueue, ...backgroundQueue].sort((a, b) =>
+      EMBEDDING_RANG[a.klasse] - EMBEDDING_RANG[b.klasse] || a.queuedAt - b.queuedAt)[0];
+    if (!entry || (activeQueries > 0 && entry.klasse !== 'interaktiv')) return;
+    const queue = queueFor(entry.priority);
+    queue.splice(queue.indexOf(entry), 1);
     if (entry.timer) clearTimeout(entry.timer);
-    entry.resolve(startLease(entry.priority, entry.queuedAt));
+    entry.resolve(startLease(entry.priority, entry.queuedAt, entry.klasse));
   }
 }
 
@@ -397,9 +413,12 @@ function acquireEmbedSlot(options: EmbedOptions = {}, neuversuch = false): Promi
 
   // P5-T15: ein interaktiver Auftrag verdraengt laufende Hintergrund-Aufrufe; ein
   // Hintergrundauftrag nimmt keinen freien Slot, solange Interaktives laeuft oder wartet.
-  if (priority === 'interactive' && !computeAdmissionAktiv()) brichHintergrundAb();
-  if (activeEmbedCalls < MAX_CONCURRENT_EMBED && (priority === 'interactive' || !interaktivBeschaeftigt())) {
-    return Promise.resolve(startLease(priority, now));
+  const klasse = embeddingKlasse(options.admissionSource, priority, options.art);
+  // P22-T204: ein Neuversuch nach Verdraengung verdraengt seinerseits niemanden.
+  if (klasse === 'interaktiv' && !neuversuch && !computeAdmissionAktiv()) brichHintergrundAb();
+  if (activeEmbedCalls < MAX_CONCURRENT_EMBED && interactiveQueue.length + backgroundQueue.length === 0
+      && (klasse === 'interaktiv' || activeQueries === 0)) {
+    return Promise.resolve(startLease(priority, now, klasse));
   }
 
   const queue = queueFor(priority);
@@ -413,7 +432,7 @@ function acquireEmbedSlot(options: EmbedOptions = {}, neuversuch = false): Promi
   }
 
   return new Promise<EmbedLease>((resolve, reject) => {
-    const entry: QueueEntry = { priority, queuedAt: now, resolve, reject };
+    const entry: QueueEntry = { priority, klasse, queuedAt: now, resolve, reject };
     queue.push(entry);
 
     if (Number.isFinite(maxWaitMs)) {
@@ -427,6 +446,7 @@ function acquireEmbedSlot(options: EmbedOptions = {}, neuversuch = false): Promi
         reject(queueFullError(priority, ahead));
       }, maxWaitMs);
     }
+    dispatchNext();
   });
 }
 
@@ -436,6 +456,7 @@ function releaseEmbedSlot(lease: EmbedLease): void {
   completedByPriority[lease.priority]++;
   activeByPriority[lease.priority]--;
   activeEmbedCalls--;
+  if (lease.klasse === 'interaktiv') activeQueries--;
   lastEmbedFinishMs = Date.now();
   dispatchNext();
 }
@@ -449,8 +470,13 @@ async function runQueued<T>(
     await pruefeEmbeddingSchalter(options.priority ?? 'interactive');
     let lease:EmbedLease|null = await acquireEmbedSlot(options, neuversuch);
     const priority=lease.priority;
+    // P27-T4: Auftrag bleibt sichtbar, auch wenn releaseLocal den lokalen Slot vor der Compute-Zulassung abgibt.
+    const auftrag: LaufenderEmbedAuftrag = { klasse: lease.klasse, seit: Date.now(), phase: 'modellaufruf' };
+    laufendeEmbedAuftraege.add(auftrag);
     // Nur Hintergrund-Aufrufe sind verdraengbar.
-    const abbruch = priority === 'background' && !computeAdmissionAktiv() ? new AbortController() : null;
+    // P22-T204 (Livelock 26.10.): eine Suchanfrage ist nie verdraengbar, auch mit Hintergrund-Prioritaet -
+    // sonst verdraengen sich zwei solche Anfragen endlos gegenseitig und blockieren alle anderen.
+    const abbruch = priority === 'background' && lease.klasse !== 'verlauf' && lease.klasse !== 'interaktiv' && !computeAdmissionAktiv() ? new AbortController() : null;
     if (abbruch) laufendeHintergrund.add(abbruch);
     try {
       const gap = Date.now() - lastEmbedFinishMs;
@@ -459,20 +485,26 @@ async function runQueued<T>(
       if (lease.priority === 'background') await pruefeEmbeddingSchalter('background');
       if (abbruch?.signal.aborted) {
         verdraengtHintergrund++;
+        verdraengtJeKlasse[auftrag.klasse]++;
         continue; // noch vor dem Aufruf verdraengt -> hinten neu einreihen
       }
-      return await mitComputeAdmissionKontext({
+      const ergebnis = await mitComputeAdmissionKontext({
         source:options.admissionSource??(priority==='interactive'?'core-interactive':'core-background'),
-        priority:priority==='interactive'?'interaktiv':'hintergrund',maxWaitMs:options.maxQueueWaitMs,claims:options.admissionClaims,
-        releaseLocal:()=>{if(lease){releaseEmbedSlot(lease);lease=null;}},
-        resumeLocal:async()=>{lease??=await acquireEmbedSlot(options,true);},
+        priority:lease.klasse==='interaktiv'?'interaktiv':'hintergrund',maxWaitMs:options.maxQueueWaitMs,claims:options.admissionClaims,
+        releaseLocal:()=>{auftrag.phase='compute_zulassung';if(lease){releaseEmbedSlot(lease);lease=null;}},
+        resumeLocal:async()=>{lease??=await acquireEmbedSlot(options,true);auftrag.phase='modellaufruf';},
       },()=>operation(abbruch?.signal));
+      erfolgJeKlasse[auftrag.klasse]++;
+      letzterErfolgJeKlasse[auftrag.klasse] = Date.now();
+      return ergebnis;
     } catch (error) {
-      if (!abbruch?.signal.aborted) throw error;
+      if (!abbruch?.signal.aborted) { fehlerJeKlasse[auftrag.klasse]++; throw error; }
       // P5-T15: ein interaktiver Auftrag hat diesen Hintergrund-Aufruf verdraengt -> Slot frei
       // (finally) und hinten neu einreihen; der Auftrag laeuft danach automatisch weiter.
       verdraengtHintergrund++;
+      verdraengtJeKlasse[auftrag.klasse]++;
     } finally {
+      laufendeEmbedAuftraege.delete(auftrag);
       if (abbruch) laufendeHintergrund.delete(abbruch);
       if(lease)releaseEmbedSlot(lease);
     }
@@ -483,13 +515,45 @@ async function runQueued<T>(
  * P15-T12 E3: wartende Auftraege dieses Prozesses in Abarbeitungsreihenfolge (interaktiv vor
  * Hintergrund) - nur lesend, fuer intern(warteschlange_liste, embedding_queue).
  */
-export function embeddingWarteschlangeEintraege(): Array<{ prioritaet: EmbedPriority; position: number; wartet_ms: number }> {
+export function embeddingWarteschlangeEintraege(): Array<{ klasse: EmbeddingKlasse; prioritaet: EmbedPriority; position: number; wartet_ms: number }> {
   const jetzt = Date.now();
-  return [...interactiveQueue, ...backgroundQueue].map((e, i) => ({
+  return [...interactiveQueue, ...backgroundQueue].sort((a, b) => EMBEDDING_RANG[a.klasse] - EMBEDDING_RANG[b.klasse] || a.queuedAt - b.queuedAt).map((e, i) => ({
+    klasse: e.klasse,
     prioritaet: e.priority,
     position: i + 1,
     wartet_ms: jetzt - e.queuedAt,
   }));
+}
+
+/**
+ * P27-T4: Fortschritt je fachlicher Klasse fuer den Stau-Waechter (nur lesend, synchron). erfolg = Ergebnis geliefert;
+ * fehler/verdraengt sind KEIN Fortschritt. laufend zaehlt Auftraege auch waehrend der Compute-Zulassung (Phase).
+ */
+export function embeddingFortschritt(): {
+  max_gleichzeitig: number;
+  je_klasse: Record<EmbeddingKlasse, {
+    wartend: number; aeltester_wartend_ms: number | null; laufend: number; aeltester_laufend_ms: number | null;
+    erfolg: number; fehler: number; verdraengt: number; letzter_erfolg_ms: number | null; phasen: Record<string, number>;
+  }>;
+} {
+  const jetzt = Date.now();
+  const klassen: EmbeddingKlasse[] = ['interaktiv', 'code', 'wissen', 'verlauf'];
+  const je = {} as ReturnType<typeof embeddingFortschritt>['je_klasse'];
+  for (const k of klassen) {
+    const wartende = [...interactiveQueue, ...backgroundQueue].filter((e) => e.klasse === k);
+    const laufende = [...laufendeEmbedAuftraege].filter((a) => a.klasse === k);
+    const phasen: Record<string, number> = {};
+    for (const a of laufende) phasen[a.phase] = (phasen[a.phase] ?? 0) + 1;
+    je[k] = {
+      wartend: wartende.length,
+      aeltester_wartend_ms: wartende.length ? jetzt - Math.min(...wartende.map((e) => e.queuedAt)) : null,
+      laufend: laufende.length,
+      aeltester_laufend_ms: laufende.length ? jetzt - Math.min(...laufende.map((a) => a.seit)) : null,
+      erfolg: erfolgJeKlasse[k], fehler: fehlerJeKlasse[k], verdraengt: verdraengtJeKlasse[k],
+      letzter_erfolg_ms: letzterErfolgJeKlasse[k], phasen,
+    };
+  }
+  return { max_gleichzeitig: MAX_CONCURRENT_EMBED, je_klasse: je };
 }
 
 /** Prozesslokale Scheduler-Metriken; Queue-Schutz ist ebenfalls pro Prozess. */
@@ -519,6 +583,9 @@ export function getEmbeddingQueueStats(): EmbeddingQueueStats {
   };
 }
 
+import { knotenEmbed, knotenEmbedBatch } from './knoten-direkt.js';
+export { knotenDirektDiagnose, registriereEmbeddingAuftragWeg, type EmbeddingAuftragWeg } from './knoten-direkt.js';
+
 /** Generiert ein Embedding. Ohne Optionen ist der Aufruf interaktiv. */
 export async function embed(
   text: string,
@@ -526,6 +593,13 @@ export async function embed(
 ): Promise<number[]> {
   // P15-T8: Praefixe/num_ctx kommen aus dem Modellprofil (PG) - vor dem Slot laden, nicht darin.
   await sichereModellprofil();
+  // P22-T341: zuerst ein gesunder GPU-Knoten (direkt, keine Queue); null = bisheriger Weg ueber die lokale Queue.
+  if (!options.strictOllama && getConfig().embeddings.provider === 'ollama') {
+    const v = await knotenEmbed(mitPraefix(text, options.art), {
+      priority: options.priority, admissionSource: options.admissionSource, art: options.art, project: options.project,
+    });
+    if (v) return v;
+  }
   return runQueued(async (signal) => {
     const provider = await getEmbeddingProvider({ strictOllama: options.strictOllama });
     return provider.embed(mitPraefix(text, options.art), signal);
@@ -546,9 +620,27 @@ export async function embedBatch(
 ): Promise<number[][]> {
   if (texts.length === 0) return [];
   await sichereModellprofil();
+  // Verlauf je Datensatz: neue Code-/Wissensarbeit geht vor dem naechsten Stueck vor, ohne Abbruch.
+  if (options.admissionSource === 'verlauf') {
+    const result: number[][] = [];
+    for (const text of texts) result.push(await embed(text, options));
+    return result;
+  }
   if (getConfig().embeddings.provider === 'ollama') {
     // Interaktiv: weiterhin je Text, damit eine Anfrage nach dem laufenden Text einspringen kann.
     if ((options.priority ?? 'interactive') === 'interactive') {
+      // P22-T341 D: zuerst EIN Knoten-Auftrag ueber alle Texte (3 Suchtexte = 1 Auftrag statt 3 in der Warteschlange);
+      // bei null direkt die lokale Queue (Server-CPU) je Text, KEIN zweiter Knotenversuch (Koordinator: sonst ~4 s Wartezeit).
+      if (texts.length > 1 && !options.strictOllama) {
+        const v = await knotenEmbedBatch(texts.map((t) => mitPraefix(t, options.art)), {
+          priority: 'interactive', admissionSource: options.admissionSource, art: options.art, project: options.project,
+        });
+        if (v && v.length === texts.length) return v;
+        return Promise.all(texts.map((text) => runQueued(async (signal) => {
+          const provider = await getEmbeddingProvider({ strictOllama: options.strictOllama });
+          return provider.embed(mitPraefix(text, options.art), signal);
+        }, options)));
+      }
       return Promise.all(texts.map((text) => embed(text, options)));
     }
     // P12-T14: Hintergrund in Scheiben von EMBED_OLLAMA_BATCH (Standard 16) als EIN Aufruf je Scheibe.
@@ -557,7 +649,11 @@ export async function embedBatch(
     const scheibe = Math.max(1, Number(process.env.EMBED_OLLAMA_BATCH) || 16);
     const scheiben: string[][] = [];
     for (let i = 0; i < texts.length; i += scheibe) scheiben.push(texts.slice(i, i + scheibe));
-    const teile = await Promise.all(scheiben.map((s) => runQueued(async (signal) => {
+    // P22-T341: Scheiben zuerst an einen GPU-Knoten; was dort nicht laeuft, geht wie bisher in die lokale Queue.
+    const teile = await Promise.all(scheiben.map(async (s) => (!options.strictOllama
+      ? await knotenEmbedBatch(s.map((t) => mitPraefix(t, options.art)), {
+        priority: 'background', admissionSource: options.admissionSource, art: options.art, project: options.project,
+      }) : null) ?? runQueued(async (signal) => {
       const provider = await getEmbeddingProvider({ strictOllama: options.strictOllama });
       return provider.embedBatch(s.map((t) => mitPraefix(t, options.art)), signal);
     }, options)));

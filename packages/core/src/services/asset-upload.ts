@@ -2,7 +2,9 @@
 import {randomUUID,createHash} from 'node:crypto';
 import * as path from 'node:path';
 import {getPool} from '../db/client.js';
-import {getAssetKonfiguration,loeseAssetProjektoptionen} from '../config/asset-konfig.js';
+import {getAssetKonfiguration,loeseAssetProjektoptionen,assetFormatFreigegeben,gueltigerAssetFormatName,generischesTransferFormat} from '../config/asset-konfig.js';
+import {leseAssetTransferGenerisch} from './asset-transfer-generisch.js';
+import {leseProfilProduktSchalter} from './agent-profil-schalter.js';
 import {standardRegistry} from '../asset-intel/registry.js';
 import type {AssetKonfiguration} from '../config/asset-konfig.js';
 import {AssetSpeicher,AssetSpeicherFehler,normalisiereSpeicherPfad} from './asset-speicher.js';
@@ -63,9 +65,14 @@ export class AssetUploadKern {
   private readonly finalisierer=new Map<string,AssetUploadFinalisierer>();
   private readonly quelle:'pc'|'share'|'reverse';
   private readonly nachProjektPublikation?: (db:AssetUploadDb,s:AssetUploadSitzung,ergebnis:AssetUploadErgebnis)=>Promise<void>;
+  /** P22-T238: Schalter asset_transfer_generisch je Projekt (Tests ersetzen ihn ohne PG-Schaltertabellen). */
+  private readonly transferGenerisch:(project:string)=>Promise<boolean>;
+  private readonly tombstoneFreigabe:(project:string)=>Promise<boolean>;
   /** quelle ist ausschließlich ein serverinterner Konstruktorparameter, kein HTTP-Eingang. */
-  constructor(o:{db?:AssetUploadDb;speicher?:AssetSpeicher;konfiguration?:AssetKonfiguration;quelle?:'pc'|'share'|'reverse';nachProjektPublikation?:(db:AssetUploadDb,s:AssetUploadSitzung,ergebnis:AssetUploadErgebnis)=>Promise<void>}={}){
+  constructor(o:{db?:AssetUploadDb;speicher?:AssetSpeicher;konfiguration?:AssetKonfiguration;quelle?:'pc'|'share'|'reverse';nachProjektPublikation?:(db:AssetUploadDb,s:AssetUploadSitzung,ergebnis:AssetUploadErgebnis)=>Promise<void>;transferGenerisch?:(project:string)=>Promise<boolean>;tombstoneFreigabe?:(project:string)=>Promise<boolean>}={}){
     this.quelle=o.quelle??'pc';
+    this.tombstoneFreigabe=o.tombstoneFreigabe??(async project=>{const z=await leseProfilProduktSchalter('asset_tombstone_zustellung',project);return z.aktiv&&!z.letzter_fehler;});
+    this.transferGenerisch=o.transferGenerisch??(async project=>(await leseAssetTransferGenerisch(project)).aktiv);
     this.nachProjektPublikation=o.nachProjektPublikation;
     this.db=o.db??getPool() as unknown as AssetUploadDb;
     this.cfg=o.konfiguration??getAssetKonfiguration();
@@ -117,7 +124,7 @@ export class AssetUploadKern {
   private async gueltig(ctx:AssetUploadKontext,id:string):Promise<AssetUploadSitzung>{
     this.gate(ctx);const s=await this.lade(ctx,id);
     const r=await this.db.query('SELECT lease_bis>clock_timestamp() AS aktiv FROM asset_upload_sitzungen WHERE id=$1',[id]);
-    if(!r.rows[0]?.aktiv)return fail('lease_abgelaufen',409,'Uploadlease ist abgelaufen.');
+    if(!r.rows[0]?.aktiv){await this.status(ctx,id);return fail('lease_abgelaufen',409,'Uploadlease ist abgelaufen.');}
     return s;
   }
   private async grenzen(ctx:AssetUploadKontext,db=this.db){
@@ -137,8 +144,21 @@ export class AssetUploadKern {
     if(!eingang||typeof eingang!=='object'||Array.isArray(eingang)||typeof eingang.logischer_pfad!=='string'||typeof eingang.sha256!=='string'||typeof eingang.basis_revision!=='string'||eingang.format!==undefined&&typeof eingang.format!=='string'||eingang.mime_type!==undefined&&typeof eingang.mime_type!=='string')return fail('eingang_ungueltig',400,'Uploadmetadaten haben ungültige Typen.');
     const a=adresse(ctx,eingang);
     const limit=await this.grenzen(ctx),max=limit.maxDateiBytes;
-    const format=eingang.format?.toLowerCase()??standardRegistry.detect(a.logischer_pfad,new Uint8Array()).format;
-    if(!(this.finalisierer.get(ctx.bereich)?.formatErlaubt?.(eingang)??Boolean(format&&limit.erlaubteTypen.includes(format))))return fail('format_verboten',415,'Transferformat nicht in Betreiber-/Projektfreigabe.');
+    // P22-T238: Formate ohne Inspector nur mit Schalter asset_transfer_generisch (projekt > global, Standard AUS = Altverhalten).
+    const bereichsPolicy=this.finalisierer.get(ctx.bereich)?.formatErlaubt;
+    const generisch=ctx.bereich==='projekt'&&!bereichsPolicy?await this.transferGenerisch(ctx.ziel_ref):false;
+    const format=eingang.format?.toLowerCase()??standardRegistry.detect(a.logischer_pfad,new Uint8Array()).format??(generisch?generischesTransferFormat(a.logischer_pfad):null);
+    const bekannt=Boolean(format&&standardRegistry.formats().includes(format));
+    const zulaessig=Boolean(format&&(bekannt||generisch&&gueltigerAssetFormatName(format))&&assetFormatFreigegeben(limit,format));
+    if(!(bereichsPolicy?.(eingang)??zulaessig))return fail('format_verboten',415,'Transferformat '+(format??'unbekannt')+' nicht in Betreiber-/Projektfreigabe'
+      +(format&&!bekannt&&!generisch?' (kein Inspector; generischer Transfer aus: Produkt-Schalter asset_transfer_generisch)':'')+'.');
+    // P22-T236 / thought 5eae0647: Textformate (SVG, .txt, .lock, Code mit Parser) sind Code und nie ein Projekt-Asset;
+    // P22-T271: immer (Schalter asset_index_wirklichkeit entfernt).
+    if(ctx.bereich==='projekt'&&!bereichsPolicy){
+      const alt=await import('./asset-altbestand.js');
+      if(await alt.istTextFormatPfad(a.logischer_pfad))
+        return fail('kein_asset',415,'Textdatei '+a.logischer_pfad+' gehoert in den Code-Index, nicht in den Asset-Share (P22-T236).');
+    }
     if(!Number.isSafeInteger(eingang.groesse)||eingang.groesse<0||eingang.groesse>max)return fail('quote',413,'Dateigröße überschreitet Betreibergrenze.');
     if(!/^[0-9a-f]{64}$/.test(eingang.sha256)||!REV.test(eingang.basis_revision))return fail('eingang_ungueltig',400,'Vollhash/Basisrevision fehlt.');
     if(typeof eingang.idempotency_key!=='string'||!eingang.idempotency_key||eingang.idempotency_key.length>200)return fail('eingang_ungueltig',400,'Idempotenzschlüssel fehlt.');
@@ -155,6 +175,17 @@ export class AssetUploadKern {
           fail('idempotency_konflikt',409,'Idempotenzschlüssel gehört anderem Auftrag.');
         return;
       }
+      // P22-T252: exakt derselbe bereits erreichbare Inhalt braucht keine neuen Staging-Bytes.
+      // Tombstones und vorbereitete/inkonsistente Zeilen niemals als Gleichstand behandeln.
+      if(ctx.bereich==='projekt'){
+        const ready=(await db.query("SELECT * FROM asset_files WHERE project=$1 AND file_path=$2 AND deleted_at IS NULL AND storage_status='ready' AND transport_revision IS NOT NULL AND storage_key IS NOT NULL AND transport_sha256=$3 FOR SHARE",[ctx.ziel_ref,a.logischer_pfad,auftrag.sha256])).rows[0];
+        if(ready&&Number(ready.file_size)===auftrag.groesse&&!ready.prepared_upload_id&&!ready.prepared_mutation_id&&!ready.prepared_konflikt_id){
+          const ergebnis={asset_id:String(ready.id),revision:String(ready.transport_revision),storage_key:String(ready.storage_key)};
+          await db.query("INSERT INTO asset_upload_sitzungen(bereich,ziel_ref,logischer_pfad,groesse,sha256,bestaetigte_bytes,idempotency_key,host_id,lease_bis,auftrag,status,ergebnis,finalisiert_at) VALUES($1,$2,$3,$4,$5,$4,$6,$7,clock_timestamp()+$8*interval '1 millisecond',$9::jsonb,'finalisiert',$10::jsonb,clock_timestamp())",
+            [ctx.bereich,ctx.ziel_ref,a.logischer_pfad,auftrag.groesse,auftrag.sha256,auftrag.idempotency_key,ctx.host_id,this.cfg.speicher.timeoutMs,JSON.stringify(auftrag),JSON.stringify(ergebnis)]);
+          return;
+        }
+      }
       const pending=await db.query("SELECT COALESCE(sum(groesse),0)::text AS bytes,count(*)::int AS n FROM asset_upload_sitzungen WHERE bereich=$1 AND ziel_ref=$2 AND status IN ('offen','laeuft','vollstaendig') AND lease_bis>clock_timestamp()",[ctx.bereich,ctx.ziel_ref]);
       const current=ctx.bereich==='projekt'?await db.query("SELECT COALESCE(sum(file_size),0)::text AS bytes,count(*)::int AS n FROM asset_files WHERE project=$1 AND file_path<>$2 AND deleted_at IS NULL AND storage_key IS NOT NULL",[ctx.ziel_ref,a.logischer_pfad]):{rows:[await this.finalisierer.get(ctx.bereich)?.belegung?.(ctx,db)??{bytes:'0',n:0}]};
       const limits=await this.grenzen(ctx,db);
@@ -166,18 +197,39 @@ export class AssetUploadKern {
     const row=(await this.db.query('SELECT * FROM asset_upload_sitzungen WHERE idempotency_key=$1',[eingang.idempotency_key])).rows[0];
     return this.lade(ctx,String(row.id));
   }
-  async status(ctx:AssetUploadKontext,id:string):Promise<AssetUploadSitzung>{this.gate(ctx);return this.lade(ctx,id);}
+  async status(ctx:AssetUploadKontext,id:string):Promise<AssetUploadSitzung>{
+    this.gate(ctx);const s=await this.lade(ctx,id);
+    // P22-T252: Ablauf beim nächsten Statusaufruf mit atomarem Lease-/Status-Fence markieren.
+    // Prepared/published bleiben ausgenommen: diese gehören zur gesonderten Recovery.
+    const expired=await this.db.query("UPDATE asset_upload_sitzungen SET status='abgebrochen',ergebnis=jsonb_build_object('fehler','lease_abgelaufen'),updated_at=clock_timestamp() WHERE id=$1 AND status IN ('offen','laeuft') AND lease_bis<=clock_timestamp() AND publish_operation IS NULL RETURNING id",[id]);
+    if(expired.rows.length){
+      const parts=(await this.db.query('SELECT staging_id,sha256,groesse FROM asset_upload_teile WHERE upload_id=$1',[id])).rows;
+      const a=adresse(ctx,s.auftrag);
+      let offen=0;
+      for(const p of parts)if(!await this.speicher.verwerfeStaging({id:String(p.staging_id),adresse:a,sha256:String(p.sha256),groesse:Number(p.groesse)},'lease_abgelaufen',true).catch(()=>false))offen++;
+      if(offen)await this.db.query("UPDATE asset_upload_sitzungen SET ergebnis=ergebnis||jsonb_build_object('bereinigung_offen',$2::int) WHERE id=$1 AND status='abgebrochen'",[id,offen]);
+      return this.lade(ctx,id);
+    }
+    return s;
+  }
   async teil(ctx:AssetUploadKontext,id:string,offset:number,groesse:number,quelle:AsyncIterable<Uint8Array>|Iterable<Uint8Array>):Promise<AssetUploadSitzung>{
     const s=await this.gueltig(ctx,id);
     if(s.offset!==offset||!['offen','laeuft'].includes(s.status))return fail('offset_konflikt',409,'Bestätigter Offset/Zustand abweichend.');
     if(!Number.isSafeInteger(groesse)||groesse<=0||groesse>this.cfg.speicher.chunkBytes||offset+groesse>s.groesse)return fail('groesse_falsch',400,'Ungültige Teilgröße.');
     // Eigenes unveränderliches Staging je Versuch: ein abgelaufener/konkurrierender Writer kann keine bestätigten Teile überschreiben.
     const part=await this.transfer(ctx,()=>this.speicher.stageTeil(adresse(ctx,s.auftrag),this.begrenzt(quelle),{groesse}));
-    await this.tx(async db=>{
+    try{await this.tx(async db=>{
       const r=await db.query("UPDATE asset_upload_sitzungen SET bestaetigte_bytes=bestaetigte_bytes+$3,status='laeuft',updated_at=clock_timestamp(),lease_bis=clock_timestamp()+$4*interval '1 millisecond' WHERE id=$1 AND bestaetigte_bytes=$2 AND status IN ('offen','laeuft') AND lease_bis>clock_timestamp() RETURNING id",[id,offset,groesse,this.cfg.speicher.timeoutMs]);
       if(!r.rows.length)fail('offset_konflikt',409,'Teil konnte nach Streaming nicht bestätigt werden.');
       await db.query('INSERT INTO asset_upload_teile(upload_id,byte_offset,groesse,staging_id,sha256) VALUES($1,$2,$3,$4,$5)',[id,offset,groesse,part.id,part.sha256]);
-    });
+    });}catch(e){
+      // P22-T252: Nur nach positiver PG-Pruefung verwerfen. Ein verlorenes COMMIT-ACK kann
+      // sonst einen erfolgreich registrierten Teil zerstoeren; bei PG-Ausfall also behalten.
+      let registriert=true;
+      try{registriert=(await this.db.query('SELECT 1 FROM asset_upload_teile WHERE staging_id=$1',[part.id])).rows.length>0;}catch{/* unsicher: behalten */}
+      if(!registriert)await this.speicher.verwerfeStaging(part,'teil_nicht_bestaetigt',true).catch(()=>false);
+      throw e;
+    }
     return this.lade(ctx,id);
   }
   async finalisieren(ctx:AssetUploadKontext,id:string):Promise<AssetUploadSitzung & Partial<AssetUploadErgebnis>>{return this.abschliessen(ctx,id);}
@@ -202,9 +254,9 @@ export class AssetUploadKern {
     const f=this.finalisierer.get(ctx.bereich)!;
     const a=adresse(ctx,s.auftrag),storage=this.speicher;
     async function* stream(){for(const p of parts){const part:AssetStaging={id:String(p.staging_id),adresse:a,sha256:String(p.sha256),groesse:Number(p.groesse)};for await(const bytes of await storage.readStagingStream(part))yield bytes;}}
-    let prepared=false;
+    let prepared=false;let full:AssetStaging|undefined;
     try{
-      const full=direkt??await this.transfer(ctx,()=>storage.stage(a,this.begrenzt(stream()),{groesse:s.groesse,sha256:s.sha256}));
+      full=direkt??await this.transfer(ctx,()=>storage.stage(a,this.begrenzt(stream()),{groesse:s.groesse,sha256:s.sha256}));
       if(ctx.bereich==='projekt'&&this.quelle==='pc'){
         const {AssetKonfliktKern}=await import('./asset-konflikte.js');
         const saved=await new AssetKonfliktKern({db:this.db,konfiguration:this.cfg,speicher:storage}).sichereUpload(ctx,s,full,token);
@@ -212,6 +264,8 @@ export class AssetUploadKern {
       }
       const basis=await f.basis(ctx,s);
       await storage.publish(full,{
+        // P22-T206: Sitzung als fachlicher Besitzer der Sperre (Verwaisungsnachweis bei Abbruch vor Prepare).
+        besitzer:{art:'upload',id},
         basisSha256:this.quelle==='share'?s.sha256:basis.sha256,
         prepare:async op=>{
           // FS-Journal existiert bereits: Entscheidungspfad bleibt auch bei anschließendem PG-Rollback auffindbar.
@@ -231,6 +285,9 @@ export class AssetUploadKern {
           await db.query("UPDATE asset_upload_sitzungen SET status='finalisiert',ergebnis=$2::jsonb,finalisiert_at=clock_timestamp(),updated_at=clock_timestamp() WHERE id=$1",[id,JSON.stringify(result)]);
         });},
       });
+      // P22-T241/T206: nach erfolgreicher Finalisierung die Chunk-Stagings dieser Sitzung entfernen. Bisher blieben sie fuer immer
+      // unter <projekt>/.intern/staging (auch Reverse-Inhalt aus reverse uebernehmen). Best effort, nie ein Fehler fuer den Upload.
+      if(!direkt)for(const p of parts)await storage.verwerfeStaging({id:String(p.staging_id),adresse:a,sha256:String(p.sha256),groesse:Number(p.groesse)},'teil_nach_finalisierung').catch(()=>false);
     }catch(e){
       if(!prepared){
         // A11: a concurrent Share writer must not make a verified PC upload terminal.
@@ -238,8 +295,19 @@ export class AssetUploadKern {
         const retry=ctx.bereich==='projekt'&&this.quelle==='pc'&&
           (e instanceof AssetUploadFehler&&['revision_konflikt','konflikt_wird_geloest','loesung_laeuft'].includes(e.code)||
            e instanceof AssetSpeicherFehler&&e.code==='konflikt');
+        const tombstone=e instanceof AssetUploadFehler&&e.code==='tombstone_konflikt';
+        let bereinigungOffen=0;
+        if(tombstone){
+          await this.db.query("UPDATE asset_upload_sitzungen SET status='fehler',ergebnis=jsonb_build_object('fehler','tombstone_konflikt'),updated_at=clock_timestamp() WHERE id=$1 AND finalisierer_token=$2 AND status='vollstaendig'",[id,token]);
+          // Nur die bekannten eigenen Chunk-IDs; niemals Verzeichnis-Scan oder prepared Journale.
+          for(const p of parts)if(!await storage.verwerfeStaging({id:String(p.staging_id),adresse:a,sha256:String(p.sha256),groesse:Number(p.groesse)},'tombstone_konflikt',true).catch(()=>false))bereinigungOffen++;
+        }
         if(retry)await this.db.query("UPDATE asset_upload_sitzungen SET status='laeuft',finalisierer_token=NULL,finalisierer_bis=NULL,lease_bis=clock_timestamp()+$3*interval '1 millisecond',updated_at=clock_timestamp() WHERE id=$1 AND finalisierer_token=$2 AND status='vollstaendig'",[id,token,this.cfg.speicher.timeoutMs]);
         else await this.db.query("UPDATE asset_upload_sitzungen SET status='fehler',updated_at=clock_timestamp() WHERE id=$1 AND finalisierer_token=$2 AND status='vollstaendig'",[id,token]);
+        // P22-T206: das zusammengesetzte Staging dieses Versuchs verwerfen (jeder Retry legt ein neues an; vorher wuchs
+        // .intern/staging + journal je Versuch). Die Teile in asset_upload_teile bleiben fuer den naechsten Versuch.
+        if(full&&!direkt&&!await storage.verwerfeStaging(full,tombstone?'tombstone_konflikt':'finalisierung_vor_prepare_gescheitert',tombstone).catch(()=>false)&&tombstone)bereinigungOffen++;
+        if(tombstone&&bereinigungOffen)await this.db.query("UPDATE asset_upload_sitzungen SET ergebnis=ergebnis||jsonb_build_object('bereinigung_offen',$2::int) WHERE id=$1 AND status='fehler'",[id,bereinigungOffen]);
       }
       if(e instanceof AssetSpeicherFehler)throw new AssetUploadFehler(e.code,409,e.message);throw e;
     }
@@ -306,7 +374,13 @@ export class AssetUploadKern {
     const current=async(s:AssetUploadSitzung,db=this.db,lock=false)=>{
       const r=await db.query('SELECT * FROM asset_files WHERE project=$1 AND file_path=$2'+(lock?' FOR UPDATE':''),[s.ziel_ref,s.logischer_pfad]);
       const row=r.rows[0],revision=row?.transport_revision??'0';
-      if(String(revision)!==s.auftrag.basis_revision||row?.deleted_at||row&&(row.prepared_upload_id||row.prepared_mutation_id||row.prepared_konflikt_id)||row&&(row.transport_revision!==null||row.storage_key!==null)&&(row.storage_status!=='ready'||!row.transport_sha256))
+      if(row?.deleted_at){
+        // P22-T252: nur geänderter PC-Inhalt darf bei gültiger Tombstone-Basis als neue Revision publiziert werden.
+        const freigabe=await this.tombstoneFreigabe(s.ziel_ref);
+        if(!freigabe||this.quelle!=='pc'||String(revision)!==s.auftrag.basis_revision||!row.transport_sha256||String(row.transport_sha256)===s.sha256)
+          fail('tombstone_konflikt',409,'Share ist gelöscht; lokale Datei bleibt bis zur Zustellung erhalten.');
+      }
+      if(String(revision)!==s.auftrag.basis_revision||row&&(row.prepared_upload_id||row.prepared_mutation_id||row.prepared_konflikt_id)||row&&(row.transport_revision!==null||row.storage_key!==null)&&(row.storage_status!=='ready'||!row.transport_sha256))
         fail('revision_konflikt',409,'Basisrevision ist nicht aktuell erreichbar.');
       return row;
     };
@@ -322,7 +396,7 @@ export class AssetUploadKern {
         return {adresse:{bereich:'projekt',ziel_ref:ctx.ziel_ref,storage_kind:row.storage_kind as 'assets'|'binaries',logischer_pfad:String(row.file_path)},
           storage_key:String(rev.storage_key),groesse:Number(rev.groesse),sha256:String(rev.sha256),mime_type:String(row.mime_type??'application/octet-stream')};
       },
-      basis:async(_c,s)=>{const row=await current(s);return {sha256:row?.transport_sha256?String(row.transport_sha256):null};},
+      basis:async(_c,s)=>{const row=await current(s);return {sha256:row?.deleted_at?null:row?.transport_sha256?String(row.transport_sha256):null};},
       vorbereiten:async(_c,s,op,db)=>{
         const old=await current(s,db,true);
         await db.query('UPDATE asset_upload_sitzungen SET vorherige_datei=$2::jsonb WHERE id=$1',[s.id,old?JSON.stringify(old):null]);
@@ -347,7 +421,7 @@ export class AssetUploadKern {
         const row=(await db.query('SELECT * FROM asset_files WHERE project=$1 AND file_path=$2 FOR UPDATE',[s.ziel_ref,s.logischer_pfad])).rows[0];
         if(!row||row.prepared_upload_id!==s.id||row.storage_status!=='prepared'||String(row.transport_revision??'0')!==s.auftrag.basis_revision)fail('revision_konflikt',409,'Vorbereitete Basisrevision abweichend.');
         const rev=String((await db.query('SELECT COALESCE(max(revision),0)+1 AS revision FROM asset_revisionen WHERE asset_id=$1',[row.id])).rows[0].revision);
-        await db.query("UPDATE asset_files SET storage_key=$2,transport_sha256=$3,transport_revision=$4,file_size=$5,storage_status='ready',prepared_upload_id=NULL,storage_kind=$6,mime_type=$7,updated_at=clock_timestamp() WHERE id=$1",
+        await db.query("UPDATE asset_files SET storage_key=$2,transport_sha256=$3,transport_revision=$4,file_size=$5,storage_status='ready',prepared_upload_id=NULL,storage_kind=$6,mime_type=$7,deleted_at=NULL,restore_until=NULL,updated_at=clock_timestamp() WHERE id=$1",
           [row.id,op.storage_key,s.sha256,rev,s.groesse,s.auftrag.storage_kind,s.auftrag.mime_type??'application/octet-stream']);
         await db.query("INSERT INTO asset_revisionen(asset_id,revision,sha256,groesse,storage_key,quelle) VALUES($1,$2,$3,$4,$5,$6)",[row.id,rev,s.sha256,s.groesse,op.revision_storage_key??op.storage_key,this.quelle]);
         await db.query("INSERT INTO asset_aenderungen(project,asset_id,revision,art) VALUES($1,$2,$3,'publish')",[s.ziel_ref,row.id,rev]);

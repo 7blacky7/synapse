@@ -12,7 +12,8 @@
  * quelle/quelle_detail/hinweise/grund der Antwort.
  */
 import type Docker from 'dockerode';
-import { captureRuntimeProbe } from './probe.js';
+// P24-T23: Container ueber RuntimeContainerZugriff (lokal = bisheriger Docker-Weg, Knoten = work_jobs); ein Docker-Client wird umhuellt.
+import { alsZugriff, type RuntimeContainerZugriff } from './container-zugriff.js';
 import { istAgentRuntimeImage, AGENT_RUNTIME_IMAGE_LABEL } from './runtime-container-spez.js';
 import type { RuntimeConfiguration } from './types.js';
 
@@ -257,15 +258,15 @@ export function normalisiereCodexModelle(roh: Record<string, unknown>, jetzt = n
 
 /** Liest die Modellliste im eigenen, laufenden Container (Agent-Runtime- oder Basis-Image mit node). */
 export async function leseCliModelleImContainer(
-  docker: Docker, config: RuntimeConfiguration | null, runtime: 'claude' | 'codex',
+  docker: Docker | RuntimeContainerZugriff, config: RuntimeConfiguration | null, runtime: 'claude' | 'codex',
   o: { env: string[]; istEigener: (info: Docker.ContainerInspectInfo) => boolean; timeout_ms?: number; jetzt?: () => Date },
 ): Promise<CliModellListe> {
   const jetzt = (o.jetzt ?? (() => new Date()))();
   if (!config) return leer(runtime, 'nicht_konfiguriert', jetzt);
-  const container = docker.getContainer(config.containerName);
+  const z = alsZugriff(docker);
   let info: Docker.ContainerInspectInfo;
   try {
-    info = await container.inspect();
+    info = await z.inspiziere(config.containerName);
   } catch (error) {
     const text = (error as Error)?.message ?? String(error);
     return leer(runtime, /no such container/i.test(text) ? 'container_fehlt' : 'container_fehler: ' + text.slice(0, 200), jetzt);
@@ -274,7 +275,7 @@ export async function leseCliModelleImContainer(
   if (!info.State?.Running) return leer(runtime, 'container_laeuft_nicht', jetzt);
   let r: { stdout: string; stderr: string; exitCode: number | null };
   try {
-    r = await captureRuntimeProbe(docker, container, ['/usr/local/bin/node', '-e', CLI_MODELLE_SKRIPT, runtime], o.env, o.timeout_ms ?? 30_000);
+    r = await z.execCapture(config.containerName, ['/usr/local/bin/node', '-e', CLI_MODELLE_SKRIPT, runtime], o.env, o.timeout_ms ?? 30_000);
   } catch (error) {
     return leer(runtime, 'abfrage_fehlgeschlagen: ' + ((error as Error)?.message ?? String(error)).slice(0, 200), jetzt);
   }

@@ -1,0 +1,7 @@
+feat(core,rest-api,mcp-server,web-ui): Web-UI ohne Demo-Daten mit echten Channels, Teilnehmern samt Herkunft, Tool-Aufrufen und Artefakten; Shell-Rueckfrage nur per ID bestaetigen (P8-T25, P23-T9)
+
+- P8-T25: Channel-Teilnehmer echt (members-Route mit Herkunft Unraid/PC/sonstig/unbekannt), Channel-Wechsel ohne Altantworten, Projekt-Tabs echt, Seitenleiste mit online Koordinatoren (GET /api/koordinatoren/online) + Hauptagent + Hilfsassistenten (leer), SSE tool/thinking im Hauptagent-Chat (Claude stream-json, Codex item.*), Artefakte ersetzen per artefakt_id/revision, persoenliche Artefakte (GET /api/main-agent/artefakte), Agententeam/Workspaces/System/Einstellungen echt, Toolliste ohne rutschendes Fenster, alle Demo-Inhalte entfernt
+- P23-T9: shell(action:'bestaetigen', id, grund) fuehrt den gespeicherten Aufruf aus, kein erneutes Senden des Befehls; alter Weg bleibt
+
+Co-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01FQ69EVoLGrHpBnMUPeRDWE

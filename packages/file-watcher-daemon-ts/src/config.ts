@@ -48,8 +48,17 @@ export function getWorkspaceRoot(): string {
 export interface DaemonAssetSyncConfig {
  aktiv?:boolean;richtung?:'both'|'pc_to_share'|'share_to_pc';
  chunk_bytes?:number;retry_ms?:number;scan_ms?:number;
+ /** P22-T240: Download/Loeschen nach max_versuche parken (0 = aus), danach Retry alle park_retry_ms. Standard 20 / 3600000. */
+ max_versuche?:number;park_retry_ms?:number;
+ /** P22-T248: automatisches, gedrosseltes Aufraeumen des Zustandsordners je Projekt (aktiv Standard AUS = nur auf Aufruf; EIN nur mit aktiv:true).
+  *  takt_ms Abstand der Laeufe (Std. 3600000), start_ms erster Lauf nach Start (Std. 300000), limit Dateien je Lauf (Std. 2000),
+  *  frist_ms Aufbewahrung einmaliger Sicherungen (Std. 7 Tage), max_dateien/max_bytes Obergrenze mit Warnung (Std. 2000 / 1 GB). */
+ aufraeumen?:{aktiv?:boolean;takt_ms?:number;start_ms?:number;limit?:number;frist_ms?:number;max_dateien?:number;max_bytes?:number};
 }
-/** aktiv: Asset-Sync fuer dieses Projekt einschalten (User-Vorgabe 14.10.2026: Standard aus, je Projekt). */
+/**
+ * aktiv: Asset-Sync dieses Projekts. P22-T238 (User 31.10.2026, thought d59f32e8): Standard EIN fuer alle aktiven Projekte;
+ * fehlendes Feld = EIN (Bestands-config.json ohne Feld wird damit ohne Umschreiben migriert), nur aktiv:false = bewusst aus.
+ */
 export interface ProjektAssetSyncConfig {aktiv?:boolean;richtung?:'both'|'pc_to_share'|'share_to_pc';verwaltet?:boolean;host?:string;optionen?:AssetTransferOptionen;}
 export interface ProjektConfig {
   name: string;
@@ -74,9 +83,16 @@ export interface ReverseBibliothekConfig {
   [fremdesFeld: string]: unknown;
 }
 
+/** P22-T133: Tray-Haken "CLI-Verlauf an Synapse" (cli-verlauf.ts). Gehoert dem Tray, siehe saveConfig. */
+export interface CliVerlaufConfig {
+  aktiv?: boolean;
+  [fremdesFeld: string]: unknown;
+}
+
 export interface DaemonConfig {
   asset_sync?: DaemonAssetSyncConfig;
   reverse_bibliothek?: ReverseBibliothekConfig;
+  cli_verlauf?: CliVerlaufConfig;
   port: number;
   synapse_api_url: string;
   /** Optionaler gemeinsamer API-Rueckfall; Quelle ist config.json. */
@@ -203,10 +219,31 @@ export function saveConfig(cfg: DaemonConfig, o: { reverseBibliothekEigen?: bool
       else cfg.reverse_bibliothek = platte.wert;
     }
   }
+  // P22-T133: cli_verlauf setzt nur der Tray; jeder Speicherweg uebernimmt den Stand von der Platte.
+  const cli = feldVonPlatte(p, 'cli_verlauf');
+  if (cli.gelesen) {
+    if (cli.wert === undefined) delete cfg.cli_verlauf;
+    else cfg.cli_verlauf = cli.wert as CliVerlaufConfig;
+  }
+  // P22-T248: asset_sync.aufraeumen gehoert dem User/Tray (Einschalten per config.json); jeder Speicherweg uebernimmt den Stand
+  // von der Platte, sonst schriebe die naechste Verhandlung (alle scanMs) den alten Speicherstand zurueck.
+  const auf = aufraeumenVonPlatte(p);
+  if (auf.gelesen) {
+    if (auf.wert === undefined) { if (cfg.asset_sync) delete cfg.asset_sync.aufraeumen; }
+    else cfg.asset_sync = { ...(cfg.asset_sync ?? {}), aufraeumen: auf.wert };
+  }
   const tmp = p + '.tmp';
   const json = JSON.stringify(cfg, null, 2);
   fs.writeFileSync(tmp, json, 'utf-8');
   fs.renameSync(tmp, p);
+}
+
+/** P22-T248: asset_sync.aufraeumen frisch von der Platte (gelesen:false = Datei fehlt/unlesbar). Aenderung wirkt ohne Neustart. */
+export function aufraeumenVonPlatte(p: string = configFilePath()): { gelesen: boolean; wert?: DaemonAssetSyncConfig['aufraeumen'] } {
+  const r = feldVonPlatte(p, 'asset_sync');
+  if (!r.gelesen) return { gelesen: false };
+  const w = r.wert as DaemonAssetSyncConfig | undefined;
+  return { gelesen: true, wert: w && typeof w === 'object' && w.aufraeumen && typeof w.aufraeumen === 'object' ? w.aufraeumen : undefined };
 }
 
 /** Findet Projekt per Name. */
@@ -291,6 +328,18 @@ function reverseVonPlatte(p: string): { gelesen: boolean; wert?: ReverseBiblioth
     const j = JSON.parse(fs.readFileSync(p, 'utf-8'));
     if (!j || typeof j !== 'object' || Array.isArray(j)) return { gelesen: false };
     return { gelesen: true, wert: j.reverse_bibliothek === undefined ? undefined : leseReverseBibliothek(j.reverse_bibliothek) };
+  } catch {
+    return { gelesen: false };
+  }
+}
+
+/** P22-T133: ein Feld frisch von der Platte (gelesen:false = Datei fehlt oder ist unlesbar, dann nichts aendern). */
+function feldVonPlatte(p: string, feld: string): { gelesen: boolean; wert?: unknown } {
+  try {
+    if (!fs.existsSync(p)) return { gelesen: false };
+    const j = JSON.parse(fs.readFileSync(p, 'utf-8'));
+    if (!j || typeof j !== 'object' || Array.isArray(j)) return { gelesen: false };
+    return { gelesen: true, wert: (j as Record<string, unknown>)[feld] };
   } catch {
     return { gelesen: false };
   }

@@ -83,6 +83,17 @@ export const HINWEIS_KATALOG: readonly HinweisKatalogEintrag[] = [
   { schluessel: 'build_nachlauf', klasse: 'optional', quelle: 'holeBuildNachlaufHinweise in ergaenzeToolHinweise (beide Transporte)',
     zweck: 'Ergebnis der eigenen projektweiten Build-Pruefung nach dem commit (P16-T23 Nachlauf)', standard: true, kompakt: true, felder: ['build_nachlauf'],
     zustand: 'RAM je Prozess (build-pruefung.ts, genau einmal abgeholt)', bindung: BEIDE, tools: '*', groesse: '1-3 Zeilen', konfiguration: PROFIL },
+  { schluessel: 'warteschlangen_stau', klasse: 'optional', quelle: 'holeStauHinweise in ergaenzeToolHinweise (beide Transporte), nur Schnappschuss des Stau-Waechters (P27)',
+    zweck: 'Info: Warteschlange ohne Fortschritt (neu/andauernd/behoben), nie Blocker oder Fehler', standard: true, kompakt: true, felder: ['warteschlangen_stau'],
+    zustand: 'RAM je Prozess (Episode je Agent, TTL; warteschlangen-stau-hinweis.ts)', bindung: BEIDE, tools: '*', groesse: '<= stau_hinweis_max Zeilen',
+    konfiguration: PROFIL + '; Produkt-Schalter warteschlangen_stau (Standard AUS)' },
+  // P22-T287 B3: bisher nicht katalogisierte Antwortzusaetze, jetzt je Profil abschaltbar (Standard wie bisher: geliefert).
+  { schluessel: 'schalter_quelle', klasse: 'optional', quelle: 'tool-antwort.ts ergaenzeToolHinweise -> schalterQuelleDesAufrufs (P22-T287 S3)',
+    zweck: 'Debug: welche Zielregel (identitaet/agent/typ) in diesem Aufruf gegriffen hat', standard: true, kompakt: false, felder: ['schalter_quelle'],
+    zustand: 'keiner (je Aufruf)', bindung: BEIDE, tools: '*', groesse: 'klein', konfiguration: PROFIL },
+  { schluessel: 'index_folgt', klasse: 'optional', quelle: 'code-intel-schatten.ts (committete Plaene, deren Index noch folgt)',
+    zweck: 'Info: code_intel-Ergebnis kennt frisch committete Dateien evtl. noch nicht', standard: true, kompakt: true, felder: ['index_folgt'],
+    zustand: 'keiner (je Aufruf)', bindung: BEIDE, tools: 'code_intel', groesse: 'klein', konfiguration: PROFIL },
   { schluessel: 'shell_ergebnis_hinweis', klasse: 'optional', quelle: 'ergaenzeShellErgebnisHinweis (shell-Handler) via claimHinweis art shell-ergebnis:<art>',
     zweck: 'Erklaerung zu Test-/Build-Fehlschlag', standard: true, kompakt: true, felder: ['shell_hinweis'], zustand: 'hinweis_gesehen / agent_identitaet_hinweis_gesehen',
     bindung: BEIDE, tools: 'shell exec/get', groesse: 'klein', konfiguration: PROFIL + '; Jev-Schalter erklaerungstopf' },
@@ -116,6 +127,7 @@ export const HINWEIS_KATALOG: readonly HinweisKatalogEintrag[] = [
     zweck: 'RV27-Gruppe ohne passenden Leser; Fehler, Unterbrechung und gültige Leertabelle getrennt', standard: true, kompakt: false,
     felder: ['ausloeser_hinweise'], zustand: 'RV19 je Sitzung/Eintrag/Gruppe, Quellschlüssel mit Registryrevision', bindung: BEIDE,
     tools: 'reverse dateien/status/struktur/inspect', groesse: '<= 240 Zeichen', konfiguration: PROFIL + '; global reverse_leser_hinweise Standard AUS; PG leser_hinweis_min_dateien/leser_hinweis_funktionen' },
+  { schluessel: 'ausloeser.log_strom_veraltet', klasse: 'optional', quelle: 'shell-log-strom.ts', zweck: 'Koordinatorhinweis fuer veraltete Log-Stroeme', standard: true, kompakt: false, felder: ['ausloeser_hinweise'], tools: '*', konfiguration: PROFIL },
   { schluessel: 'ausloeser', klasse: 'optional', quelle: 'haengeAusloeserHinweiseAn/haengeAusloeserTextHinweiseAn Registry (ausloeser.<quelle_id>)', zweck: 'registrierte Ausloeserhinweise',
     standard: true, kompakt: false, felder: ['ausloeser_hinweise'], zustand: 'ausloeser_hinweis_zustellungen / agent_identitaet_hinweis_zustellungen', bindung: BEIDE,
     tools: '*', groesse: '<= 2 Zeilen', konfiguration: PROFIL + ' (auch einzeln ausloeser.<quelle_id>); kontextprofil_setzen hinweise_aus/hinweise_nur (Legacy)' },
@@ -153,11 +165,16 @@ export const HINWEIS_PRODUZENTEN: readonly HinweisProduzent[] = [
   { katalog: 'tool_guide', transport: 'stdio', ort: 'server.ts buildFirstUseHint/attachToolGuide (firstUseHinted)', feld: 'tool_guide', filter: 'vor_suche_claim' },
   { katalog: 'werkzeug_regeln', transport: 'stdio', ort: 'server.ts haengeWerkzeugRegelnAn', feld: 'werkzeug_regeln', filter: 'pflicht' },
   { katalog: 'werkzeug_regeln', transport: 'rest', ort: 'mcp.ts attachWerkzeugRegeln', feld: 'werkzeug_regeln', filter: 'pflicht' },
+  { katalog: 'ausloeser.log_strom_veraltet', transport: 'beide', ort: 'shell-log-strom.ts initialisiereLogStromHinweise', feld: 'ausloeser_hinweise', filter: 'vor_suche_claim' },
+  { katalog: 'ausloeser.zwangs_pin', transport: 'beide', ort: 'zwangs-pin.ts initialisiereZwangsPinHinweise', feld: 'ausloeser_hinweise', filter: 'vor_suche_claim' },
   { katalog: 'ausloeser', transport: 'stdio', ort: 'server.ts haengeAusloeserTextHinweiseAn', feld: 'ausloeser_hinweise', filter: 'vor_suche_claim' },
   { katalog: 'ausloeser', transport: 'rest', ort: 'mcp.ts attachWerkzeugRegeln -> haengeAusloeserHinweiseAn', feld: 'ausloeser_hinweise', filter: 'vor_suche_claim' },
   { katalog: 'unread_chat', transport: 'beide', ort: 'tool-antwort.ts ergaenzeToolHinweise -> getUnreadChatHint', feld: 'unreadChat', filter: 'vor_suche_claim' },
   { katalog: 'shell_activity', transport: 'beide', ort: 'tool-antwort.ts ergaenzeToolHinweise -> claimShellJobHints', feld: 'shell_activity', filter: 'vor_suche_claim' },
   { katalog: 'build_nachlauf', transport: 'beide', ort: 'tool-antwort.ts ergaenzeToolHinweise -> holeBuildNachlaufHinweise', feld: 'build_nachlauf', filter: 'vor_suche_claim' },
+  { katalog: 'warteschlangen_stau', transport: 'beide', ort: 'tool-antwort.ts ergaenzeToolHinweise -> holeStauHinweise (Schnappschuss)', feld: 'warteschlangen_stau', filter: 'vor_suche_claim' },
+  { katalog: 'schalter_quelle', transport: 'beide', ort: 'tool-antwort.ts ergaenzeToolHinweise -> schalterQuelleDesAufrufs', feld: 'schalter_quelle', filter: 'vor_suche_claim' },
+  { katalog: 'index_folgt', transport: 'beide', ort: 'code-intel-schatten.ts (code_intel-Antwort)', feld: 'index_folgt', filter: 'projektion' },
   { katalog: 'unread_channels', transport: 'beide', ort: 'tool-antwort.ts ergaenzeToolHinweise -> claimUnreadChannelHints', feld: 'unread_channels', filter: 'vor_suche_claim' },
   { katalog: 'pending_events', transport: 'stdio', ort: 'server.ts attachResponseHooks -> getPendingEventHints', feld: 'pending_events', filter: 'pflichtanteil' },
   { katalog: 'pending_events', transport: 'rest', ort: 'mcp.ts attachRestPendingEventHints -> getPendingEventHints', feld: 'pending_events', filter: 'pflichtanteil' },
@@ -226,10 +243,14 @@ export function pflichtAnteil(schluessel: string, wert: unknown): unknown {
       return treffer.length ? { ...wert, anzahl: treffer.length, treffer, nur_pflichtanteil: true } : undefined;
     }
     case 'onboarding': {
-      if (!istObjekt(wert) || !Array.isArray(wert.rules)) return undefined;
-      const rules = wert.rules.filter(r => istObjekt(r) && r.vollstaendig === true && typeof r.content === 'string');
-      if (!rules.length) return undefined;
-      return { isFirstVisit: wert.isFirstVisit, project: wert.project, rolle: wert.rolle, rules, nur_pflichtregeln: true,
+      // P22-T313 B1: die eine Besuchszeile (Visum) ist schon minimal und bleibt erhalten.
+      if (istObjekt(wert) && wert.besuch === true) return wert;
+      if (!istObjekt(wert)) return undefined;
+      // P22-T312: eine zugewiesene Persona (nur auf User-Wunsch) gehoert zum Startkontext und bleibt auch im minimalen Profil.
+      const persona = istObjekt(wert.persona) ? { persona: wert.persona } : null;
+      const rules = Array.isArray(wert.rules) ? wert.rules.filter(r => istObjekt(r) && r.vollstaendig === true && typeof r.content === 'string') : [];
+      if (!rules.length && !persona) return undefined;
+      return { isFirstVisit: wert.isFirstVisit, project: wert.project, rolle: wert.rolle, rules, ...(persona ?? {}), nur_pflichtregeln: true,
         nachladen: 'admin(action:"index_stats", project, sitzung:"fortsetzung", onboarding:true) liefert das vollstaendige Onboarding' };
     }
     default:

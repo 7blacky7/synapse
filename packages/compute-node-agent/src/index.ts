@@ -136,6 +136,10 @@ async function apiFetch(path: string, init: RequestInit): Promise<Response> {
 // Der Compute-Prozess ist strikt lokal: kein getEmbeddingProvider() und damit
 // kein stiller OpenAI-Fallback. Die Stapelgroesse des Knotens (P15-T9) legt der
 // Server bei der Registrierung fest und veraendert EMBED_MAX_CONCURRENT nicht.
+import { PRUEFKNOTEN_AN, mitPruefFaehigkeit, pruefknotenLoop } from './pruefknoten.js';
+// P24-T23: Agenten-Runtime auf diesem Knoten (Tray-Haken 'Agenten-Runtime', SYNAPSE_RUNTIME_KNOTEN=1).
+import { RUNTIME_KNOTEN_AN, mitRuntimeFaehigkeit, runtimeknotenLoop } from './runtimeknoten.js';
+import { EMBEDDING_AUFTRAG_AN, mitEmbeddingFaehigkeit, embeddingAuftragLoop } from './embedding-auftrag.js';
 process.env.EMBEDDING_PROVIDER = 'ollama';
 process.env.SYNAPSE_COMPUTE_NODE = '1';
 
@@ -316,7 +320,8 @@ while (!stopped) {
     // Einzige Stelle mit harter Schwellenpruefung: vor der Registrierung.
     capabilities = await probeNodeCapabilities(reference, true);
     startReferenz = reference;
-    const antwort = await api<RegisterResponse>('/api/embedding-nodes/register', withComputeAdmissionFeature({ ...capabilities, bootId, bootStartedAt }));
+    // P24-T17: mit SYNAPSE_PRUEFKNOTEN=1 meldet der Knoten zusaetzlich die Faehigkeit 'pruefcontainer'.
+    const antwort = await api<RegisterResponse>('/api/embedding-nodes/register', mitRuntimeFaehigkeit(mitEmbeddingFaehigkeit(mitPruefFaehigkeit(withComputeAdmissionFeature({ ...capabilities, bootId, bootStartedAt })), capabilities.model)));
     await installComputeAdmissionClient({nodeId:capabilities.nodeId,bootId,transport:apiFetch,stopped:()=>stopped||!!control&&!control.canClaim()});
     // P15-T9: die Kapazitaet kommt vom Server (SYNAPSE_NODE_MAX_CLAIMS bzw. unser Wunsch) - kein eigener Default.
     if (!Number.isInteger(antwort.claimBatch) || (antwort.claimBatch as number) <= 0) {
@@ -339,7 +344,7 @@ while (!stopped) {
 
 if (!capabilities) process.exit(0);
 
-const { embedBatch } = await import('@synapse/core');
+const { embedBatch, getEmbeddingProvider } = await import('@synapse/core');
 const registered = capabilities;
 const registrierteReferenz = startReferenz!;
 
@@ -410,6 +415,7 @@ async function heartbeatLoop(): Promise<void> {
       if (!sameFingerprint(current, reference)) vollpruefungFaellig = true;
       const heartbeat=await api<{control?:ComputeControlResponse}>(`/api/embedding-nodes/${encodeURIComponent(registered.nodeId)}/heartbeat`, {
         contractVersion:1,features:withComputeAdmissionFeature(current).features,resources:current.resources,
+        ...((PRUEFKNOTEN_AN || EMBEDDING_AUFTRAG_AN || RUNTIME_KNOTEN_AN) ? { capabilities: mitRuntimeFaehigkeit(mitEmbeddingFaehigkeit(mitPruefFaehigkeit({ capabilities: (current as { capabilities?: unknown }).capabilities }), current.model)).capabilities } : {}),
         ...(control?.report()?{controlObservation:control.report()}:{}),
         status: activeJobs > 0 ? 'busy' : 'ready',
         vramFreeMb: current.vramFreeMb,
@@ -514,6 +520,14 @@ async function schliesseAb(stapel: Stapel, vectors: number[][], faehigkeit: Faeh
  * ueberlappen nur Netz, Server und Pruefungen mit der GPU. Gemessen vorher (P15-T9, 11.10.2026):
  * Zyklus 1092 ms, davon 660-840 ms GPU, ca. 30 % GPU-Leerlauf.
  */
+/**
+ * P22-T341 (a): 403 node_not_usable ist kein 'nichts frei'. Fehlerbehebung, immer aktiv (Koordinator 26.11.2026): der Agent
+ * wartet exponentiell (retryMs * 2^n, hoechstens SYNAPSE_NODE_IDLE_MAX_MS) und beendet sich nach 10
+ * Folgen, damit der Supervisor ihn neu startet = Neu-Registrierung (frischer Token, Heartbeat). Vorher: 14943x 403 in Folge.
+ */
+const nichtNutzbarNeustart = 10;
+let nichtNutzbarFolge = 0;
+
 async function claimLoop(): Promise<void> {
   // Wartezeit waechst, solange es nichts zu holen gibt, und faellt beim ersten
   // Treffer sofort zurueck. Grund (User-Vorgabe 01.08.2026): ein Knoten ohne
@@ -537,8 +551,19 @@ async function claimLoop(): Promise<void> {
     if (!vorrat) {
       try {
         vorrat = await holeStapel();
+        nichtNutzbarFolge = 0;
       } catch (error) {
         console.error('[ComputeNode] claim failed, retrying:', error);
+        if (error instanceof Error && /Synapse API 403:.*node_not_usable/.test(error.message)) {
+          nichtNutzbarFolge++;
+          if (nichtNutzbarFolge >= nichtNutzbarNeustart) {
+            console.error(`[ComputeNode] ${nichtNutzbarFolge}x node_not_usable in Folge, Agent beendet sich fuer eine Neu-Registrierung`);
+            stop();
+            return;
+          }
+          await sleep(Math.min(retryMs * 2 ** nichtNutzbarFolge, wartezeitMax));
+          continue;
+        }
         await sleep(retryMs);
         continue;
       }
@@ -603,4 +628,26 @@ async function claimLoop(): Promise<void> {
   }
 }
 
-await Promise.all([heartbeatLoop(), claimLoop()]);
+/**
+ * P22-T341 Schritt 2/3: Embedding-Auftrag der API rechnen. Texte tragen das Praefix schon (Server), daher direkt der
+ * lokale Provider ohne mitPraefix. Vorher Modellpruefung gegen den registrierten Vertrag; fremdes Modell -> Fehler (release).
+ */
+async function rechneAuftrag(texte: string[], modell: string, signal: AbortSignal): Promise<number[][]> {
+  const faehigkeit = await sichereModell(registrierteReferenz);
+  if (modell && modell !== faehigkeit.model) throw new Error(`Auftrag fuer Modell ${modell}, Knoten hat ${faehigkeit.model}`);
+  activeJobs += texte.length;
+  try {
+    const provider = await getEmbeddingProvider({ strictOllama: true });
+    return await provider.embedBatch(texte, signal);
+  } finally {
+    activeJobs -= texte.length;
+  }
+}
+
+// P24-T17: Pruefjob-Schleife (nur mit SYNAPSE_PRUEFKNOTEN=1), ueber dieselbe api()/URL-Kette.
+// P22-T341: Embedding-Auftraege (Schalter PG embedding_knoten_auftrag, gemeldet in der Claim-Antwort), ebenso.
+await Promise.all([heartbeatLoop(), claimLoop(),
+  pruefknotenLoop({ api, nodeId: registered.nodeId, bootId, stopped: () => stopped, sleep }),
+  embeddingAuftragLoop({ api, nodeId: registered.nodeId, bootId, stopped: () => stopped, sleep, rechne: rechneAuftrag }),
+  // P24-T23: Agenten-Runtime-Auftraege (work_jobs runtime_auftrag); ohne Haken stoppt die Schleife einen eigenen laufenden Container.
+  runtimeknotenLoop({ api, nodeId: registered.nodeId, bootId, stopped: () => stopped, sleep, apiBasis: () => apiBasen[aktiveBasis] })]);

@@ -1,5 +1,7 @@
 import Docker from 'dockerode';
-import { RuntimeStatusProbe, assertRuntimePidCapacity, captureRuntimeProbe, runtimeProbeDiagnostic } from './probe.js';
+import { RuntimeStatusProbe, runtimeProbeDiagnostic } from './probe.js';
+import { LokalDockerZugriff, setzeRuntimeZugriff, nurLokal, type ContainerRef, type RuntimeContainerZugriff, type RuntimeZugriffArt } from './container-zugriff.js';
+import { OrtZugriff } from './knoten-zugriff.js';
 import { PassThrough } from 'node:stream';
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
@@ -10,11 +12,12 @@ import { leseMainProfil, mainProfileScope, hauptagentIdentitaetScope, type MainT
 import { bilderFeld, neuerBildVerweisMerker } from './werkzeug-bilder.js';
 import { leseHauptagentSchalter, hauptagentIdentitaetsId, ausweisFuerStart, HAUPTAGENT_PROJEKT } from '@synapse/core';
 import { dauerhafterMainTurn } from './dauerhafter-main.js';
-import { istAgentRuntimeImage, leseRuntimeContainerGrenzen, runtimeContainerSpez } from './runtime-container-spez.js';
+import { altwegStartkontext } from './altweg-startkontext.js';
+import { istAgentRuntimeImage, leseRuntimeContainerGrenzen, runtimeContainerSpez, pruefeRuntimeServerFreigabe } from './runtime-container-spez.js';
 import { beobachteRuntimeContainer, fuehreCliUpdateImContainerAus } from './runtime-beobachtung.js';
 import { leseCliModelleImContainer, type CliModellListe } from './cli-modelle.js';
 import { StatusStabilisierer } from './status-stabil.js';
-import { effortFuerStart } from '@synapse/core';
+import { effortFuerStart, leseRuntimeToolAusgabe, toolAusgabeUmgebung, claudeToolAusgabe, pruefeToolAusgabeClaudeVersion } from '@synapse/core';
 import type { ContainerBeobachtung } from '@synapse/core';
 import {
   persistentRuntimeBinds,
@@ -34,7 +37,7 @@ import type {
 } from './types.js';
 
 const DEFAULT_IMAGE = 'node:22-bookworm-slim';
-import { agentRuntimeBasisRoot, pruefeRuntimeRootPersistenz } from './runtime-root.js';
+import { agentRuntimeBasisRoot } from './runtime-root.js';
 
 // EINE Quelle (runtime-root.ts) — /mnt/user war rootfs=RAM (Channel 19208).
 const DEFAULT_ROOT = agentRuntimeBasisRoot() + '/claude';
@@ -72,12 +75,17 @@ export const HAUPTAGENT_SYSTEMPROMPT = 'Du bist der Synapse-Hauptagent (Identita
   + 'Zu Beginn einer Sitzung: chat(action:"identitaet") und admin(action:"hauptagent_status") aufrufen; Profil, Regeln, Nachrichten und Fortsetzung kommen mit den Antworten. '
   + 'Nachrichten von Projektkoordinatoren erreichen dich als Hinweise bei deinen Synapse-Aufrufen; beantworte sie ueber chat oder gib sie dem User weiter. '
   + 'Selbstverwaltung (Neustart, Update, Modell-/Runtime-Wechsel) nur ueber admin(action:"hauptagent_auftrag") im erlaubten Rahmen und mit hands_off (Arbeitsstand); '
-  + 'Stoppen und Rechteaenderungen entscheidet der User. '
+  + 'Deinen eigenen Stopp und Rechteaenderungen entscheidet der User. '
   // P22-T79: Sonderstellung (memory grundsatz-main-agent-sonderstellung).
-  + 'Du siehst ALLE Projekte des Users lesend ein: gib dafuer project:"<name>" an. Du arbeitest nicht in Projekten; Auftraege gibst du an '
-  + 'deren Koordinator. Im internen Bereich synapse-hauptagent liegen keine Projektdaten.';
+  + 'Du siehst ALLE Projekte des Users lesend ein: gib dafuer project:"<name>" an. '
+  // P22-T325 (Befund a601e32f): Agenten-Verwaltung ausdruecklich ausnehmen, sonst lehnt der Main sie mit Verweis auf diesen Satz ab.
+  + 'Projektarbeit (Code, Tasks, Wissen) machst du nicht selbst, die gibst du an den Koordinator des Projekts. '
+  + 'AUSNAHME Agenten-Verwaltung: auf Auftrag des Users erledigst du sie SELBST in jedem Projekt (project:"<name>"): '
+  + 'Ausweis admin(action:"agent_vorbereiten"), Koordinatoren/Spezialisten starten/stoppen/wecken und Modell setzen per '
+  + 'specialist(spawn mit model | stop | wake | runtime_modellwechsel), Heartbeat, Kontingent - nicht weiterleiten, nicht erneut fragen; '
+  + 'lehnt Synapse ab, nenne die Fehlermeldung woertlich. Im internen Bereich synapse-hauptagent liegen keine Projektdaten.';
 
-export function buildClaudeCommand(runtimeSessionId: string | null, model = DEFAULT_MODEL, mcpConfig: string | null = null, profile: MainToolProfile = 'artefakt-only', systemPrompt: string | null = null, effort: string | null = null): string[] {
+export function buildClaudeCommand(runtimeSessionId: string | null, model = DEFAULT_MODEL, mcpConfig: string | null = null, profile: MainToolProfile = 'artefakt-only', systemPrompt: string | null = null, effort: string | null = null, toolEnv: NodeJS.ProcessEnv = {}): string[] {
   const validatedModel = validateClaudeModel(model);
   const command = [
     'claude',
@@ -95,10 +103,7 @@ export function buildClaudeCommand(runtimeSessionId: string | null, model = DEFA
   // der Agent beschreibt Werkzeugaufrufe nur noch als Text).
   if (!mcpConfig) command.push('--safe-mode');
   command.push(
-    '--tools',
-    '',
-    '--permission-mode',
-    'dontAsk',
+    ...claudeToolAusgabe(mcpConfig ? toolEnv : {}, true).flags,
     '--strict-mcp-config',
     '--mcp-config',
     mcpConfig ?? EMPTY_MCP_CONFIG,
@@ -294,15 +299,32 @@ export function buildClaudeAbortCommand(pidPath: string): string[] {
 export class ClaudeRuntimeDriver implements AgentRuntimeDriver {
   readonly runtime = 'claude' as const;
   readonly label = 'Claude Code';
-  private readonly docker: Docker;
+  private readonly zugriff: RuntimeContainerZugriff;
   private readonly statusProbe = new RuntimeStatusProbe<RuntimeStatus>();
   private readonly modellProbe = new RuntimeStatusProbe<CliModellListe>(60_000);
 
   constructor(
     private readonly repository: AgentRuntimeRepository,
     docker?: Docker,
+    zugriff?: RuntimeContainerZugriff,
   ) {
-    this.docker = docker ?? new Docker({ socketPath: process.env.DOCKER_SOCKET || '/var/run/docker.sock' });
+    // P24-T23 (2a): Container nur ueber den Zugriff; ohne Angabe der bisherige lokale Docker (Verhalten gleich).
+    // P24-T23 (2b): ohne Docker-Angabe (Betrieb) entscheidet der Ort der Runtime (agent_runtime_instances.ort) zwischen lokalem
+    // Docker (Bestand) und Tray-Knoten; mit Docker-Angabe (Tests) bleibt es der lokale Zugriff.
+    this.zugriff = zugriff ?? (docker
+      ? new LokalDockerZugriff(docker)
+      : new OrtZugriff(this.runtime, new LokalDockerZugriff(new Docker({ socketPath: process.env.DOCKER_SOCKET || '/var/run/docker.sock' }))));
+    setzeRuntimeZugriff(this.runtime, this.zugriff);
+  }
+
+  /** P24-T23: Docker-Client fuer Wege ohne Knoten-Umsetzung (Altweg-Turn, Terminal-TTY). */
+  private lokal(weg: string): Docker {
+    return nurLokal(this.zugriff, this.runtime, weg);
+  }
+
+  /** P24-T23: aktueller Ort (lokal | knoten); die Runtime-Ueberwachung startet Knoten-Runtimes nie selbst. */
+  async ort(): Promise<RuntimeZugriffArt> {
+    return (await this.zugriff.aufloesen?.()) ?? this.zugriff.art;
   }
 
   async configure(input: { rootPath: string; image?: string; model?: string }): Promise<RuntimeStatus> {
@@ -368,10 +390,9 @@ export class ClaudeRuntimeDriver implements AgentRuntimeDriver {
     this.statusProbe.invalidate();
     const config = await this.ensureConfig();
     try {
-      const container = this.docker.getContainer(config.containerName);
-      const info = await container.inspect();
+      const info = await this.zugriff.inspiziere(config.containerName);
       this.assertOwnedContainer(config, info);
-      if (info.State?.Running) await container.stop({ t: 10 });
+      if (info.State?.Running) await this.zugriff.stoppe(config.containerName, 10);
     } catch (error) {
       if (!/no such container/i.test((error as Error).message)) throw error;
       // Ein noch nie erstellter oder bereits entfernter Container ist bereits gestoppt.
@@ -395,7 +416,9 @@ export class ClaudeRuntimeDriver implements AgentRuntimeDriver {
   /** P22-T58: leichte Beobachtung fuer die Runtime-Ueberwachung (inspect + Status-Probe, ohne CLI-/Auth-Proben). */
   async beobachte(o: { probe_timeout_ms: number; daemon_frisch_ms: number }): Promise<ContainerBeobachtung> {
     const config = await this.repository.get(this.runtime);
-    return beobachteRuntimeContainer(this.docker, config, {
+    // P24-T23: Knoten-Runtime aus dem Heartbeat des Knotens (kein Auftrag je Ueberwachungstakt).
+    if ((await this.ort()) === 'knoten' && this.zugriff.beobachteAusHeartbeat) return this.zugriff.beobachteAusHeartbeat(config);
+    return beobachteRuntimeContainer(this.zugriff, config, {
       ...o, env: this.runtimeEnv(),
       istEigener: (info) => { try { this.assertOwnedContainer(config!, info); return true; } catch { return false; } },
     });
@@ -404,7 +427,7 @@ export class ClaudeRuntimeDriver implements AgentRuntimeDriver {
   /** P22-T58 F5: CLI-Update aus der API (synapse-runtime cli update claude latest). */
   async cliUpdate(o: { timeout_ms: number }): Promise<{ ok: boolean; exit_code: number | null; ausgabe: string }> {
     const config = await this.repository.get(this.runtime);
-    return fuehreCliUpdateImContainerAus(this.docker, config, this.runtime, {
+    return fuehreCliUpdateImContainerAus(this.zugriff, config, this.runtime, {
       ...o, env: this.runtimeEnv(),
       istEigener: (info) => { try { this.assertOwnedContainer(config!, info); return true; } catch { return false; } },
     });
@@ -415,7 +438,7 @@ export class ClaudeRuntimeDriver implements AgentRuntimeDriver {
     if (o.neu) this.modellProbe.invalidate();
     return this.modellProbe.run(async () => {
       const config = await this.repository.get(this.runtime);
-      return leseCliModelleImContainer(this.docker, config, this.runtime, {
+      return leseCliModelleImContainer(this.zugriff, config, this.runtime, {
         env: this.runtimeEnv(),
         istEigener: (info) => { try { this.assertOwnedContainer(config!, info); return true; } catch { return false; } },
       });
@@ -426,10 +449,9 @@ export class ClaudeRuntimeDriver implements AgentRuntimeDriver {
   async neustart(): Promise<void> {
     this.statusProbe.invalidate();
     const config = await this.ensureConfig();
-    const container = this.docker.getContainer(config.containerName);
-    const info = await container.inspect();
+    const info = await this.zugriff.inspiziere(config.containerName);
     this.assertOwnedContainer(config, info);
-    await container.restart({ t: 20 });
+    await this.zugriff.neustart(config.containerName, 20);
     await this.repository.updateObserved(this.runtime, { containerId: info.Id, status: 'running', lastError: null });
     this.statusProbe.invalidate();
   }
@@ -449,14 +471,14 @@ export class ClaudeRuntimeDriver implements AgentRuntimeDriver {
     let diagnostic: RuntimeStatus['diagnostic'];
 
     try {
-      await this.docker.ping();
-      const container = this.docker.getContainer(stored.containerName);
-      const info = await container.inspect();
+      await this.zugriff.ping();
+      const container: ContainerRef = { name: stored.containerName, id: stored.containerName };
+      const info = await this.zugriff.inspiziere(container.name);
       this.assertOwnedContainer(stored, info);
       containerId = info.Id;
       containerState = info.State?.Running ? 'running' : info.State?.Status === 'created' ? 'created' : 'stopped';
       if (info.State?.Running) {
-        await assertRuntimePidCapacity(container, info.HostConfig?.PidsLimit);
+        await this.zugriff.pruefePidKapazitaet(container.name, info.HostConfig?.PidsLimit);
         const versionResult = await this.execCapture(container, ['claude', '--version'], 5_000);
         installed = versionResult.exitCode === 0;
         version = installed ? (versionResult.stdout || versionResult.stderr).trim() : null;
@@ -509,7 +531,13 @@ export class ClaudeRuntimeDriver implements AgentRuntimeDriver {
     await this.ensureRunning(container);
     await this.ensureTrustStore(container);
     const command = input.command?.trim() || 'exec /bin/sh';
-    const exec = await container.exec({
+    // P24-T23: Knoten-Runtime -> Terminal-Relais ueber die Knoten-Verbindung (Long-Poll), kein Docker-Socket uebers Netz.
+    if ((await this.ort()) === 'knoten' && this.zugriff.terminal) {
+      const t = await this.zugriff.terminal(container.name, { cmd: ['/usr/bin/env', '-u', 'ANTHROPIC_API_KEY', '/bin/sh', '-c', command], env: this.runtimeEnv(),
+        workingDir: '/projects', cols: this.clamp(input.cols, 20, 400, 120), rows: this.clamp(input.rows, 8, 200, 30) });
+      return { id: randomUUID(), runtime: this.runtime, stream: t.stream, exec: t.exec, createdAt: new Date() };
+    }
+    const exec = await this.lokal('terminal').getContainer(container.name).exec({
       Cmd: ['/usr/bin/env', '-u', 'ANTHROPIC_API_KEY', '/bin/sh', '-c', command],
       AttachStdin: true,
       AttachStdout: true,
@@ -564,16 +592,27 @@ export class ClaudeRuntimeDriver implements AgentRuntimeDriver {
       }
       mcpConfig = await this.hauptagentMcpConfig(session.id, emit, profile);
     }
+    const toolStand = await leseRuntimeToolAusgabe(HAUPTAGENT_PROJEKT);
+    const toolEnv = toolAusgabeUmgebung(toolStand);
+    const toolAusgabe = claudeToolAusgabe(mcpConfig ? toolEnv : {}, true);
+    if (toolAusgabe.aktiv) {
+      const version = await this.execCapture(container, ['claude', '--version'], toolStand.werte.tool_ausgabe_guard_sekunden * 1000);
+      pruefeToolAusgabeClaudeVersion(version.stdout.trim());
+    }
+    emit({ event: 'runtime', data: { tool_ausgabe: toolAusgabe.debug } });
+    // P22-T288 W5: neue Sitzung der Main-Identitaet -> Startkontext aus dem Verlauf einmal an den System-Prompt (bei --resume nie).
+    const startkontext = await altwegStartkontext(session, emit);
+    const systemPrompt = [haupt ? HAUPTAGENT_SYSTEMPROMPT : null, startkontext].filter(Boolean).join('\n\n') || null;
     const command = [
       '/usr/bin/env',
       '-u',
       'ANTHROPIC_API_KEY',
-      ...buildClaudeCommand(session.runtimeSessionId, config.model ?? DEFAULT_MODEL, mcpConfig, profile, haupt ? HAUPTAGENT_SYSTEMPROMPT : null,
+      ...buildClaudeCommand(session.runtimeSessionId, config.model ?? DEFAULT_MODEL, mcpConfig, profile, systemPrompt,
         // P22-T65: gespeicherte Stufe bzw. standard_effort des Modells (Schalter AUS -> null).
-        (await effortFuerStart('claude', config.model ?? DEFAULT_MODEL).catch(() => null))?.effort ?? null),
+        (await effortFuerStart('claude', config.model ?? DEFAULT_MODEL).catch(() => null))?.effort ?? null, toolEnv),
     ];
     const runner = buildClaudeRunnerCommand();
-    const exec = await container.exec({
+    const exec = await this.lokal('altweg_turn').getContainer(container.name).exec({
       Cmd: ['/bin/sh', '-c', runner, 'synapse-claude', ...command],
       AttachStdin: true,
       AttachStdout: true,
@@ -581,12 +620,12 @@ export class ClaudeRuntimeDriver implements AgentRuntimeDriver {
       Tty: false,
       WorkingDir: '/projects',
       // P22-T36: Ausweis nur als Env fuer die Header-Referenz der MCP-Config (nie im Prompt/Befehl).
-      Env: [...this.runtimeEnv(), 'SYNAPSE_CLAUDE_PID_FILE=' + pidPath, ...(haupt ? ['SYNAPSE_AGENT_TOKEN=' + haupt.token] : [])],
+      Env: [...this.runtimeEnv(), ...Object.entries(toolAusgabe.env).map(([k, v]) => k + '=' + v), 'SYNAPSE_CLAUDE_PID_FILE=' + pidPath, ...(haupt ? ['SYNAPSE_AGENT_TOKEN=' + haupt.token] : [])],
     });
     const stream = await exec.start({ hijack: true, stdin: true }) as unknown as NodeJS.ReadWriteStream;
     const stdout = new PassThrough();
     const stderr = new PassThrough();
-    this.docker.modem.demuxStream(stream, stdout, stderr);
+    this.lokal('altweg_turn').modem.demuxStream(stream, stdout, stderr);
 
     let runtimeSessionId = session.runtimeSessionId;
     let context: Record<string, unknown> | null = session.context;
@@ -769,7 +808,7 @@ export class ClaudeRuntimeDriver implements AgentRuntimeDriver {
   }
 
   /** eindeutig = die CLI hat lesbar geantwortet (loggedIn true/false). P22-T64: unlesbar -> 'unknown' (unklar), nicht 'nicht angemeldet'. */
-  private async readAuthentication(container: Docker.Container): Promise<{
+  private async readAuthentication(container: ContainerRef): Promise<{
     status: RuntimeStatus['authentication']['status'];
     method?: string;
     eindeutig: boolean;
@@ -798,34 +837,28 @@ export class ClaudeRuntimeDriver implements AgentRuntimeDriver {
   }
 
   private async ensureImage(image: string): Promise<void> {
-    try {
-      await this.docker.getImage(image).inspect();
-      return;
-    } catch {
-      const stream = await this.docker.pull(image);
-      await new Promise<void>((resolve, reject) => {
-        this.docker.modem.followProgress(stream, (error) => error ? reject(error) : resolve());
-      });
-    }
+    await this.zugriff.stelleImageSicher(image);
   }
 
-  private async ensureContainer(config: RuntimeConfiguration): Promise<Docker.Container> {
+  private async ensureContainer(config: RuntimeConfiguration): Promise<ContainerRef> {
+    // P24-T18 Schalter runtime_server_aus gilt nur fuer den lokalen Docker der API; Knoten-Runtimes (P24-T23) sind nicht betroffen.
+    if ((await this.ort()) === 'lokal') await pruefeRuntimeServerFreigabe(this.runtime);
     try {
-      const existing = this.docker.getContainer(config.containerName);
-      const info = await existing.inspect();
+      const info = await this.zugriff.inspiziere(config.containerName);
       this.assertOwnedContainer(config, info);
-      return existing;
+      return { name: config.containerName, id: config.containerName };
     } catch (error) {
       if (!/no such container/i.test((error as Error).message)) throw error;
       const root = validateRuntimeRoot(config.rootPath);
       // ⭐ Persistenz-Wache: NIE wieder still eine Runtime ins RAM legen (19208).
-      await pruefeRuntimeRootPersistenz(this.docker, config.image, root);
+      await this.zugriff.pruefeRootPersistenz(config.image, root);
       if (istAgentRuntimeImage(config.image)) {
         // P22-T58 (Nachtrag 5045840e): Agent-Runtime-Image wie U4 anlegen – sonst liefe im Container kein Daemon.
-        return this.docker.createContainer(runtimeContainerSpez(this.runtime,
+        const neu = await this.zugriff.legeAn(runtimeContainerSpez(this.runtime,
           { containerName: config.containerName, image: config.image, root, binds: persistentRuntimeBinds(root) }, await leseRuntimeContainerGrenzen()));
+        return { name: config.containerName, id: neu.id };
       }
-      return this.docker.createContainer({
+      const neu = await this.zugriff.legeAn({
         name: config.containerName,
         Image: config.image,
         Labels: {
@@ -853,6 +886,7 @@ export class ClaudeRuntimeDriver implements AgentRuntimeDriver {
           Tmpfs: { '/tmp': 'size=256m,exec' },
         },
       });
+      return { name: config.containerName, id: neu.id };
     }
   }
 
@@ -871,47 +905,36 @@ export class ClaudeRuntimeDriver implements AgentRuntimeDriver {
     if (!owned) throw new Error('Containername ist durch einen fremden oder abweichend konfigurierten Container belegt');
   }
 
-  private async ensureRunning(container: Docker.Container): Promise<void> {
-    const info = await container.inspect();
-    if (!info.State?.Running) await container.start();
+  private async ensureRunning(container: ContainerRef): Promise<void> {
+    const info = await this.zugriff.inspiziere(container.name);
+    if (!info.State?.Running) await this.zugriff.starte(container.name);
   }
 
   private async removeContainer(config: RuntimeConfiguration): Promise<void> {
     try {
-      const container = this.docker.getContainer(config.containerName);
-      const info = await container.inspect();
+      const info = await this.zugriff.inspiziere(config.containerName);
       this.assertOwnedContainer(config, info);
-      await container.remove({ force: true });
+      await this.zugriff.entferne(config.containerName);
     } catch (error) {
       if (!/no such container/i.test((error as Error).message)) throw error;
     }
     await this.repository.clearContainer(this.runtime);
   }
 
-  private async ensureTrustStore(container: Docker.Container): Promise<void> {
+  private async ensureTrustStore(container: ContainerRef): Promise<void> {
     const sourcePath = process.env.AGENT_RUNTIME_CA_BUNDLE || '/etc/ssl/certs/ca-certificates.crt';
     const certificateBundle = await readFile(sourcePath);
     if (certificateBundle.length === 0) throw new Error('CA-Zertifikatsspeicher ist leer: ' + sourcePath);
-    const exec = await container.exec({
-      Cmd: ['/bin/sh', '-c', 'mkdir -p /root/.local/share && cat > /root/.local/share/ca-certificates.crt'],
-      AttachStdin: true,
-      AttachStdout: true,
-      AttachStderr: true,
-      Tty: false,
-      Env: this.runtimeEnv(),
-      WorkingDir: '/projects',
+    const info = await this.zugriff.execMitEingabe(container.name, {
+      cmd: ['/bin/sh', '-c', 'mkdir -p /root/.local/share && cat > /root/.local/share/ca-certificates.crt'],
+      env: this.runtimeEnv(),
+      workingDir: '/projects',
+      eingabe: certificateBundle,
     });
-    const stream = await exec.start({ hijack: true, stdin: true }) as unknown as NodeJS.ReadWriteStream;
-    stream.end(certificateBundle);
-    await new Promise<void>((resolve, reject) => {
-      stream.once('end', resolve);
-      stream.once('error', reject);
-    });
-    const info = await exec.inspect();
-    if (info.ExitCode !== 0) throw new Error('CA-Zertifikatsspeicher konnte nicht ins Runtime-HOME geschrieben werden');
+    if (info.exitCode !== 0) throw new Error('CA-Zertifikatsspeicher konnte nicht ins Runtime-HOME geschrieben werden');
   }
 
-  private async terminateExecution(container: Docker.Container, pidPath: string): Promise<void> {
+  private async terminateExecution(container: ContainerRef, pidPath: string): Promise<void> {
     await this.execCapture(
       container,
       buildClaudeAbortCommand(pidPath),
@@ -919,16 +942,16 @@ export class ClaudeRuntimeDriver implements AgentRuntimeDriver {
     ).catch(() => undefined);
   }
 
-  private async removePidFile(container: Docker.Container, pidPath: string): Promise<void> {
+  private async removePidFile(container: ContainerRef, pidPath: string): Promise<void> {
     await this.execCapture(container, ['/bin/sh', '-c', 'rm -f -- "$1"', 'cleanup-claude', pidPath], 5_000);
   }
 
   private async execCapture(
-    container: Docker.Container,
+    container: ContainerRef,
     command: string[],
     timeoutMs = 30_000,
   ): Promise<{ stdout: string; stderr: string; exitCode: number | null }> {
-    return captureRuntimeProbe(this.docker, container, command, this.runtimeEnv(), timeoutMs);
+    return this.zugriff.execCapture(container.name, command, this.runtimeEnv(), timeoutMs);
   }
 
   private clamp(value: number | undefined, min: number, max: number, fallback: number): number {

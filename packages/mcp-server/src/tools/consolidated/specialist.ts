@@ -24,6 +24,7 @@ import {
 } from '../index.js';
 import { getWrapperStatus, listWrapperStatus, steuereHeartbeat, EFFORT_STUFEN, selbstAuskunft, waehleSpezialisten, kennzeichnung, ausblendHinweis, beschrifteZeile, veraltetSchwelleMs } from '@synapse/core';
 import type { WrapperStatusRow } from '@synapse/core';
+import { findeWrapperStatusPerName, leseRuntimeUebersicht, RUNTIME_TOOL_AKTIONEN, RUNTIME_TOOL_PROPERTIES } from '@synapse/core';
 
 export const specialistTool: ConsolidatedTool = {
   definition: {
@@ -35,7 +36,7 @@ export const specialistTool: ConsolidatedTool = {
       properties: {
         action: {
           type: 'string',
-          enum: ['spawn', 'spawn_batch', 'stop', 'purge', 'status', 'wake', 'update_skill', 'capabilities', 'heartbeat', 'selbst'],
+          enum: ['spawn', 'spawn_batch', 'stop', 'purge', 'status', 'wake', 'update_skill', 'capabilities', 'heartbeat', 'selbst', ...RUNTIME_TOOL_AKTIONEN],
           description: 'Die auszuführende Aktion. selbst = Selbstauskunft eines Spezialisten (agent_id Pflicht, project optional): Modell, Effort, Kontext, Tokens, Schwellen, Cutoff — nur aus DB/Registry, nichts geschaetzt. spawn_batch = mehrere Spezialisten in einem Call starten (specialists-Array). purge = Stop + komplette Entfernung (FS-Verzeichnis, status.json, Channel-Memberships, Chat-Session). Auto-Respawn unmoeglich danach.',
         },
 
@@ -104,6 +105,8 @@ export const specialistTool: ConsolidatedTool = {
             'Effort-Stufe fuer claude --effort (optional fuer: spawn; bei spawn_batch je Item). Weglassen = default_effort des Modells (capabilities -> models, Claude-Standard medium) — NICHT mehr die User-Einstellung. Bleibt bei Kontext-Rotation und keep_alive-Neustart gleich. Stufen je Modell: capabilities -> models[].effortStufen. Eine Stufe, die das Modell nicht kann, wird abgelehnt (die CLI wiche sonst STILL aus: xhigh -> high bei opus-4.6/sonnet-4.6); haiku kennt keinen Effort (Fehler). Gemini/antigravity: kein Flag (effortHinweis in der Antwort).',
         },
 
+        // P22-T116 runtime_* (Schalter runtime_agenten_uebersicht lesend, runtime_agenten_steuerung aendernd; nur Main/Koordinator/User)
+        ...RUNTIME_TOOL_PROPERTIES,
         // status parameters
         // name, project_path: siehe oben
         alle: {
@@ -175,20 +178,52 @@ export const specialistTool: ConsolidatedTool = {
 
   handler: async (args: Record<string, unknown>) => {
     const action = reqStr(args, 'action');
+    // P22-T116: Runtime-Agenten-Uebersicht/-Steuerung (Schalter runtime_agenten_uebersicht/_steuerung, Standard AUS).
+    if (action.startsWith('runtime_')) {
+      const core = await import('@synapse/core');
+      const akteur = core.steuerAkteurAusAufruf();
+      const project = str(args, 'project') ?? '';
+      try {
+        // P22-T116 (Abnahme 20a1192a R5): T116-Aktionen ueber den gemeinsamen core-Vertrag (gleich REST-MCP), inkl. Bestaetigung.
+        const gemeinsam = await core.fuehreRuntimeAgentenAktion(args, akteur);
+        if (gemeinsam) return gemeinsam;
+        return { success: false, error: 'aktion_unbekannt', project };
+      } catch (err) {
+        const e = err as { code?: string; details?: unknown; message?: string };
+        return { success: false, error: e.code ?? 'fehler', message: e.code ? undefined : String(e.message ?? err).slice(0, 300), ...(e.details ? { details: e.details } : {}) };
+      }
+    }
     const { fuehreSpecialistIdentitaetsAktion } = await import('@synapse/core');
     const identityResult = await fuehreSpecialistIdentitaetsAktion(args);
     if (identityResult) return identityResult;
 
+    // P22-T183 B7a/d: API-Modell bzw. Agent mit API-Lauf + Schalter api_agenten_lauf_intern EIN -> Lauf IM API-Prozess (derselbe Weg
+    // wie REST); sonst Bestand.
+    if ((action === 'spawn' || action === 'stop') && typeof args.project === 'string' && args.project.trim()) {
+      const { spawneAlsApiLauf, stoppeAlsApiLauf } = await import('@synapse/core');
+      const r = action === 'spawn'
+        ? await spawneAlsApiLauf({ ...args, project: args.project.trim() } as Parameters<typeof spawneAlsApiLauf>[0])
+        : await stoppeAlsApiLauf(args.project.trim(), args.name, args.agent_id);
+      if (r) return r;
+    }
+
     // P22-T82: ort 'container' -> Spawn im Runtime-Container ueber core (derselbe Weg wie REST); ohne ort bzw. 'pc' unveraendert.
     if (action === 'spawn' || action === 'spawn_batch') {
-      const { leseSpawnOrt, spawneImContainer, spawneBatchImContainer } = await import('@synapse/core');
+      const { leseSpawnOrt, spawneImContainer, spawneBatchImContainer, waehleSpawnOrt, mitSpawnOrt, ergaenzeFehlerHilfen } = await import('@synapse/core');
       let ort: string | null;
       try { ort = leseSpawnOrt(args.ort); } catch { return { success: false, error: 'ort_ungueltig', message: "ort: 'pc' (Standard) oder 'container'" }; }
+      // P22-T334 K4 (Schalter spawn_ort_ableiten, Std AUS): ohne ort Ort ableiten (Ziel- bzw. Aufrufer-Startort). Der stdio-Weg laeuft
+      // am PC selbst: 'pc' braucht hier keine Daemon-Pruefung und bleibt Bestand.
+      const wahl = ort === null && typeof args.project === 'string' && args.project.trim()
+        ? await waehleSpawnOrt({ project: args.project.trim(), action, name: args.name, model: args.model, specialists: args.specialists })
+        : null;
+      if (wahl?.ort === 'container') ort = 'container';
       if (ort === 'container') {
         const project = reqStr(args, 'project');
-        return action === 'spawn'
+        const r = action === 'spawn'
           ? await spawneImContainer({ ...args, project } as Parameters<typeof spawneImContainer>[0])
           : await spawneBatchImContainer(project, args.specialists, args.agent_id);
+        return ergaenzeFehlerHilfen(wahl ? await mitSpawnOrt(r, wahl) : r, { tool: 'specialist', action, project });
       }
     }
 
@@ -399,6 +434,14 @@ export const specialistTool: ConsolidatedTool = {
                 skill: '(Skill-Daten nur via project_path verfuegbar)',
               };
             }
+            // P22-T116 (Schalter runtime_agenten_uebersicht): Identitaets-Agenten per Name finden (z. B. vom Main gestartete Koordinatoren).
+            const perName = await findeWrapperStatusPerName(name, project);
+            if (perName) {
+              const r2 = perName.row;
+              const connected = Date.now() - r2.lastActivity.getTime() < THREE_MIN_MS && r2.status !== 'crashed' && r2.status !== 'stopped';
+              return { success: true, specialist: { ...pgRowToSpec(r2), identity_id: r2.identityId ?? null }, connected,
+                wrapperStatus: { via: 'pg_identitaet', lastActivity: r2.lastActivity.toISOString() }, debug: perName.debug };
+            }
             // PG leer → Fallback auf specialistStatusTool
             if (projectPath) return await specialistStatusTool(projectPath, name);
             return { success: false, message: `Spezialist "${name}" nicht gefunden.` };
@@ -416,11 +459,15 @@ export const specialistTool: ConsolidatedTool = {
               runningCount: auswahl.sichtbar.filter(z => z.row.status === 'running' && !z.verwaist).length,
               lastUpdate: rows[0].lastActivity.toISOString(),
               ...ausblendHinweis(auswahl),
+              // P22-T116: Uebersicht ALLER Runtime-Agenten je Ort inkl. Warnungen (nur bei Schalter EIN).
+              ...await leseRuntimeUebersicht(project, rows).then(u => (u ? { runtime_uebersicht: u } : {}), () => ({})),
             };
           }
+          // P22-T125 R1: auch bei leerem Projekt die Uebersicht (eigene Zeile des Aufrufers, Schalter wrapper_status_ursache) - wie REST-MCP.
+          const leerUebersicht = await leseRuntimeUebersicht(project, rows).then(u => (u ? { runtime_uebersicht: u } : {}), () => ({}));
           // PG leer → Fallback
-          if (projectPath) return await specialistStatusTool(projectPath, undefined);
-          return { success: true, specialists: {}, runningCount: 0, lastUpdate: new Date().toISOString() };
+          if (projectPath) return { ...(await specialistStatusTool(projectPath, undefined) as Record<string, unknown>), ...leerUebersicht };
+          return { success: true, specialists: {}, runningCount: 0, lastUpdate: new Date().toISOString(), ...leerUebersicht };
         }
 
         // Kein project → Fallback auf specialistStatusTool (braucht project_path)

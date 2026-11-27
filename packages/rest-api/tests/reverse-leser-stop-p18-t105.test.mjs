@@ -6,15 +6,18 @@ import {mkdtemp,writeFile,readFile,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {setTimeout as wait} from 'node:timers/promises';
-import {fixture,dockerFake,core,project,ReverseContainerRecovery,ReverseContainerTransport,ToolLifecycle} from './reverse-runner-recovery-p18-t105.test.mjs';
+import {fixture,dockerFake,core,project,claimParallelProbe,ReverseContainerRecovery,ReverseContainerTransport,ToolLifecycle} from './reverse-runner-recovery-p18-t105.test.mjs';
 const {ReverseLeserExecutor}=await import('../dist/services/reverse-leser-executor.js');
+
+test('T105: echter Leser-Claim gegen parallelen Refresh',{timeout:15000},t=>claimParallelProbe(t,{tool:'reverse-leser'}));
+test('T105: echter Leser-Resume-Claim ohne Session gegen parallelen Refresh',{timeout:15000},t=>claimParallelProbe(t,{tool:'reverse-leser',resume:true}));
 
 for(const fall of ['erfolg','leaseverlust','frist'])test('T105: Leserantwort + zweimal Removal409 / '+fall,async()=>{
  const f=await fixture(),root=await mkdtemp(join(tmpdir(),'t105-reader-'));let lc;
  try{
   await f.db.query("ALTER TABLE reverse_leser_laeufe ADD eintrag_id text,ADD manifest_key text,ADD manifest_sha256 text,ADD ausgabe_anzahl bigint,ADD ausgabe_bytes bigint,ADD offen bigint,ADD fehlercode text,ADD cursor_key text,ADD beendet_at timestamptz");
   const fake=dockerFake();let transport;
-  const recovery=new ReverseContainerRecovery({pool:f.db,ready:b=>transport.ready(b),identity:async()=>f.who});
+  const recovery=new ReverseContainerRecovery({pool:f.db,ready:b=>transport.ready(b),identity:async()=>f.who,claimIdentity:()=>f.who});
   transport=new ReverseContainerTransport({docker:fake.docker,binding:(id,j)=>recovery.binding(id,j),stopSeconds:()=>recovery.stopSeconds()});
   let released=0;lc=new ToolLifecycle({pool:f.db,executor:transport,resources:{acquire:async()=>null,release:async()=>{released++;}},registerGuards:false});
   const job=await f.newJob({tool:'reverse-leser'}),descriptor=await f.descriptor('reverse-leser');
@@ -53,13 +56,13 @@ for(const fall of ['erfolg','leaseverlust','frist'])test('T105: Leserantwort + z
   assert.equal(released,1);assert.equal(executed,1);
   const diag=(await f.db.query('SELECT diagnose FROM reverse_leser_laeufe WHERE id=$1',[id])).rows[0].diagnose;
   if(fall==='erfolg'){assert.equal(error,null);assert.equal(failed,0);assert.equal(staged,1);assert.equal(completed,1);assert.equal(diag.host_validiert,true);}
-  else{assert.match(error?.message??'',/leser_(lease_verloren|job_fenced)/);assert.equal(failed,1);assert.equal(staged,0);assert.equal(completed,0);assert.notEqual(diag.host_validiert,true);}
+  else{if(fall==='frist')assert.equal(error?.message,'leser_harte_frist');else assert.match(error?.message??'',/leser_(lease_verloren|job_fenced)/);assert.equal(failed,1);assert.equal(staged,0);assert.equal(completed,0);assert.notEqual(diag.host_validiert,true);}
   assert.equal(await readFile(join(root,'.leser-protokoll.jsonl'),'utf8'),protocol);
  }finally{lc?.close();await f.close();await rm(root,{recursive:true,force:true});}
 });
 test('T105: Stop-Wartefrist/Generationwechsel geben keinen falschen Endbeleg, Crash-Guard hält nur betroffenen Leser',async()=>{
  const f=await fixture();try{
-  const recovery=new ReverseContainerRecovery({pool:f.db,ready:()=>true,identity:async()=>f.who});
+  const recovery=new ReverseContainerRecovery({pool:f.db,ready:()=>true,identity:async()=>f.who,claimIdentity:()=>f.who});
   const job=await f.newJob({tool:'reverse-leser'}),b=await f.instance(job,{tool:'reverse-leser'});await f.run(job,b,'done');
   await assert.rejects(recovery.waitStopped(b,25,5),/leser_stop_unbestaetigt/);
   assert.equal((await f.row(b.instance_id)).state,'stopping');assert.equal((await f.jobs.get(job.id,project)).state,'leased');
@@ -71,7 +74,34 @@ test('T105: Stop-Wartefrist/Generationwechsel geben keinen falschen Endbeleg, Cr
   const next=await f.newJob({tool:'reverse-leser'});await f.instance(next,{tool:'reverse-leser'});
   assert.equal(await recovery.allow(next,f.db),true,'gesunder Folgejob bleibt claimbar');
   await f.db.query("UPDATE reverse_leser_laeufe SET diagnose=diagnose||'{\"host_validiert\":true}'::jsonb WHERE work_job_id=$1",[job.id]);
-  const resumed=new ReverseContainerRecovery({pool:f.db,ready:()=>false,identity:async()=>f.who});
+  const resumed=new ReverseContainerRecovery({pool:f.db,ready:()=>false,identity:async()=>f.who,claimIdentity:()=>f.who});
   assert.equal(await resumed.allow(job,f.db),true,'bestehender Hostvalidierungsresume braucht keine neue lokale Session');
+ }finally{await f.close();}
+});
+
+
+test('T105 Nachtrag: jobgebundene terminale Marker ohne done bleiben gesperrt',async()=>{
+ const f=await fixture();try{
+  const j=await f.newJob({tool:'reverse-leser'}),b=await f.instance(j,{tool:'reverse-leser'});
+  await f.db.query("UPDATE work_jobs SET state='failed',resource_unconfirmed=true WHERE id=$1",[j.id]);
+  const old=await f.newJob({tool:'reverse-leser'});
+  await f.db.query("UPDATE work_jobs SET state='failed',resource_unconfirmed=true WHERE id=$1",[old.id]);
+  const fremd=await f.instance(old,{tool:'reverse-leser'});await f.run(old,fremd,'unknown');
+  const snapshot=async()=>(await f.db.query('SELECT * FROM work_jobs WHERE id=ANY($1::uuid[]) ORDER BY id',[[j.id,old.id]])).rows;
+  const before=await snapshot();
+  const r=new ReverseContainerRecovery({pool:f.db,ready:()=>false,identity:async()=>f.who,claimIdentity:()=>f.who});
+  assert.equal(await r.before('reverse-leser',j.id),false);
+  assert.equal((await f.row(b.instance_id)).state,'warm');
+  let diag=JSON.parse((await f.row(b.instance_id)).last_error);
+  assert.equal(diag.grund,'reverse_ende_unbestaetigt');assert.equal(diag.ruhe.aktuelle_enden_offen,'1');
+  assert.equal(diag.ruhe.terminale_marker,'1','fremde Leserinstanz nicht eingemischt');
+  await f.run(j,{...b,generation:randomUUID()},'done');
+  assert.equal(await r.before('reverse-leser',j.id),false);
+  assert.equal((await f.row(b.instance_id)).state,'warm','done aus alter Generation reicht nicht');
+  await f.db.query('UPDATE tool_container_runs SET generation=$2 WHERE job_id=$1',[j.id,b.generation]);
+  assert.equal(await r.before('reverse-leser',j.id),false);
+  assert.equal((await f.row(b.instance_id)).state,'stopping','nur aktueller done-Beleg erlaubt Recovery');
+  assert.equal((await f.row(fremd.instance_id)).state,'warm');
+  assert.deepEqual(await snapshot(),before,'kein stilles Bestätigen alter Jobmarker');
  }finally{await f.close();}
 });

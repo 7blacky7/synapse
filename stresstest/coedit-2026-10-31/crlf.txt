@@ -1,0 +1,22 @@
+Stresstest Co-Edit CRLF-Datei (P22-T214)
+SLOT s01
+[MARKE s01 crlf]
+SLOT s02
+[MARKE s02 crlf]
+SLOT s03
+[MARKE s03 crlf]
+SLOT s04
+[MARKE s04 crlf]
+SLOT s05
+[MARKE s05 crlf]
+SLOT s06
+[MARKE s06 crlf]
+SLOT s07
+[MARKE s07 crlf]
+SLOT s08
+[MARKE s08 crlf]
+SLOT s09
+[MARKE s09 crlf]
+SLOT s10
+[MARKE s10 crlf]
+ENDE

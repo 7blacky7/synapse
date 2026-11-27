@@ -14,6 +14,7 @@ import {
   postToInbox,
   getPool,
   listChannels,
+  userChannelUngelesen, userChannelGelesen, leseUiProduktSchalter, getFileVersion, getBatchPlan, istMaskierteDatei,
   getChannelMessages,
   postChannelMessage,
   mitUserHerkunft,
@@ -23,8 +24,16 @@ import {
 
 import { agentennetzwerkRoutes } from './agentennetzwerk.js';
 import { leseNetzwerkKonfiguration, hauptagentIdentitaetsId } from '@synapse/core';
+// P22-T330: gemeinsamer LISTEN-Client fuer /events (Schalter sse_gemeinsamer_listen).
+import { abonniereSseKanaele, sseGemeinsamerListenSchalter, zaehleAltStream } from '../services/sse-listen-verteiler.js';
 import { validateToken } from '../services/auth.js';
+// P22-T170: Channel-Fenster als Herkunft des Lesefensters - Zitate/Pins gehen als Block im Channel-Post an den ganzen Channel.
+import { pruefeChatZitateAnfrage, textMitZitaten } from '@synapse/core';
 import { ladeAgentenTeam } from '../services/agenten-team.js';
+// P22-T172: aktuelle Task je Agent (eine Stelle in core, Schalter agent_aktuelle_task).
+import { ermittleAktuelleTasks } from '@synapse/core';
+// P22-T178: Lauf-Herkunft je Agent (api/cli/codex + Modell, Schalter agent_lauf_herkunft).
+import { ermittleLaufHerkunft } from '@synapse/core';
 
 export async function specialistRoutes(fastify: FastifyInstance): Promise<void> {
   await agentennetzwerkRoutes(fastify);
@@ -102,6 +111,30 @@ export async function specialistRoutes(fastify: FastifyInstance): Promise<void> 
         error: { message: String(error) },
       });
     }
+  });
+
+  /**
+   * GET /api/projects/:name/agenten-aktuelle-task
+   * P22-T172: aktuelle Task je Agent des Projekts (core agent-aktuelle-task.ts) fuer die Web-UI ('claude-t50 · P22-T171').
+   * Debug: schalter (Quelle), einstellungen (Quelle), reihenfolge, quelle/signale je Zeile, dauer_ms, cache; neu=1 umgeht den Puffer.
+   * Schalter AUS -> aktiv false, leere Liste. Wirft nie (Lesefehler in letzter_fehler).
+   */
+  fastify.get<{
+    Params: { name: string };
+    Querystring: { neu?: string };
+  }>('/api/projects/:name/agenten-aktuelle-task', async (request) => {
+    return ermittleAktuelleTasks(request.params.name, { neu: request.query?.neu === '1' });
+  });
+
+  /**
+   * GET /api/projects/:name/agenten-lauf-herkunft
+   * P22-T178: Lauf-Herkunft je Agent (core agent-lauf-herkunft.ts) fuer die Web-UI ('api · haiku', 'cli · opus', 'codex · gpt-5').
+   * Quelle: Wrapper-Status (provider, model). Debug: schalter.quelle, quelle je Zeile, je_art, dauer_ms. Schalter AUS -> aktiv false.
+   */
+  fastify.get<{
+    Params: { name: string };
+  }>('/api/projects/:name/agenten-lauf-herkunft', async (request) => {
+    return ermittleLaufHerkunft(request.params.name);
   });
 
   /**
@@ -321,32 +354,48 @@ export async function specialistRoutes(fastify: FastifyInstance): Promise<void> 
       const identityResult = await fuehreSpecialistIdentitaetsAktion({ action:'wake',project,name:specName,message });
       if (identityResult) return identityResult;
       const topic = `synapse_specialist_wake_${specName}`;
-      const payload = JSON.stringify({ message, from: 'rest-api', project, timestamp: Date.now() });
+      // P22-T119: echter Absender (Ausweis-Principal) statt fest 'rest-api' (Schalter wake_echter_absender, Std AUS).
+      const { wakeAbsenderFuer } = await import('@synapse/core');
+      const wa = await wakeAbsenderFuer(project, null);
+      const payload = JSON.stringify({ message, from: wa.absender, project, timestamp: Date.now() });
       let notifyOk = false;
       let inboxId: number | undefined;
       const wakeErrors: string[] = [];
 
-      try {
-        await getPool().query('SELECT pg_notify($1, $2)', [topic, payload]);
-        notifyOk = true;
-      } catch (e) {
-        wakeErrors.push(`notify: ${(e as Error).message}`);
-      }
+      // P22-T120 R2: Rueckadresse VORAB, atomar im INSERT der wake-Zeile; mit Rueckadresse erst INSERT, dann Notify (sonst Bestand).
+      const { wakeRueckadresseVorab, wakeReihenfolge } = await import('@synapse/core');
+      const vorab = await wakeRueckadresseVorab(project, wa.absender);
+      const notify = async (): Promise<boolean> => {
+        try {
+          await getPool().query('SELECT pg_notify($1, $2)', [topic, payload]);
+          return true;
+        } catch (e) {
+          wakeErrors.push(`notify: ${(e as Error).message}`);
+          return false;
+        }
+      };
+      const inbox = async (): Promise<number | undefined> => {
+        try {
+          return (await postToInbox(wa.absender, specName, message, project, vorab.identity_id ? { fromIdentityId: vorab.identity_id } : undefined)).id;
+        } catch (e) {
+          wakeErrors.push(`inbox: ${(e as Error).message}`);
+          return undefined;
+        }
+      };
+      // Mit Rueckadresse: Notify NUR nach erfolgreichem INSERT, sonst success=false (500) mit Debug. Ohne: Bestand.
+      const ablauf = await wakeReihenfolge(!!vorab.identity_id, inbox, notify);
+      notifyOk = ablauf.notifyOk; inboxId = ablauf.inboxId;
+      if (ablauf.rueckadresse_fehler) wakeErrors.push(ablauf.rueckadresse_fehler);
+      const rueckadresse = { ...vorab, gesetzt: !!vorab.identity_id && inboxId != null, fehler: ablauf.rueckadresse_fehler };
 
-      try {
-        const r = await postToInbox('rest-api', specName, message, project);
-        inboxId = r.id;
-      } catch (e) {
-        wakeErrors.push(`inbox: ${(e as Error).message}`);
-      }
-
-      const ok = notifyOk || inboxId != null;
+      const ok = ablauf.ok;
       if (ok) {
         return {
           success: true,
           name: specName,
           notified: notifyOk,
           inboxId,
+          debug: { absender: wa.absender, absender_quelle: wa.quelle, schalter: 'wake_echter_absender', rueckadresse },
           message: `Wake gesendet an "${specName}" (notify=${notifyOk}, inbox=${inboxId != null})`,
         };
       }
@@ -354,6 +403,7 @@ export async function specialistRoutes(fastify: FastifyInstance): Promise<void> 
       return reply.status(500).send({
         success: false,
         errors: wakeErrors,
+        debug: { absender: wa.absender, absender_quelle: wa.quelle, schalter: 'wake_echter_absender', rueckadresse },
         message: `Wake-Fehler fuer "${specName}": ${wakeErrors.join(', ')}`,
       });
     } catch (error) {
@@ -387,19 +437,59 @@ export async function specialistRoutes(fastify: FastifyInstance): Promise<void> 
     }
   });
 
+  // P22-T254: ausschließlich angemeldete Web-User; nie eine Agentenidentität als User ausgeben.
+  async function channelUser(request: import('fastify').FastifyRequest): Promise<boolean> {
+    const token = /^Bearer\s+(.+)$/i.exec(request.headers.authorization ?? '')?.[1];
+    const p = token ? await validateToken(token) : null;
+    return p?.kind === 'session' && p.scope === null;
+  }
+  fastify.get<{Params:{name:string;art:string;id:string}}>('/api/projects/:name/netzwerk-original/:art/:id', async (request, reply) => {
+    if (!(await channelUser(request))) return reply.code(403).send({success:false,error:'user_erforderlich'});
+    const s = await leseUiProduktSchalter('web_ui_netzwerk_details', request.params.name);
+    if (!s.aktiv) return reply.code(403).send({success:false,error:'funktion_aus',debug:s});
+    const {name,art,id} = request.params;
+    if (!/^\d+$/.test(id)) return reply.code(400).send({success:false,error:'id_ungueltig'});
+    if (art === 'version') { const v = await getFileVersion(id, false); return v && v.project === name ? {success:true,quelle:'Dateiversion',wert:v.content} : reply.code(404).send({success:false,error:'nicht_gefunden'}); }
+    if (art === 'plan') {
+      const p = await getBatchPlan(id);
+      if (!p || p.project !== name) return reply.code(404).send({success:false,error:'nicht_gefunden'});
+      const ops = p.ops.map(op => istMaskierteDatei(op.file_path) ? {action:op.action,file_path:op.file_path,inhalt:'[sensibler Inhalt maskiert]'} : op);
+      return {success:true,quelle:'Dateiplan',wert:{id:p.id,status:p.status,ops}};
+    }
+    return reply.code(400).send({success:false,error:'art_ungueltig'});
+  });
+  fastify.get<{Params:{name:string}}>('/api/projects/:name/channels-user-ungelesen', async (request, reply) => {
+    if (!(await channelUser(request))) return reply.code(403).send({success:false,error:'user_erforderlich'});
+    const s = await leseUiProduktSchalter('web_ui_channel_suche', request.params.name);
+    if (!s.aktiv) return reply.code(403).send({success:false,error:'funktion_aus',debug:s});
+    return {success:true, channels:await userChannelUngelesen(request.params.name), debug:s};
+  });
+  fastify.post<{Params:{name:string;channel:string};Body:{bis_id?:number}}>('/api/projects/:name/channels/:channel/user-gelesen', async (request, reply) => {
+    if (!(await channelUser(request))) return reply.code(403).send({success:false,error:'user_erforderlich'});
+    const s = await leseUiProduktSchalter('web_ui_channel_suche', request.params.name);
+    const netz = await leseUiProduktSchalter('web_ui_netzwerk_details', request.params.name);
+    if (!s.aktiv && !netz.aktiv) return reply.code(403).send({success:false,error:'funktion_aus',debug:{suche:s,netz}});
+    const id = request.body?.bis_id;
+    if (!Number.isSafeInteger(id) || Number(id) < 1) return reply.code(400).send({success:false,error:'bis_id_ungueltig'});
+    const ok = await userChannelGelesen(request.params.name, request.params.channel, Number(id));
+    return ok ? {success:true} : reply.code(404).send({success:false,error:'nachricht_nicht_gefunden'});
+  });
+
   /**
    * GET /api/projects/:name/channels/:channel/feed
    * Kanal-Historie abrufen
    */
   fastify.get<{
     Params: { name: string; channel: string };
-    Querystring: { limit?: string };
+    Querystring: { limit?: string; before_id?: string };
   }>('/api/projects/:name/channels/:channel/feed', async (request, reply) => {
     const { name, channel } = request.params;
     const limit = request.query.limit ? Number(request.query.limit) : 50;
 
     try {
-      const messages = await getChannelMessages(name, channel, { limit });
+      const beforeId = request.query.before_id ? Number(request.query.before_id) : undefined;
+      if (beforeId !== undefined && (!Number.isSafeInteger(beforeId) || beforeId < 1)) return reply.code(400).send({success:false,error:'before_id_ungueltig'});
+      const messages = await getChannelMessages(name, channel, { limit: Math.max(1, Math.min(200, limit || 50)), beforeId });
       return {
         success: true,
         project: name,
@@ -416,7 +506,9 @@ export async function specialistRoutes(fastify: FastifyInstance): Promise<void> 
 
   // P10-T41: Herkunft aus bestehender Web-UI-Sitzung bzw. Tray-/Daemon-Verbindung.
   // Tray und Daemon teilen bewusst den Service-Token; nur der Tray ruft user-post auf.
-  fastify.post<{ Params: { name: string; channel: string }; Body: { content?: string } }>(
+  // P22-T170 (additiv): zitate wie agent-chat (Schalter chat_zitate im Projekt des Channels, AUS -> 409); content = Text + Block.
+  // Ohne zitate unveraendert; nur Zitate ohne Text ist erlaubt. Debug: zitate {anzahl, block_zeichen, schalter_quelle, channel}.
+  fastify.post<{ Params: { name: string; channel: string }; Body: { content?: string; zitate?: unknown } }>(
     '/api/projects/:name/channels/:channel/user-post', async (request, reply) => {
       const bearer = /^Bearer\s+(.+)$/i.exec(request.headers.authorization ?? '')?.[1];
       const principal = bearer ? await validateToken(bearer) : null;
@@ -425,11 +517,16 @@ export async function specialistRoutes(fastify: FastifyInstance): Promise<void> 
         : principal?.kind === 'service' && (principal.scope === 'daemon' || principal.scope?.startsWith('daemon:'))
           ? 'tray' : null;
       if (!kanal) return reply.code(403).send({ success: false, error: { message: 'User-Nachrichten benötigen den angemeldeten Tray- oder Web-UI-Zugang; sender/agent_id ersetzen ihn nicht.' } });
-      const content = typeof request.body?.content === 'string' ? request.body.content.trim() : '';
+      const text = typeof request.body?.content === 'string' ? request.body.content.trim() : '';
+      const z = await pruefeChatZitateAnfrage(request.body?.zitate, request.params.name);
+      if (!z.ok) return reply.code(z.status).send({ success: false, error: { code: z.code, message: z.message, ...(z.details ? { details: z.details } : {}) } });
+      const content = textMitZitaten(text, z.zitate);
       if (!content) return reply.code(400).send({ success: false, error: { message: 'content ist erforderlich' } });
+      if (z.zitate.length && content.length > 20_000) return reply.code(400).send({ success: false, error: { code: 'text_zu_lang', message: 'Nachricht mit Zitaten laenger als 20000 Zeichen' } });
       const result = await mitUserHerkunft(kanal, () => postChannelMessage(request.params.name, request.params.channel, 'user', content));
       if (!result) return reply.code(404).send({ success: false, error: { message: 'Kanal nicht gefunden' } });
-      return { success: true, messageId: result.id, createdAt: result.createdAt };
+      return { success: true, messageId: result.id, createdAt: result.createdAt,
+        ...(z.debug ? { zitate: { ...z.debug, block_zeichen: content.length - text.length, channel: request.params.channel } } : {}) };
     },
   );
 
@@ -480,12 +577,14 @@ export async function specialistRoutes(fastify: FastifyInstance): Promise<void> 
    */
   fastify.get<{
     Params: { name: string };
-    Querystring: { netzwerk?: string };
+    Querystring: { netzwerk?: string; umfang?: string };
   }>('/api/projects/:name/events', async (request, reply) => {
     const { name: project } = request.params;
-    const netzwerkStand = request.query.netzwerk === '1' ? await leseNetzwerkKonfiguration(project) : null;
-    const netzwerk = netzwerkStand?.schalter.aktiv === true;
+    const netzwerkStand = request.query.netzwerk === '1' ? await leseNetzwerkKonfiguration(request.query.umfang === 'global' ? '' : project) : null;
+    const netzwerk = netzwerkStand?.schalter.aktiv === true || netzwerkStand?.daten_schalter.aktiv === true;
     const mainId = netzwerk ? await hauptagentIdentitaetsId() : null;
+    // P22-T330: Schalter EIN = gemeinsamer LISTEN-Client ausserhalb des Hauptpools; AUS (Standard) = Bestand je Stream.
+    const gemeinsam = await sseGemeinsamerListenSchalter();
 
     // Set correct headers for SSE
     reply.raw.writeHead(200, {
@@ -505,9 +604,13 @@ export async function specialistRoutes(fastify: FastifyInstance): Promise<void> 
     let isClosed = false;
     let netzwerkTimer: ReturnType<typeof setTimeout> | null = null;
     let benachrichtigung: ((msg: { channel: string; payload?: string }) => void) | null = null;
+    let abmelden: (() => void) | null = null;
+    let altGezaehlt = false;
 
     // Periodic heartbeat to keep connection alive
     const heartbeatInterval = setInterval(() => {
+      // P22-T330: Antwort zerstoert/beendet ohne close-Ereignis -> aufraeumen statt die Verbindung weiter zu halten.
+      if (reply.raw.destroyed || reply.raw.writableEnded) { void cleanup(); return; }
       if (!isClosed) {
         reply.raw.write(`data: ${JSON.stringify({ type: 'heartbeat' })}\n\n`);
       }
@@ -518,6 +621,8 @@ export async function specialistRoutes(fastify: FastifyInstance): Promise<void> 
       isClosed = true;
       clearInterval(heartbeatInterval);
       if (netzwerkTimer) clearTimeout(netzwerkTimer);
+      if (abmelden) { abmelden(); abmelden = null; }
+      if (altGezaehlt) { altGezaehlt = false; zaehleAltStream(-1); }
 
       if (client) {
         if (benachrichtigung) client.removeListener('notification', benachrichtigung);
@@ -536,18 +641,18 @@ export async function specialistRoutes(fastify: FastifyInstance): Promise<void> 
     reply.raw.on('close', () => {
       cleanup();
     });
+    // P22-T330: auch Fehler der Antwort bzw. Abbruch der Anfrage raeumen auf (cleanup ist idempotent).
+    reply.raw.on('error', () => { void cleanup(); });
+    request.raw.on('aborted', () => { void cleanup(); });
 
     try {
-      client = await getPool().connect();
-      if (isClosed) { client.release(); return; }
-
       benachrichtigung = (msg: { channel: string; payload?: string }) => {
         if (isClosed) return;
 
         try {
           const payload = JSON.parse(msg.payload || '{}');
           // Only send if it matches the current project
-          if (payload.project === project || (netzwerk && msg.channel === 'synapse_tool_activity' && mainId && payload.identity_id === mainId)) {
+          if (payload.project === project || (netzwerk && msg.channel === 'synapse_tool_activity' && (netzwerkStand?.daten_schalter.aktiv || (mainId && payload.identity_id === mainId)))) {
             if (netzwerk) {
               // Ein Hinweis pro Buendel, kein Inhalt und kein wachsender Schreibpuffer bei Last.
               if (!netzwerkTimer) netzwerkTimer = setTimeout(() => {
@@ -565,6 +670,19 @@ export async function specialistRoutes(fastify: FastifyInstance): Promise<void> 
           })}\n\n`);
         }
       };
+      // P22-T330: Schalter EIN -> gemeinsamer LISTEN-Client (sse-listen-verteiler.ts), kein Platz im Hauptpool je Stream.
+      if (gemeinsam.aktiv) {
+        const kanaele = ['synapse_specialist_status_change', 'synapse_channel', ...(netzwerk ? ['synapse_tool_activity'] : [])];
+        const netzwerkBereit = () => { if (netzwerk && !isClosed) reply.raw.write('data: ' + JSON.stringify({type:'netzwerk_bereit',project}) + '\n\n'); };
+        abmelden = await abonniereSseKanaele({ project, netzwerk, kanaele }, benachrichtigung, netzwerkBereit);
+        if (isClosed) { abmelden(); abmelden = null; return; }
+        netzwerkBereit();
+        return;
+      }
+      client = await getPool().connect();
+      if (isClosed) { client.release(); return; }
+      altGezaehlt = true;
+      zaehleAltStream(1);
       client.on('notification', benachrichtigung);
 
       await client.query('LISTEN synapse_specialist_status_change');
@@ -575,6 +693,8 @@ export async function specialistRoutes(fastify: FastifyInstance): Promise<void> 
       }
     } catch (error) {
       clearInterval(heartbeatInterval);
+      if (abmelden) { abmelden(); abmelden = null; }
+      if (altGezaehlt) { altGezaehlt = false; zaehleAltStream(-1); }
       if (client) {
         client.release();
       }

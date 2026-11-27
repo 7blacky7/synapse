@@ -16,7 +16,7 @@
  */
 import {
   leseTokenIdentitaetSchalter, stelleAgentTokenAus, meldeAgentMitTokenAn,
-  pruefeAgentToken, AgentIdentitaetFehler, type AgentTokenAnmeldung,
+  pruefeAgentToken, AgentIdentitaetFehler, type AgentTokenAnmeldung, absenderAusAusweis, type AusweisAbsender,
 } from './agent-identitaet.js';
 import { registerAgent } from './chat.js';
 import { getPool } from '../db/client.js';
@@ -24,10 +24,12 @@ import { holeAgentOnboarding } from './agent-onboarding.js';
 import { pruefeUnbekannteParameter } from './unbekannte-parameter.js';
 import { logToolCall } from './tool-call-log.js';
 import {
-  leseW1bSchalter, leseAusweisKern, ausweisTokenAktiv, ausweisAnmeldungAktiv, leseAusweisKernFuerToken, ausweisProjekt, ausweisIrgendwoAktiv,
+  leseW1bSchalter, leseAntwortanpassungSchalter, leseAusweisKern, ausweisTokenAktiv, ausweisAnmeldungAktiv, leseAusweisKernFuerToken, ausweisProjekt, ausweisIrgendwoAktiv,
   type AusweisKernStand,
 } from './agent-profil-schalter.js';
-import { feldBedeutung, sammleSelbstangaben, actorAliasFelder, bindeVerschachtelteActorFelder, selbstKonflikte, SELBSTFELD_REGELN, type Selbstangaben } from './agent-selbstfelder.js';
+// P22-T131: Schalter agent_kennung_werbung + Textersatz fuer Hinweise.
+import { leseAgentKennungWerbung, textMitAgentKennung, kennungsText } from './agent-kennung-texte.js';
+import { feldBedeutung, modellNachBezeugung, sammleSelbstangaben, actorAliasFelder, bindeVerschachtelteActorFelder, selbstKonflikte, SELBSTFELD_REGELN, type Selbstangaben } from './agent-selbstfelder.js';
 // P22-T56: tools/list je Verbindung (Variante aus entscheideToolListeVerbindung).
 import type { ToolListeEntscheidung } from './tool-liste-verbindung.js';
 import { entscheideToolAufruf, entscheideToolListe, istNichtSperrbareAktion, type TransportZugang } from './tool-gate.js';
@@ -49,23 +51,87 @@ import { vergissOnboarding } from './project-status.js';
 import { wendeKurzeBeschreibungenAn } from './fall-skills.js';
 import {
   leseMehrprojektSchalter, sichereFremdprojektZugang, visumErlaubt, visumAblehnung, ausweisProjekteHinweis, ausweisProjekteStatus,
+  visumNachrichtErlaubt, leseVisumNachrichtenSchalter, VISUM_NACHRICHTEN_FUNKTION,
   haengeAusweisHinweiseAn, type FremdprojektStand,
 } from './agent-ausweis-projekte.js';
 // P22-T79: Sonderstellung des Main (liest alle User-Projekte, arbeitet nicht darin; Lenkhinweis im internen Bereich).
 import {
   leseMainSchalter, mainIdentitaetDesAusweises, istMainPrincipal, sichtbareUserProjekte, mainHinweisText, mainNurLesenAblehnung,
   mainProjektUnbekannt, mainKommunikationErlaubt, MAIN_LESEZUGRIFF_FUNKTION, MAIN_DATEN_TOOLS, MAIN_HINWEIS_FELD,
+  mainVerwaltungErlaubt, mainVerwaltungAktiv,
 } from './hauptagent-sonderstellung.js';
 import { HAUPTAGENT_PROJEKT } from './virtuelle-projekte.js';
+// P22-T277: Projektverwaltung durch Koordinatoren in fremden Projekten (Positivliste, Schalter koordinator_projektverwaltung).
+import {
+  koordinatorVerwaltungErlaubt, istKoordinatorVerwaltungAusgenommen, koordinatorVerwaltungAktiv, koordinatorIdentitaetDesAusweises,
+  pruefeKoordinatorVerwaltungsArgs, herkunftsVermerk, KOORDINATOR_PROJEKTVERWALTUNG_FUNKTION, BERECHTIGUNG_WEG_FELD,
+} from './koordinator-projektverwaltung.js';
 // P22-T86: chat(get) mit Ausweis nur eigene Nachrichten (Produkt-Schalter chat_get_eigene, Standard EIN).
 import { leseChatGetEigeneSchalter, chatGetEigeneAntwort } from './chat-ausweis-lesen.js';
+// P10-T90: Zwangs-Pin (Pflicht-Memory an Stamm; Sperre schreibender files-Ops bis memory read im Lauf + Kontext; Schalter zwangs_pin).
+import { pruefeZwangsPin, pruefePflichtTagSchutz, quittiereZwangsPinLesen, zwangsPinAntwortErfolgreich, type ZwangsPinAufrufer } from './zwangs-pin.js';
 export const AGENT_TOKEN_PARAMETER = {
-  token: { type: 'string', description: 'Agenten-Ausweis (sai_...): bei JEDEM Aufruf mitgeben. Er allein bestimmt Identitaet, Projekt und Rolle (agent_id/role weglassen). Start/Kontextverlust: chat(action:"anmelden", token).' },
+  token: { type: 'string', description: 'Agenten-Kennung (sai_...), kein Geheimnis, nur ein Erkennungszeichen: bei JEDEM Aufruf mitgeben. Sie allein bestimmt Identitaet, Projekt und Rolle (agent_id/role weglassen). Start/Kontextverlust: chat(action:"anmelden", token).' },
 };
+/**
+ * P22-T131 (User 24.10.2026): der Ausweis-Parameter heisst kuenftig agent_kennung (Wert bleibt sai_...), weil 'token' bei Modellen
+ * Geheimnis-Reflexe ausloest. ANNAHME immer: agent_kennung ODER token (Alias); beide mit gleichem Wert = ok, verschieden =
+ * agent_kennung_widerspruch. Intern heisst das Feld weiter token (normalisiereAgentKennung am Eingang). WERBUNG: nur bei
+ * Produkt-Schalter agent_kennung_werbung (Standard AUS) ersetzt agent_kennung den token-Parameter in tools/list; AUS = Bestand.
+ * Interne Schemas (RV9-Golden) bleiben unveraendert. Schwaerzung: der Ausweis wird wertbasiert (AUSWEIS_FORMAT) nie geschwaerzt,
+ * unabhaengig vom Feldnamen; 'agent_kennung' ist kein Geheimnis-Name. DEBUG: agentKennungDiagnose() (Zaehler je Name).
+ */
+export const AGENT_KENNUNG_FELD = 'agent_kennung' as const;
+export const AGENT_KENNUNG_FUNKTION = 'agent_kennung_werbung' as const;
+export const AGENT_KENNUNG_PARAMETER = {
+  agent_kennung: { type: 'string', description: 'Agenten-Kennung (sai_...), kein Geheimnis: bei JEDEM Aufruf mitgeben. Sie allein bestimmt Identitaet, Projekt und Rolle (agent_id/role weglassen). Start/Kontextverlust: chat(action:"anmelden", agent_kennung).' },
+};
+const kennungZaehler = { token: 0, agent_kennung: 0, beide_gleich: 0, widerspruch: 0 };
+/** P22-T131 DEBUG: wie oft welcher Parametername seit Prozessstart kam (Grundlage fuer das spaetere Abkuendigen von token). */
+export function agentKennungDiagnose(): { token: number; agent_kennung: number; beide_gleich: number; widerspruch: number } {
+  return { ...kennungZaehler };
+}
+/** P22-T131: agent_kennung -> internes Feld token. Gibt eine Kopie zurueck; fehler nur bei widerspruechlichen Werten. */
+export function normalisiereAgentKennung(eingabe: Record<string, unknown>): { eingabe: Record<string, unknown>; fehler?: 'agent_kennung_widerspruch' } {
+  const hatKennung = Object.hasOwn(eingabe, AGENT_KENNUNG_FELD);
+  const hatToken = Object.hasOwn(eingabe, 'token');
+  if (!hatKennung) {
+    if (hatToken) kennungZaehler.token++;
+    return { eingabe };
+  }
+  const { [AGENT_KENNUNG_FELD]: kennung, ...rest } = eingabe;
+  if (hatToken) {
+    if (rest.token !== kennung) { kennungZaehler.widerspruch++; return { eingabe: rest, fehler: 'agent_kennung_widerspruch' }; }
+    kennungZaehler.beide_gleich++;
+    return { eingabe: rest };
+  }
+  kennungZaehler.agent_kennung++;
+  return { eingabe: { ...rest, token: kennung } };
+}
+export const TEXT_AGENT_KENNUNG_WIDERSPRUCH = 'agent_kennung und token haben verschiedene Werte. Nur agent_kennung mitgeben. Nichts wurde ausgefuehrt.';
+/** P22-T131: Schalter frisch je tools/list; Lesefehler -> AUS (Bestand). */
+async function kennungWerbungAktiv(project: string | null, identity_id: string | null = null): Promise<boolean> {
+  return leseAgentKennungWerbung(project, identity_id);
+}
+/** P22-T131: in einer Schema-KOPIE token durch agent_kennung ersetzen und die Verweise in agent_id/project-Texten nachziehen. */
+function bewirbAgentKennung(props: Record<string, unknown>): void {
+  if (!('token' in props)) return;
+  delete props.token;
+  Object.assign(props, structuredClone(AGENT_KENNUNG_PARAMETER));
+  const aid = props.agent_id as { description?: string } | undefined;
+  if (aid?.description) props.agent_id = { ...aid, description: aid.description.replace(/kommt aus token/g, 'kommt aus agent_kennung') };
+  const p = props.project as { description?: string } | undefined;
+  if (p?.description) props.project = { ...p, description: p.description.replace('mit token/Kennung', 'mit agent_kennung') };
+}
 /** P22-T55: Beschreibung von agent_id, sobald der Ausweis beworben wird (getrennte Texte je Weg: Ausweis vs. Legacy). */
-export const TEXT_AGENT_ID_MIT_AUSWEIS = 'Nur OHNE Ausweis (Legacy): eigene Agent-ID. Mit Ausweis weglassen, die Identitaet kommt aus token.';
+export const TEXT_AGENT_ID_MIT_AUSWEIS = 'Nur OHNE Kennung (Legacy): eigene Agent-ID. Mit Kennung weglassen, die Identitaet kommt aus token.';
 /** P22-T55: Hinweis an einen Ausweis-Agenten, der agent_id/role (oder einen Absender-Alias) mitgibt; je Lauf einmal. */
-export const TEXT_AUSWEIS_NUR_TOKEN = 'Mit Ausweis nur token mitgeben, agent_id/role weglassen: Identitaet, Projekt und Rolle kommen allein aus dem Ausweis.';
+export const TEXT_AUSWEIS_NUR_TOKEN = 'Mit Kennung nur token mitgeben, agent_id/role weglassen: Identitaet, Projekt und Rolle kommen allein aus der Kennung.';
+/** P22-T144: Parameter quittung am chat-Tool (Quittungs-IDs zugestellter Nachrichten, inbox-quittung.ts). */
+const QUITTUNG_PARAMETER = {
+  description: 'quittieren: Quittungs-IDs zugestellter Nachrichten (q-<n>, String oder Liste bis 100); get: eine Quittungs-ID abrufen.',
+  oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 100 }],
+};
 /** Nur Schemas erweitern; die ausgeschaltete Fachlogik bleibt unveraendert. */
 export function ergaenzeAgentTokenParameter(defs: Array<{ name?: string; inputSchema?: { properties?: Record<string, unknown> } }>): void {
   for (const d of defs) {
@@ -74,6 +140,10 @@ export function ergaenzeAgentTokenParameter(defs: Array<{ name?: string; inputSc
     const action = d.name === 'chat' ? d.inputSchema?.properties?.action as { enum?: unknown[] } | undefined : undefined;
     // P22-T55: anmelden/identitaet stehen in BEIDEN Transporten im chat-Enum (Werbung filtert sie ohne wirksamen Ausweis wieder aus).
     for (const a of ['anmelden', 'identitaet', 'koordinator_liste']) if (action?.enum && !action.enum.includes(a)) action.enum.push(a);
+    // P22-T144: chat(quittieren) und chat(get, quittung) im Annahmevertrag; beworben nur mit Schalter inbox_quittung.
+    if (action?.enum && !action.enum.includes('quittieren')) action.enum.push('quittieren');
+    const chatProps = d.name === 'chat' ? d.inputSchema?.properties : undefined;
+    if (chatProps && !('quittung' in chatProps)) chatProps.quittung = structuredClone(QUITTUNG_PARAMETER);
   }
 }
 /** P22-T27/T28 (S2): NUR in einer tools/list-Antwort auf eine Anfrage MIT Ausweis und bei wirksamem Ausweis-Kern ist project nicht Pflicht
@@ -85,7 +155,7 @@ function ausweisProjektOptional(def: { inputSchema?: { properties?: Record<strin
   s.required = s.required.filter(f => f !== 'project');
   const p = s.properties?.project as { description?: string } | undefined;
   // P22-T44 (Konzept Punkt 6): bei Schalter mehrprojekt nennt die Beschreibung Heimat und Visa/Einwanderungen.
-  if (p) p.description = `${p.description ?? 'Projekt-Name'} (mit token/Ausweis optional`
+  if (p) p.description = `${p.description ?? 'Projekt-Name'} (mit token/Kennung optional`
     + `${mehrprojekt ? '; ohne project gilt dein Heimatprojekt, fuer Visa/Einwanderungen in anderen Projekten project angeben' : ''})`;
 }
 /** P22-T56: Text fuer agent_id in einer Ausweis-Verbindung, wo das Tool agent_id nur als Fachfilter kennt. */
@@ -120,7 +190,8 @@ export async function beworbeneAgentTools<T extends { name: string; inputSchema?
   defs: T[], opt?: { mitAusweis?: boolean; project?: string | null; verbindung?: ToolListeEntscheidung | null },
 ): Promise<T[]> {
   const variante = opt?.verbindung?.variante ?? 'bestand';
-  if (variante === 'ausweis') return ausweisVerbindungTools(defs, opt?.verbindung?.ausweis_project ?? opt?.project ?? null);
+  // P22-T287 T1: Ziel der Schalter je Agent = Identitaet des Ausweises der Verbindung (ohne Ausweis: Projektsicht).
+  if (variante === 'ausweis') return ausweisVerbindungTools(defs, opt?.verbindung?.ausweis_project ?? opt?.project ?? null, opt?.verbindung?.ausweis_identity_id ?? null);
   // P22-T55: ohne Projekt (tools/list) wird der Ausweis beworben, sobald der Ausweis-Kern IRGENDWO wirksam ist (global oder in
   // einem Projekt). Vorher nur global -> bei projektweisem Kern fehlte token in allen Schemas, Clients verwarfen ihn.
   // P22-T56: Legacy-Verbindung (Web-Connector ohne Ausweis) -> keine token-Werbung.
@@ -131,6 +202,11 @@ export async function beworbeneAgentTools<T extends { name: string; inputSchema?
   // S2: project nur optional, wenn die Liste MIT Ausweis abgefragt wird UND der Ausweis-Kern wirksam ist.
   const projektOptional = opt?.mitAusweis === true && (await leseAusweisKern(opt?.project ?? null)).aktiv;
   const mehrprojekt = projektOptional && (await leseMehrprojektSchalter(opt?.project ?? null)).aktiv;
+  // P22-T131: agent_kennung statt token bewerben (Schalter agent_kennung_werbung, Standard AUS).
+  const kennung = tokenAn && await kennungWerbungAktiv(opt?.project ?? null);
+  // P22-T144: quittieren/quittung nur mit Schalter inbox_quittung bewerben (ohne Projekt: irgendwo EIN).
+  const iq = await import('./inbox-quittung.js');
+  const quittungAn = opt?.project ? await iq.inboxQuittungAktiv(opt.project) : await iq.inboxQuittungIrgendwoAktiv();
   // P23-T5: Beschreibungstexte zuerst kuerzen (Kopien, Struktur gleich); token/agent_id und die Ausweis-Anpassung danach bleiben unberuehrt.
   const basis = await wendeKurzeBeschreibungenAn(defs, opt?.project ?? null);
   return basis.map(def => {
@@ -142,11 +218,14 @@ export async function beworbeneAgentTools<T extends { name: string; inputSchema?
         if (aid) kopie.inputSchema.properties.agent_id = { ...aid, description: TEXT_AGENT_ID_MIT_AUSWEIS + (aid.description ? ' ' + aid.description : '') };
       }
       if (projektOptional) ausweisProjektOptional(kopie, mehrprojekt);
+      if (kennung) bewirbAgentKennung(kopie.inputSchema.properties);
       if (kopie.name === 'chat') {
         const action = kopie.inputSchema.properties.action as { enum?: unknown[] } | undefined;
         if (action?.enum) {
-          action.enum = action.enum.filter(a => (tokenAn || (a !== 'anmelden' && a !== 'identitaet')) && (anmeldungAn || a !== 'koordinator_liste'));
+          action.enum = action.enum.filter(a => (tokenAn || (a !== 'anmelden' && a !== 'identitaet')) && (anmeldungAn || a !== 'koordinator_liste')
+            && (quittungAn || a !== 'quittieren'));
         }
+        if (!quittungAn) delete kopie.inputSchema.properties.quittung;
       }
     }
     return kopie;
@@ -158,20 +237,24 @@ export async function beworbeneAgentTools<T extends { name: string; inputSchema?
  * chat mit anmelden/identitaet. Massgeblich ist das Projekt des Ausweises.
  */
 async function ausweisVerbindungTools<T extends { name: string; inputSchema?: { properties?: Record<string, unknown> } }>(
-  defs: T[], heimat: string | null,
+  defs: T[], heimat: string | null, identity_id: string | null = null,
 ): Promise<T[]> {
   const anmeldungAn = await ausweisAnmeldungAktiv(heimat);
   const mehrprojekt = (await leseMehrprojektSchalter(heimat)).aktiv;
-  const basis = await wendeKurzeBeschreibungenAn(defs, heimat);
+  const kennung = await kennungWerbungAktiv(heimat, identity_id);
+  const quittungAn = await (await import('./inbox-quittung.js')).inboxQuittungAktiv(heimat);
+  const basis = await wendeKurzeBeschreibungenAn(defs, heimat, identity_id ? { identity_id } : null);
   return basis.map(def => {
     const kopie = structuredClone(def);
     if (kopie.inputSchema?.properties) {
       kopie.inputSchema.properties.token = { ...AGENT_TOKEN_PARAMETER.token };
       ausweisProjektOptional(kopie, mehrprojekt);
       blendeSelbstangabenAus(kopie, mehrprojekt);
+      if (kennung) bewirbAgentKennung(kopie.inputSchema.properties);
       if (kopie.name === 'chat') {
         const action = kopie.inputSchema.properties.action as { enum?: unknown[] } | undefined;
-        if (action?.enum) action.enum = action.enum.filter(a => anmeldungAn || a !== 'koordinator_liste');
+        if (action?.enum) action.enum = action.enum.filter(a => (anmeldungAn || a !== 'koordinator_liste') && (quittungAn || a !== 'quittieren'));
+        if (!quittungAn) delete kopie.inputSchema.properties.quittung;
       }
     }
     return kopie;
@@ -211,6 +294,8 @@ export interface AgentToolAufrufOptionen {
   vorbelegt?: readonly string[];
   /** Anzeige: Herkunftsort des Clients (nur W1b-Anmeldung); nie Berechtigung. */
   herkunft?: string;
+  /** P22-T117: Lauf-Nachweis (Header x-synapse-plattform-lauf) des Plattform-Laufs; nur fuer die Modellanzeige bei chat(anmelden). */
+  plattformLauf?: string;
 }
 /** Ohne Optionen (stdio) ist die Herkunft die lokale CLI-Anbindung. */
 const herkunftVon = (o?: AgentToolAufrufOptionen): string | undefined => (o ? o.herkunft : 'CLI/stdio');
@@ -248,16 +333,50 @@ export async function mitAgentToolAufruf<T>(
 ): Promise<T> {
   return mitAgentAufrufKontext({ principal: null, bezug: await leseAgentBezugModus() }, async () => {
     const kontext = await bereiteAgentToolAufrufVor(tool, eingabe, serverInstanceId, transportToken, erlaubteParameter, optionen);
+    // P10-T90: Zwangs-Pin VOR dem Handler (REST und stdio). Sperre = nur DIESER Aufruf wird abgelehnt (kontext.antwort), kein Zustand
+    // wird veraendert (offene Plaene/Ops/Reservierungen bleiben). Hinweise kommen ueber die Hinweisquellen-Registry (Quelle zwangs_pin).
+    const zpAufrufer = zwangsPinAufrufer(kontext.principal);
+    const zpProjekt = typeof kontext.args.project === 'string' && kontext.args.project ? kontext.args.project : kontext.principal?.project ?? null;
+    if (!kontext.antwort) {
+      const zpAktion = typeof kontext.args.action === 'string' ? kontext.args.action : undefined;
+      // Pflicht-Tags an Memories nur User/Koordinator (sonst Selbst-Freischaltung per memory update/write/delete).
+      const schutz = await pruefePflichtTagSchutz({ tool, action: zpAktion, args: kontext.args, project: zpProjekt,
+        legacyAgent: !kontext.principal && typeof kontext.args.agent_id === 'string' ? kontext.args.agent_id : null });
+      if (schutz) kontext.antwort = schutz;
+      else {
+        const zp = await pruefeZwangsPin({ tool, action: zpAktion, args: kontext.args, project: zpProjekt, aufrufer: zpAufrufer,
+          herkunft: herkunftVon(optionen) ?? null });
+        if (zp?.sperre) kontext.antwort = zp.sperre;
+      }
+    }
     let ergebnis = await arbeit(kontext);
+    // P10-T90: memory(read|read_with_code) mit Ausweis quittiert gepinnte Pflicht-Memories fuer diesen Lauf + Kontext.
+    if (tool === 'memory' && zpAufrufer && !kontext.antwort && (kontext.args.action === 'read' || kontext.args.action === 'read_with_code')
+      && zwangsPinAntwortErfolgreich(ergebnis)) {
+      await quittiereZwangsPinLesen({ project: zpProjekt, aufrufer: zpAufrufer, namen: kontext.args.name, id: kontext.args.id });
+    }
     // P22-T50: index_stats(sitzung:'fortsetzung') mit Ausweis -> Verweis auf chat(anmelden).
+    // P22-T131: Hinweistexte (Sitzung, nur-token) bei Schalter agent_kennung_werbung EIN mit agent_kennung.
+    const kennungTexte = (kontext.sitzung_hinweis || kontext.angabe_hinweis)
+      && await leseAgentKennungWerbung(kontext.principal?.project ?? null);
+    if (kennungTexte) {
+      if (kontext.sitzung_hinweis) kontext.sitzung_hinweis = textMitAgentKennung(kontext.sitzung_hinweis);
+      if (kontext.angabe_hinweis) kontext.angabe_hinweis = textMitAgentKennung(kontext.angabe_hinweis);
+    }
     if (kontext.sitzung_hinweis) ergebnis = haengeAusweisHinweiseAn(ergebnis, kontext.sitzung_hinweis, 'ausweis_sitzung_hinweis');
     // P22-T55: agent_id/role mit Ausweis mitgegeben -> kurzer Hinweis (je Lauf einmal, abweichende Werte ignoriert).
     if (kontext.angabe_hinweis) ergebnis = haengeAusweisHinweiseAn(ergebnis, kontext.angabe_hinweis, 'ausweis_hinweis');
     // P22-T79: Lenkhinweis des Main (interner Bereich ohne Projektdaten).
     if (kontext.main_hinweis) ergebnis = haengeAusweisHinweiseAn(ergebnis, kontext.main_hinweis, MAIN_HINWEIS_FELD);
+    // P22-T277 (Debug): die Berechtigung kam ueber koordinator_projektverwaltung.
+    if (kontext.berechtigung_weg) ergebnis = haengeAusweisHinweiseAn(ergebnis, kontext.berechtigung_weg, BERECHTIGUNG_WEG_FELD);
     // P22-T44: Visum-/Einwanderungsanzeige (einmal je Lauf und bei Aenderung) an die fertige Antwort beider Transporte.
     return kontext.ausweis_hinweise?.length ? haengeAusweisHinweiseAn(ergebnis, kontext.ausweis_hinweise) : ergebnis;
   });
+}
+/** P10-T90: Aufrufer fuer den Zwangs-Pin aus dem geprueften Ausweis (ohne Ausweis null = nur Hinweis). */
+function zwangsPinAufrufer(p: AgentTokenAnmeldung | undefined): ZwangsPinAufrufer | null {
+  return p ? { identity_id: p.identitaet.id, agent_id: p.agent_id, lauf_id: p.lauf_id ?? null, context_epoch: p.context_epoch, modell: p.modell ?? null } : null;
 }
 function setzeAufrufPrincipal(p: AgentTokenAnmeldung): void {
   const k = aktuellerAgentAufruf();
@@ -279,6 +398,23 @@ export interface AgentToolKontext {
   angabe_hinweis?: string;
   /** P22-T79: Lenkhinweis des Main im internen Bereich (Feld main_hinweis). */
   main_hinweis?: string;
+  /** P22-T277: Debugfeld berechtigung_weg (Wert koordinator_projektverwaltung), wenn der Aufruf ueber diesen Weg kam. */
+  berechtigung_weg?: string;
+  /**
+   * P22-T155: nur bei Abweisung ohne geprueften Principal (z. B. unbekannter_parameter vor der Ausweispruefung): Absender
+   * lesend aus dem mitgegebenen Ausweis, ausschliesslich fuer das Audit (logToolCall absender). Keine Rechte, kein Lauf.
+   */
+  absender?: AusweisAbsender;
+}
+/**
+ * P22-T155: Absender fuer das Audit einer Abweisung aus agent_kennung/token bzw. Transportausweis, nur lesend. Widerspruechliche
+ * Angaben (agent_kennung != token) -> null (kein Absender geraten). Zaehlt nicht in agentKennungDiagnose.
+ */
+export async function absenderFuerAbweisung(eingabe: Record<string, unknown>, transportToken?: string): Promise<AusweisAbsender | null> {
+  const hatKennung = Object.hasOwn(eingabe, AGENT_KENNUNG_FELD), hatToken = Object.hasOwn(eingabe, 'token');
+  if (hatKennung && hatToken && eingabe[AGENT_KENNUNG_FELD] !== eingabe.token) return null;
+  const roh = hatKennung ? eingabe[AGENT_KENNUNG_FELD] : hatToken ? eingabe.token : transportToken;
+  return absenderAusAusweis(typeof roh === 'string' ? roh : null);
 }
 /** P22-T55: je Lauf (und je Satz abweichender Felder) einmal gezeigt; Prozessspeicher, begrenzt. */
 const ANGABE_HINWEIS_GEZEIGT = new Set<string>();
@@ -294,7 +430,7 @@ function ausweisAngabeHinweis(p: AgentTokenAnmeldung, s: Selbstangaben): string 
     + (abweichend.length ? ` Abweichende Angabe ignoriert (${abweichend.join(', ')}), kein Fehler.` : '');
 }
 /** P22-T50 (User 19.10.): mit Ausweis gibt es keine Fortsetzung - jede Anmeldung ist eine Neuanmeldung. */
-const TEXT_AUSWEIS_KEINE_FORTSETZUNG = 'Mit Ausweis gibt es keine Fortsetzung: Start, Neustart, Compaction und Kontextverlust = '
+const TEXT_AUSWEIS_KEINE_FORTSETZUNG = 'Mit Kennung gibt es keine Fortsetzung: Start, Neustart, Compaction und Kontextverlust = '
   + 'chat(action:"anmelden", token) (jede Anmeldung ist eine Neuanmeldung). index_stats hat keinen neuen Lauf begonnen.';
 /**
  * P22-T50 Nachtrag (User): EIGENE offene files-Plaene der Identitaet (status open = weder committed noch cancelled/abgelaufen)
@@ -304,7 +440,8 @@ const TEXT_AUSWEIS_KEINE_FORTSETZUNG = 'Mit Ausweis gibt es keine Fortsetzung: S
 async function eigenePlaeneZeile(p: AgentTokenAnmeldung): Promise<string | null> {
   try {
     const { leseAusweisFristen } = await import('./agent-ausweis-fristen.js');
-    const fenster = (await leseAusweisFristen(p.project)).fristen.anmeldung_plaene_minuten;
+    // P22-T287 S4: Fenster je Identitaet (ausdrueckliches Ziel = die sich anmeldende Identitaet).
+    const fenster = (await leseAusweisFristen(p.project, { ziel: { identity_id: p.identitaet.id } })).fristen.anmeldung_plaene_minuten;
     const r = await getPool().query<{ id: string; min: number }>(
       `SELECT id::text AS id, FLOOR(EXTRACT(EPOCH FROM (NOW() - created_at)) / 60)::int AS min FROM file_batch_plans
         WHERE project=$1 AND status='open' AND created_at > NOW() - ($4::int * INTERVAL '1 minute')
@@ -336,7 +473,7 @@ function bezeuge(a: Record<string, unknown>, k: string, v: unknown, erlaubt?: Se
 function zeigePrincipal(p: AgentTokenAnmeldung, ausweis?: string): Record<string, unknown> {
   return { identity_id: p.identitaet.id, agent_id: p.agent_id, project: p.project,
     rolle: p.rolle, modell: p.modell, context_epoch: p.context_epoch,
-    ...('lauf_id' in p ? { lauf_id: p.lauf_id } : {}), ...(ausweis ? { ausweis } : {}) };
+    ...('lauf_id' in p ? { lauf_id: p.lauf_id } : {}), ...(ausweis ? { ausweis, kennung: ausweis } : {}) };
 }
 /**
  * P22-T43 (B2): wirksamer Ausweis-Schalter fuer Antworten (token_identitaet_aus, chat(identitaet)). freigegeben ist exakt
@@ -368,14 +505,57 @@ async function wirksamerAusweisSchalter(project: string | null, token?: string):
   };
 }
 
-/** Fehlermeldungen enthalten ausschliesslich feste Codes, niemals Zugangswerte/DB-Fehler. */
+/**
+ * P22-T155: Abweisungen ohne geprueften Principal (unbekannter_parameter, token_identitaet_aus, agent_token_fremdes_projekt ...)
+ * bekommen fuer das Audit den Absender aus dem Ausweis (nur lesend). Die Pruefreihenfolge des Kerns bleibt unveraendert.
+ */
 export async function bereiteAgentToolAufrufVor(
   tool: string, eingabe: Record<string, unknown>, serverInstanceId: string, transportToken?: string, erlaubteParameter?: Set<string>,
   optionen?: AgentToolAufrufOptionen,
 ): Promise<AgentToolKontext> {
+  // P22-T334 K10 (Schalter aufruf_hilfen, Std AUS): Projektname ohne Gross-/Kleinschreibung aufloesen, BEVOR Heimat/Visum/Main-Sicht
+  // geprueft werden (Befund: Main 01.11. 'siedler-realoadet' -> projekt_unbekannt). Hinweis im Feld ausweis_projekte_hinweis.
+  const { loeseProjektnameAuf } = await import('./agenten-anlage-hilfen.js');
+  const aufgeloest = await loeseProjektnameAuf(eingabe.project);
+  if (aufgeloest) eingabe = { ...eingabe, project: aufgeloest.project };
+  const k = await bereiteAgentToolAufrufVorKern(tool, eingabe, serverInstanceId, transportToken, erlaubteParameter, optionen);
+  if (aufgeloest) k.ausweis_hinweise = [...(k.ausweis_hinweise ?? []), aufgeloest.hinweis];
+  if (k.antwort?.success === false && !k.principal && !k.absender) {
+    const a = await absenderFuerAbweisung(eingabe, transportToken);
+    if (a) k.absender = a;
+  }
+  return k;
+}
+/** Fehlermeldungen enthalten ausschliesslich feste Codes, niemals Zugangswerte/DB-Fehler. */
+async function bereiteAgentToolAufrufVorKern(
+  tool: string, eingabe: Record<string, unknown>, serverInstanceId: string, transportToken?: string, erlaubteParameter?: Set<string>,
+  optionen?: AgentToolAufrufOptionen,
+): Promise<AgentToolKontext> {
+  // P22-T131: agent_kennung (neuer Name) -> internes Feld token; Widerspruch beider Namen vor jeder Pruefung/Nebenwirkung ablehnen.
+  const kennung = normalisiereAgentKennung(eingabe);
+  if (kennung.fehler) {
+    return { aktiv: true, args: { ...kennung.eingabe },
+      antwort: { success: false, error: kennung.fehler, message: TEXT_AGENT_KENNUNG_WIDERSPRUCH } };
+  }
+  eingabe = kennung.eingabe;
   const bezug = aktuellerAgentAufruf()?.bezug ?? await leseAgentBezugModus();
   const args = { ...eingabe };
   const token = Object.hasOwn(eingabe, 'token') ? feld(eingabe, 'token') : transportToken;
+  // P18-T109: code_intel/asset_intel mit project="rev-…" (Schalter reverse_intel_abruf): der Ausweis wird wie beim reverse-Tool
+  // in seiner Heimat geprüft (kein Visum, kein Fremdprojekt); die Reverse-ID bleibt das Ziel des Handlers.
+  if (token && (tool === 'code_intel' || tool === 'asset_intel')) {
+    const { istReverseIntelZiel, bezeugeReverseIntelZiel } = await import('./intel-reverse-weiche.js');
+    const reverseId = feld(eingabe, 'project');
+    if (reverseId && await istReverseIntelZiel(reverseId)) {
+      const heimat = await ausweisProjekt(token);
+      if (heimat) {
+        const k = await bereiteAgentToolAufrufVor(tool, { ...eingabe, project: heimat }, serverInstanceId, transportToken, erlaubteParameter, optionen);
+        // Abnahme R1: Zeuge der Reverse-Autorisierung; die Weiche lehnt danach ab statt in den Projektpfad zu fallen.
+        if (!k.antwort) k.args = bezeugeReverseIntelZiel({ ...k.args, project: reverseId }, reverseId);
+        return k;
+      }
+    }
+  }
   // W12 V7: Lesepunkt = Ausweis-Kern ODER alter Einzelschalter (siehe ausweisTokenAktiv); Antwortform wie bisher.
   // P22-T50: project '*' (jev abwesend: alle Projekte) ist nie ein Projekt - kein Fremdprojekt, kein Visum, kein Onboarding.
   const alleProjekte = feld(eingabe, 'project') === '*';
@@ -392,8 +572,15 @@ export async function bereiteAgentToolAufrufVor(
   // main_lesezugriff, Standard EIN); Zugang dort immer nur Visum.
   const mainLesend = !!heimatDesAusweises && heimatDesAusweises === HAUPTAGENT_PROJEKT && heimatDesAusweises !== projektHinweis
     && (await leseMainSchalter(MAIN_LESEZUGRIFF_FUNKTION)).aktiv && !!(await mainIdentitaetDesAusweises(token));
+  // P22-T277: ein Koordinator mit persoenlichem Ausweis verwaltet jedes Projekt B (ausser synapse/Hauptagent-Bereich) - nur die
+  // Positivliste, Schalter koordinator_projektverwaltung (global, Standard AUS), unabhaengig von mehrprojekt, ohne Visum-Umweg.
+  const koordVerwaltung = !mainLesend && !!heimatDesAusweises && !!projektHinweis && heimatDesAusweises !== projektHinweis
+    && koordinatorVerwaltungErlaubt(tool, aktionRoh) && !istKoordinatorVerwaltungAusgenommen(projektHinweis)
+    && await koordinatorVerwaltungAktiv() && !!(await koordinatorIdentitaetDesAusweises(token));
   const fremdProjekt = heimatDesAusweises && heimatDesAusweises !== projektHinweis
-    && (mainLesend || (await leseMehrprojektSchalter(heimatDesAusweises)).aktiv) ? projektHinweis : null;
+    && (mainLesend || koordVerwaltung || (await leseMehrprojektSchalter(heimatDesAusweises)).aktiv) ? projektHinweis : null;
+  // P22-T79 (Befund d93b8a2e): Agenten-Verwaltung des Main in B (Positivliste, Schalter main_agentenverwaltung, Standard AUS).
+  const mainVerwaltung = mainLesend && mainVerwaltungErlaubt(tool, aktionRoh) && await mainVerwaltungAktiv();
   // P22-T43 (B2): Anzeige aus der WIRKSAMEN Quelle; freigegeben unveraendert = ausweisTokenAktiv (Kern ODER Altschalter).
   // P22-T44: im fremden Projekt gilt der Stand der Heimat.
   const schalter = await wirksamerAusweisSchalter(fremdProjekt ? heimatDesAusweises : projektHinweis, token);
@@ -506,8 +693,9 @@ export async function bereiteAgentToolAufrufVor(
       return basis;
     }
     if (!token) {
+      // P22-T131: Fehlertext nennt agent_kennung nur bei Schalter agent_kennung_werbung EIN (Fehlercode bleibt).
       basis.antwort = { success: false, error: 'agent_token_fehlt',
-        message: TEXT_AGENT_TOKEN_FEHLT };
+        message: await kennungsText(TEXT_AGENT_TOKEN_FEHLT, feld(args, 'project') ?? null) };
       return basis;
     }
     // P22-T13 K16.1: Herkunft der Angaben. Vorbelegte Selbstfelder gehoeren nicht zum Konfliktvergleich.
@@ -529,7 +717,7 @@ export async function bereiteAgentToolAufrufVor(
         [[token, transportToken]]);
       if (r.rows.length < 2 || new Set(r.rows.map(z => z.identity_id)).size !== 1) {
         basis.antwort = { success: false, error: 'ausweis_konflikt',
-          message: 'Mitgesendeter und konfigurierter Agentenausweis bezeichnen nicht dieselbe Identitaet; nichts wurde ausgefuehrt.' };
+          message: 'Mitgesendete und konfigurierte Agenten-Kennung bezeichnen nicht dieselbe Identitaet; nichts wurde ausgefuehrt.' };
         return basis;
       }
     }
@@ -565,7 +753,7 @@ export async function bereiteAgentToolAufrufVor(
     if (fremdProjekt) {
       // P22-T44: Eintrag/Zugang in B (frei | visum | arbeitsfreigabe). Danach arbeitet der Agent in B im Legacy-Namensraum von B
       // (wie Legacy heute); der Profilzuschnitt seiner Heimat-Identitaet gilt weiter (Gate unten mit p).
-      if (mainLesend) {
+      if (mainLesend || koordVerwaltung) {
         const projekte = await sichtbareUserProjekte();
         if (!projekte.includes(fremdProjekt)) {
           basis.antwort = mainProjektUnbekannt(fremdProjekt, projekte);
@@ -574,7 +762,7 @@ export async function bereiteAgentToolAufrufVor(
       }
       try {
         fremd = await sichereFremdprojektZugang({ identity_id: p.identitaet.id, heimat: p.project, project: fremdProjekt, lauf_id: p.lauf_id,
-          nur_lesen: mainLesend });
+          nur_lesen: mainLesend || koordVerwaltung });
       } catch {
         basis.antwort = { success: false, error: 'fremdprojekt_nicht_pruefbar', project: fremdProjekt,
           message: `Der Zugang zum Projekt "${fremdProjekt}" konnte nicht geprueft werden; nichts wurde ausgefuehrt.` };
@@ -582,12 +770,16 @@ export async function bereiteAgentToolAufrufVor(
       }
       const k = aktuellerAgentAufruf();
       if (k) {
-        k.principal = { art: 'legacy', project: fremdProjekt, agent_id: p.agent_id };
+        // P22-T79: bei Agenten-Verwaltung bleibt der Principal die Main-Identitaet (die Fachdienste pruefen sie mit main_verwaltung).
+        // P22-T277: ebenso bei der Projektverwaltung durch einen fremden Koordinator (die Fachdienste pruefen koordinator_verwaltung).
+        k.principal = mainVerwaltung || koordVerwaltung ? agentPrincipalAusAnmeldung(p) : { art: 'legacy', project: fremdProjekt, agent_id: p.agent_id };
         k.fremdprojekt = { project: fremdProjekt, heimat: p.project, zugang: fremd.zugang, identity_id: p.identitaet.id };
+        k.main_verwaltung = mainVerwaltung ? fremdProjekt : null;
+        k.koordinator_verwaltung = koordVerwaltung ? fremdProjekt : null;
       }
       // Pflichtregeln von B einmal je Lauf: Onboarding-Nachweis des Namens in B vergessen -> das Bestands-Onboarding liefert sie.
       // P22-T79: nicht fuer den Main (er arbeitet in B nicht).
-      if (fremd.regeln_neu && !mainLesend) await vergissOnboarding(fremdProjekt, p.agent_id).catch(() => 0);
+      if (fremd.regeln_neu && !mainLesend && !koordVerwaltung) await vergissOnboarding(fremdProjekt, p.agent_id).catch(() => 0);
     } else {
       setzeAufrufPrincipal(p);
     }
@@ -597,7 +789,7 @@ export async function bereiteAgentToolAufrufVor(
     if (!fremd && zielProjekt === HAUPTAGENT_PROJEKT && istMainPrincipal(p)
       && (anmeldung || (MAIN_DATEN_TOOLS.has(tool) && visumErlaubt(tool, action)))
       && (await leseMainSchalter(MAIN_LESEZUGRIFF_FUNKTION)).aktiv) {
-      basis.main_hinweis = mainHinweisText(await sichtbareUserProjekte());
+      basis.main_hinweis = mainHinweisText(await sichtbareUserProjekte(), await mainVerwaltungAktiv());
     }
     // P22-T44: Anzeige Visa/Einwanderungen (einmal je Lauf und bei Aenderung), nur bei Schalter mehrprojekt der Heimat.
     try {
@@ -615,9 +807,15 @@ export async function bereiteAgentToolAufrufVor(
     if (aufruf) bestaetigteKontexte.set(aufruf, basis.bestaetigt);
     // t109: Abweichungen nur auditieren. Strikt sind Widersprueche bereits abgelehnt; nur die
     // Modell-Selbstbeobachtung bleibt auditierbar.
+    // P22-T119: Schalter ausweis_zielmodell (Produkt, Std AUS) - Zielmodell-Felder nicht mehr mit dem Aufrufer-Modell ueberschreiben.
+    let zielmodellAn = false;
+    try { zielmodellAn = (await (await import('./agent-profil-schalter.js')).leseProfilProduktSchalter('ausweis_zielmodell', p.project)).aktiv; } catch { zielmodellAn = false; }
+    const modellBezeugt = !zielmodellAn || feldBedeutung(tool, action, 'model') === 'selbst_beobachtung';
     const pruefFelder = strikt
       ? (feldBedeutung(tool, action, 'model') === 'selbst_beobachtung' ? ['model'] : [])
-      : ['agent_id', 'role', 'model'];
+      : ['agent_id', 'role', ...(modellBezeugt ? ['model'] : [])];
+    // P22-T331: Modell-Selbstauskunft dieses anmelden-Aufrufs sichern, bevor die Bezeugung args.model ueberschreibt.
+    const anmeldeModellRoh: unknown = anmeldung ? args.model : undefined;
     const abweichungen = Object.fromEntries(pruefFelder.flatMap(k => {
       const soll = k === 'agent_id' ? p.agent_id : k === 'role' ? p.rolle : p.modell;
       return args[k] !== undefined && args[k] !== soll ? [[k, { vorschlag: args[k], bezeugt: soll }]] : [];
@@ -633,7 +831,12 @@ export async function bereiteAgentToolAufrufVor(
       // chat.get braucht den Leser (DMs/Lesestand) und bekommt im Normalmodus weiter die Identitaet (Bestand t109).
       if (!(tool === 'files' && action === 'history')) bezeuge(args, 'agent_id', p.agent_id, erlaubteParameter);
       bezeuge(args, 'project', zielProjekt, erlaubteParameter); bezeuge(args, 'role', p.rolle, erlaubteParameter);
-      if (Object.hasOwn(args, 'model')) args.model = p.modell;
+      if (Object.hasOwn(args, 'model')) {
+        const m = modellNachBezeugung(tool, action, args.model, p.modell, zielmodellAn);
+        args.model = m.model;
+        // Debug: welche Regel galt (Ursprung + Schalter), nur wenn der Schalter EIN ist.
+        if (zielmodellAn) basis.bestaetigt = { ...basis.bestaetigt, modell_feld: { art: m.art, schalter: 'ausweis_zielmodell' } } as typeof basis.bestaetigt;
+      }
       // Fachliche Absenderfelder duerfen die gepruefte Attribution nicht wieder ersetzen.
       if (tool === 'thought' && ['add', 'add_batch'].includes(action ?? '')) args.source = p.agent_id;
       if (tool === 'event' && action === 'emit') args.source_id = p.agent_id;
@@ -651,13 +854,40 @@ export async function bereiteAgentToolAufrufVor(
       bindeVerschachtelteActorFelder(tool, action, args, p.agent_id, erlaubteParameter);
     }
     // P22-T44: Visum = nur lesende Aktionen + Channels; Schreiben braucht die Arbeitsfreigabe durch den Koordinator von B.
-    if (fremd?.zugang === 'visum' && !visumErlaubt(tool, action) && !(mainLesend && mainKommunikationErlaubt(tool, action))) {
+    // P22-T277: Pflichtangaben und Projektgrenze vor dem Handler, Herkunftsvermerk im grund, Audit-Zeile in B, Debugfeld.
+    if (koordVerwaltung && fremd) {
+      basis.berechtigung_weg = KOORDINATOR_PROJEKTVERWALTUNG_FUNKTION;
+      const abweisung = pruefeKoordinatorVerwaltungsArgs(tool, action, args);
+      if (abweisung) {
+        basis.antwort = abweisung;
+        return basis;
+      }
+      if (typeof args.grund === 'string' && args.grund.trim()) {
+        args.grund = args.grund.trim() + ' ' + herkunftsVermerk({ agent_id: p.agent_id, identity_id: p.identitaet.id, heimat: p.project, ziel: fremd.project, tool, action });
+      }
+      await logToolCall({
+        project: fremd.project, agentId: p.agent_id, source: 'koordinator-projektverwaltung', tool, action: action ?? '',
+        argsPreview: JSON.stringify({ heimat: p.project, ziel_project: fremd.project, identity_id: p.identitaet.id,
+          grund: typeof args.grund === 'string' ? args.grund : typeof args.anlass === 'string' ? args.anlass : null,
+          user_auftrag: typeof args.user_auftrag === 'string' ? args.user_auftrag : null }),
+        ok: true,
+      }).catch(() => undefined);
+    }
+    // P22-T335: mit Visum Direktnachrichten an jeden Agenten von B (chat send/inbox_send), Schalter visum_nachrichten im Zielprojekt.
+    // Nur diese zwei Aktionen; alles andere Schreibende bleibt bei visum_nur_lesen. Debug: bestaetigt.visum_nachricht.
+    const visumNachricht = fremd?.zugang === 'visum' && visumNachrichtErlaubt(tool, action)
+      && (await leseVisumNachrichtenSchalter(fremd.project)).aktiv;
+    if (visumNachricht && fremd) basis.bestaetigt = { ...basis.bestaetigt, visum_nachricht: { schalter: VISUM_NACHRICHTEN_FUNKTION, project: fremd.project } } as typeof basis.bestaetigt;
+    if (fremd?.zugang === 'visum' && !visumErlaubt(tool, action) && !(mainLesend && mainKommunikationErlaubt(tool, action)) && !mainVerwaltung && !koordVerwaltung && !visumNachricht) {
       // P22-T79: der Main bekommt keine Arbeitsfreigabe, nur den Hinweis auf den Koordinator.
       basis.antwort = mainLesend ? mainNurLesenAblehnung(tool, action, fremd.project) : visumAblehnung(tool, action, fremd.project, fremd.heimat, fremd.identity_id, fremd.visum_bis);
       return basis;
     }
     if (anmeldung) {
       if (await anmeldungAn()) await merkeHerkunftsort(p.lauf_id, herkunftVon(optionen));
+      // P22-T113: selbst gestartete Agenten (nur angemeldet) als extern merken, nie ueber einen Daemon-/Container-Ort (Schalter agent_start_ort).
+      await (await import('./agent-start-ort.js')).merkeStartOrt({ project: p.project, identity_id: p.identitaet.id, ort: 'extern',
+        ziel: herkunftVon(optionen) ?? null, quelle: 'anmeldung' });
       // Auch nach Inaktivitaet die Lebensphase erhalten: offene Broadcasts bleiben adressiert.
       if (bezug.modus === 'alt') await getPool().query("UPDATE agent_sessions SET status='active', sitzung_seit=clock_timestamp() WHERE id=$1 AND project=$2 AND identity_id=$3", [p.agent_id, p.project, p.identitaet.id]);
       if (sitzungsSignal) {
@@ -674,7 +904,14 @@ export async function bereiteAgentToolAufrufVor(
         const eigenePlaene = await eigenePlaeneZeile(p);
         // P22-T78: Startkontext, den der neue Prozess mit seinem System-Prompt bekam, genau einmal auf diesen (neuen) Lauf buchen.
         await (await import('./agent-verlauf.js')).bucheStartkontextAufLauf(p.identitaet.id, p.lauf_id).catch(() => false);
-        basis.antwort = { success: true, action: 'anmelden', principal: zeigePrincipal(p, token), ...(abloesung ? { abloesung } : {}),
+        // P22-T117: hinterlegtes Modell/CLI-Anbieter/Startort bzw. Hinweis (Schalter plattform_agent_modellwechsel; AUS -> unveraendert).
+        const ausweisModell = await (await import('./plattform-agent-modellwechsel.js')).ausweisModellFuerAnmeldung(p.identitaet.id, p.project,
+          optionen ? optionen.plattformLauf : process.env.SYNAPSE_PLATTFORM_LAUF);
+        // P22-T331: tatsaechlich laufendes Modell uebernehmen (Schalter anmelde_modell; AUS -> null = Bestand). Debug: modell_lauf.
+        const anmeldeModell = await (await import('./anmelde-modell.js')).uebernehmeAnmeldeModell({ identity_id: p.identitaet.id, project: p.project,
+          rolle: p.rolle, lauf_id: p.lauf_id ?? null, selbstauskunft: anmeldeModellRoh, plattform_lauf: !!ausweisModell });
+        basis.antwort = { success: true, action: 'anmelden', principal: zeigePrincipal(p, token), ...(abloesung ? { abloesung } : {}), ...(ausweisModell ?? {}),
+          ...(anmeldeModell ? { modell_lauf: anmeldeModell } : {}),
           ...(eigenePlaene ? { offene_plaene: eigenePlaene } : {}), agentOnboarding };
       }
     } else if (tool === 'chat' && action === 'identitaet') {
@@ -686,7 +923,8 @@ export async function bereiteAgentToolAufrufVor(
     // Profil-/Typrevision) fuer Gate, Hinweisfilter VOR Suche/Claim und Agentenprojektion. Fehler ->
     // Ablehnung vor dem Handler, nie alte Freigaben; die nicht sperrbaren Anmelde-/Sitzungsaktionen
     // (Auflage C1) laufen dann ohne Zuschnitt (= heutiges Verhalten) weiter.
-    const anpassung = (await leseW1bSchalter('antwortanpassung')).freigegeben;
+    // P22-T287 S2: Produktquelle profil_antwortanpassung je Identitaet (identitaet > typ > projekt > global > Env); intern-Override hat Vorrang.
+    const anpassung = (await leseAntwortanpassungSchalter(p.project, { identity_id: p.identitaet.id })).freigegeben;
     if (strikt || anpassung) {
       try {
         await bereiteZuschnittSnapshotVor(agentPrincipalAusAnmeldung(p), { anpassung });
@@ -718,10 +956,17 @@ export async function bereiteAgentToolAufrufVor(
     // P22-T13 Paket C (K15.6): Antwortdefault/Obergrenze deklarierter Mengenparameter VOR dem Handler (keine
     // verlustbehaftete Kuerzung danach); nur mit Schalter antwortanpassung und Profil-limits.
     if (anpassung && !basis.antwort) wendeProfilLimitsAn(tool, action, args, erlaubteParameter);
+    // P22-T144: chat(quittieren) bzw. chat(get, quittung) mit Ausweis: nur eigene Zustellungen (Schalter inbox_quittung).
+    if (!basis.antwort && tool === 'chat' && (action === 'quittieren' || (action === 'get' && args.quittung !== undefined))) {
+      basis.antwort = await (await import('./inbox-quittung.js')).quittungsAntwort(action, args.quittung,
+        { identity_id: p.identitaet.id, project: p.project });
+    }
     // P22-T86: chat(get) ohne message_id mit Ausweis -> nur Nachrichten an die eigene Identitaet/den eigenen Namen, neueste zuerst.
     if (!basis.antwort && tool === 'chat' && action === 'get' && args.message_id === undefined) {
       const schalter = await leseChatGetEigeneSchalter();
-      if (schalter.aktiv) {
+      // P22-T287 (07e01c38): je Kennung - Regel chat_get_eigene fuer DIESE Identitaet vor dem globalen Stand.
+      const zielRegel = await (await import('./ziel-aufrufer-regel.js')).zielRegelFuer('chat_get_eigene', p.project, { identity_id: p.identitaet.id });
+      if (zielRegel ?? schalter.aktiv) {
         basis.antwort = await chatGetEigeneAntwort(typeof args.project === 'string' && args.project ? args.project : zielProjekt,
           { identity_id: p.identitaet.id, agent_id: p.agent_id }, args, schalter);
       }
@@ -730,7 +975,7 @@ export async function bereiteAgentToolAufrufVor(
   } catch (e) {
     if (e instanceof AgentIdentitaetFehler && e.code === 'identitaet_konflikt') {
       basis.antwort = { success: false, error: e.code, ...(e.details ?? {}),
-        message: 'Ausdrueckliche Selbstangaben widersprechen dem Agentenausweis; nichts wurde ausgefuehrt.' };
+        message: 'Ausdrueckliche Selbstangaben widersprechen der Agenten-Kennung; nichts wurde ausgefuehrt.' };
       return basis;
     }
     basis.antwort = { success: false, error: e instanceof AgentIdentitaetFehler ? e.code : 'agent_anmeldung_fehlgeschlagen' };

@@ -54,9 +54,10 @@ export class OllamaEmbeddingProvider implements EmbeddingProvider {
   /** Aus einer Ablehnung von Ollama gelernte Obergrenze in Zeichen (null = nichts gelernt). */
   private gelernteStueckZeichen: number | null = null;
 
-  constructor() {
+  /** P22-T341: baseUrl = ollama_url eines GPU-Knotens (knoten-direkt.ts); ohne Angabe die konfigurierte URL. */
+  constructor(baseUrl?: string) {
     const config = getConfig();
-    this.baseUrl = config.embeddings.ollama.url;
+    this.baseUrl = baseUrl || config.embeddings.ollama.url;
     this.model = process.env.OLLAMA_MODEL || config.embeddings.ollama.model;
     if (!this.model) {
       throw new Error('Kein Ollama-Embedding-Modell konfiguriert: OLLAMA_MODEL setzen (kein Standardname im Code).');

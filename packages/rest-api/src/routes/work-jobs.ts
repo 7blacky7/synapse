@@ -3,9 +3,11 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import {
   API_CONTRACT_HEADER, apiCapabilitiesForClient, computeResourceBinding,
   createWorkJobService, WorkJobError, validateWorkReference, validateWorkResources,
+  knotenAuftragSchalter, embeddingAuftragWerte, leseNutzlast, speichereNutzlast, nutzlastLeaseGueltig, nutzlastMaxBytes, NutzlastFehler,
   type WorkJobService, type WorkJobInput, type WorkIdentity,
 } from '@synapse/core';
 import { validateToken, type AuthTokenRow } from '../services/auth.js';
+import { holeRuntimeGeheimnis, terminalAusgabe, terminalEingabe } from '../services/runtime-knoten-vermittler.js';
 
 export interface WorkJobRouteDependencies {
   validateToken?: (token: string) => Promise<AuthTokenRow | null>;
@@ -13,6 +15,10 @@ export interface WorkJobRouteDependencies {
 }
 type LeaseBody = {
   bootGeneration?: string; claimToken?: string; limit?: number; leaseSeconds?: number;
+  /** P22-T341: optional nur diese Auftragsarten claimen (Pruef- und Embedding-Schleife eines Knotens balgen sich sonst). */
+  kinds?: unknown;
+  /** P22-T341: optional nur diese Prioritaeten claimen (Knoten mit nur noch Such-Reserve frei: ['interaktiv']). */
+  priorities?: unknown;
   inputRef?: unknown; outputRef?: unknown;
 };
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
@@ -23,15 +29,22 @@ export async function registerWorkJobRoutes(
   // Default-off darf weder neue Konfiguration noch eine neue DB-Abhängigkeit initialisieren.
   let current = overrides.service;
   const service = (): WorkJobService => current ??= createWorkJobService({
-    resourceDomain: nodeId => computeResourceBinding(nodeId)?.hostResourceDomain,
+    // P24-T17: ohne Betreiberbindung bekommen Knoten die Domain 'pruefknoten:<id>' (gleich der Grant-Domain des
+    // Pruefknoten-Vermittlers); sonst blieb claim() fuer Pruefknoten immer leer. Andere Capabilities pruefen ihre Domain selbst.
+    resourceDomain: nodeId => computeResourceBinding(nodeId)?.hostResourceDomain ?? `pruefknoten:${nodeId}`,
   });
   async function principal(request: FastifyRequest): Promise<AuthTokenRow | null> {
     const token = /^Bearer\s+(.+)$/i.exec(String(request.headers.authorization ?? '').trim())?.[1];
     return token ? authenticate(token) : null;
   }
-  function enabled(request: FastifyRequest,reply: FastifyReply): boolean {
+  // P24-T17: Gate = Env SYNAPSE_WORK_JOBS_ENABLED=1 ODER Produkt-Schalter pruefknoten (PG); das Vertrags-Feature bleibt Pflicht.
+  async function enabled(request: FastifyRequest,reply: FastifyReply): Promise<boolean> {
     const negotiated = apiCapabilitiesForClient(request.headers[API_CONTRACT_HEADER]);
-    if (process.env.SYNAPSE_WORK_JOBS_ENABLED !== '1' || !negotiated?.features.includes('compute_resources')) {
+    // Mit Schalter pruefknoten reicht der Schalter allein (Koordinator 26.11.2026); sonst wie bisher Env + Vertrags-Feature.
+    // P24-T23: ebenso mit Schalter runtime_knoten (Agenten-Runtimes auf Tray-Knoten).
+    const schalter = await knotenAuftragSchalter('pruefknoten') || await knotenAuftragSchalter('runtime_knoten');
+    const an = schalter || (process.env.SYNAPSE_WORK_JOBS_ENABLED === '1' && !!negotiated?.features.includes('compute_resources'));
+    if (!an) {
       reply.code(503).send({success:false,error:'work_jobs_disabled'});
       return false;
     }
@@ -53,7 +66,7 @@ export async function registerWorkJobRoutes(
       reply.code(403).send({success:false,error:'node_token_mismatch'});
       return null;
     }
-    if (!enabled(request,reply)) return null;
+    if (!await enabled(request,reply)) return null;
     if (!UUID.test(request.body?.bootGeneration ?? '')) {
       reply.code(400).send({success:false,error:'invalid_work_identity'});
       return null;
@@ -89,8 +102,77 @@ export async function registerWorkJobRoutes(
       const who=await identity(request,reply);
       if (!who) return;
       try {return reply.send({success:true,claims:await service().claim(who,{
-        limit:request.body.limit,leaseSeconds:request.body.leaseSeconds}),policyReady:service().ready()});}
+        limit:request.body.limit,leaseSeconds:request.body.leaseSeconds,
+        kinds:Array.isArray(request.body.kinds)?request.body.kinds.filter((k):k is string=>typeof k==='string').slice(0,8):undefined,
+        priorities:Array.isArray(request.body.priorities)?request.body.priorities.filter((p):p is string=>typeof p==='string').slice(0,4):undefined}),policyReady:service().ready(),
+        // P22-T341: Schalterstand und PG-Einstellwerte (parallel, Such-Reserve, Takt) fuer die Embedding-Schleife des Knotens.
+        ...(Array.isArray(request.body.kinds)&&request.body.kinds.includes('embedding')
+          ?await (async()=>{const w=await embeddingAuftragWerte();return {embeddingAuftrag:await knotenAuftragSchalter('embedding_knoten_auftrag'),
+            parallel:w.knoten_parallel,sucheReserve:w.suche_reserve,taktMs:w.takt_an_ms};})():{})});}
       catch(exception) {return error(reply,exception);}
+    });
+  // P24-T17: Nutzlast lesen/ablegen - nur der Besitzer mit gueltigem Lease (claimToken). Allgemein fuer alle Auftragsarten.
+  fastify.post<{Params:{nodeId:string;jobId:string};Body:LeaseBody}>(
+    '/api/embedding-nodes/:nodeId/work/jobs/:jobId/nutzlast/lesen',async(request,reply)=>{
+      const who=await identity(request,reply);
+      if (!who) return;
+      const token=request.body?.claimToken??'';
+      if (!UUID.test(token) || !UUID.test(request.params.jobId)) return reply.code(400).send({success:false,error:'invalid_work_lease'});
+      const lease=await nutzlastLeaseGueltig({jobId:request.params.jobId,nodeId:who.nodeId,bootGeneration:who.bootGeneration,authHash:who.authHash,claimToken:token});
+      if (!lease) return reply.code(409).send({success:false,error:'lease_ungueltig'});
+      try { return reply.send({success:true,inputRef:lease.input_ref,daten:await leseNutzlast(lease.input_ref)}); }
+      catch (e: unknown) { if (e instanceof NutzlastFehler) { const f = e as NutzlastFehler; return reply.code(404).send({success:false,error:f.code}); } throw e; }
+    });
+  fastify.post<{Params:{nodeId:string;jobId:string};Body:LeaseBody&{daten?:unknown}}>(
+    '/api/embedding-nodes/:nodeId/work/jobs/:jobId/nutzlast',{bodyLimit:nutzlastMaxBytes()+1024*1024},async(request,reply)=>{
+      const who=await identity(request as unknown as FastifyRequest<{Params:{nodeId:string};Body:LeaseBody}>,reply);
+      if (!who) return;
+      const token=request.body?.claimToken??'';
+      if (!UUID.test(token) || !UUID.test(request.params.jobId)) return reply.code(400).send({success:false,error:'invalid_work_lease'});
+      const lease=await nutzlastLeaseGueltig({jobId:request.params.jobId,nodeId:who.nodeId,bootGeneration:who.bootGeneration,authHash:who.authHash,claimToken:token});
+      if (!lease) return reply.code(409).send({success:false,error:'lease_ungueltig'});
+      try { return reply.send({success:true,outputRef:await speichereNutzlast(request.body?.daten,{richtung:'ausgabe',jobId:request.params.jobId})}); }
+      catch (e: unknown) { if (e instanceof NutzlastFehler) { const f = e as NutzlastFehler; return reply.code(413).send({success:false,error:f.code,message:f.message}); } throw e; }
+    });
+  // P24-T23: stdin-Inhalt (Daemon-Zugang, CA-Bundle) eines runtime_auftrag einmalig an den Besitzer des Leases (nur Prozessspeicher, nie PG).
+  fastify.post<{Params:{nodeId:string;jobId:string};Body:LeaseBody}>(
+    '/api/embedding-nodes/:nodeId/work/jobs/:jobId/geheimnis',async(request,reply)=>{
+      const who=await identity(request,reply);
+      if (!who) return;
+      const token=request.body?.claimToken??'';
+      if (!UUID.test(token) || !UUID.test(request.params.jobId)) return reply.code(400).send({success:false,error:'invalid_work_lease'});
+      const lease=await nutzlastLeaseGueltig({jobId:request.params.jobId,nodeId:who.nodeId,bootGeneration:who.bootGeneration,authHash:who.authHash,claimToken:token});
+      if (!lease) return reply.code(409).send({success:false,error:'lease_ungueltig'});
+      const inhalt=holeRuntimeGeheimnis(request.params.jobId);
+      if (!inhalt) return reply.code(404).send({success:false,error:'geheimnis_fehlt'});
+      return reply.send({success:true,inhalt_b64:inhalt.toString('base64')});
+    });
+  // P24-T23: Terminal-Relais einer Knoten-Runtime (Long-Poll ueber die bestehende Knoten-Verbindung; nur Besitzer des Leases).
+  async function terminalLease(request: FastifyRequest<{Params:{nodeId:string;jobId:string};Body:LeaseBody}>, reply: FastifyReply): Promise<boolean> {
+    const who=await identity(request as unknown as FastifyRequest<{Params:{nodeId:string};Body:LeaseBody}>,reply);
+    if (!who) return false;
+    const token=request.body?.claimToken??'';
+    if (!UUID.test(token) || !UUID.test(request.params.jobId)) { reply.code(400).send({success:false,error:'invalid_work_lease'}); return false; }
+    const lease=await nutzlastLeaseGueltig({jobId:request.params.jobId,nodeId:who.nodeId,bootGeneration:who.bootGeneration,authHash:who.authHash,claimToken:token});
+    if (!lease) { reply.code(409).send({success:false,error:'lease_ungueltig'}); return false; }
+    return true;
+  }
+  fastify.post<{Params:{nodeId:string;jobId:string};Body:LeaseBody&{daten_b64?:unknown;ende?:unknown}}>(
+    '/api/embedding-nodes/:nodeId/runtime-terminal/:jobId/ausgabe',{bodyLimit:4*1024*1024},async(request,reply)=>{
+      if (!await terminalLease(request,reply)) return;
+      const daten=typeof request.body?.daten_b64==='string'?Buffer.from(request.body.daten_b64,'base64'):null;
+      const e=request.body?.ende as {exitCode?:unknown}|undefined;
+      const ok=terminalAusgabe(request.params.jobId,daten,e&&typeof e==='object'?{exitCode:typeof e.exitCode==='number'?e.exitCode:null}:null);
+      if (!ok) return reply.code(404).send({success:false,error:'terminal_unbekannt'});
+      return reply.send({success:true});
+    });
+  fastify.post<{Params:{nodeId:string;jobId:string};Body:LeaseBody&{warte_ms?:unknown}}>(
+    '/api/embedding-nodes/:nodeId/runtime-terminal/:jobId/eingabe',async(request,reply)=>{
+      if (!await terminalLease(request,reply)) return;
+      const warteMs=Math.max(0,Math.min(25_000,Number(request.body?.warte_ms)||25_000));
+      const r=await terminalEingabe(request.params.jobId,warteMs);
+      if (!r) return reply.code(404).send({success:false,error:'terminal_unbekannt'});
+      return reply.send({success:true,...r});
     });
   for (const action of ['renew','stage','complete','release'] as const) {
     fastify.post<{Params:{nodeId:string;jobId:string};Body:LeaseBody}>(

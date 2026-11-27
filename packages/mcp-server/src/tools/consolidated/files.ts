@@ -63,6 +63,7 @@ import {
   updateFileReservations,
   listFileReservations,
   normalizeReservationFilePaths,
+  waehleReservierungsDateiliste,
   getDirectWriteReservationHint,
 } from '@synapse/core';
 import {refVergleich,REF_VERGLEICH_PARAMETER} from '@synapse/core';
@@ -102,6 +103,9 @@ export const filesTool: ConsolidatedTool = {
           type: 'string',
           description: 'Projekt-Name',
         },
+        artefakt_id: {type:'string',description:'P22-T191: UUID oder eindeutiger Artefaktname statt file_path.'},
+        from_column: {type:'number',description:'Artefakt-read: Spaltencursor.'},
+        expected_revision: {type:'number',description:'Artefakt-Schreiben: erwartete Revision.'},
         ohne_task: { type: 'boolean', description: 'history/versions: nur Versionen ohne Task; since/seit grenzt Altbestand ein. Kein automatischer Nachtrag.' },
         seit: { type: 'string', description: 'history/versions: Alias fuer since (ISO-Zeitpunkt/Datum), damit Altbestand nicht die Kontrolle fuellt.' },
         version_ids: { type: 'array', items: { type: 'string' }, description: 'task_zuordnen: explizite Versions-IDs, alternativ batch_id oder plan_id.' },
@@ -110,7 +114,7 @@ export const filesTool: ConsolidatedTool = {
         task_id: { type: 'string', description: 'Optional: Task-UUID oder Kurz-ID P<n>-T<m>, wird validiert; plan gilt fuer alle Ops, ops[].task_id ueberschreibt.' },
         file_path: {
           oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' }, minItems: 1 }],
-          description: 'Projekt-relativer Pfad. Array nur fuer reservation_add/release/list; bestehende Datei-Actions erwarten weiter einen String.',
+          description: 'Projekt-relativer Pfad. Array nur fuer reservation_add/release/list; bestehende Datei-Actions erwarten weiter einen String. Alias: reservation_add/release/list nehmen auch files, coedit_no_changes nimmt file_path statt files; beide gesetzt und verschieden -> Fehler.',
         },
         release_paths: { type: 'array', items: { type: 'string' }, description: 'reservation_update: explizit freizugebende Pfade.' },
         keep_paths: { type: 'array', items: { type: 'string' }, description: 'reservation_update: explizit beizubehaltende Pfade.' },
@@ -170,6 +174,8 @@ export const filesTool: ConsolidatedTool = {
               search: { type: 'string', description: 'Exakter Suchstring' },
               replace: { type: 'string', description: 'Ersetzungsstring' },
               replace_all: { type: 'boolean', description: 'Alle Vorkommen ersetzen (default: false)' },
+              regex: { type: 'boolean', description: 'P6-T54: search ist ein Regex.' },
+              flags: { type: 'string', description: 'P6-T54: Regex-Flags i, m, s, u, y.' },
             },
             required: ['search', 'replace'],
           },
@@ -223,7 +229,15 @@ export const filesTool: ConsolidatedTool = {
         },
         op_index: {
           type: 'number',
-          description: 'coedit_add: coedit_source_op_index der zurueckgestellten Op, die ops[0] ersetzt und beitraegt (z. B. nach contribution_failed). plan_status: Index einer Op, die VOLLSTAENDIG geliefert wird (alle Felder ungekuerzt, agent_id, Status, Unified-Diff der Op im Gesamtbild des Plans, anwendbar:false wenn nicht anwendbar). plan_update: Index der zu ersetzenden Op (0-basiert); ops[] ersetzt genau diese. Ohne op_index ersetzt ops[] alle Ops.',
+          description: 'coedit_add: coedit_source_op_index der zurueckgestellten Op, die ops[0] ersetzt und beitraegt (z. B. nach contribution_failed). plan_status: Index einer Op, die VOLLSTAENDIG geliefert wird (alle Felder ungekuerzt, agent_id, Status, Unified-Diff der Op im Gesamtbild des Plans, anwendbar:false wenn nicht anwendbar). plan_update: Index der zu ersetzenden Op (0-basiert); ops[] (1..n) ersetzt genau diese. Ohne op_index haengt ops[] an (nichts wird entfernt); ersetzen_alle:true ersetzt alle eigenen Ops. Antwort: ops_vorher, ops_nachher, entfernt.',
+        },
+        anhaengen: {
+          type: 'boolean',
+          description: 'plan_update ohne op_index: anhaengen ist der Standard (nur zur Klarheit).',
+        },
+        ersetzen_alle: {
+          type: 'boolean',
+          description: 'plan_update ohne op_index: ausdruecklich ALLE eigenen Ops durch ops[] ersetzen.',
         },
         ops: {
           type: 'array',
@@ -242,6 +256,9 @@ export const filesTool: ConsolidatedTool = {
               search: { type: 'string' },
               replace: { type: 'string' },
               replace_all: { type: 'boolean' },
+              regex: { type: 'boolean', description: 'P6-T54 search_replace(_batch): search ist ein Regex (Ersatz mit $1, $<name>); file_path darf dann ein Glob sein (**/*.tsx) -> eine Op je Datei mit Treffer.' },
+              flags: { type: 'string', description: 'P6-T54 Regex-Flags i, m, s, u, y.' },
+              bestaetigt: { type: 'boolean', description: 'P6-T54 Glob-Regex ueber der Treffer-Obergrenze trotzdem planen.' },
               edits: {
                 type: 'array',
                 items: {
@@ -250,6 +267,8 @@ export const filesTool: ConsolidatedTool = {
                     search: { type: 'string' },
                     replace: { type: 'string' },
                     replace_all: { type: 'boolean' },
+                    regex: { type: 'boolean' },
+                    flags: { type: 'string' },
                   },
                   required: ['search', 'replace'],
                 },
@@ -269,6 +288,10 @@ export const filesTool: ConsolidatedTool = {
               anchor_contains: {
                 type: 'string',
                 description: '(optional): Wie anchor_text, aber Substring-Match statt Exact. Nuetzlich wenn Zeile zusaetzliche Zeichen enthalten darf.',
+              },
+              gruppe: {
+                type: 'string',
+                description: '(optional, P22-T199, nur bei Schalter coedit_ohne_gate EIN wirksam): zusammengehoerige eigene Ops; eine Gruppe wird nur vollstaendig und gueltig committet und haelt nur sich selbst zurueck. Ohne gruppe ist jede Op eigenstaendig.',
               },
             },
             required: ['file_path', 'action'],
@@ -294,6 +317,10 @@ export const filesTool: ConsolidatedTool = {
           type: 'array',
           items: { type: 'string' },
           description: 'coedit_no_changes: konkrete gemeinsame Dateien ohne eigenen Beitrag.',
+        },
+        zurueckziehen: {
+          type: 'boolean',
+          description: 'coedit_no_changes (P22-T218): hast du auf den Dateien schon eigene Ops im Zielplan, zieht true sie zurueck wie cancel als Beitragender (nur eigene Ops, fremde bleiben, dein Wait schliesst). Ohne: Fehler eigene_ops_vorhanden mit op_indexe und fertigem Aufruf.',
         },
         auto_commit: {
           type: 'boolean',
@@ -364,7 +391,13 @@ export const filesTool: ConsolidatedTool = {
     const pfadFehler = await pruefeFilesPfadArgs(project, args);
     if (pfadFehler) return pfadFehler;
 
+    // P22-T216: Dateilisten mit Alias (file_path <-> files), Fehler mit Beispiel (core waehleReservierungsDateiliste).
+    const dateiliste = (name: 'file_path' | 'files', required: boolean): string[] => {
+      const alias = name === 'file_path' ? 'files' : 'file_path';
+      return waehleReservierungsDateiliste({ action: action ?? '', name, alias, wert: strArray(args, name), aliasWert: strArray(args, alias), required });
+    };
     const reservationPaths = async (key: string, required = false): Promise<string[]> => {
+      if (key === 'file_path' || key === 'files') return dateiliste(key, required);
       const raw = strArray(args, key);
       if (!raw || raw.length === 0) {
         if (required) throw new Error(`Parameter "${key}" ist erforderlich`);
@@ -387,7 +420,7 @@ export const filesTool: ConsolidatedTool = {
     }
     if (action === "coedit_no_changes") {
       if (!agentId) throw new Error("agent_id ist fuer coedit_no_changes erforderlich");
-      return markCoeditNoChanges({ project, plan_id: reqStr(args, "plan_id"), agent_id: agentId, files: await reservationPaths("files", true) });
+      return markCoeditNoChanges({ project, plan_id: reqStr(args, "plan_id"), agent_id: agentId, files: await reservationPaths("files", true), zurueckziehen: (args as Record<string, unknown>).zurueckziehen === true });
     }
     if (action === "shared_plan_status") {
       if (!agentId) throw new Error("agent_id ist fuer shared_plan_status erforderlich");
@@ -571,7 +604,11 @@ export const filesTool: ConsolidatedTool = {
           plan_id: planId,
           agent_id: agentId,
           ops: (opsRaw as FileBatchOp[]).map((op) => ({ ...op, task_id: op.task_id ?? str(args, 'task_id') })),
+          task_id: str(args, 'task_id'),
           op_index: num(args, 'op_index'),
+          // P6-T51: ohne op_index haengt plan_update an; ersetzen_alle ersetzt alle eigenen Ops.
+          anhaengen: args.anhaengen === true,
+          ersetzen_alle: args.ersetzen_alle === true,
           open_for_coedit: typeof args.open_for_coedit === 'boolean' ? args.open_for_coedit : undefined,
           reason,
         });
@@ -921,7 +958,8 @@ export const filesTool: ConsolidatedTool = {
         const searchStr = reqStr(args, 'search');
         const replaceStr = reqStr(args, 'replace');
         // P15-T10: ohne replace_all muss der Suchtext genau einmal vorkommen — sonst nichts schreiben.
-        const sr = searchReplaceEindeutig(currentContent, searchStr, replaceStr, bool(args, 'replace_all') === true);
+        const sr = searchReplaceEindeutig(currentContent, searchStr, replaceStr, bool(args, 'replace_all') === true,
+          { regex: args.regex === true, flags: typeof args.flags === 'string' ? args.flags : undefined });
         if (!sr.ok) {
           return {
             success: false,

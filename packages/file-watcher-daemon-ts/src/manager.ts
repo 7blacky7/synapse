@@ -31,6 +31,7 @@ import {
   registriereWarteschlange,
   seiteAusListe,
   assetWarteschlange,
+  assetSyncZaehler,
   istVirtuellesProjekt,
   istVirtuellerRegistryPfad,
 } from '@synapse/core';
@@ -40,6 +41,7 @@ import {
   ProjektConfig,
   loadConfig,
   saveConfig,
+  aufraeumenVonPlatte,
   findProjekt,
   upsertProjekt,
   removeProjekt,
@@ -85,7 +87,7 @@ export interface ProjektStatus {
   running: boolean;
   file_count?: number;
   last_scan_ms?: number;
-  /** P13-T45: projekte[].asset_sync.aktiv (Standard aus) — fuer den Tray-Schalter. */
+  /** P13-T45/P22-T238: projekte[].asset_sync.aktiv (Standard EIN, nur ausdruecklich false = aus) — fuer den Tray-Schalter. */
   asset_sync_aktiv?: boolean;
 }
 
@@ -105,12 +107,17 @@ export interface AggregateStatus {
 // ist → Speicher hat eine feste Obergrenze statt mit Datei-Anzahl zu wachsen.
 const MAX_CONCURRENT_INDEX = Math.max(1, Number(process.env.INDEX_MAX_CONCURRENT ?? 3));
 let activeIndexOps = 0;
+// P27-T6: abgeschlossene Index-Ereignisse (Slot nach Verarbeitung zurueck) fuer den Stau-Waechter.
+let indexErledigt = 0;
+let indexErledigtMs: number | null = null;
 /** P15-T12 E3: ein wartendes Ereignis (billig: nur Pfad und Zeitpunkt) — einsehbar ueber intern. */
 interface IndexWartender {
   id: number;
   project: string;
   path: string;
   typ: string;
+  /** P27-T9: Scan-Herkunft beim Eingang des Ereignisses. */
+  scan_phase: 'initial' | 'live';
   seit: number;
   weiter?: () => void;
   /** P15-T12 E4: 1 = vorgezogen, -1 = ans Ende (ueberstimmt die Projekt-Regel) */
@@ -119,6 +126,8 @@ interface IndexWartender {
   zurueckBis?: number;
 }
 const indexWaiters: IndexWartender[] = [];
+// P27-T9: schneller FIFO-Pfad, solange kein Live-Ereignis wartet.
+let liveIndexWartend = 0;
 /** P15-T12 E4: Steuerung je Projekt und markierte Ereignisse. Alles leer = reines FIFO wie vorher. */
 const projektVorrang = new Map<string, 1 | -1>();
 const projektZurueck = new Map<string, number>();
@@ -141,7 +150,7 @@ function klasse(w: IndexWartender, jetzt: number): 1 | 0 | -1 | null {
 function indexReihenfolge(jetzt = Date.now()): Array<{ w: IndexWartender; k: 1 | 0 | -1 | null }> {
   const mit = indexWaiters.map((w, i) => ({ w, k: klasse(w, jetzt), i }));
   const wert = (k: 1 | 0 | -1 | null): number => (k === null ? -2 : k);
-  return mit.sort((x, y) => wert(y.k) - wert(x.k) || x.i - y.i).map(({ w, k }) => ({ w, k }));
+  return mit.sort((x, y) => wert(y.k) - wert(x.k) || (indexVorrangAktiv() ? Number(y.w.scan_phase === 'live') - Number(x.w.scan_phase === 'live') : 0) || x.i - y.i).map(({ w, k }) => ({ w, k }));
 }
 
 /** Weckt die Vergabe, wenn die frueheste Zurueckstellung endet (sonst warteten die Ereignisse bis zum naechsten Release). */
@@ -158,20 +167,46 @@ function planeWecker(jetzt: number): void {
 }
 
 /** Gibt freie Slots an Wartende: ohne Steuerung FIFO (shift), sonst beste Klasse, darin FIFO. */
+// P27-T9: Produktwert kommt auch bei abgeschaltetem intern ueber die Daemon-Bruecke.
+let indexVorrangProdukt = true;
+let indexVorrangQuelle = 'standard';
+let indexVorrangFehler: string | null = null;
+let indexVorrangOverride: { aktiv: boolean; bis: number } | null = null;
+export function uebernehmeIndexVorrang(antwort: unknown): void {
+  indexVorrangOverride = null;
+  if (!antwort || typeof antwort !== 'object') { indexVorrangFehler = 'bruecke_nicht_erreichbar'; return; }
+  const s = (antwort as Record<string, unknown>).index_live_vorrang as Record<string, unknown> | undefined;
+  if (!s || typeof s.aktiv !== 'boolean') { indexVorrangFehler = 'schalter_fehlt'; return; }
+  indexVorrangProdukt = s.aktiv;
+  indexVorrangQuelle = typeof s.quelle === 'string' ? s.quelle : 'standard';
+  indexVorrangFehler = typeof s.letzter_fehler === 'string' ? s.letzter_fehler : null;
+  const o = s.override as Record<string, unknown> | undefined;
+  const bis = typeof o?.bis === 'string' ? Date.parse(o.bis) : NaN;
+  if (typeof o?.aktiv === 'boolean' && Number.isFinite(bis) && bis > Date.now()) indexVorrangOverride = { aktiv: o.aktiv, bis };
+  vergebeFreieSlots();
+}
+function indexVorrangAktiv(): boolean {
+  return indexVorrangOverride && indexVorrangOverride.bis > Date.now() ? indexVorrangOverride.aktiv : indexVorrangProdukt;
+}
 function vergebeFreieSlots(): void {
   const jetzt = Date.now();
   while (activeIndexOps < MAX_CONCURRENT_INDEX && indexWaiters.length > 0) {
-    let index = 0;
-    if (steuerungAktiv()) {
-      index = -1;
-      let beste = -2;
-      for (let i = 0; i < indexWaiters.length; i++) {
-        const k = klasse(indexWaiters[i], jetzt);
-        if (k !== null && k > beste) { beste = k; index = i; if (k === 1) break; }
+    let index = -1;
+    let beste = -2;
+    let bestePhase = -1;
+    const vorrang = indexVorrangAktiv();
+    if (!steuerungAktiv() && (!vorrang || liveIndexWartend === 0)) index = 0;
+    else for (let i = 0; i < indexWaiters.length; i++) {
+      const k = klasse(indexWaiters[i], jetzt);
+      const phase = vorrang && indexWaiters[i].scan_phase === 'live' ? 1 : 0;
+      if (k !== null && (k > beste || (k === beste && phase > bestePhase))) {
+        beste = k; bestePhase = phase; index = i;
+        if (k === 1 && (!vorrang || phase === 1)) break;
       }
-      if (index < 0) { planeWecker(jetzt); return; }
     }
+    if (index < 0) { planeWecker(jetzt); return; }
     const [w] = indexWaiters.splice(index, 1);
+    if (w.scan_phase === 'live') liveIndexWartend--;
     markierteEreignisse.delete(w.id);
     activeIndexOps++;
     w.weiter!();
@@ -189,19 +224,22 @@ function acquireIndexSlot(w: IndexWartender): Promise<void> {
   // P15-T12 E4: einreihen und sofort vergeben (synchron) — ohne Steuerung genau das alte FIFO.
   return new Promise<void>((resolve) => {
     indexWaiters.push({ ...w, weiter: resolve });
+    if (w.scan_phase === 'live') liveIndexWartend++;
     vergebeFreieSlots();
   });
 }
 function releaseIndexSlot(): void {
   // Slot zurueck und sofort (synchron) weitergeben; ohne Steuerung bekommt ihn der Erste (FIFO).
   activeIndexOps--;
+  indexErledigt++;
+  indexErledigtMs = Date.now();
   vergebeFreieSlots();
 }
 
 /** Nur fuer Tests (scripts/test-warteschlangen-index.mjs): Slot-Vergabe direkt treiben. */
 export const indexSlotsFuerTests = {
-  acquire: (project: string, pfad: string): Promise<void> =>
-    acquireIndexSlot({ id: naechsteWarteId++, project, path: pfad, typ: 'change', seit: Date.now() }),
+  acquire: (project: string, pfad: string, scan_phase: 'initial' | 'live' = 'live'): Promise<void> =>
+    acquireIndexSlot({ id: naechsteWarteId++, project, path: pfad, typ: 'change', scan_phase, seit: Date.now() }),
   release: releaseIndexSlot,
   belegt: (): number => activeIndexOps,
 };
@@ -256,7 +294,7 @@ function alsEintrag(w: IndexWartender, status: string, jetzt: number, k: 1 | 0 |
     status: k === null ? 'zurueckgestellt' : status,
     prioritaet: k === 1 ? 'vorne' : k === -1 ? 'hinten' : null,
     alter_s: Math.round((jetzt - w.seit) / 1000),
-    details: { pfad: w.path, ...(k === null && bis ? { zurueckgestellt_bis: new Date(bis).toISOString() } : {}) },
+    details: { pfad: w.path, scan_phase: w.scan_phase, ...(k === null && bis ? { zurueckgestellt_bis: new Date(bis).toISOString() } : {}) },
   };
 }
 
@@ -264,7 +302,7 @@ function alsEintrag(w: IndexWartender, status: string, jetzt: number, k: 1 | 0 |
 registriereWarteschlange({
   name: 'index',
   beschreibung: `Datei-Ereignisse vor der Indexierung (Slots INDEX_MAX_CONCURRENT=${MAX_CONCURRENT_INDEX}); status pausiert = wartet auf das Ende der Pause von sync_fs_pg.`,
-  reihenfolge: 'FIFO: wer zuerst auf einen Slot wartet, bekommt ihn zuerst. Mit Steuerung: vorne vor normal vor hinten, darin FIFO; zurueckgestellte warten.',
+  reihenfolge: 'Manuelle Steuerung vorne vor normal vor hinten; innerhalb der Klasse live vor initial, darin FIFO; zurueckgestellte warten.',
   verschiebbar: 'Projekt (project) oder Ereignis (eintrag_id): vorne, hinten, zurueckstellen (dauer_min|bis), einreihen. Nur im Speicher, ein Neustart hebt es auf.',
   uebersicht: () => {
     const je: Record<string, number> = {};
@@ -273,6 +311,8 @@ registriereWarteschlange({
     return {
       anzahl: indexWaiters.length + pausiertWartend.size, wartend: indexWaiters.length, pausiert: pausiertWartend.size,
       slots_belegt: activeIndexOps, slots_max: MAX_CONCURRENT_INDEX, je_projekt: je,
+      live_vorrang: { aktiv: indexVorrangAktiv(), quelle: indexVorrangOverride && indexVorrangOverride.bis > jetzt ? 'intern' : indexVorrangQuelle, letzter_fehler: indexVorrangFehler },
+      aelteste_live_wartezeit_s: (() => { let aelteste = Infinity; for (const w of [...indexWaiters, ...pausiertWartend.values()]) if (w.scan_phase === 'live') aelteste = Math.min(aelteste, w.seit); return Number.isFinite(aelteste) ? Math.round((jetzt - aelteste) / 1000) : null; })(),
       ...(steuerungAktiv() ? {
         steuerung: {
           projekt_vorrang: Object.fromEntries(projektVorrang),
@@ -284,12 +324,31 @@ registriereWarteschlange({
   },
   liste: (f) => {
     const jetzt = Date.now();
-    return seiteAusListe([
-      ...indexReihenfolge(jetzt).map(({ w, k }) => alsEintrag(w, 'wartend', jetzt, k)),
-      ...[...pausiertWartend.values()].map((w) => ({ ...alsEintrag(w, 'pausiert', jetzt), rang: null })),
-    ], f);
+    const live = [...indexWaiters, ...pausiertWartend.values()].filter(w => w.scan_phase === 'live' && (!f.project || w.project === f.project));
+    const aelteste = live.reduce((min, w) => Math.min(min, w.seit), Infinity);
+    return {
+      ...seiteAusListe([
+        ...indexReihenfolge(jetzt).map(({ w, k }) => alsEintrag(w, 'wartend', jetzt, k)),
+        ...[...pausiertWartend.values()].map((w) => ({ ...alsEintrag(w, 'pausiert', jetzt), rang: null })),
+      ], f),
+      aelteste_live_wartezeit_s: Number.isFinite(aelteste) ? Math.round((jetzt - aelteste) / 1000) : null,
+      live_vorrang: { aktiv: indexVorrangAktiv(), quelle: indexVorrangOverride && indexVorrangOverride.bis > jetzt ? 'intern' : indexVorrangQuelle, letzter_fehler: indexVorrangFehler },
+    };
   },
   verschieben: (a) => verschiebeIndex(a),
+  // P27-T6: Zustand fuer den Stau-Waechter. Fortschritt = Ereignis abgeschlossen (Slot nach der Verarbeitung zurueck);
+  // Ereignisse vor dem Slot wegen Pause von sync_fs_pg = zurueckgestellt.
+  zustand: () => {
+    const jetzt = Date.now();
+    const aeltester = indexWaiters.reduce((m, w) => Math.min(m, w.seit), Infinity);
+    return {
+      wartend: indexWaiters.length, aeltester_wartend_s: Number.isFinite(aeltester) ? Math.round((jetzt - aeltester) / 1000) : null,
+      laufend: activeIndexOps, aeltester_laufend_s: null,
+      fortschritt_zuletzt: indexErledigtMs ? new Date(indexErledigtMs).toISOString() : null, fortschritt_zaehler: indexErledigt,
+      zurueckgestellt: pausiertWartend.size, betriebsart: 'ereignisgetrieben' as const,
+      details: { live_wartend: liveIndexWartend, slots_max: MAX_CONCURRENT_INDEX },
+    };
+  },
 });
 registriereWarteschlange({
   name: 'asset',
@@ -304,6 +363,18 @@ registriereWarteschlange({
     id: `${j.project}:${j.pfad}`, projekt: j.project, typ: j.typ, status: 'wartend', prioritaet: null, rang: i + 1,
     alter_s: Math.round(j.wartet_ms / 1000), details: { pfad: j.pfad },
   })), f),
+  // P27-T6: Fortschritt = Inspektion beendet (gespeichert, Quelle fehlt, abgebrochen); Fehler sind kein Fortschritt.
+  zustand: () => {
+    const a = assetWarteschlange();
+    if (a.abgeschaltet) return { wartend: 0, aeltester_wartend_s: null, laufend: 0, aeltester_laufend_s: null, fortschritt_zuletzt: null, nicht_zutreffend: 'asset_weg_abgeschaltet' };
+    const z = assetSyncZaehler();
+    const aeltester = a.wartend.reduce((m, j) => Math.max(m, j.wartet_ms), 0);
+    return {
+      wartend: a.wartend.length, aeltester_wartend_s: a.wartend.length ? Math.round(aeltester / 1000) : null, laufend: a.aktiv,
+      aeltester_laufend_s: null, fortschritt_zuletzt: null, fortschritt_zaehler: z.gespeichert + z.quelle_fehlt + z.abgebrochen,
+      fehler_zaehler: z.fehler, betriebsart: 'ereignisgetrieben' as const,
+    };
+  },
 });
 
 /**
@@ -345,7 +416,9 @@ export class WatcherManager {
 
   constructor(config?: DaemonConfig) {
     this.config = config ?? loadConfig();
-    this.assetSync = new DaemonAssetSync(()=>this.config,undefined,()=>this.emitChange('asset_sync'),()=>saveConfig(this.config));
+    // P22-T248: Aufraeum-Einstellungen nur ohne injizierte Test-Config frisch von der Platte (Einschalten ohne Neustart).
+    const aufraeumVonPlatte = config ? undefined : () => { const d = aufraeumenVonPlatte(); return d.gelesen ? d.wert : this.config.asset_sync?.aufraeumen; };
+    this.assetSync = new DaemonAssetSync(()=>this.config,undefined,()=>this.emitChange('asset_sync'),()=>saveConfig(this.config),aufraeumVonPlatte);
     this.reverse = new DaemonReverseBibliothek(() => this.config, undefined, () => this.emitChange('reverse'));
   }
 
@@ -589,7 +662,7 @@ export class WatcherManager {
         running: this.instances.has(p.name),
         file_count: p.file_count,
         last_scan_ms: p.last_scan_ms,
-        asset_sync_aktiv: p.asset_sync?.aktiv === true,
+        asset_sync_aktiv: p.asset_sync?.aktiv !== false,
       })),
     };
   }
@@ -674,7 +747,7 @@ export class WatcherManager {
     // billiges event-Objekt statt tausende indexFile()-Buffer parallel zu halten.
     // P15-T12: Worker sync_fs_pg pausiert (intern, prozess daemon) -> das Ereignis wartet hier als
     // billiges Objekt und wird nach der Pause normal verarbeitet; nichts geht verloren.
-    const wartender: IndexWartender = { id: naechsteWarteId++, project: event.project, path: event.path, typ: event.type, seit: Date.now() };
+    const wartender: IndexWartender = { id: naechsteWarteId++, project: event.project, path: event.path, typ: event.type, scan_phase: event.scan_phase ?? 'live', seit: Date.now() };
     if (workerPausiert('sync_fs_pg')) {
       pausiertWartend.set(wartender.id, wartender);
       try {
@@ -703,6 +776,8 @@ export class WatcherManager {
       // nie, genau wie vor dem Umbau, als der Watcher sie verwarf.
       if (event.asset) {
         const managed=managedAsset||await this.assetSync.ereignis({...event,path:relPath});
+        // P22-T236: lokal geloeschte Assets ohne Share-Bytes (legacy_local) der API melden - auch bei Asset-Sync AUS.
+        if(this.apiWeg&&event.type==='unlink')void this.assetSync.meldeQuelleFehlt(event.project,[relPath]);
         if(!managed){
           if (this.apiWeg) meldeLegacyAssetImApiWeg(event.project);
           else void verarbeiteAssetEreignis({ ...event, path: relPath }, projectRoot);

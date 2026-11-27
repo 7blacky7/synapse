@@ -53,4 +53,17 @@ CREATE TABLE IF NOT EXISTS work_job_audit (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_work_job_audit_job ON work_job_audit(job_id,created_at);
+-- P24-T17: Nutzlast (Eingabe/Ausgabe) der Auftraege, allgemein fuer alle Auftragsarten (pruefjob, spaeter embedding_*).
+-- job_id NULL = Eingabe vor dem Einreihen; Aufraeumen nach Abschluss/Ablauf (work-job-nutzlast.ts raeumeNutzlastAuf).
+CREATE TABLE IF NOT EXISTS work_job_nutzlast (
+  id UUID PRIMARY KEY,
+  job_id UUID REFERENCES work_jobs(id) ON DELETE CASCADE,
+  richtung TEXT NOT NULL CHECK (richtung IN ('eingabe','ausgabe')),
+  inhalt BYTEA NOT NULL,
+  bytes INTEGER NOT NULL CHECK (bytes >= 0),
+  sha256 TEXT NOT NULL CHECK (sha256 ~ '^[a-f0-9]{64}$'),
+  erstellt_am TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_work_job_nutzlast_job ON work_job_nutzlast(job_id,richtung);
+CREATE INDEX IF NOT EXISTS idx_work_job_nutzlast_erstellt ON work_job_nutzlast(erstellt_am);
 `;

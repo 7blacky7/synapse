@@ -9,6 +9,7 @@ assert.equal(db.port,'5433');assert.equal(db.pathname,'/synapse_test');
 process.env.SYNAPSE_PLAN_PRUEFUNG='0';
 const batch=await import('../dist/services/file-batch.js');
 const {getPool,closePool}=await import('../dist/db/client.js');
+const S=await import('../dist/services/agent-profil-schalter.js');
 const pool=getPool(),project='sol3-t3-'+randomUUID(),agent='sol-3';
 const root=resolve('coedit-test');await mkdir(root,{recursive:true});
 const dir=await mkdtemp(join(root,'sol3-t3-'));
@@ -20,9 +21,62 @@ async function seed(file,content=old){
  await pool.query("INSERT INTO code_files(id,project,file_path,file_name,file_type,content,content_hash,file_size) VALUES($1,$2,$3,$3,'txt',$4,$5,$6)",[randomUUID(),project,file,content,hash(content),Buffer.byteLength(content)]);
  await writeFile(join(dir,file),content);
 }
+// P6-T52: Schalter fs_hashes_ausblenden (Standard EIN) ausdruecklich je Testprojekt setzen; Bestandschecks lesen volle Hashes -> AUS.
+async function fsSchalter(aktiv){
+ await pool.query("DELETE FROM agent_profil_schalter WHERE ebene='projekt' AND project=$1 AND funktion='fs_hashes_ausblenden'",[project]);
+ await pool.query("INSERT INTO agent_profil_schalter(ebene,project,funktion,aktiv,grund,gesetzt_von) VALUES('projekt',$1,'fs_hashes_ausblenden',$2,'Test P6-T52','user')",[project,aktiv]);
+ S.leereAusweisKernCache();
+}
 async function plan(file){return batch.planBatch({project,agent_id:agent,ops:[{action:'search_replace',file_path:file,search:'zwei',replace:'PLAN'}]})}
 try{
  await pool.query('INSERT INTO projects(name,hostname,path) VALUES($1,$2,$3)',[project,hostname(),dir]);
+ await fsSchalter(false);
+ await check('P6-T52: Vorgabe Projekt EIN = keine Hashes bei gleich (plan/commit) und bei Drift-Fehler',async()=>{
+  await fsSchalter(true);
+  try{
+   await seed('kurz.txt');const p=await plan('kurz.txt');
+   assert.equal(p.fs_pruefung.status,'gleich');assert.equal(p.fs_pruefung.alle_gleich,true);assert.equal(p.fs_pruefung.dateien,1);
+   assert.equal(p.fs_pruefung.hashes_ausgeblendet,'fs_hashes_ausblenden');assert.ok(!JSON.stringify(p.fs_pruefung).match(/"(pg|fs)_hash"/),'plan ohne Hashes');
+   const c=await batch.commitBatch({plan_id:p.plan_id,agent_id:agent});
+   assert.equal(c.success,true);assert.equal(c.fs_pruefung.alle_gleich,true);assert.equal(c.fs_pruefung.zeitpunkt,'vor_commit');
+   assert.deepEqual(c.fs_pruefung.nach_commit,{status:'noch_nicht_geprueft',dateien:1});assert.ok(!JSON.stringify(c.fs_pruefung).match(/"(pg|fs)_hash"/),'commit ohne Hashes');
+   await seed('kurzdrift.txt');await writeFile(join(dir,'kurzdrift.txt'),local);
+   let response;try{await plan('kurzdrift.txt')}catch(e){response=batch.planFailureResponse(e)}
+   assert.equal(response?.error,'fs_drift');assert.equal(response.fs_pruefung.status,'drift');
+   assert.equal(response.fs_pruefung.dateien[0].status,'drift');assert.equal(response.fs_pruefung.dateien[0].grund,'lokale_abweichung');
+   assert.ok(!JSON.stringify(response.fs_pruefung).match(/"(pg|fs)_hash"/),'Drift-Fehler ohne Hashes');assert.equal(response.fs_pruefung.dateien[0].diff,undefined,'Drift-Fehler ohne Diff');
+  }finally{await fsSchalter(false)}
+ });
+ await check('P6-T52: je Kennung im selben Projekt - A ausgeblendet, B sichtbar (gleich und Drift)',async()=>{
+  const core=await import('../dist/index.js');
+  const Z=await import('../dist/services/agent-profil-schalter-ziel.js');
+  const idA=randomUUID(),idB=randomUUID();
+  for(const [id,name] of [[idA,'p6t52-a'],[idB,'p6t52-b']])
+   await pool.query("INSERT INTO agent_identitaeten (id,project,name,agent_id,rolle,erstellt_von) VALUES($1,$2,$3,$3,'subagent','test')",[id,project,name]);
+  await S.setzeProfilProduktSchalter({ebene:'projekt',project,funktion:'schalter_identitaet',aktiv:true,grund:'P6-T52 Testlauf'},{system:'user'});
+  // Vorgabe Projekt AUS (fsSchalter false); nur A blendet per Zielregel aus, B setzt ausdruecklich AUS.
+  for(const [id,aktiv] of [[idA,true],[idB,false]])
+   await Z.setzeZielSchalter({project,funktion:'fs_hashes_ausblenden',grund:'P6-T52 Testlauf',ebene:'identitaet',ziel:id,aktiv},{art:'user'});
+  S.leereAusweisKernCache();
+  const BEZUG={modus:'beide',standard:'alt',quelle:'standard',bis:null,letzter_fehler:null};
+  const als=(id,name,fn)=>core.mitAgentAufrufKontext({bezug:BEZUG,principal:{art:'identity',project,agent_id:name,identity_id:id,rolle:'subagent',modell:null,context_epoch:0,lauf_id:null}},fn);
+  try{
+   await seed('ka.txt');await seed('kb.txt');
+   const pa=await als(idA,'p6t52-a',()=>plan('ka.txt'));const pb=await als(idB,'p6t52-b',()=>plan('kb.txt'));
+   assert.equal(pa.fs_pruefung.hashes_ausgeblendet,'fs_hashes_ausblenden');assert.equal(pa.fs_pruefung.schalter_ziel_ebene,'identitaet');
+   assert.equal(pa.fs_pruefung.dateien,1);assert.ok(!JSON.stringify(pa.fs_pruefung).match(/"(pg|fs)_hash"/),'A gleich: ohne Hashes');
+   assert.equal(pb.fs_pruefung.hashes_ausgeblendet,undefined);assert.equal(pb.fs_pruefung.dateien[0].pg_hash,hash(old),'B gleich: mit Hashes');
+   await seed('da.txt');await writeFile(join(dir,'da.txt'),local);
+   let ra,rb;
+   try{await als(idA,'p6t52-a',()=>plan('da.txt'))}catch(e){ra=batch.planFailureResponse(e)}
+   try{await als(idB,'p6t52-b',()=>plan('da.txt'))}catch(e){rb=batch.planFailureResponse(e)}
+   assert.equal(ra?.error,'fs_drift');assert.ok(!JSON.stringify(ra.fs_pruefung).match(/"(pg|fs)_hash"/),'A Drift: ohne Hashes');assert.equal(ra.fs_pruefung.dateien[0].status,'drift');
+   assert.equal(rb?.error,'fs_drift');assert.equal(rb.fs_pruefung.dateien[0].fs_hash,hash(local),'B Drift: mit Hashes');assert.ok(rb.fs_pruefung.dateien[0].diff,'B Drift: mit Diff');
+  }finally{
+   await S.setzeProfilProduktSchalter({ebene:'projekt',project,funktion:'schalter_identitaet',aktiv:false,grund:'P6-T52 Testlauf'},{system:'user'}).catch(()=>{});
+   S.leereAusweisKernCache();
+  }
+ });
  await check('Drift vor plan scheitert mit Hash und Zeile',async()=>{
   await seed('vorher.txt');await writeFile(join(dir,'vorher.txt'),local);
   let response;try{await plan('vorher.txt')}catch(e){response=batch.planFailureResponse(e)}
@@ -136,7 +190,7 @@ try{
   assert.equal((await pruefeFsDrift(project,['gleich.txt'])).status,'ungeprueft');
  });
 }finally{
- for(const t of ['file_batch_waits','file_batch_plans','file_reservations','file_versions','code_files','agent_events','tool_calls','thoughts'])
+ for(const t of ['file_batch_waits','file_batch_plans','file_reservations','file_versions','code_files','agent_events','tool_calls','thoughts','agent_profil_schalter','agent_profil_schalter_ziel','agent_identitaeten'])
   await pool.query('DELETE FROM '+t+' WHERE project=$1',[project]).catch(()=>{});
  await pool.query('DELETE FROM projects WHERE name=$1',[project]);await rm(dir,{recursive:true,force:true});await closePool();
 }

@@ -24,7 +24,7 @@
  */
 import { getPool } from '../db/client.js';
 import { internToolAktiv } from './intern-tool.js';
-import { leseProfilProduktSchalter, kernTtlMs, registriereSchalterGeschrieben, ausweisTokenAktiv, ausweisProjekt } from './agent-profil-schalter.js';
+import { leseProfilProduktSchalter, kernTtlMs, registriereSchalterGeschrieben, ausweisTokenAktiv, ausweisProjekt, zielTrefferFuer } from './agent-profil-schalter.js';
 
 export const TOOL_LISTE_FUNKTION = 'tool_liste_je_verbindung' as const;
 export type ToolListeVariante = 'ausweis' | 'legacy' | 'gemeinsam' | 'bestand';
@@ -43,6 +43,8 @@ export interface ToolListeEntscheidung {
   transport: 'rest' | 'stdio';
   /** Projekt des Transport-Ausweises (nur Variante ausweis) */
   ausweis_project: string | null;
+  /** P22-T287 T1: Identitaet des Transport-Ausweises (nur Variante ausweis) - Ziel der Schalter je Agent in tools/list. */
+  ausweis_identity_id?: string | null;
   schalter: { aktiv: boolean; quelle: 'standard' | 'produkt-schalter' | 'intern'; project: string | null; letzter_fehler: string | null };
 }
 
@@ -59,8 +61,8 @@ const PUFFER = new Map<string, { bis: number; stand: SchalterStand }>();
 export function leereToolListeSchalterPuffer(): void { PUFFER.clear(); }
 registriereSchalterGeschrieben(leereToolListeSchalterPuffer);
 
-/** EINE Lesestelle des Schalters. */
-export async function leseToolListeSchalter(project?: string | null): Promise<SchalterStand> {
+/** Bestand des Schalters (Projektsicht, gepuffert je Projekt). */
+async function leseToolListeBestand(project?: string | null): Promise<SchalterStand> {
   const p = typeof project === 'string' && project.trim() ? project.trim() : null;
   const ttl = kernTtlMs();
   const jetzt = Date.now();
@@ -87,6 +89,31 @@ export async function leseToolListeSchalter(project?: string | null): Promise<Sc
   return stand;
 }
 
+/**
+ * EINE Lesestelle des Schalters. P22-T287 T1: mit identity_id (Ausweis der Verbindung) gilt eine Regel je Agent vor dem Bestand
+ * (intern-Override bleibt vorrangig; ohne Regel, ohne Ausweis oder schalter_identitaet AUS = Bestand in Projektsicht).
+ */
+export async function leseToolListeSchalter(project?: string | null, identity_id?: string | null): Promise<SchalterStand & { ziel_ebene?: string }> {
+  const bestand = await leseToolListeBestand(project);
+  if (!identity_id || bestand.quelle === 'intern' || !bestand.project) return bestand;
+  const z = await zielTrefferFuer(TOOL_LISTE_FUNKTION, { project: bestand.project, identity_id }).catch(() => null);
+  return z && z.ziel_ebene ? { ...bestand, aktiv: z.aktiv && !z.letzter_fehler, quelle: 'produkt-schalter', ziel_ebene: z.ziel_ebene } : bestand;
+}
+
+/** P22-T287 T1: Projekt und Identitaet eines gueltigen Ausweises (Format/Widerruf wie ausweisProjekt); sonst null. Wirft nie. */
+export async function ausweisIdentitaet(token: string): Promise<{ project: string; identity_id: string | null } | null> {
+  const project = await ausweisProjekt(token);
+  if (!project) return null;
+  try {
+    const r = await getPool().query<{ id: string }>({
+      text: `SELECT identity_id::text AS id FROM agent_identitaet_tokens WHERE token_offen = $1 AND widerrufen_am IS NULL LIMIT 1`,
+      values: [token],
+      query_timeout: 2000,
+    } as import('pg').QueryConfig & { query_timeout: number });
+    return { project, identity_id: r.rows[0]?.id ?? null };
+  } catch { return { project, identity_id: null }; }
+}
+
 const zaehler: Record<ToolListeVariante, number> = { ausweis: 0, legacy: 0, gemeinsam: 0, bestand: 0 };
 const LETZTE: Array<{ zeit: string; transport: string; variante: ToolListeVariante; grund: string; user_agent: string | null }> = [];
 const LETZTE_MAX = 20;
@@ -106,13 +133,15 @@ export async function entscheideToolListeVerbindung(v: ToolListeVerbindung): Pro
   const ua = typeof v.userAgent === 'string' ? v.userAgent.trim().toLowerCase() : '';
   let e: ToolListeEntscheidung;
   try {
-    const heimat = token ? await ausweisProjekt(token) : null;
-    const schalter = await leseToolListeSchalter(heimat);
+    const kennung = token ? await ausweisIdentitaet(token) : null;
+    const heimat = kennung?.project ?? null;
+    const schalter = await leseToolListeSchalter(heimat, kennung?.identity_id ?? null);
     const basis = { transport: v.transport, ausweis_project: null, schalter };
     if (!schalter.aktiv) e = { ...basis, variante: 'bestand', grund: 'schalter_aus' };
     else if (token) {
       e = await ausweisTokenAktiv(heimat, token)
-        ? { ...basis, variante: 'ausweis', grund: v.transport === 'stdio' ? 'env_ausweis' : 'header_ausweis', ausweis_project: heimat }
+        ? { ...basis, variante: 'ausweis', grund: v.transport === 'stdio' ? 'env_ausweis' : 'header_ausweis', ausweis_project: heimat,
+          ausweis_identity_id: kennung?.identity_id ?? null }
         // Ausweis im Transport, aber Kern fuer ihn nicht wirksam: die Aufrufe laufen ohne Ausweis-Weg -> Bestandsliste.
         : { ...basis, variante: 'gemeinsam', grund: 'ausweis_kern_aus' };
     } else if (v.transport === 'stdio') e = { ...basis, variante: 'gemeinsam', grund: 'stdio_ohne_ausweis' };

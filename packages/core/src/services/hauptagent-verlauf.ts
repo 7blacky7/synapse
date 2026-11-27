@@ -40,13 +40,20 @@ import {
 } from './verlauf-tokens.js';
 import type { Zustellung } from './hauptagent-zustellung.js';
 import { enqueueSpecialistJob } from './specialist-queue.js';
+import { ergaenzeToolKarten, leseToolKartenSchalter, type ToolKartenDebug } from './verlauf-tool-karten.js';
 import { addThought } from './thoughts.js';
 import type { ThoughtSource } from '../types/index.js';
 import type { AusweisAkteur } from './agent-profil-vertrag.js';
+import { verlaufZitatAnhang, type VerlaufZitatAnhang } from './chat-zitate.js';
 
 export const HAUPTAGENT_VERLAUF_FUNKTION = 'hauptagent_verlauf' as const;
 /** P22-T81: Verlauf aller aktiven Identitaeten (Produkt-Schalter global, Standard EIN). */
 export const AGENT_VERLAUF_ALLE_FUNKTION = 'agent_verlauf_alle' as const;
+/**
+ * P22-T286: API-Laufzeiten (api-agent-lauf.ts) schreiben ihren Turn in hauptagent_verlauf. PRODUKT-Schalter, Standard AUS
+ * bis zur Abnahme; AUS = Bestand (nur api_agent_verlauf und die bisherigen zwei api:turn-/api:rueckfall-Zeilen).
+ */
+export const API_VERLAUF_HAUPTVERLAUF_FUNKTION = 'api_verlauf_hauptverlauf' as const;
 /** Abstand der Zwischenstaende einer laufenden Antwort (andere Geraete sehen sie nach hoechstens Drossel + Poll). */
 export const VERLAUF_DROSSEL_MS = 1_000;
 /** Seitengroesse beim Laden (Standard/Obergrenze). Betrifft nur das Lesen, gespeichert wird immer alles. */
@@ -93,6 +100,17 @@ export async function leseVerlaufSchalter(): Promise<VerlaufSchalter> {
   return { ...basis, letzter_fehler: letzter ?? p.letzter_fehler };
 }
 
+/**
+ * P22-T286: Schalter des API-Verlaufs in hauptagent_verlauf (frisch je Aufruf, Standard AUS, Lesefehler -> AUS mit letzter_fehler).
+ * Debug: quelle/standard/letzter_fehler wie die uebrigen Produkt-Schalter (admin profil_schalter_status).
+ */
+export async function leseApiVerlaufHauptverlaufSchalter(project: string | null = null): Promise<{
+  aktiv: boolean; quelle: string; standard: boolean; letzter_fehler: string | null;
+}> {
+  const p = await leseProfilProduktSchalter(API_VERLAUF_HAUPTVERLAUF_FUNKTION, project);
+  return { aktiv: p.aktiv, quelle: p.quelle, standard: p.quelle === 'standard', letzter_fehler: p.letzter_fehler };
+}
+
 /** REST-Weg der Web-UI (nur User, ebene global). Gleicher Speicher wie admin profil_schalter_setzen. */
 export async function setzeVerlaufSchalter(akteur: AusweisAkteur | null, e: { aktiv: unknown; grund: unknown }): Promise<VerlaufSchalter> {
   if (!akteur || akteur.art !== 'user') fehler('recht_fehlt', { grund: 'Dieser Weg ist der User-Eingang; Koordinatoren nutzen admin profil_schalter_setzen' });
@@ -126,14 +144,16 @@ export interface VerlaufBild {
   hoehe?: number;
 }
 export interface VerlaufWerkzeuge { calls: VerlaufWerkzeug[]; phasen: string[] }
-export interface VerlaufAnhang { name: string; typ: string | null; groesse: number | null }
+export interface VerlaufDateiAnhang { name: string; typ: string | null; groesse: number | null }
+/** P22-T168: Datei-Metadaten bzw. Zitat-Anhang der Web-UI (art 'zitat', chat-zitate.ts). */
+export type VerlaufAnhang = VerlaufDateiAnhang | VerlaufZitatAnhang;
 
 export type VerlaufRolle = 'user' | 'agent' | 'nachricht' | 'ausgabe' | 'system';
 export type VerlaufRichtung = 'ein' | 'aus' | 'intern';
 export type VerlaufWeg = 'webui' | 'inbox' | 'chat' | 'channel' | 'event' | 'heartbeat' | 'werkzeug' | 'lauf' | 'wechsel';
 
 /** Gemessene Tokens eines Zugs (CLI usage, letzte Meldung des Zugs). kontext (P22-T70): Kontextstand des Wrappers (dauerhafter Weg). */
-export interface VerlaufGemessen { input: number; output: number; cache_read: number; cache_creation: number; quelle: 'cli_usage'; kontext?: number }
+export interface VerlaufGemessen { input: number; output: number; cache_read: number; cache_creation: number; quelle: 'cli_usage' | 'anbieter_gemessen'; kontext?: number }
 export interface VerlaufKontext {
   tokens: number;
   quelle: 'gemessen' | 'berechnet' | 'max';
@@ -208,6 +228,11 @@ let letzterSchreibfehler: { code: string; am: string } | null = null;
 const aktiveAntworten = new Set<string>();
 /** Schonfrist zwischen Anlegen der Antwortzeile und Start ihres Schreibers. */
 const VERWAIST_NACH_SEKUNDEN = 60;
+/** P22-T193: nur anstossen, niemals im Schreibpfad auf Ollama/Qdrant warten. */
+function verlaufGeschrieben(identityId: string): void {
+  void import('./verlauf-einbetten.js').then(m => m.stosseVerlaufEinbettungAn(identityId))
+    .catch(e => merkeFehler('einbettung_anstossen', e));
+}
 function merkeFehler(code: string, error: unknown): void {
   letzterSchreibfehler = { code: code + ': ' + (error instanceof Error ? error.message : String(error)).slice(0, 300), am: new Date().toISOString() };
 }
@@ -244,7 +269,10 @@ export type VerlaufTurn = { gespeichert: true; identity_id: string; user_id: str
 
 function anhaengeAus(v: unknown): VerlaufAnhang[] {
   if (!Array.isArray(v)) return [];
-  return v.flatMap((a) => {
+  return v.flatMap((a): VerlaufAnhang[] => {
+    // P22-T168: Zitat-Anhaenge (art 'zitat'); die Senderoute hat sie vorher geprueft (pruefeChatZitateAnfrage).
+    const zitat = verlaufZitatAnhang(a);
+    if (zitat) return [zitat];
     const o = a && typeof a === 'object' ? a as Record<string, unknown> : null;
     if (!o || typeof o.name !== 'string' || !o.name.trim()) return [];
     return [{ name: o.name, typ: typeof o.typ === 'string' ? o.typ : null,
@@ -271,6 +299,7 @@ export async function legeVerlaufTurnAn(e: VerlaufTurnEingabe): Promise<VerlaufT
          VALUES ($1,'agent','aus','webui',$2::bigint,'laeuft',$3,$4,$5,$6) RETURNING id::text AS id`,
         [v.identity_id, u.rows[0].id, e.session_id ?? null, e.runtime ?? null, e.modell ?? null, e.lauf_id ?? null]);
       await client.query('COMMIT');
+      verlaufGeschrieben(v.identity_id);
       return { gespeichert: true, identity_id: v.identity_id, user_id: u.rows[0].id, antwort_id: a.rows[0].id };
     } catch (error) {
       await client.query('ROLLBACK').catch(() => undefined);
@@ -453,19 +482,20 @@ function zugAus(stand: VerlaufAntwortStand, start: number, laufkontext: unknown)
 
 async function schreibeAntwort(antwort_id: string, stand: VerlaufAntwortStand, status: VerlaufEintrag['status'],
   ende?: { zug: VerlaufZug; kontext: VerlaufKontext | null; lauf_id?: string | null; modell?: string | null }): Promise<void> {
-  await getPool().query({
+  const geschrieben = await getPool().query<{ identity_id: string }>({
     text: `UPDATE hauptagent_verlauf SET text = $2, werkzeuge = $3::jsonb, artefakte = $4::jsonb, hinweise = $5::jsonb, meta = $6::jsonb,
              status = $7, tokens = jsonb_set(jsonb_set(tokens, '{gemessen}', $8::jsonb), '{berechnet}', $13::jsonb), verbrauch_referenzen = $9::text[],
              zug = COALESCE($10::jsonb, zug), kontext = COALESCE($11::jsonb, kontext), hauptagent_weg = COALESCE($12, hauptagent_weg),
              lauf_id = COALESCE($14, lauf_id), zaehlt = NOT $15, modell = COALESCE($16, modell),
              rev = nextval('hauptagent_verlauf_rev'), aktualisiert_am = NOW()
-           WHERE id = $1::bigint AND rolle = 'agent'`,
+           WHERE id = $1::bigint AND rolle = 'agent' RETURNING identity_id`,
     values: [antwort_id, stand.text, JSON.stringify(stand.werkzeuge), JSON.stringify(stand.artefakte), JSON.stringify(stand.hinweise),
       JSON.stringify(stand.meta), status, JSON.stringify(stand.gemessen), stand.verbrauch_referenzen,
       ende ? JSON.stringify(ende.zug) : null, ende?.kontext ? JSON.stringify(ende.kontext) : null,
       typeof stand.meta.hauptagent_weg === 'string' ? stand.meta.hauptagent_weg : null, JSON.stringify(stand.berechnet), ende?.lauf_id ?? null, stand.spiegel === true, ende?.modell ?? null],
     query_timeout: 5000,
   } as Q);
+  if (status !== 'laeuft' && status !== 'wartet' && geschrieben.rows[0]) verlaufGeschrieben(geschrieben.rows[0].identity_id);
 }
 
 export interface VerlaufAntwortSchreiber {
@@ -724,7 +754,9 @@ let letzteUebergabe: { thought_id: string; anlass: string; zuege: number; tokens
 export async function erzeugeVerlaufUebergabe(identity_id: string, ziel: { runtime?: string | null; modell?: string | null; effort?: string | null }, anlass: string,
   handoff_thought_id?: string | null): Promise<{ thought_id: string; zuege: number; tokens: number } | null> {
   try {
-    if (!(await leseVerlaufStufe2Schalter('verlauf_uebergabe')).aktiv) return null;
+    // P22-T287 S4b: Schalter fuer die uebergebende Identitaet (ausdrueckliches Ziel; ohne Regel je Agent wie bisher global).
+    const zielU = await (await import('./agent-profil-schalter-ziel.js')).zielDerIdentitaet(identity_id);
+    if (!(await leseVerlaufStufe2Schalter('verlauf_uebergabe', zielU)).aktiv) return null;
     const pool = getPool();
     const { baueUebergabeText } = await import('./agent-verlauf.js');
     const t = await baueUebergabeText(identity_id, ziel, anlass, {
@@ -769,6 +801,11 @@ export interface SitzungsEintragEingabe {
   fehler?: boolean;
   /** P22-T67: Bilder eines Werkzeug-Ergebnisses als Asset-Verweis; uebernommen nur ueber bilderAusStrom (nie Daten). */
   bilder?: unknown;
+  /**
+   * P22-T286: vom Anbieter GEMESSENE Werte eines API-Turns. Sind sie gesetzt, gehen sie unveraendert nach tokens.gemessen;
+   * sonst bleibt es bei der eigenen Schaetzung (tokens.berechnet).
+   */
+  tokens_gemessen?: { input?: unknown; output?: unknown; cache_read?: unknown; cache_creation?: unknown; kontext?: unknown } | null;
 }
 
 const SITZUNGS_ABBILD: Record<SitzungsEintragEingabe['art'], { rolle: VerlaufRolle; richtung: VerlaufRichtung; weg: VerlaufWeg; zaehlt: boolean }> = {
@@ -781,6 +818,23 @@ const SITZUNGS_ABBILD: Record<SitzungsEintragEingabe['art'], { rolle: VerlaufRol
 };
 
 /**
+ * P22-T135: Absender einer Eingabe aus einer lokalen CLI-Sitzung (CLI-Verlauf). Zugestellte Nachrichten tragen ihren Kopf im Text
+ * ('[Synapse-Nachricht] ... Von: X' der Mod-Inbox, '[cc-send von X]'); alles andere hat der User an der CLI eingegeben. Rein.
+ * P22-T288 A3: Auftrag an einen Harness-Subagenten (Teammate) beginnt mit '<teammate-message teammate_id="X"' -> Absender X.
+ */
+export function cliEingabeAbsender(text: string): { agent_id: string; herkunft: 'cli' | 'mod_inbox' | 'cc_send' | 'teammate' } {
+  const tm = /^\s*<teammate-message teammate_id="([^"]+)"/.exec(text);
+  if (tm) return { agent_id: tm[1].trim(), herkunft: 'teammate' };
+  if (/^\[Synapse-Nachricht\]$/m.test(text)) {
+    const von = /^Von: ([^,\n]+)/m.exec(text);
+    return { agent_id: von ? von[1].trim() : 'unbekannt', herkunft: 'mod_inbox' };
+  }
+  const cc = /^\[cc-send von ([^\]]+)\]/m.exec(text);
+  if (cc) return { agent_id: cc[1].trim(), herkunft: 'cc_send' };
+  return { agent_id: 'user', herkunft: 'cli' };
+}
+
+/**
  * Sitzungs-Eintraege des dauerhaften Main aufnehmen (quelle_ref jsonl:<ref>, idempotent), voller Inhalt, Lauf = aktuelle
  * Anmeldung. Das ist die vollstaendige Quelle fuer eigene Ausgaben (Channel-Posts/DMs sind Werkzeugaufrufe) und die Zaehlung
  * des dauerhaften Wegs; die Web-UI-/Zustell-Zeilen desselben Zugs sind dann Spiegel (zaehlt false). Main-Identitaet nur bei
@@ -788,30 +842,41 @@ const SITZUNGS_ABBILD: Record<SitzungsEintragEingabe['art'], { rolle: VerlaufRol
  * Spezialisten am PC und im Container) bei Schalter agent_verlauf_alle EIN (Standard); AUS bzw. ohne/inaktive Identitaet = Bestand
  * grund nicht_main (der Wrapper meldet dann nicht mehr).
  */
-export async function importiereSitzungsEintraege(identity_id: string | null, eintraege: unknown[], o: { runtime?: string | null } = {}):
-  Promise<{ aufgenommen: number; grund: string | null }> {
+export async function importiereSitzungsEintraege(identity_id: string | null, eintraege: unknown[], o: { runtime?: string | null; herkunft?: 'cli' | 'api' } = {}):
+  Promise<{ aufgenommen: number; uebersprungen: number; grund: string | null }> {
   const main = await hauptagentIdentitaetsId().catch(() => null);
-  if (!identity_id) return { aufgenommen: 0, grund: 'nicht_main' };
+  if (!identity_id) return { aufgenommen: 0, uebersprungen: 0, grund: 'nicht_main' };
   const istMain = !!main && identity_id === main;
   if (!istMain) {
-    if (!(await leseProfilProduktSchalter(AGENT_VERLAUF_ALLE_FUNKTION, null)).aktiv) return { aufgenommen: 0, grund: 'nicht_main' };
+    if (!(await leseProfilProduktSchalter(AGENT_VERLAUF_ALLE_FUNKTION, null)).aktiv) return { aufgenommen: 0, uebersprungen: 0, grund: 'nicht_main' };
     const aktiv = await getPool().query("SELECT 1 FROM agent_identitaeten WHERE id = $1 AND status = 'aktiv'", [identity_id]);
-    if (!aktiv.rows.length) return { aufgenommen: 0, grund: 'nicht_main' };
-  } else if (!(await leseVerlaufSchalter()).aktiv || !(await leseVerlaufStufe2Schalter('verlauf_alle_richtungen')).aktiv) {
-    return { aufgenommen: 0, grund: 'funktion_aus' };
+    if (!aktiv.rows.length) return { aufgenommen: 0, uebersprungen: 0, grund: 'nicht_main' };
+  } else if (!(await leseVerlaufSchalter()).aktiv || (o.herkunft !== 'api' && !(await leseVerlaufStufe2Schalter('verlauf_alle_richtungen')).aktiv)) {
+    // P22-T202: der erste API-Auftrag hat noch keinen SSE-Spiegel; normale Main-Verlauf-Freigabe reicht.
+    return { aufgenommen: 0, uebersprungen: 0, grund: 'funktion_aus' };
   }
   const lauf = await aktuellerMainLauf(identity_id);
   const zaehlen = (await leseTokenZaehlSchalter()).aktiv;
   let aufgenommen = 0;
+  let uebersprungen = 0;
   for (const roh of eintraege) {
     const e = (roh ?? {}) as Partial<SitzungsEintragEingabe>;
-    if (typeof e.ref !== 'string' || !e.ref || !e.art || !(e.art in SITZUNGS_ABBILD)) continue;
+    if (typeof e.ref !== 'string' || !e.ref || !e.art || !(e.art in SITZUNGS_ABBILD)) { uebersprungen += 1; continue; }
+    // P22-T286: gemessene Werte des Anbieters (API-Lauf) gehen der eigenen Schaetzung vor.
     const abbild = SITZUNGS_ABBILD[e.art];
     const text = typeof e.inhalt === 'string' ? e.inhalt : JSON.stringify(e.inhalt ?? null);
     const bilder = e.art === 'werkzeug_ergebnis' ? bilderAusStrom(e.bilder) : [];
     const modell = typeof e.modell === 'string' ? e.modell : await aktuellesMainModell(identity_id);
+    // P22-T288 W7: CLI-usage (Wrapper/Daemon) nur bei verlauf_token_zaehlung EIN, als cli_usage; der API-Weg wie bisher.
+    const gemessen = e.tokens_gemessen && typeof e.tokens_gemessen === 'object' && (o.herkunft === 'api' || zaehlen) ? {
+      input: zahl(e.tokens_gemessen.input), output: zahl(e.tokens_gemessen.output),
+      ...(zahl(e.tokens_gemessen.cache_read) ? { cache_read: zahl(e.tokens_gemessen.cache_read) } : {}),
+      ...(zahl(e.tokens_gemessen.cache_creation) ? { cache_creation: zahl(e.tokens_gemessen.cache_creation) } : {}),
+      ...(zahl(e.tokens_gemessen.kontext) ? { kontext: zahl(e.tokens_gemessen.kontext) } : {}),
+      quelle: o.herkunft === 'api' ? 'anbieter_gemessen' : 'cli_usage',
+    } : null;
     let berechnet: Record<string, unknown> | null = null;
-    if (zaehlen) {
+    if (!gemessen && zaehlen) {
       const familie = modellFamilie(o.runtime, modell);
       const faktor = (await leseKalibrierung(identity_id, familie))?.faktor ?? null;
       berechnet = zaehlungJson(await zaehleTokens(text, familie, faktor));
@@ -822,15 +887,63 @@ export async function importiereSitzungsEintraege(identity_id: string | null, ei
        VALUES ($1,$2,$3,$4,$5::jsonb,$6,'fertig',$7,$8::jsonb,$9::jsonb,$10,$11,$12,$13,$15,COALESCE($14::timestamptz, NOW()))
        ON CONFLICT (identity_id, quelle_ref) DO NOTHING`,
       [identity_id, abbild.rolle, abbild.richtung, abbild.weg,
-        e.art === 'werkzeug_ergebnis' ? JSON.stringify({ agent_id: 'werkzeug' }) : null, 'jsonl:' + e.ref, text,
-        JSON.stringify({ quelle: 'jsonl', art: e.art, ...(e.name ? { name: e.name } : {}), ...(e.werkzeug_id ? { werkzeug_id: e.werkzeug_id } : {}),
+        e.art === 'werkzeug_ergebnis' ? JSON.stringify({ agent_id: 'werkzeug' })
+          : e.art === 'eingabe' && o.herkunft === 'cli' ? JSON.stringify(cliEingabeAbsender(text)) : null, (o.herkunft === 'api' ? 'api:' : 'jsonl:') + e.ref, text,
+        JSON.stringify({ quelle: o.herkunft === 'api' ? 'api' : 'jsonl', art: e.art, ...(e.name ? { name: e.name } : {}), ...(e.werkzeug_id ? { werkzeug_id: e.werkzeug_id } : {}),
           ...(e.fehler ? { fehler: true } : {}), ...(bilder.length ? { bilder } : {}),
           ...(typeof e.inhalt === 'string' ? {} : { inhalt: e.inhalt ?? null }) }),
-        JSON.stringify(berechnet ? { berechnet } : {}), abbild.zaehlt, lauf, o.runtime ?? null, modell,
+        JSON.stringify(gemessen ? { gemessen } : berechnet ? { berechnet } : {}), abbild.zaehlt, lauf, o.runtime ?? null, modell,
         typeof e.zeit === 'string' && !Number.isNaN(Date.parse(e.zeit)) ? e.zeit : null, istMain ? 'dauerhaft' : null]);
     aufgenommen += r.rowCount ?? 0;
   }
-  return { aufgenommen, grund: null };
+  if (aufgenommen > 0) verlaufGeschrieben(identity_id);
+  return { aufgenommen, uebersprungen, grund: null };
+}
+
+/**
+ * P22-T286: generische Wechsel-Zeile fuer JEDE Identitaet (Nicht-Main-Rueckfall/-Uebergabe), meta wie erzeugeVerlaufUebergabe:
+ * thought_id, von, nach, anlass — baueStartkontext liest meta->>'thought_id' der juengsten weg='wechsel'-Zeile. Wirft nie.
+ */
+export async function schreibeWechselZeile(identity_id: string, e: { von?: string | null; nach?: string | null; anlass: string;
+  thought_id?: string | null; runtime?: string | null; modell?: string | null }): Promise<string | null> {
+  try {
+    const r = await getPool().query<{ id: string }>(
+      `INSERT INTO hauptagent_verlauf (identity_id, rolle, richtung, weg, status, text, meta, zaehlt, runtime, modell)
+       VALUES ($1,'system','intern','wechsel','fertig',$2,$3::jsonb,false,$4,$5) RETURNING id::text AS id`,
+      [identity_id, `Wechsel ${e.von ?? '?'} -> ${e.nach ?? '?'} (${e.anlass})`,
+        JSON.stringify({ von: e.von ?? null, nach: e.nach ?? null, anlass: e.anlass, ...(e.thought_id ? { thought_id: e.thought_id } : {}) }),
+        e.runtime ?? null, e.modell ?? null]);
+    const id = r.rows[0]?.id ?? null;
+    if (id) verlaufGeschrieben(identity_id);
+    return id;
+  } catch (error) {
+    merkeFehler('wechsel_zeile', error);
+    return null;
+  }
+}
+
+/**
+ * P22-T286: gemessene Anbieterwerte (input/output/cache/kontext) an einer bereits geschriebenen Zeile nachtragen. Die Zeile
+ * entsteht live waehrend des Turns (ohne Messung), die Messung liegt erst am Turn-Ende vor. Idempotent je quelle_ref. Wirft nie.
+ */
+export async function setzeGemesseneTokens(identity_id: string, quelle_ref: string,
+  gemessen: { input?: unknown; output?: unknown; cache_read?: unknown; cache_creation?: unknown; kontext?: unknown }): Promise<boolean> {
+  try {
+    const wert = {
+      input: zahl(gemessen.input), output: zahl(gemessen.output),
+      ...(zahl(gemessen.cache_read) ? { cache_read: zahl(gemessen.cache_read) } : {}),
+      ...(zahl(gemessen.cache_creation) ? { cache_creation: zahl(gemessen.cache_creation) } : {}),
+      ...(zahl(gemessen.kontext) ? { kontext: zahl(gemessen.kontext) } : {}),
+      quelle: 'anbieter_gemessen',
+    };
+    const r = await getPool().query(
+      `UPDATE hauptagent_verlauf SET tokens = jsonb_build_object('gemessen', $3::jsonb), rev = nextval('hauptagent_verlauf_rev'), aktualisiert_am = NOW()
+        WHERE identity_id = $1 AND quelle_ref = $2`, [identity_id, quelle_ref, JSON.stringify(wert)]);
+    return (r.rowCount ?? 0) > 0;
+  } catch (error) {
+    merkeFehler('tokens_gemessen', error);
+    return false;
+  }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -858,6 +971,7 @@ export async function schreibeZustellVerlauf(identity_id: string, ledger_id: str
         JSON.stringify({ message_id: z.message_id, gesendet_am: z.gesendet_am }), lauf, modell]);
     if (!n.rows[0]) return null;
     const nachricht_id = n.rows[0].id;
+    verlaufGeschrieben(identity_id);
     if (typeof ergebnis?.response !== 'string') return { nachricht_id, antwort_id: null };
     const a = await getPool().query<{ id: string }>(
       `INSERT INTO hauptagent_verlauf (identity_id, rolle, richtung, weg, antwort_auf, status, lauf_id, modell, hauptagent_weg)
@@ -899,6 +1013,8 @@ export interface VerlaufAntwort {
   mehr: boolean;
   max_rev: string;
   geleert_rev: string;
+  /** P22-T123: Debug der Tool-Karten aus tool_calls (Schalter verlauf_tool_karten, verlauf-tool-karten.ts). */
+  tool_karten?: ToolKartenDebug;
 }
 
 function ganzzahl(v: unknown): string | null {
@@ -945,10 +1061,15 @@ export async function leseVerlaufFuer(identity_id: string, a: VerlaufAbfrage = {
     const ab = Math.max(Number(ganzzahl(a.ab_id) ?? '0'), Number(ausgeblendet_bis_id) + 1);
     const r = await pool.query<Zeile>(
       `SELECT ${SPALTEN} FROM hauptagent_verlauf
-        WHERE identity_id = $1 AND id >= $2::bigint AND (rev > $3::bigint OR aktualisiert_am > NOW() - interval '3 seconds')
+        WHERE identity_id = $1 AND id >= $2::bigint AND (rev > $3::bigint OR aktualisiert_am > NOW() - interval '3 seconds'
+               OR ($4::boolean AND status = 'laeuft'))
         ORDER BY hauptagent_verlauf.id LIMIT ${VERLAUF_SEITE_MAX}`,
-      [v.identity_id, String(ab), seit]);
-    return { ...leer, verfuegbar: true, identity_id: v.identity_id, eintraege: r.rows.map(eintrag), max_rev, geleert_rev };
+      [v.identity_id, String(ab), seit, (await leseToolKartenSchalter()).aktiv]);
+    // P22-T123: bei Schalter verlauf_tool_karten EIN kommen laufende Antworten immer mit (neue tool_calls aendern rev nicht);
+    // ihre Karten haengt ergaenzeToolKarten beim Lesen an.
+    const eintraege = r.rows.map(eintrag);
+    const tool_karten = await ergaenzeToolKarten(v.identity_id, eintraege);
+    return { ...leer, verfuegbar: true, identity_id: v.identity_id, eintraege, max_rev, geleert_rev, tool_karten };
   }
   const limit = Math.min(VERLAUF_SEITE_MAX, Math.max(1, Number(ganzzahl(a.limit) ?? VERLAUF_SEITE_STANDARD)));
   const r = await pool.query<Zeile>(
@@ -958,7 +1079,8 @@ export async function leseVerlaufFuer(identity_id: string, a: VerlaufAbfrage = {
     [v.identity_id, ausgeblendet_bis_id, ganzzahl(a.vor_id), limit + 1]);
   const mehr = r.rows.length > limit;
   const eintraege = r.rows.slice(0, limit).reverse().map(eintrag);
-  return { ...leer, verfuegbar: true, identity_id: v.identity_id, eintraege, mehr, max_rev, geleert_rev };
+  const tool_karten = await ergaenzeToolKarten(v.identity_id, eintraege);
+  return { ...leer, verfuegbar: true, identity_id: v.identity_id, eintraege, mehr, max_rev, geleert_rev, tool_karten };
 }
 
 /**

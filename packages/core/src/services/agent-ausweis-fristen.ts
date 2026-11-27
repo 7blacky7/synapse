@@ -14,6 +14,13 @@
  *                        (Status expired, nichts geschrieben; Standard 48 h). Laufende Plaene messen gegen den aktuellen Wert.
  *   shell_hinweis_minuten  shell_activity (P23-T3, User 20.10.2026): beendete Shell-Jobs ALLER Agenten werden bis so viele
  *                        Minuten nach Abschluss als Fertig-Hinweis zugestellt, laufende immer (Standard 60; vorher fest 8).
+ *   coedit_aktiv_sekunden  Co-Edit Ready-Gate (P22-T199, User-Entscheidung bf31526a E5): so lange haelt echte Tool-Aktivitaet
+ *                        einen noch nicht bereiten Beitragenden "aktiv" (commit wartet auf ihn). Nur bei Produkt-Schalter
+ *                        coedit_ohne_gate AUS wirksam; bei EIN gibt es keine Frist. t223-Nachbesserung (D0 2445a89d): ohne
+ *                        PG-Wert gilt exakt das Live-Verhalten, also die Env SYNAPSE_COEDIT_AKTIV_MIN (Minuten, je Aufruf
+ *                        gelesen) bzw. Standard 300 s (5 min). Die User-Entscheidung E5 (60 s) wird als PG-Wert gesetzt
+ *                        (admin ausweis_fristen coedit_aktiv_sekunden=60), kein stiller Wechsel. Einzige Env-Ausnahme dieser
+ *                        Datei, nur als Rueckfall in coeditAktivFrist (Quelle 'env').
  * QUELLE: PG-Tabelle agent_ausweis_fristen (Schema 117), je Wert projekt > global > Standard. KEINE Env (die fruehere
  *   Env-Variable fuer die Erstnutzung entfaellt). Lesefehler (z. B. vor Schema 117) -> Standard mit letzter_fehler.
  * EINE LESESTELLE: leseAusweisFristen (und die Kurzformen schattenFristMs/erstnutzungFristMs). Diese Datei importiert
@@ -27,11 +34,13 @@
  */
 import { getPool } from '../db/client.js';
 import { kernTtlMs } from './agent-profil-schalter.js';
+// P22-T287 S4: Teilmenge je Agent (ZIEL_EINSTELLUNG_BEREICHE.ausweis_fristen), gemeinsamer Rang-Helfer.
+import { leseZielWerte, type SchalterZiel, type SchalterZielEbene } from './agent-profil-schalter-ziel.js';
 
-export const AUSWEIS_FRIST_NAMEN = ['schatten_stunden', 'erstnutzung_minuten', 'visum_minuten', 'arbeitsfreigabe_stunden', 'anmeldung_plaene_minuten', 'files_plan_stunden', 'shell_hinweis_minuten'] as const;
+export const AUSWEIS_FRIST_NAMEN = ['schatten_stunden', 'erstnutzung_minuten', 'visum_minuten', 'arbeitsfreigabe_stunden', 'anmeldung_plaene_minuten', 'files_plan_stunden', 'shell_hinweis_minuten', 'coedit_aktiv_sekunden'] as const;
 export type AusweisFristName = typeof AUSWEIS_FRIST_NAMEN[number];
-export type AusweisFristQuelle = 'standard' | 'global' | 'projekt';
-type Einheit = 'stunden' | 'minuten';
+export type AusweisFristQuelle = 'standard' | 'global' | 'projekt' | SchalterZielEbene;
+type Einheit = 'stunden' | 'minuten' | 'sekunden';
 
 interface FristDefinition { standard: number; einheit: Einheit; min: number; max: number; wirkung: string }
 /** Code-Standard und zulaessiger Bereich je Wert. Der Standard gilt nur, wenn weder Projekt- noch globaler Wert gesetzt ist. */
@@ -39,9 +48,9 @@ export const AUSWEIS_FRIST_DEFINITIONEN: Readonly<Record<AusweisFristName, Frist
   schatten_stunden: { standard: 24, einheit: 'stunden', min: 1, max: 720,
     wirkung: 'Schattenprofil (Weg A): Frist bis zur Bestaetigung, danach erloschen' },
   erstnutzung_minuten: { standard: 10, einheit: 'minuten', min: 1, max: 1440,
-    wirkung: 'Vorbereiteter Ausweis (Weg B, Daemon-Start): Frist bis zur ersten Nutzung, danach verfallen' },
+    wirkung: 'Vorbereitete Kennung (Weg B, Daemon-Start): Frist bis zur ersten Nutzung, danach verfallen' },
   visum_minuten: { standard: 30, einheit: 'minuten', min: 1, max: 1440,
-    wirkung: 'Visum (P22-T44): Agent mit Ausweis eines anderen Projekts darf hier lesen und Channels nutzen; nach Ablauf bei der naechsten Anfrage neu' },
+    wirkung: 'Visum (P22-T44): Agent mit Kennung eines anderen Projekts darf hier lesen und Channels nutzen; nach Ablauf bei der naechsten Anfrage neu' },
   arbeitsfreigabe_stunden: { standard: 24, einheit: 'stunden', min: 1, max: 720,
     wirkung: 'Arbeitsfreigabe (P22-T44): vom Koordinator/User dieses Projekts erteilt, Agent darf hier arbeiten; danach wieder Visum' },
   anmeldung_plaene_minuten: { standard: 30, einheit: 'minuten', min: 1, max: 1440,
@@ -50,8 +59,10 @@ export const AUSWEIS_FRIST_DEFINITIONEN: Readonly<Record<AusweisFristName, Frist
     wirkung: 'files-Plaene (P6-T49): offener Plan ohne Aktivitaet laenger als diese Frist wird automatisch abgeschlossen (Status expired, nichts geschrieben, Ops bleiben lesbar)' },
   shell_hinweis_minuten: { standard: 60, einheit: 'minuten', min: 1, max: 1440,
     wirkung: 'shell_activity (P23-T3): beendete Shell-Jobs aller Agenten erscheinen bis so viele Minuten nach Abschluss als Fertig-Hinweis (laufende immer); aeltere fallen weg' },
+  coedit_aktiv_sekunden: { standard: 300, einheit: 'sekunden', min: 10, max: 3600,
+    wirkung: 'Co-Edit Ready-Gate (P22-T199, nur Schalter coedit_ohne_gate AUS): ein noch nicht bereiter Beitragender mit Tool-Aktivitaet in diesem Fenster haelt den commit des gemeinsamen Plans auf; danach gilt er als inaktiv, seine Ops werden mitgeschrieben' },
 };
-const EINHEIT_MS: Readonly<Record<Einheit, number>> = { stunden: 3_600_000, minuten: 60_000 };
+const EINHEIT_MS: Readonly<Record<Einheit, number>> = { stunden: 3_600_000, minuten: 60_000, sekunden: 1_000 };
 
 export interface AusweisFristWert {
   name: AusweisFristName;
@@ -61,6 +72,8 @@ export interface AusweisFristWert {
   /** wirksamer Wert in Millisekunden */
   ms: number;
   quelle: AusweisFristQuelle;
+  /** P22-T287 S4: Ziel der Regel je Agent (nur bei quelle identitaet|agent|typ). */
+  ziel?: string;
   standard: number;
   global: number | null;
   projekt: number | null;
@@ -75,6 +88,8 @@ export interface AusweisFristenStand {
   fristen: Record<AusweisFristName, AusweisFristWert>;
   letzter_fehler: string | null;
   hinweis: string;
+  /** P22-T287 S4: Regeln je Agent nicht lesbar (Fristen dann projekt/global/Standard). */
+  ziel_fehler?: string;
 }
 
 /** Geheimnisfreier Fachfehler (code + optionale details); die admin-Fehlerantwort gibt beides weiter. */
@@ -112,7 +127,7 @@ export function leereAusweisFristenCache(): void { PUFFER.clear(); }
  * EINE Lesestelle fuer alle Ausweis-Fristen. project null = nur global/Standard. frisch:true umgeht den Puffer
  * (Status-Antworten). Lesefehler -> Standardwerte mit letzter_fehler 'ausweis_fristen_nicht_lesbar' (nicht gepuffert).
  */
-export async function leseAusweisFristen(project?: string | null, opt: { frisch?: boolean } = {}): Promise<AusweisFristenStand> {
+async function leseFristenBasis(project?: string | null, opt: { frisch?: boolean } = {}): Promise<AusweisFristenStand> {
   const p = typeof project === 'string' && project.trim() ? project.trim() : null;
   const ttl = opt.frisch ? 0 : kernTtlMs();
   const schluessel = p ?? '';
@@ -134,6 +149,28 @@ export async function leseAusweisFristen(project?: string | null, opt: { frisch?
   }
 }
 
+/**
+ * EINE Lesestelle fuer alle Ausweis-Fristen (projekt > global > Standard, gepuffert; siehe leseFristenBasis).
+ * P22-T287 S4: opt.ziel (nur ausdruecklich: der Agent, fuer den die Frist entscheidet) legt fuer die Teilmenge
+ * ZIEL_EINSTELLUNG_BEREICHE.ausweis_fristen die Regeln je Agent (identitaet > agent > typ) darueber; nur bei schalter_identitaet EIN
+ * und nur innerhalb des Bereichs der Frist. Ohne ziel = Bestand. Der gepufferte Stand wird nicht veraendert.
+ */
+export async function leseAusweisFristen(project?: string | null, opt: { frisch?: boolean; ziel?: SchalterZiel | null } = {}): Promise<AusweisFristenStand> {
+  const stand = await leseFristenBasis(project, { frisch: opt.frisch });
+  if (!opt.ziel || !stand.project) return stand;
+  const zw = await leseZielWerte('ausweis_fristen', stand.project, opt.ziel);
+  if (!Object.keys(zw.werte).length && !zw.fehler) return stand;
+  const fristen = { ...stand.fristen };
+  for (const t of Object.values(zw.werte)) {
+    const name = t.name as AusweisFristName;
+    const d = AUSWEIS_FRIST_DEFINITIONEN[name];
+    if (!d || !Number.isInteger(t.wert) || t.wert < d.min || t.wert > d.max) continue;
+    fristen[name] = { ...fristen[name], wert: t.wert, ms: t.wert * EINHEIT_MS[d.einheit], quelle: t.ziel_ebene, ziel: t.ziel,
+      gesetzt_von: t.gesetzt_von, gesetzt_am: t.gesetzt_am, grund: t.grund };
+  }
+  return { ...stand, fristen, ...(zw.fehler ? { ziel_fehler: zw.fehler } : {}) };
+}
+
 /** Schattenfrist (Weg A) in ms fuer das Projekt; Lesestelle leseAusweisFristen. */
 export async function schattenFristMs(project: string | null): Promise<number> {
   return (await leseAusweisFristen(project)).fristen.schatten_stunden.ms;
@@ -145,6 +182,19 @@ export async function erstnutzungFristMs(project: string | null): Promise<number
 /** P6-T49: Ablauffrist offener files-Plaene (ohne Aktivitaet) in ms fuer das Projekt; Lesestelle leseAusweisFristen. */
 export async function filesPlanFristMs(project: string | null): Promise<number> {
   return (await leseAusweisFristen(project)).fristen.files_plan_stunden.ms;
+}
+/** P22-T199: Aktivitaetsfenster des Co-Edit Ready-Gates (nur Schalter coedit_ohne_gate AUS) mit Quelle; Lesestelle leseAusweisFristen. */
+export async function coeditAktivFrist(project: string | null): Promise<{ ms: number; sekunden: number; quelle: AusweisFristQuelle | 'env'; letzter_fehler: string | null }> {
+  const stand = await leseAusweisFristen(project);
+  const f = stand.fristen.coedit_aktiv_sekunden;
+  if (f.quelle === 'standard') {
+    // t223-Nachbesserung: ohne PG-Wert (auch bei Lesefehler) wie live: Env SYNAPSE_COEDIT_AKTIV_MIN je Aufruf, sonst 5 min.
+    const minuten = Number(process.env.SYNAPSE_COEDIT_AKTIV_MIN);
+    if (Number.isFinite(minuten) && minuten > 0) {
+      return { ms: minuten * 60_000, sekunden: minuten * 60, quelle: 'env', letzter_fehler: stand.letzter_fehler };
+    }
+  }
+  return { ms: f.ms, sekunden: f.wert, quelle: f.quelle, letzter_fehler: stand.letzter_fehler };
 }
 
 /**

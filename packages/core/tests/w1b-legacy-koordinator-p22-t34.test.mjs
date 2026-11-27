@@ -104,6 +104,8 @@ try{
   persona_neue_version:()=>({persona_vorlage_id:VORLAGE,persona_inhalt:{stil:'y'},user_auftrag:'User: Test T34 Matrix'}),
   persona_zuweisen:()=>({ziel_identity_id:'t34-z',persona_vorlage_id:VORLAGE,persona_version:1,user_auftrag:'User: Test T34 Matrix'}),
   persona_entfernen:()=>({ziel_identity_id:'t34-z',grund:'Test T34 Matrix'}),
+  // P22-T312: Generator (Vorschau; ohne angemeldeten Anbieterweg Fachfehler generator_nicht_verfuegbar bzw. Kostentraeger fehlt, nie recht_fehlt fuer Verwalter).
+  persona_generieren:()=>({persona_beschreibung:'Test T34 Matrix Persona',persona_vorschau:true,user_auftrag:'User: Test T34 Matrix'}),
   agent_vorbereiten:()=>({agent_name:'t34-neu-'+u(),grund:'Test T34 Matrix'}),
   token_abrufen:()=>({ziel_identity_id:'t34-z',anlass:'Test T34 Matrix'}),
   token_loeschen:()=>({ziel_identity_id:'t34-z',grund:'Test T34 Matrix'}),
@@ -127,6 +129,8 @@ try{
   profil_lesen:()=>({ziel_identity_id:'t34-z'}),
   identitaet_deaktivieren:()=>({ziel_identity_id:'t34-z',grund:'Test T34 Matrix'}),
   identitaet_reaktivieren:()=>({ziel_identity_id:'t34-z',grund:'Test T34 Matrix'}),
+  // P22-T173: Umbenennen (Verwalter wie oben; Schalter agent_umbenennung hier AUS bzw. ungueltiger Name -> Fachfehler, nichts umbenannt).
+  identitaet_umbenennen:()=>({ziel_identity_id:'t34-z',neuer_name:'archiv-t34',grund:'Test T34 Matrix'}),
   // P22-T8: kostenpflichtiger API-Agent - Setzen nur User, Lesen User + Hauptagent selbst; Koordinatoren nie (Tabellen 120 hier
   // nicht angelegt -> User bekommt Fachfehler, kein recht_fehlt).
   api_status:()=>({}),
@@ -134,15 +138,43 @@ try{
   api_budget:()=>({modus:'setzen',grenze_usd:1,erlaubte_modelle:['api-opus'],grund:'Test T34 Matrix'}),
   api_einstellungen:()=>({modus:'setzen',api_einstellungen:{toolrunden_max:5},grund:'Test T34 Matrix'}),
   api_kosten:()=>({}),
+  // P22-T179: Freigabe je Arbeitsagent/Koordinator - Lesen/Setzen User (+ Main mit user_auftrag), Koordinatoren nie (Tabelle 161 hier
+  // nicht angelegt -> User bekommt Fachfehler, kein recht_fehlt).
+  api_freigabe:()=>({modus:'status'}),
+  // P22-T183: Laeufe der API-Agenten im API-Prozess - Stand/Steuerung User, Main, Koordinator des Projekts inkl. Legacy (Tabellen 164 hier
+  // nicht angelegt -> Fachfehler, kein recht_fehlt); Subagent nie.
+  api_lauf:()=>({modus:'status'}),
   // P22-T7: Heartbeat lesen (User, Koordinator, Legacy-Koordinator; Main selbst), Setzen braucht ausserdem user_auftrag;
   // Verbrauch lesen (User alle, Koordinator eigenes Projekt). Subagent nie.
   hauptagent_heartbeat:()=>({aktiv:false,grund:'Test T34 Matrix',user_auftrag:'User: Test T34 Heartbeat aus'}),
   agent_verbrauch:()=>({monat:'2026-10'}),
   // P22-T58: Runtime-Ueberwachung lesen/setzen: User und Koordinator inkl. Legacy (F6); Tabellen 122 hier nicht angelegt -> Fachfehler.
   runtime_ueberwachung:()=>({ueberwachung_modus:'status'}),
+  // P22-T139 (Nachtrag, Basis 194b92de war ohne sie rot): spaeter hinzugekommene admin-Aktionen, je lesend.
+  // P22-T93 Netzwerk, P21 Hex, P18-T86 Reverse: Verwaltungsrechte (User, Koordinator inkl. Legacy).
+  agentennetzwerk:()=>({netzwerk_modus:'status'}),
+  hex_einstellungen:()=>({modus:'status'}),
+  // P22-T243 (t224 #29): Grenzen der Shell-Ausgabe, gleicher Verwalterpfad wie Hex (User/Koordinator/Legacy lesen, Subagent nicht).
+  shell_ausgabe_einstellungen:()=>({modus:'status'}),
+  // P22-T191: gleicher Verwalterpfad; User/Koordinator/Legacy lesen, Subagent nicht.
+  artefakt_einstellungen:()=>({modus:'status'}),
+  reverse_einstellungen:()=>({modus:'status'}),
+  // P22-T80 Aufraeumen, P22-T82 Container-Kontingent (status), P22-T87 Anmeldungen, P22-T107 Koordinator-Heartbeat (status).
+  agenten_aufraeumen:()=>({aufraeumen_modus:'status'}),
+  // P27-T11 (Batch 31306, nachgetragen P22-T319): Vorschau lesen wie agenten_aufraeumen (User, Koordinator inkl. Legacy; Subagent nie).
+  warteschlangen_aufraeumen:()=>({aufraeumen_modus:'vorschau'}),
+  container_kontingent:()=>({kontingent_modus:'status'}),
+  anmeldungen:()=>({}),
+  koordinator_heartbeat:()=>({modus:'status'}),
+  // P10-T90 (nachgetragen P22-T319): Zwangs-Pins status (User, Koordinator inkl. Legacy, Main; zwangs-pin.ts fuehreZwangsPinAdminAus).
+  zwangs_pins:()=>({modus:'status'}),
+  // P22-T341: Einstellwerte des Embedding-Auftragswegs status (User, Koordinator inkl. Legacy, Main).
+  embedding_auftrag_einstellungen:()=>({modus:'status'}),
+  // P22-T288 W6 (Batch 33150, nachgetragen P22-T319): Nachzug-Vorschau fuer eine Identitaet (pruefeProfilVerwalter des Zielprojekts).
+  verlauf_nachzug_api:()=>({ziel_identity_id:'t34-z'}),
  };
  const NUR_USER=new Set(['web_ui_koordinator_token','hauptagent_status','hauptagent_auftrag','hauptagent_auftraege','hauptagent_auftrag_abbrechen',
-  'api_status','api_schalter','api_budget','api_einstellungen','api_kosten']);
+  'api_status','api_schalter','api_budget','api_einstellungen','api_kosten','api_freigabe']);
  const AKTEURE=[
   {name:'User',akteur:USER,agent:null,darf:a=>true},
   {name:'Koordinator mit Ausweis',akteur:Kk,agent:null,darf:a=>!NUR_USER.has(a)},

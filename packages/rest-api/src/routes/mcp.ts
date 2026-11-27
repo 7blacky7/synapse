@@ -10,17 +10,26 @@ import { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
 import {mitShellAufrufPerId,mitShellAusgabe,SHELL_SICHERUNGS_PARAMETER,shellSicherungsParameter,shellSicherungsAntwortAus} from '@synapse/core';
 // P23-T3: schlanke Tool-Antworten (Schalter tool_antworten_schlank, Standard AUS).
 import { schlankeShellRueckfrageWennAktiv, fremderLaufFeld } from '@synapse/core';
+// P22-T183 B4: Hauptagenten-Kennung fuer den Identitaetsweg des API-Laufs (apiLaufZugang).
+import { HAUPTAGENT_AGENT_ID as API_LAUF_MAIN_AGENT_ID } from '@synapse/core';
 import {refVergleich,REF_VERGLEICH_PARAMETER} from '@synapse/core';
+// P22-T116: specialist runtime_* - gemeinsamer Vertrag mit stdio (Schema + Handler aus core).
+import { fuehreRuntimeAgentenAktion, RUNTIME_TOOL_AKTIONEN, RUNTIME_TOOL_PROPERTIES, findeWrapperStatusPerName, leseRuntimeUebersicht } from '@synapse/core';
+// P22-T157: search(action:'verlauf') - Sitzungsverlauf je Ausweis semantisch (verlauf-einbetten.ts).
+import { sucheVerlaufTool, VERLAUF_SUCHE_PROPERTIES } from '@synapse/core';
+// P22-T310: Seitengroesse fuer MCP-Antworten aller Agenten aus dem Modellfenster (gleicher Ueberlauf wie P22-T287 Paket 0).
+import { begrenzeAntwortFuerAgent } from '@synapse/core';
 import { getProjectRecordById, mitAgentToolAufruf, bereiteAgentToolAufrufVor, ergaenzeAgentTokenParameter, beworbeneAgentTools } from '@synapse/core';
 // P22-T56: tools/list je Verbindung (Ausweis im Header / Legacy-Connector / gemeinsame Verbindung).
 import { entscheideToolListeVerbindung, toolListeMeta } from '@synapse/core';
 import { haengeAusloeserHinweiseAn, holeAusloeserHinweisMetriken, fuehreHinweisprofilAdminAus, initialisiereAssetKonfliktHinweise } from '@synapse/core';
 // P23-T5: Fall-Skill-Hinweis bei Fehlbedienung (Tabelle Fehlercode -> Fall-Skill, je Weg Ausweis/Legacy).
 import { haengeFallSkillHinweisAn, type FallSkillOptionen } from '@synapse/core';
-import { zeigeArtefakt } from '../services/agent-runtime/artefakt-tool.js';
+import { fuehreArtefaktAus, fuehreArtefaktDateiAufrufAus, begrenzeArtefaktWerkzeugAntwort } from '../services/agent-runtime/artefakt-tool.js';
+import { ARTEFAKT_DEFINITION, ANMERKUNGEN_DEFINITION, fuehreAnmerkungenAus } from '@synapse/core';
 import { mainToolAccess, mainToolListeMitProfil, mainToolAblehnung, type MainToolAccess } from '../services/agent-runtime/main-tool-profile.js';
 import { leseW1bSchalter } from '@synapse/core';
-import { initialisiereW1bAnmeldungHinweise, herkunftsortAusKopf } from '@synapse/core';
+import { initialisiereW1bAnmeldungHinweise, herkunftsortAusKopf, initialisiereZwangsPinHinweise } from '@synapse/core';
 import { bearbeiterAusAufruf } from './task-bearbeiter.js';
 // P22-T13 Paket C: gemeinsame Agentenprojektion (K16.4 Schritt 6) nach dem vollstaendigen Audit.
 import { projiziereToolAntwort } from '@synapse/core';
@@ -131,6 +140,7 @@ import {
   createFileInPg,
   updateFileInPg,
   mitFileTaskWarnung,
+  mitSpeicherAehnlichkeit,
   ordneFileTasksZu,
   resolveProjectTaskId,
   softDeleteFile,
@@ -180,6 +190,7 @@ import {
   updateFileReservations,
   listFileReservations,
   normalizeReservationFilePaths,
+  waehleReservierungsDateiliste,
   pruefeFilesPfadArgs,
   EnvSchreibweg,
   schwaerzeEnvWerteInAntwort,
@@ -218,6 +229,15 @@ import {
   getShellJobs,
   getShellJobById,
   getShellJobLogLines,
+  // P22-T243 (+P22-T208): get_stream ueber PG, gedeckelte tails (Schalter shell_ausgabe_voll)
+  leseShellAusgabeNeu,
+  begrenzeShellTail,
+  begrenzeShellTailLines,
+  leseLogStromEnde,
+  logStromSchalter,
+  pruefeLogStromName,
+  entferneLogStrom,
+  initialisiereLogStromHinweise,
   searchShellJobLog,
   // Daemon-Heartbeat (Auto-Routing shell ↔ workspace)
   isDaemonAliveForProject,
@@ -230,16 +250,27 @@ import {
   setSetupPhase,
 } from '@synapse/core';
 import { minimatch } from 'minimatch';
-import { GUIDE_OVERVIEW, TOOL_GUIDES, logToolCall, queryToolCalls, baueToolErgebnis, kuerzeThoughtTreffer, toolArgsVorschau } from '@synapse/core';
+import { GUIDE_OVERVIEW, TOOL_GUIDES, logToolCall, queryToolCalls, baueToolErgebnis, kuerzeThoughtTreffer, toolArgsVorschau, guideFuerKennung, absenderFuerAbweisung } from '@synapse/core';
 import { leiteAgentIdAusHeaders } from './agent-header.js';
 // PA-1: unbekannte Parameter melden statt still verwerfen — dieselbe Funktion wie im
 // lokalen MCP-Server, damit die beiden Strecken nicht auseinanderlaufen.
-import { pruefeUnbekannteParameter, baueErlaubteParameter } from '@synapse/core';
+import { pruefeUnbekannteParameter, baueErlaubteParameter, baueJsonParameterTypen, koerziereJsonParameter } from '@synapse/core';
 // asset_intel (P4-T70): Schema und Dispatcher aus core — dieselben, die die stdio-Strecke einhaengt.
 import { ASSET_INTEL_DEFINITION, fuehreAssetIntelAus, ergaenzeCodeIntelAntwort } from '@synapse/core';
-import { mitCodeIntelSchatten } from '@synapse/core';
+import { mitCodeIntelSchatten, setzeAnfrageAbbruch } from '@synapse/core';
+
+/**
+ * P22-T314: Abbruchsignal einer HTTP-Antwort - feuert, wenn der Client die Verbindung schliesst, bevor die Antwort fertig
+ * ist (MCP-Client-/Cloudflare-Timeout). code_intel beendet dann die laufende PG-Abfrage (pg_cancel_backend).
+ */
+function anfrageAbbruch(reply: FastifyReply): AbortSignal {
+  const ac = new AbortController();
+  reply.raw.once('close', () => { if (!reply.raw.writableEnded) ac.abort(); });
+  return ac.signal;
+}
 // P13-T34/A16: Parameter ansicht + MCP-Bildbloecke (Base64 nie in Text, structuredContent oder Log).
 import { ANSICHT_SCHEMA_PROPERTIES, mitCodeIntelAnsicht, trenneMcpBilder, haengeMcpBilderAn, type McpBild } from '@synapse/core';
+import { leiteReverseIntelUm } from '@synapse/core';
 import { REVERSE_DEFINITION, fuehreReverseAus } from '@synapse/core';
 import { HEX_DEFINITION, fuehreHexAus } from '@synapse/core';
 // intern (P14): Definition und Dispatcher aus core; nur bei SYNAPSE_INTERN_TOOL=1 in der Liste.
@@ -247,6 +278,8 @@ import { INTERN_DEFINITION, INTERN_TOOL_AUS, internToolAktiv, fuehreInternAus } 
 // P15-T33 E0.5: Jev-Schalter (tools/list-Filter, Sperre des Tools jev) und Jev-Steuerung am admin-Tool
 import { filtereJevTool, jevToolSperre, istJevAdminAction, fuehreJevAdminAus, JEV_ADMIN_ACTIONS, JEV_ADMIN_BESCHREIBUNG, JEV_ADMIN_PARAMETER, KONTEXTPROFIL_ADMIN_ACTIONS, KONTEXTPROFIL_ADMIN_PARAMETER, istKontextprofilAdminAction, fuehreKontextprofilAdminAus } from '@synapse/core';
 import { W1B_ADMIN_ACTIONS, W1B_ADMIN_PARAMETER, istW1bAdminAction, fuehreW1bAdminAus } from '@synapse/core';
+// P23-T10: admin schlank (Katalogsuche, Setzen nur Diff, freie Namen statt grosser enums).
+import { fuehreAdminSchlankAus, adminUnbekannteAktion, ohneGrosseEnums } from '@synapse/core';
 // P15 E1: Entscheidungs-Topf am Tool jev (Definition + Dispatcher aus core, stdio identisch)
 import { fuehreJevTopfActionAus, istJevTopfAction, JEV_TOPF_ACTIONS, JEV_TOPF_BESCHREIBUNG, JEV_TOPF_PARAMETER } from '@synapse/core';
 import {
@@ -333,6 +366,7 @@ export const MCP_TOOLS = [
         vorschau: { type: 'boolean', description: 'projekt_db mit uebernehmen und host_loesen: true (Standard) = nur pruefen/zeigen; false = ausfuehren.' },
         name: { type: 'string', description: 'Projekt-Name. Pflicht fuer init wenn kein path gegeben. Erlaubt: 2-64 Zeichen [a-zA-Z0-9_-], beginnt mit Buchstabe/Ziffer.' },
         index_docs: { type: 'boolean', description: 'Framework-Dokumentation vorladen (Standard: true, fuer init)' },
+        standard_plaene: { type: 'boolean', description: 'Nur init: true legt nach erfolgreichem Anlegen die fuenf wiederkehrenden Standardplaene an (Schalter wiederkehr_plaene EIN; Skill taktik-wiederkehr-plaene). Spaeter nachruesten: plan(action:"standard_plaene").' },
         project: { type: 'string', description: 'Projekt-Name (fuer complete_setup, stop, list nutzt dies)' },
         phase: { type: 'string', enum: ['initial', 'post-indexing'], description: 'Setup-Phase (fuer complete_setup)' },
         agent_id: { type: 'string', description: 'Optionale Agent-ID fuer Onboarding (fuer init)' },
@@ -356,8 +390,8 @@ export const MCP_TOOLS = [
       properties: {
         action: {
           type: 'string',
-          enum: ['code', 'path', 'code_with_path', 'memory', 'thoughts', 'proposals', 'tech_docs', 'media', 'tasks', 'plans'],
-          description: 'Such-Aktion: code|path|code_with_path|memory|thoughts|proposals|tech_docs|media|tasks|plans',
+          enum: ['code', 'path', 'code_with_path', 'memory', 'thoughts', 'proposals', 'tech_docs', 'media', 'tasks', 'plans', 'verlauf'],
+          description: 'Such-Aktion: code|path|code_with_path|memory|thoughts|proposals|tech_docs|media|tasks|plans|verlauf (eigener Sitzungsverlauf, nur mit Ausweis)',
         },
         query: { type: 'string', description: 'Suchanfrage (erforderlich fuer die meisten Actions)' },
         project: { type: 'string', description: 'Projekt-Name' },
@@ -375,6 +409,7 @@ export const MCP_TOOLS = [
         category: { type: 'string', description: 'Memory-Kategorie-Filter (fuer memory)' },
         ...PLAN_SEARCH_PROPERTIES,
         task_id: { type: 'string', description: 'Thoughts: Task-UUID, Kurz-ID oder Alias als Filter.' },
+        ...VERLAUF_SUCHE_PROPERTIES,
       },
       required: ['action'],
     },
@@ -417,6 +452,7 @@ export const MCP_TOOLS = [
         },
         limit: { type: 'number', description: 'Max. Ergebnisse (optional, Standard: 10 fuer find_for_file; list: Standard 100)' },
         names_only: { type: 'boolean', description: 'Nur fuer list: ausschliesslich Memory-Namen liefern (minimaler Context)' },
+        bestaetigt: { type: 'boolean', description: 'Nur fuer write: im Modus pruefen_vor_anlegen (Produkt-Schalter speicher_aehnlichkeit_pruefen) eine User-Idee trotz aehnlicher Eintraege anlegen. Sonst wirkungslos.' },
         codeLimit: { type: 'number', description: 'Max. Code-Chunks (optional, Standard: 10 fuer read_with_code)' },
         includeSemanticMatches: { type: 'boolean', description: 'Semantische Matches einbeziehen (optional, Standard: true fuer read_with_code)' },
         dry_run: { type: 'boolean', description: 'Preview-Modus — NUR aktiv wenn name/id ein Array ist (Batch-Delete). Bei Single-String wird sofort geloescht, dry_run wird ignoriert. Wenn die UI eine Bestaetigung erzwingen soll, ruf erst mit Array + dry_run:true auf, dann mit Array ohne dry_run.' },
@@ -476,6 +512,7 @@ export const MCP_TOOLS = [
         task_id: { type: 'string', description: 'Optional fuer add: Verknuepft den Thought mit einer Plan-Task (Spalte task_id). Suche und Plan-Lookups koennen darauf filtern.' },
         task_status: { type: 'string', enum: ['todo', 'in_progress', 'done', 'blocked'], description: 'Optional fuer add/add_batch: setzt zugleich den Status der via task_id verlinkten Task. Spart einen separaten plan(update_task)-Call.' },
         grund: { type: 'string', description: 'Optional fuer add/add_batch mit task_status: Grund. Pflicht fuer Agenten OHNE Token auf einer gebundenen Task, wenn der Produkt-Schalter task_bindung EIN ist (ohne Grund bleibt der Task-Status ungesetzt, Warnung grund_noetig; mit Grund erlaubt und in der Bindungs-Historie protokolliert).' },
+        bestaetigt: { type: 'boolean', description: 'Nur fuer add/add_batch: im Modus pruefen_vor_anlegen (Produkt-Schalter speicher_aehnlichkeit_pruefen) eine User-Idee trotz aehnlicher Eintraege anlegen. Sonst wirkungslos.' },
         trigger_respawn: { type: 'boolean', description: 'Optional fuer add: Spezialist signalisiert sein Auto-Handoff. Server prueft Context-Stand gegen Korridor und triggert sofortigen Respawn (ohne auf 95% zu warten). Nur wirksam wenn source einem aktiven Spezialisten entspricht. Fuer Subagenten/Koordinator wirkungslos.' },
         id: {
           oneOf: [
@@ -502,7 +539,7 @@ export const MCP_TOOLS = [
       properties: {
         action: {
           type: 'string',
-          enum: ['search', 'get', 'update', 'add_task', 'add_tasks_batch', 'update_task', 'delete_task', 'empfehlen', 'list', 'create', 'aktivieren', 'passende_tasks', 'uebernehmen', 'abmelden', 'verschieben', 'zurueckstellen', 'einordnen'],
+          enum: ['search', 'get', 'update', 'add_task', 'add_tasks_batch', 'update_task', 'delete_task', 'empfehlen', 'list', 'create', 'aktivieren', 'passende_tasks', 'uebernehmen', 'abmelden', 'verschieben', 'zurueckstellen', 'einordnen', 'durchlauf_abschliessen', 'standard_plaene'],
           description: 'Aktion: "einordnen" (plan_id = Quellplan + task_id String/Array, max 200; optional ziele, verschieben, confidence_tor) laesst Jev je Task den passenden Plan waehlen — Standard nur Vorschlag, verschieben:true verschiebt die sicheren (confidence >= Tor, anderer Plan), "verschieben" (task_id String oder Array + ziel = Plan-UUID oder Kurz-ID) verschiebt Tasks atomar in einen anderen Plan; UUID und Felder bleiben, im Zielplan gibt es eine neue Kurz-ID, die alte bleibt als Alias gueltig, "passende_tasks" (agent_id Pflicht, plan_id optional) zeigt offene/laufende Tasks inkl. Beteiligter und unverbindlichem Profilhinweis; jeder Agent darf sich anmelden, "uebernehmen" (plan_id + task_id + agent_id Pflicht) meldet atomar und idempotent zur gemeinsamen Beteiligung an; bestehende Beteiligte blockieren nie, "abmelden" (task_id + agent_id Pflicht, plan_id optional) entfernt die eigene Beteiligung, letzter Beteiligter setzt nicht erledigte Tasks auf todo, "list" alle Plaene des Projekts (Kurz-ID, Name, Ziel, aktiv, offen/erledigt), "create" neuer Plan (name, description, goals, architecture, aktiv?), "aktivieren" plan_id zum aktiven Plan machen, "get" zum Abrufen, "update" zum Aktualisieren, "add_task" um eine Task hinzuzufuegen, "add_tasks_batch" um mehrere Tasks atomar hinzuzufuegen, "update_task" um eine Task zu aendern, "delete_task" um eine oder mehrere Tasks zu loeschen (id als String oder Array), "empfehlen" (EXPERIMENTELL) bewertet die per plan_id + task_id (beide PFLICHT, UUID oder Kurz-ID) genannten Tasks in EINEM Jev-Aufruf und schreibt je Task das Feld empfehlung {modell, effort, kontext 200k|1m, confidence, ...} — nur Empfehlung, kein Muss; unter dem Confidence-Tor unsicher statt Empfehlung',
         },
         project: { type: 'string', description: 'Projekt-Name' },
@@ -516,6 +553,12 @@ export const MCP_TOOLS = [
         bis: { type: 'string', description: 'Nur fuer zurueckstellen: Wiedervorlage-Datum (2026-10-15 oder ISO-Zeitpunkt, in der Zukunft).' },
         alle: { type: 'boolean', description: 'Nur fuer list und get: true zeigt auch zurueckgestellte Plaene bzw. Tasks (mit Vermerk).' },
         aktiv: { type: 'boolean', description: 'Nur fuer create: neuen Plan gleich aktiv schalten (Standard false; der erste Plan eines Projekts ist immer aktiv).' },
+        // P3-T16: wiederkehrende Plaene (Skill taktik-wiederkehr-plaene, Schalter wiederkehr_plaene)
+        wiederkehrend: { type: 'boolean', description: 'Nur fuer create/update: Plan als wiederkehrenden Ablauf markieren (true) bzw. aufheben (false). Mit Produkt-Schalter wiederkehr_plaene EIN gehen die wiederkehrenden Tasks nach einem Durchlauf automatisch zurueck auf todo (Debugzeile wiederkehr in der Antwort). Rueckfall: action durchlauf_abschliessen (plan_id). Fuenf Standardplaene: action standard_plaene.' },
+        einmalig: { type: 'boolean', description: 'Nur fuer add_task/update_task (und je Item in tasks): Aufbau-Task eines wiederkehrenden Plans, bleibt nach done erledigt.' },
+        abschluss: { type: 'boolean', description: 'Nur fuer add_task/update_task (und je Item in tasks): Abschluss-Task eines wiederkehrenden Plans; ihr done beendet den Durchlauf.' },
+        vorschau: { type: 'boolean', description: 'Nur fuer standard_plaene: true (Standard) zeigt, welche der fuenf Standardplaene angelegt wuerden; false legt sie an (Schalter wiederkehr_plaene EIN). Vorhandene Plaene gleichen Namensstamms werden nicht doppelt angelegt.' },
+        vorlagen: { type: 'array', items: { type: 'string', enum: ['deploy', 'testlauf', 'befunde', 'agenten', 'doku'] }, description: 'Nur fuer standard_plaene: Auswahl (Standard alle fuenf).' },
         name: { type: 'string', description: 'Neuer Plan-Name' },
         description: { type: 'string', description: 'Neue Beschreibung' },
         goals: { type: 'array', items: { type: 'string' }, description: 'Neue Ziele' },
@@ -532,6 +575,8 @@ export const MCP_TOOLS = [
               title: { type: 'string' },
               description: { type: 'string' },
               priority: { type: 'string', enum: ['low', 'medium', 'high'] },
+              einmalig: { type: 'boolean' },
+              abschluss: { type: 'boolean' },
             },
             required: ['title', 'description'],
           },
@@ -615,6 +660,7 @@ export const MCP_TOOLS = [
         author: { type: 'string', description: 'Autor des Proposals (fuer create).' },
         description: { type: 'string', description: 'Kurzbeschreibung des Vorschlags (fuer create).' },
         tags: { type: 'array', items: { type: 'string' }, description: 'Optionale Tags (fuer create).' },
+        bestaetigt: { type: 'boolean', description: 'Nur fuer create: im Modus pruefen_vor_anlegen (Produkt-Schalter speicher_aehnlichkeit_pruefen) eine User-Idee trotz aehnlicher Eintraege anlegen. Sonst wirkungslos.' },
         items: {
           type: 'array',
           description: 'Bulk-Mode fuer create: 1..50 Proposals in einem Call. Jedes Item: { file_path, suggested_content, description, author, tags? }. project gilt fuer alle. Best-effort.',
@@ -847,9 +893,10 @@ export const MCP_TOOLS = [
       properties: {
         action: {
           type: 'string',
-          enum: ['spawn', 'spawn_batch', 'stop', 'purge', 'status', 'wake', 'update_skill', 'capabilities', 'heartbeat', 'selbst'],
+          enum: ['spawn', 'spawn_batch', 'stop', 'purge', 'status', 'wake', 'update_skill', 'capabilities', 'heartbeat', 'selbst', ...RUNTIME_TOOL_AKTIONEN],
           description: 'Die auszufuehrende Aktion. selbst = Selbstauskunft eines Spezialisten (agent_id Pflicht, project optional): Modell, Effort, Kontext, Tokens, Schwellen, Cutoff — nur aus DB/Registry, nichts geschaetzt.',
         },
+        ...RUNTIME_TOOL_PROPERTIES,
         name: {
           oneOf: [
             { type: 'string' },
@@ -978,8 +1025,8 @@ export const MCP_TOOLS = [
       properties: {
         action: {
           type: 'string',
-          enum: ['migrate', 'restore', 'save_idea', 'confirm_idea', 'index_media', 'index_stats', 'detailed_stats', ...JEV_ADMIN_ACTIONS, ...KONTEXTPROFIL_ADMIN_ACTIONS, ...W1B_ADMIN_ACTIONS],
-          description: 'Die auszufuehrende Admin-Action',
+          // P23-T10: freier Name statt enum; unbekannt -> aehnliche Treffer (adminUnbekannteAktion).
+          description: 'Admin-Aktion, freier Name (fall-admin); unbekannt -> aehnliche Treffer',
         },
         project: { type: 'string', description: 'Projekt-Name (erforderlich fuer alle Actions ausser confirm_idea)' },
         collections: { type: 'array', items: { type: 'string' }, description: 'Optional fuer migrate: Nur bestimmte Collections migrieren' },
@@ -1007,7 +1054,7 @@ export const MCP_TOOLS = [
         // P15-T33 E0.5: Jev-Steuerung (jev_status, jev_schalten, jev_kosten, jev_budget)
         ...JEV_ADMIN_PARAMETER,
         ...KONTEXTPROFIL_ADMIN_PARAMETER,
-        ...W1B_ADMIN_PARAMETER,
+        ...ohneGrosseEnums(W1B_ADMIN_PARAMETER),
       },
       required: ['action'],
     },
@@ -1028,6 +1075,8 @@ export const MCP_TOOLS = [
           enum: ['tree', 'functions', 'variables', 'symbols', 'references', 'rename_preview', 'search', 'search_batch', 'file', 'statements', 'calls', 'flow', 'entrypoints', 'health'],
           description: 'Aktion: tree|functions|variables|symbols|references|rename_preview|search|search_batch|file|statements|calls|flow|entrypoints|health. rename_preview plant ein Umbenennen auf Basis der aufgeloesten Referenzen und schreibt NICHTS — es liefert ops fuer files(action:"plan").',
         },
+        artefakt_id: {type:'string',description:'P22-T191: UUID oder eindeutiger Artefaktname statt Projektdatei.'},
+        regex: {type:'boolean',description:'Artefakt-search: regulaerer Ausdruck.'},
         project: { type: 'string', description: 'Projekt-Name (erforderlich)' },
         agent_id: { type: 'string', description: 'Agent-ID fuer Onboarding' },
         path: { type: 'string', description: 'Verzeichnis-Pfad-Prefix zum Filtern (fuer tree und file)' },
@@ -1102,13 +1151,16 @@ export const MCP_TOOLS = [
           description: 'Datei-Aktion. versions/get_version/restore/restore_batch arbeiten auf der Versionshistorie. plan/commit/cancel/plan_status/plan_update implementieren atomare Multi-File-Edits ueber mehrere Dateien. history listet Aenderungen mit Begruendung (Crash-Recovery) — agent_id wirkt dort als EXAKTER Filter, fuer die volle Projekt-History weglassen.',
         },
         project: { type: 'string', description: 'Projekt-Name' },
+        artefakt_id: {type:'string',description:'P22-T191: UUID oder eindeutiger Artefaktname statt file_path.'},
+        from_column: {type:'number',description:'Artefakt-read: Spaltencursor.'},
+        expected_revision: {type:'number',description:'Artefakt-Schreiben: erwartete Revision.'},
         ohne_task: { type: 'boolean', description: 'history/versions: nur Versionen ohne task_id; since/seit begrenzt Altbestand. Kein Backfill.' },
         seit: { type: 'string', description: 'history/versions: Alias fuer since (ISO-Zeitpunkt/Datum).' },
         version_ids: { type: 'array', items: { type: 'string' }, description: 'task_zuordnen: Versions-IDs, alternativ batch_id oder plan_id.' },
         ueberschreiben: { type: 'boolean', description: 'task_zuordnen: vorhandene Zuordnung nur mit true und grund ersetzen.' },
         grund: { type: 'string', description: 'Audit-Begruendung; Pflicht beim Ueberschreiben.' },
         task_id: { type: 'string', description: 'Optional: Task-UUID oder Kurz-ID P<n>-T<m>; plan gilt fuer alle Ops, ops[].task_id ueberschreibt.' },
-        file_path: { oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' }, minItems: 1 }], description: 'Projekt-relativer Pfad. Array nur fuer reservation_add/release/list; bestehende Datei-Actions erwarten weiter einen String.' },
+        file_path: { oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' }, minItems: 1 }], description: 'Projekt-relativer Pfad. Array nur fuer reservation_add/release/list; bestehende Datei-Actions erwarten weiter einen String. Alias: reservation_add/release/list nehmen auch files, coedit_no_changes nimmt file_path statt files; beide gesetzt und verschieden -> Fehler.' },
         release_paths: { type: 'array', items: { type: 'string' }, description: 'reservation_update: explizit freizugebende Pfade.' },
         keep_paths: { type: 'array', items: { type: 'string' }, description: 'reservation_update: explizit beizubehaltende Pfade.' },
         add_paths: { type: 'array', items: { type: 'string' }, description: 'reservation_update: neu hinzuzunehmende Pfade.' },
@@ -1124,6 +1176,8 @@ export const MCP_TOOLS = [
         search: { type: 'string', description: 'Suchtext (fuer search_replace)' },
         replace: { type: 'string', description: 'Ersetzungstext (fuer search_replace)' },
         replace_all: { type: 'boolean', description: 'Fuer search_replace: alle Vorkommen ersetzen (Default false). Ohne replace_all muss search GENAU EINMAL vorkommen, sonst wird nichts geschrieben (Fehler nennt Trefferzahl und Zeilen).' },
+        regex: { type: 'boolean', description: 'P6-T54 search_replace: search ist ein regulaerer Ausdruck (Zeitlimit, Ersatz mit $1/$<name>/$&); ohne regex woertlich.' },
+        flags: { type: 'string', description: 'P6-T54 Regex-Flags i, m, s, u, y (g setzt files selbst).' },
         edits: {
           type: 'array',
           description: 'Edits fuer search_replace_batch (1..10.000 Elemente — praktisch unbegrenzt)',
@@ -1135,6 +1189,8 @@ export const MCP_TOOLS = [
               search: { type: 'string', description: 'Exakter Suchstring' },
               replace: { type: 'string', description: 'Ersetzungsstring' },
               replace_all: { type: 'boolean', description: 'Alle Vorkommen ersetzen (default: false)' },
+              regex: { type: 'boolean', description: 'P6-T54: search ist ein Regex.' },
+              flags: { type: 'string', description: 'P6-T54: Regex-Flags i, m, s, u, y.' },
             },
             required: ['search', 'replace'],
           },
@@ -1151,7 +1207,9 @@ export const MCP_TOOLS = [
         plan_id: { type: 'string', description: 'Plan-ID (fuer commit, cancel, plan_status, plan_update). String wegen BIGSERIAL.' },
         ansicht: { type: 'string', enum: ['uebersicht', 'befunde'], description: 'Optional fuer plan_status/shared_plan_status: kompakte Op-Metadaten ohne Dateiinhalt oder Unified-Diff; befunde filtert auf Fehler und gespeicherte Befunde.' },
         op_indices: { type: 'array', items: { type: 'number' }, description: 'plan_status: mehrere Ops VOLLSTAENDIG liefern (auch als JSON-String "[0,1]" oder "0,1") (alle Felder ungekuerzt, agent_id, Status, Unified-Diff der Op im Gesamtbild des Plans). from_line/to_line schneiden ein Fenster aus content.' },
-        op_index: { type: 'number', description: 'coedit_add: coedit_source_op_index der zurueckgestellten Op, die ops[0] ersetzt und beitraegt (z. B. nach contribution_failed). plan_status: Index einer Op, die VOLLSTAENDIG geliefert wird (alle Felder ungekuerzt, agent_id, Status, Unified-Diff der Op im Gesamtbild des Plans, anwendbar:false wenn nicht anwendbar). plan_update: Index der zu ersetzenden Op (0-basiert); ops[] ersetzt genau diese. Ohne op_index ersetzt ops[] alle Ops.' },
+        op_index: { type: 'number', description: 'coedit_add: coedit_source_op_index der zurueckgestellten Op, die ops[0] ersetzt und beitraegt (z. B. nach contribution_failed). plan_status: Index einer Op, die VOLLSTAENDIG geliefert wird (alle Felder ungekuerzt, agent_id, Status, Unified-Diff der Op im Gesamtbild des Plans, anwendbar:false wenn nicht anwendbar). plan_update: Index der zu ersetzenden Op (0-basiert); ops[] (1..n) ersetzt genau diese. Ohne op_index haengt ops[] an (nichts wird entfernt); ersetzen_alle:true ersetzt alle eigenen Ops. Antwort: ops_vorher, ops_nachher, entfernt.' },
+        anhaengen: { type: 'boolean', description: 'plan_update ohne op_index: anhaengen ist der Standard (nur zur Klarheit).' },
+        ersetzen_alle: { type: 'boolean', description: 'plan_update ohne op_index: ausdruecklich ALLE eigenen Ops durch ops[] ersetzen.' },
         agent_id: { type: 'string', description: 'Optional: Audit-Agent fuer file_versions. Bei Web-KI-Calls ohne Wrapper wird agent_id aus User-Agent/X-Openai-Session abgeleitet (z.B. "gpt-<8charsessionid>"). DARF weggelassen oder leer sein — Server ergaenzt automatisch. AUSNAHME action=history: dort wirkt agent_id als EXAKTER Read-Filter — fuer die volle Projekt-History weglassen!' },
         agent_filter: { type: 'string', description: 'Nur fuer history: expliziter exakter Agent-Filter (bevorzugt gegenueber agent_id-als-Filter)' },
         ops: {
@@ -1171,6 +1229,9 @@ export const MCP_TOOLS = [
               search: { type: 'string' },
               replace: { type: 'string' },
               replace_all: { type: 'boolean' },
+              regex: { type: 'boolean', description: 'P6-T54 search_replace(_batch): search ist ein Regex (Ersatz mit $1, $<name>); file_path darf dann ein Glob sein (**/*.tsx) -> eine Op je Datei mit Treffer.' },
+              flags: { type: 'string', description: 'P6-T54 Regex-Flags i, m, s, u, y.' },
+              bestaetigt: { type: 'boolean', description: 'P6-T54 Glob-Regex ueber der Treffer-Obergrenze trotzdem planen.' },
               edits: {
                 type: 'array',
                 items: {
@@ -1179,6 +1240,8 @@ export const MCP_TOOLS = [
                     search: { type: 'string' },
                     replace: { type: 'string' },
                     replace_all: { type: 'boolean' },
+                    regex: { type: 'boolean' },
+                    flags: { type: 'string' },
                   },
                   required: ['search', 'replace'],
                 },
@@ -1190,6 +1253,7 @@ export const MCP_TOOLS = [
               anchor_text: { type: 'string', description: 'Pre-flight Drift-Verifikation. Bei update: PFLICHT (anchor_text ODER anchor_contains) — Substring des aktuellen Datei-Inhalts. Bei line-Ops: Zielzeile muss diesen Text enthalten (.trim()-vergleich). Mismatch -> harter Error, KEINE Mutation.' },
               anchor_contains: { type: 'string', description: 'Wie anchor_text. Bei update: PFLICHT-Alternative zu anchor_text. Bei line-Ops: Substring-Match auf der Ziel-Zeile.' },
               upsert: { type: 'boolean', description: '(optional, nur fuer action="create"): wenn true und die Datei existiert bereits, wird der content als update ueberschrieben statt zu failen. Default false — bewusst opt-in damit KI nicht versehentlich existierende Files killt.' },
+              gruppe: { type: 'string', description: '(optional, P22-T199, nur bei Schalter coedit_ohne_gate EIN wirksam): zusammengehoerige eigene Ops; eine Gruppe wird nur vollstaendig und gueltig committet und haelt nur sich selbst zurueck. Ohne gruppe ist jede Op eigenstaendig.' },
             },
             required: ['file_path', 'action'],
           },
@@ -1199,6 +1263,7 @@ export const MCP_TOOLS = [
         wait_seconds: { type: 'number', description: 'plan_status/shared_plan_status: Long-Poll bis max. 50 s — der Server wartet, bis sich Status/Zielplan/Wait-Stand aendern (Antwort: changed, waited_seconds). commit: wartet der gemeinsame Plan auf aktive, noch nicht bereite Beitragende (status waiting_for_contributors, kein Fehler), haelt der Server bis max. 50 s und schreibt, sobald alle ready/no_changes sind oder inaktiv werden.' },
         wait_sync: { type: 'boolean', description: 'Optional fuer commit: nach dem Commit bis SYNAPSE_COMMIT_WAIT_SYNC_MAX_SECONDS (Default 5, max. 30) auf den Datei-Hash auf dem verbundenen lokalen Daemon warten. Ohne Daemon bleibt auf_platte unbekannt.' },
         files: { type: 'array', items: { type: 'string' }, description: 'coedit_no_changes: konkrete gemeinsame Dateien ohne eigenen Beitrag.' },
+        zurueckziehen: { type: 'boolean', description: 'coedit_no_changes (P22-T218): hast du auf den Dateien schon eigene Ops im Zielplan, zieht true sie zurueck wie cancel als Beitragender (nur eigene Ops, fremde bleiben, dein Wait schliesst). Ohne: Fehler eigene_ops_vorhanden mit op_indexe und fertigem Aufruf.' },
         auto_commit: { type: 'boolean', description: '(optional fuer plan): wenn true, wird direkt nach plan() automatisch commit() aufgerufen — spart einen Tool-Call wenn kein User-Review vor commit gewuenscht. Versionierung bleibt aktiv (file_versions + batch_id), Rollback via restore_batch jederzeit moeglich.' },
         agent_note: { type: 'string', description: '(optional fuer plan/commit): KI-eigene Beobachtungen/Analyse zum Batch (zusaetzlich zum reason des Users). Wird in alle file_versions dieser Batch geschrieben. Empfohlen ab ≥3 Ops oder Multi-File Batches.' },
         reason: { type: 'string', description: 'Optionale Begruendung — landet in file_versions.reason und ist via "history"-Action abrufbar. Fuer Crash-Recovery nuetzlich.' },
@@ -1226,6 +1291,9 @@ export const MCP_TOOLS = [
           description: 'plan: Trockenlauf, gibt plan_id zurueck; scheitert eine Op, entsteht trotzdem ein neuer offener Plan (plan_id + failed_ops), korrigierbar per plan_update (ersetzt op_index bzw. alle Ops, neue plan_id, alter Plan verworfen). Offene Plaene laufen nach files_plan_stunden (Standard 48 h) ohne Aktivitaet ab (expired). commit: Legacy-Plan unveraendert; Co-Edit-Plan atomar gaten, validieren und gemeinsam committen oder terminal conflict. cancel: open/conflict verwerfen. plan_status: Plan-Details. history: Aenderungs-Log. restore/restore_batch: Versionierungs-Rollback.',
         },
         project: { type: 'string', description: 'Projekt-Name' },
+        artefakt_id: {type:'string',description:'P22-T191: UUID oder eindeutiger Artefaktname statt file_path.'},
+        from_column: {type:'number',description:'Artefakt-read: Spaltencursor.'},
+        expected_revision: {type:'number',description:'Artefakt-Schreiben: erwartete Revision.'},
         ohne_task: { type: 'boolean', description: 'history/versions: nur Versionen ohne task_id; since/seit begrenzt Altbestand. Kein Backfill.' },
         seit: { type: 'string', description: 'history/versions: Alias fuer since (ISO-Zeitpunkt/Datum).' },
         version_ids: { type: 'array', items: { type: 'string' }, description: 'task_zuordnen: Versions-IDs, alternativ batch_id oder plan_id.' },
@@ -1253,6 +1321,7 @@ export const MCP_TOOLS = [
               anchor_text: { type: 'string', description: '(optional): Pre-flight Verifikation — pruefe dass die Ziel-Zeile (line_start fuer replace/delete, after_line fuer insert) exakt diesen Text enthaelt (.trim()-vergleich). Mismatch -> harter Error, KEINE Mutation.' },
               anchor_contains: { type: 'string', description: '(optional): Wie anchor_text, aber Substring-Match statt Exact.' },
               upsert: { type: 'boolean', description: '(optional, nur fuer action="create"): wenn true und die Datei existiert bereits, wird der content als update ueberschrieben statt zu failen. Default false — bewusst opt-in damit KI nicht versehentlich existierende Files killt.' },
+              gruppe: { type: 'string', description: '(optional, P22-T199, nur bei Schalter coedit_ohne_gate EIN wirksam): zusammengehoerige eigene Ops; eine Gruppe wird nur vollstaendig und gueltig committet und haelt nur sich selbst zurueck. Ohne gruppe ist jede Op eigenstaendig.' },
               new_path: { type: 'string' },
               reason: { type: 'string' },
               task_id: { type: 'string', description: 'Optionale Task-Referenz, hat Vorrang vor task_id am Plan.' },
@@ -1264,6 +1333,8 @@ export const MCP_TOOLS = [
                     search: { type: 'string' },
                     replace: { type: 'string' },
                     replace_all: { type: 'boolean' },
+                    regex: { type: 'boolean' },
+                    flags: { type: 'string' },
                   },
                   required: ['search', 'replace'],
                 },
@@ -1274,7 +1345,9 @@ export const MCP_TOOLS = [
         },
         plan_id: { type: 'string', description: 'Pflicht fuer commit, cancel, plan_status, plan_update' },
         op_indices: { type: 'array', items: { type: 'number' }, description: 'plan_status: mehrere Ops VOLLSTAENDIG liefern (auch als JSON-String "[0,1]" oder "0,1") (alle Felder ungekuerzt, agent_id, Status, Unified-Diff der Op im Gesamtbild des Plans). from_line/to_line schneiden ein Fenster aus content.' },
-        op_index: { type: 'number', description: 'coedit_add: coedit_source_op_index der zurueckgestellten Op, die ops[0] ersetzt und beitraegt (z. B. nach contribution_failed). plan_status: Index einer Op, die VOLLSTAENDIG geliefert wird (alle Felder ungekuerzt, agent_id, Status, Unified-Diff der Op im Gesamtbild des Plans, anwendbar:false wenn nicht anwendbar). plan_update: Index der zu ersetzenden Op (0-basiert); ohne op_index ersetzt ops[] alle Ops.' },
+        op_index: { type: 'number', description: 'coedit_add: coedit_source_op_index der zurueckgestellten Op, die ops[0] ersetzt und beitraegt (z. B. nach contribution_failed). plan_status: Index einer Op, die VOLLSTAENDIG geliefert wird (alle Felder ungekuerzt, agent_id, Status, Unified-Diff der Op im Gesamtbild des Plans, anwendbar:false wenn nicht anwendbar). plan_update: Index der zu ersetzenden Op (0-basiert); ops[] (1..n) ersetzt genau diese. Ohne op_index haengt ops[] an (nichts wird entfernt); ersetzen_alle:true ersetzt alle eigenen Ops. Antwort: ops_vorher, ops_nachher, entfernt.' },
+        anhaengen: { type: 'boolean', description: 'plan_update ohne op_index: anhaengen ist der Standard (nur zur Klarheit).' },
+        ersetzen_alle: { type: 'boolean', description: 'plan_update ohne op_index: ausdruecklich ALLE eigenen Ops durch ops[] ersetzen.' },
         from_line: { type: 'number', description: 'plan_status (mit op_index/op_indices): erste Zeile (1-basiert) des ungekuerzten content-Fensters. Ohne Angabe: ab Zeile 1.' },
         to_line: { type: 'number', description: 'plan_status (mit op_index/op_indices): letzte Zeile (inklusiv) des ungekuerzten content-Fensters. Ohne Angabe: bis zum Ende.' },
         version_id: { type: 'string', description: 'Pflicht fuer restore' },
@@ -1293,12 +1366,13 @@ export const MCP_TOOLS = [
         wait_seconds: { type: 'number', description: 'plan_status/shared_plan_status: Long-Poll bis max. 50 s — der Server wartet, bis sich Status/Zielplan/Wait-Stand aendern (Antwort: changed, waited_seconds). commit: wartet der gemeinsame Plan auf aktive, noch nicht bereite Beitragende (status waiting_for_contributors, kein Fehler), haelt der Server bis max. 50 s und schreibt, sobald alle ready/no_changes sind oder inaktiv werden.' },
         wait_sync: { type: 'boolean', description: 'Optional fuer commit: nach dem Commit bis SYNAPSE_COMMIT_WAIT_SYNC_MAX_SECONDS (Default 5, max. 30) auf den Datei-Hash auf dem verbundenen lokalen Daemon warten. Ohne Daemon bleibt auf_platte unbekannt.' },
         files: { type: 'array', items: { type: 'string' }, description: 'coedit_no_changes: konkrete gemeinsame Dateien ohne eigenen Beitrag.' },
+        zurueckziehen: { type: 'boolean', description: 'coedit_no_changes (P22-T218): hast du auf den Dateien schon eigene Ops im Zielplan, zieht true sie zurueck wie cancel als Beitragender (nur eigene Ops, fremde bleiben, dein Wait schliesst). Ohne: Fehler eigene_ops_vorhanden mit op_indexe und fertigem Aufruf.' },
         auto_commit: { type: 'boolean', description: 'plan + commit in einem Call (default false). Versionierung bleibt aktiv.' },
         befunde_quittieren: { type: 'array', items: { type: 'object', properties: { id: { type: 'string' }, grund: { type: 'string' } }, required: ['id', 'grund'] }, description: 'commit: Pruefbefunde quittieren [{id, grund}]; Syntax nur bei absichtlich fehlerhaftem Inhalt.' },
         agent_note: { type: 'string', description: '(optional): KI-eigene Beobachtungen pro Batch (zusaetzlich zum User-reason).' },
         reason: { type: 'string', description: 'Optional fuer Audit-Trail (file_versions.reason)' },
         since: { type: 'string', description: 'history: ISO-Timestamp ab dem Eintraege gelistet werden' },
-        file_path: { oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' }, minItems: 1 }], description: 'history: String-Filter; reservation_add/release/list: String oder Array.' },
+        file_path: { oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' }, minItems: 1 }], description: 'history: String-Filter; reservation_add/release/list: String oder Array (Alias files); coedit_no_changes: Alias zu files.' },
         limit: { type: 'number', description: 'history: Max Eintraege (Standard 50)' },
         feature_tag: { type: 'string', description: 'Logischer Feature-Group-Tag (z.B. "idea-thought-task-link"). history(feature_tag=...) filtert danach.' },
         parent_version_id: { type: 'string', description: 'Referenziert vorherige Version. BIGINT als String.' },
@@ -1310,27 +1384,31 @@ export const MCP_TOOLS = [
   // 16. shell
   {
     name: 'shell',
-    description: 'Shell-Kommando im Projekt-Verzeichnis ausfuehren. AUTO-ROUTING (Default): laeuft ein lokaler FileWatcher-Daemon (frischer Heartbeat <30s) → Job geht via shell-queue an den Daemon (echtes FS, native Tools, git/sudo/GPU verfuegbar). Sonst → exec im Workspace-Docker-Container auf der synapse-api (isoliert, Source read-only). Antwort enthaelt executed_via: "local"|"workspace" damit die KI sieht wo es lief. EXPLIZIT erzwingen: isolated:true (oder target:"workspace") zwingt Container — sinnvoll fuer isolierte Tests, Build-Sandboxing, dependency-Experimente. target:"local" zwingt Daemon (Error wenn keiner aktiv). cwd ist auf das Projekt-Root + optional cwd_relative beschraenkt. WICHTIG: Source-Files in beiden Modi via files-Tool editieren (Auto-Versionierung; im Workspace ist Source mode 0444). shell ist fuer install/build/test/git/etc. Kommt waehrend des Wartens eine neue Nachricht in einem deiner Channels, kehrt exec sofort mit status "running" und unterbrochen_durch zurueck — der Job laeuft weiter (shell(get|log, id) oder shell(cancel, id)).',
+    description: 'Shell-Kommando im Projekt-Verzeichnis ausfuehren. AUTO-ROUTING (Default): laeuft ein lokaler FileWatcher-Daemon (frischer Heartbeat <30s) → Job geht via shell-queue an den Daemon (echtes FS, native Tools, git/sudo/GPU verfuegbar). Ohne aktiven Daemon → Fehler kein_pc_daemon (KEIN automatischer Workspace-Start). Antwort enthaelt executed_via: "local"|"workspace" damit die KI sieht wo es lief. EXPLIZIT erzwingen: isolated:true (oder target:"workspace") zwingt Container — sinnvoll fuer isolierte Tests, Build-Sandboxing, dependency-Experimente. target:"local" zwingt Daemon (Error wenn keiner aktiv). cwd ist auf das Projekt-Root + optional cwd_relative beschraenkt. WICHTIG: Source-Files in beiden Modi via files-Tool editieren (Auto-Versionierung; im Workspace ist Source mode 0444). shell ist fuer install/build/test/git/etc. Kommt waehrend des Wartens eine neue Nachricht in einem deiner Channels, kehrt exec sofort mit status "running" und unterbrochen_durch zurueck — der Job laeuft weiter (shell(get|log, id) oder shell(cancel, id)).',
     inputSchema: {
       type: 'object',
       properties: {
         ...SHELL_SICHERUNGS_PARAMETER,
         maskierung: {type:'boolean',description:'Anzeige maskieren (Default true). false (exec|get|log, jeder Agent): erst Rueckfrage mit bestaetigung_id, dann shell(action:"bestaetigen", id, grund) (gespeicherter Aufruf; alter Weg: derselbe Aufruf mit bestaetigung:{id,grund}). Bestaetigt demaskierte exec-Ausgabe wird bis zur Frist (Standard 3 Tage, frist_stunden kuerzer) unmaskiert gespeichert und danach automatisch nachmaskiert. tool_calls, Embeddings und Logs bleiben maskiert.'},
         grund: {type:'string',description:'bestaetigen: Grund der Bestaetigung (mind. 10 Zeichen). Altweg Koordinator/User: Audit-Grund fuer maskierung:false ohne Rueckfrage (mind. 10 Zeichen, nur Anzeige)'},
-        action: { type: 'string', enum: ['exec', 'get_stream', 'history', 'get', 'log', 'activity', 'cancel', 'hide', 'maskieren', 'bestaetigen'], description: 'Default: exec. Gefaehrliche Befehle (Katalog-Kennzeichen gefaehrlich) laufen nicht sofort: Antwort stufe "rueckfrage" mit bestaetigung_id; der Aufruf ist gespeichert, bestaetigen + id (bestaetigung_id) + grund fuehrt ihn aus, ohne command erneut zu senden (nur der aufrufende Agent, Frist 60 s; alter Weg: derselbe Aufruf mit bestaetigung:{id,grund}). maskieren + id maskiert einen bestaetigt demaskierten Job sofort wieder. log + id liefert Zeilenrange (1-100); log + id + query liefert Such-Treffer mit Zeilennummern. cancel + id bricht einen laufenden Job ab — in den ersten 10 Minuten nur durch den Agenten, der ihn gestartet hat, danach durch jeden. hide + id blendet die shell_activity-Hinweise zu einem Job aus — in den ersten 3 Minuten NACH DEM ABSCHLUSS nur durch den Starter, danach durch jeden; der Starter bleibt dabei immer Empfaenger.' },
+        action: { type: 'string', enum: ['exec', 'get_stream', 'history', 'get', 'log', 'activity', 'cancel', 'hide', 'maskieren', 'bestaetigen', 'log_loeschen'], description: 'Default: exec. Gefaehrliche Befehle (Katalog-Kennzeichen gefaehrlich) laufen nicht sofort: Antwort stufe "rueckfrage" mit bestaetigung_id; der Aufruf ist gespeichert, bestaetigen + id (bestaetigung_id) + grund fuehrt ihn aus, ohne command erneut zu senden (nur der aufrufende Agent, Frist 60 s; alter Weg: derselbe Aufruf mit bestaetigung:{id,grund}). maskieren + id maskiert einen bestaetigt demaskierten Job sofort wieder. log + id liefert Zeilenrange (1-100); log + id + query liefert Such-Treffer mit Zeilennummern. cancel + id bricht einen laufenden Job ab — in den ersten 10 Minuten nur durch den Agenten, der ihn gestartet hat, danach durch jeden. hide + id blendet die shell_activity-Hinweise zu einem Job aus — in den ersten 3 Minuten NACH DEM ABSCHLUSS nur durch den Starter, danach durch jeden; der Starter bleibt dabei immer Empfaenger.' },
         id: { type: 'string', description: 'Job-UUID (Pflicht fuer get/log); bei bestaetigen die bestaetigung_id. NICHT die stream_id aus der exec-Antwort — die Job-UUID liefert shell(history).' },
         limit: { type: 'number', description: 'history: max Jobs (Default 20, Max 200); activity: max Eintraege (Default 50, Max 500)' },
         offset: { type: 'number', description: 'history: Skip N (Default 0)' },
         status: { type: 'string', enum: ['pending', 'running', 'done', 'failed', 'rejected', 'timeout'], description: 'history: Filter auf Status' },
-        from_line: { type: 'number', description: 'log: ab Zeile N (1-basiert)' },
-        to_line: { type: 'number', description: 'log: bis Zeile M inkl.' },
+        from_line: { type: 'number', description: 'log: ab Zeile N (1-basiert); mit query/filter Beginn des Suchbereichs' },
+        to_line: { type: 'number', description: 'log: bis Zeile M inkl. (Schalter shell_ausgabe_voll: hoechstens log_max_zeilen je Abruf, Antwort nennt naechster_bereich); mit query/filter Ende des Suchbereichs' },
         query: { type: 'string', description: 'log: Such-Pattern (Substring oder Regex)' },
         regex: { type: 'boolean', description: 'log: query als Regex (Default false)' },
         case_sensitive: { type: 'boolean', description: 'log: case-sensitive (Default false)' },
-        max_matches: { type: 'number', description: 'log: max Treffer (Default 200, Max 2000)' },
+        max_matches: { type: 'number', description: 'log: max Treffer (Default 200, Max 2000; Schalter shell_ausgabe_voll: hoechstens suche_max_treffer, Antwort nennt N von M und weiter_ab_zeile)' },
+        kontext_zeilen: { type: 'number', description: 'log-Suche (P22-T243): Zeilen vor/nach jedem Treffer (vorher/nachher), hoechstens kontext_max_zeilen (10)' },
+        filter: { type: 'string', enum: ['fehler', 'warnungen', 'fehler_und_warnungen'], description: 'log-Suche (P22-T243): nur Fehler-/Warnzeilen, allein oder zusaetzlich zu query; durchsucht die VOLLE Ausgabe' },
+        seit_zeile: { type: 'number', description: 'get_stream (P22-T208): Cursor = naechste_seit_zeile der letzten Antwort; ohne die letzten tail_lines (Standard 20)' },
         project: { type: 'string', description: 'Projekt-Name (Pflicht fuer exec)' },
         command: { type: 'string', description: 'Shell-Kommando (Pflicht fuer exec)' },
-        stream_id: { type: 'string', description: 'Pflicht fuer get_stream (noch nicht implementiert via REST)' },
+        log_strom: { type:'string', description:'exec: Ausgabe in benannten Projektstrom; log: letzte Zeilen des Stroms (Produkt-Schalter log_strom).' },
+        stream_id: { type: 'string', description: 'nur stdio-lokal (Live-Tail der Stream-Datei). Ueber die API get_stream mit id (Job-UUID) + seit_zeile (P22-T208, Schalter shell_ausgabe_voll)' },
         // timeout_ms wurde mit SH-1 ENTFERNT. Es existierte nur, damit Agenten
         // laengere Laeufe erlauben konnten — und genau das taten sie reflexhaft,
         // weil der Rueckgabestatus 'timeout' wie ein Fehlschlag aussah. Jetzt
@@ -1461,27 +1539,8 @@ export const MCP_TOOLS = [
     },
   },
   // 22. artefakt — Hauptagenten-Werkzeug: HTML-Block als Artefakt in die Web-UI
-  {
-    name: 'artefakt',
-    description: 'Werkzeug des HAUPTAGENTEN: legt einen HTML-Block als Artefakt ab und stellt ihn in den laufenden Antwort-Strom der Web-UI zu (SSE-Event "artifact", AgentHtmlBlock-kompatibel). Die PG-Zeile (agent_artifacts) ist die Wahrheit; HTML-Datei und PNG-Livebild im Runtime-Container (/attachments/artefakte, spaeter eigener Share) sind Abbilder. Erster Schritt: EIN Block je Aufruf (action "zeigen"); mit artefakt_id wird ein bestehender Block derselben Session ersetzt (revision steigt). KEIN Broadcast beim Ablegen. Nur aus einer Hauptagenten-Session aufrufbar — die Session-Bindung setzt der SERVER aus dem Header X-Synapse-Hauptagent-Session, andere Aufrufer erhalten eine klare Ablehnung.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        action: { type: 'string', enum: ['zeigen'], description: 'zeigen = Block ablegen und in den offenen Strom zustellen' },
-        html: { type: 'string', description: 'HTML-Inhalt des Blocks (Pflicht, max 2 MB). Wird empfangsseitig sanitisiert und im Shadow DOM gerendert.' },
-        titel: { type: 'string', description: 'Optionaler Titel des Blocks' },
-        artefakt_id: { type: 'string', description: 'Optional: ID eines bestehenden Artefakts derselben Session — ersetzt dessen Inhalt (revision + 1) statt einen neuen Block anzulegen' },
-        column: { type: 'number', description: 'Optional: Raster-Spalte (Vorgaben setzt die Empfangsseite)' },
-        columnSpan: { type: 'number', description: 'Optional: Spaltenbreite' },
-        row: { type: 'number', description: 'Optional: Raster-Zeile' },
-        rowSpan: { type: 'number', description: 'Optional: Zeilenhoehe' },
-        minHeight: { type: 'number', description: 'Optional: Mindesthoehe in px' },
-        session_id: { type: 'string', description: 'Wird serverseitig aus dem Hauptagenten-Header gesetzt — NICHT manuell mitschicken' },
-        agent_id: { type: 'string', description: 'Optionale Agent-ID fuer Attribution' },
-      },
-      required: ['action', 'html'],
-    },
-  },
+  { ...ARTEFAKT_DEFINITION },
+  { ...ANMERKUNGEN_DEFINITION },
   // 23. intern — Debugging/Steuerung interner Ablaeufe (P14). NUR bei SYNAPSE_INTERN_TOOL=1 beim
   // Prozessstart in der Liste (beide tools/list-Stellen lesen MCP_TOOLS, PA-1 ebenso).
   // Flache Kopie wie asset_intel: die OUTPUT_EXTRAS-Schleife setzt Felder am Objekt.
@@ -2263,6 +2322,10 @@ async function attachSkillHinweisgeber(
 const ERLAUBTE_PARAMETER = baueErlaubteParameter(
   MCP_TOOLS as Array<{ name: string; inputSchema?: { properties?: Record<string, unknown> } }>,
 );
+/** P22-T160: Objekt-/Listen-Parameter je Tool (JSON-Text eines Clients mit altem Schema wird zurueckgewandelt). */
+const JSON_PARAMETER_TYPEN = baueJsonParameterTypen(
+  MCP_TOOLS as Array<{ name: string; inputSchema?: { properties?: Record<string, unknown> } }>,
+);
 
 /** P15-T36 Teil 2: Tools, deren Antworten Dateiinhalte tragen koennen (Sicherheitsnetz fuer .env-Werte). */
 const ENV_NETZ_TOOLS = new Set(['files', 'files_batch', 'code_intel']);
@@ -2290,7 +2353,8 @@ async function handleAuthentifiziertenToolCall(
   if(name==='shell')return mitShellAufrufPerId(args,a=>mitShellAusgabe({...a,agent_id:effectiveAgentId??a.agent_id},()=>handleToolCallKern(name,a,effectiveAgentId)),undefined,effectiveAgentId);
   const antwort = name === 'files' || name === 'files_batch'
     ? await mitFileTaskWarnung(args, () => handleToolCallKern(name, args, effectiveAgentId))
-    : await handleToolCallKern(name, args, effectiveAgentId);
+    // P10-T88: Aehnlichkeitspruefung beim Speichern (thought/memory/proposal/plan; Schalter speicher_aehnlichkeit, Standard AUS).
+    : await mitSpeicherAehnlichkeit(name, args, () => handleToolCallKern(name, args, effectiveAgentId));
   if (!ENV_NETZ_TOOLS.has(name)) return antwort;
   const ops = Array.isArray(args.ops) ? (args.ops as Array<Record<string, unknown> | null>) : [];
   const pfade = [args.file_path, args.new_path, ...ops.flatMap((op) => [op?.file_path, op?.new_path])]
@@ -2320,6 +2384,8 @@ async function handleToolCallKern(
   // RV9 prüft unbekannte Parameter selbst, damit auch Fehler den festen Dateikontext tragen.
   if (name === 'reverse') return fuehreReverseAus({ ...args, ...(effectiveAgentId ? { agent_id: effectiveAgentId } : {}) });
 
+  // P22-T160: Objekt-/Listen-Parameter als JSON-Text (MCP-Client mit Tool-Schema von vor dem Deploy) laut Schema zurueckwandeln.
+  koerziereJsonParameter(JSON_PARAMETER_TYPEN.get(name), args);
   const parameterBefund = pruefeUnbekannteParameter(
     name,
     ERLAUBTE_PARAMETER.get(name) ?? new Set<string>(),
@@ -2414,6 +2480,8 @@ async function handleToolCallKern(
                 docs_automatik: indexDocs ? 'angestossen (Context7 im Hintergrund, gedrosselt)' : 'aus',
                 job_id: job.id,
                 projekt_db: await projektDbBeiInit(job.name, job.resolved_path),
+                // P3-T16: optional die fuenf Standardplaene (ohne standard_plaene:true kein Feld = Altverhalten)
+                ...(await (await import('@synapse/core')).standardPlaeneBeiInit(args.standard_plaene, job.name)),
                 message: job.message ?? `Projekt "${job.name}" angelegt unter ${job.resolved_path}.`,
               };
             }
@@ -2796,6 +2864,9 @@ async function handleToolCallKern(
           );
           return { success: true, results };
         }
+        case 'verlauf':
+          // P22-T157: Identitaet nur aus dem Ausweis-Principal (sucheVerlaufTool), nie aus Argumenten.
+          return await sucheVerlaufTool(args);
         default:
           return { success: false, error: `Unbekannte search action: "${action}"` };
       }
@@ -2972,6 +3043,7 @@ async function handleToolCallKern(
     // =================================================================
     // 4. THOUGHT
     // =================================================================
+    case 'anmerkungen': return fuehreAnmerkungenAus(args);
     case 'thought': {
       switch (action) {
         case 'add': {
@@ -3179,9 +3251,13 @@ async function handleToolCallKern(
           const tasks = compact
             ? limited.map(t => ({ id: t.id, kurz_id: t.kurz_id, title: t.title, status: t.status, priority: t.priority, beteiligte: t.beteiligte, ...(typeof t.zugewiesen_an === 'string' ? { zugewiesen_an: t.zugewiesen_an } : {}), ...(typeof t.git_branch === 'string' && t.git_branch ? { git_branch: t.git_branch } : {}) }))
             : limited;
+          // P10-T88 N1: mit task_id und Schalter task_pins je Task die Pins frueherer Agenten (sonst unveraendert).
+          const { ergaenzeTaskPins } = await import('@synapse/core');
+          const pinsZugabe = nachId.gefiltert ? await ergaenzeTaskPins(project, tasks) : null;
           return {
             ...p,
-            tasks,
+            tasks: pinsZugabe?.tasks ?? tasks,
+            ...(pinsZugabe ? { pins_debug: pinsZugabe.debug } : {}),
             tasks_total: allTasks.length,
             tasks_returned: tasks.length,
             ...(wv.ausgeblendet > 0 ? { zurueckgestellt_ausgeblendet: wv.ausgeblendet, zurueckgestellt_hinweis: 'plan(get, alle: true) oder task_id zeigt zurueckgestellte Tasks.' } : {}),
@@ -3205,6 +3281,7 @@ async function handleToolCallKern(
               architecture: str(args, 'architecture'),
               prioritaet: str(args, 'plan_prioritaet'),
               git_branch: str(args, 'git_branch'),
+              wiederkehrend: bool(args, 'wiederkehrend'),
             }, str(args, 'plan_id'));
           } catch (e) {
             // Ungueltige plan_prioritaet -> klare Meldung wie im MCP-Tool
@@ -3218,11 +3295,15 @@ async function handleToolCallKern(
             project, reqStr(args, 'title'), reqStr(args, 'description'),
             (str(args, 'priority') || 'medium') as 'low' | 'medium' | 'high',
             str(args, 'plan_id'), str(args, 'git_branch'),
+            { einmalig: args.einmalig, abschluss: args.abschluss }, // P3-T16
           );
         case 'update_task': {
           const taskId = reqStr(args, 'task_id');
           const { updateTask } = await import('@synapse/core');
-          const updates: { title?: string; description?: string; status?: 'todo' | 'in_progress' | 'done' | 'blocked'; priority?: 'low' | 'medium' | 'high'; git_branch?: string } = {};
+          const updates: { title?: string; description?: string; status?: 'todo' | 'in_progress' | 'done' | 'blocked'; priority?: 'low' | 'medium' | 'high'; git_branch?: string; einmalig?: boolean; abschluss?: boolean } = {};
+          // P3-T16: Markierungen roh weitergeben, core prueft den Typ (taskMarken)
+          if (args.einmalig !== undefined) updates.einmalig = args.einmalig as boolean;
+          if (args.abschluss !== undefined) updates.abschluss = args.abschluss as boolean;
           const t = str(args, 'title'); if (t !== undefined) updates.title = t;
           const d = str(args, 'description'); if (d !== undefined) updates.description = d;
           const s = str(args, 'status'); if (s !== undefined) updates.status = s as 'todo' | 'in_progress' | 'done' | 'blocked';
@@ -3230,7 +3311,9 @@ async function handleToolCallKern(
           const b = str(args, 'git_branch'); if (b !== undefined) updates.git_branch = b;
           const task = await updateTask(project, taskId, updates, str(args, 'plan_id'), bearbeiterAusAufruf(args, effectiveAgentId));
           if (!task) return { success: false, task: null, message: `Task nicht gefunden: ${taskId}` };
-          return { success: true, task, message: 'Task aktualisiert' };
+          // P3-T16: Debugzeile wiederkehr nur bei wiederkehrenden Plaenen (sonst Antwort wie bisher)
+          return { success: true, task, message: task.wiederkehr?.durchlauf_beendet ? 'Task aktualisiert; Durchlauf abgeschlossen, wiederkehrende Tasks wieder auf todo' : 'Task aktualisiert',
+            ...(task.wiederkehr ? { wiederkehr: task.wiederkehr } : {}) };
         }
         case 'delete_task': {
           const ids = strArray(args, 'task_id');
@@ -3248,7 +3331,7 @@ async function handleToolCallKern(
           return { success: true, deleted: result.deleted, warning: result.warning, message: `${result.deleted} Tasks geloescht`, ...(result.plan_refs ? { plan_refs: result.plan_refs } : {}) };
         }
         case 'add_tasks_batch': {
-          const tasks = objArray<{ title: string; description: string; priority?: string }>(args, 'tasks');
+          const tasks = objArray<{ title: string; description: string; priority?: string; einmalig?: unknown; abschluss?: unknown }>(args, 'tasks');
           if (!tasks || tasks.length === 0) {
             return { success: false, count: 0, tasks: [], message: 'tasks (Array) ist erforderlich' };
           }
@@ -3260,6 +3343,9 @@ async function handleToolCallKern(
               title: String(t.title ?? ''),
               description: String(t.description ?? ''),
               priority: (t.priority as 'low' | 'medium' | 'high' | undefined) ?? undefined,
+              // P3-T16: Markierungen nur, wenn gesetzt
+              ...(t.einmalig !== undefined ? { einmalig: t.einmalig } : {}),
+              ...(t.abschluss !== undefined ? { abschluss: t.abschluss } : {}),
             }))
             .filter(t => t.title.length > 0 && t.description.length > 0);
           if (normalized.length === 0) {
@@ -3339,6 +3425,7 @@ async function handleToolCallKern(
               architecture: str(args, 'architecture'),
               prioritaet: str(args, 'plan_prioritaet'),
               git_branch: str(args, 'git_branch'),
+              wiederkehrend: bool(args, 'wiederkehrend'),
             });
           } catch (e) {
             if (/Prioritaet|git_branch/i.test(String((e as Error)?.message))) return { success: false, message: (e as Error).message };
@@ -3350,6 +3437,17 @@ async function handleToolCallKern(
             message: `Plan ${neu.kurz_id ?? neu.id} "${neu.name}" angelegt${neu.aktiv ? ' und aktiv' : ' (nicht aktiv — plan(aktivieren) schaltet um)'}`,
             ...planKontext(neu),
           };
+        }
+        case 'durchlauf_abschliessen': {
+          // P3-T16: Rueckfall zur automatischen Rueckstellung (Schalter wiederkehr_plaene, Entscheidung Koordinator 28878)
+          const { schliesseDurchlaufAb } = await import('@synapse/core');
+          return await schliesseDurchlaufAb(project, str(args, 'plan_id')) as unknown as Record<string, unknown>;
+        }
+        case 'standard_plaene': {
+          // P3-T16: die fuenf Standardplaene anlegen bzw. nachruesten (Standard Vorschau)
+          if (args.vorschau !== undefined && typeof args.vorschau !== 'boolean') return { success: false, message: 'vorschau muss boolean sein' };
+          const { legeStandardPlaeneAn } = await import('@synapse/core');
+          return await legeStandardPlaeneAn(project, { vorschau: args.vorschau !== false, auswahl: strArray(args, 'vorlagen') }) as unknown as Record<string, unknown>;
         }
         case 'aktivieren': {
           const { aktivierePlan, planKontext } = await import('@synapse/core');
@@ -3625,13 +3723,25 @@ async function handleToolCallKern(
           const toAgentParam = args.to_agent;
           const inboxContent = reqStr(args, 'content');
           if (Array.isArray(toAgentParam)) {
-            const results = await Promise.all(
-              toAgentParam.map((t: string) => postToInbox(fromAgent, t, inboxContent, reqStr(args, 'project')))
-            );
-            return { success: true, results, count: results.length, action: 'inbox_send' };
+            // P22-T210: je Empfaenger pruefen; unbekannte melden, statt still zu schreiben oder alle abzubrechen.
+            const settled = await Promise.allSettled(
+              toAgentParam.map((t: string) => postToInbox(fromAgent, t, inboxContent, reqStr(args, 'project'), { pruefeEmpfaenger: true })));
+            const andere = settled.find(s => s.status === 'rejected' && (s.reason as { code?: unknown })?.code !== 'empfaenger_unbekannt');
+            if (andere && andere.status === 'rejected') throw andere.reason;
+            const fehler = settled.flatMap((s, i) => s.status === 'rejected'
+              ? [{ to_agent: toAgentParam[i], error: 'empfaenger_unbekannt', ...((s.reason as { details?: Record<string, unknown> }).details ?? {}) }] : []);
+            const results = settled.flatMap(s => s.status === 'fulfilled' ? [s.value] : []);
+            return { success: fehler.length === 0, results, count: results.length, ...(fehler.length ? { fehler } : {}), action: 'inbox_send' };
           }
-          const inboxResult = await postToInbox(fromAgent, reqStr(args, 'to_agent'), inboxContent, reqStr(args, 'project'));
-          return { success: true, ...inboxResult, action: 'inbox_send' };
+          // P22-T210: Tool-Eingang prueft den Empfaenger (Schalter inbox_empfaenger_pruefen); unbekannt -> success:false statt NULL-Zeile.
+          try {
+            const inboxResult = await postToInbox(fromAgent, reqStr(args, 'to_agent'), inboxContent, reqStr(args, 'project'), { pruefeEmpfaenger: true });
+            return { success: true, ...inboxResult, action: 'inbox_send' };
+          } catch (err) {
+            const e = err as { code?: unknown; details?: Record<string, unknown> };
+            if (e?.code === 'empfaenger_unbekannt') return { success: false, error: 'empfaenger_unbekannt', ...(e.details ?? {}), action: 'inbox_send' };
+            throw err;
+          }
         }
         case 'inbox_check': {
           const inboxAgent = reqStr(args, 'agent_name');
@@ -4025,6 +4135,9 @@ async function handleToolCallKern(
     // 10. SPECIALIST — nur ueber MCP Server (stdio) verfuegbar
     // =================================================================
     case 'specialist': {
+      // P22-T116: runtime_* ueber denselben core-Handler wie stdio (Akteur aus dem Ausweis-Aufrufkontext).
+      const runtimeErgebnis = await fuehreRuntimeAgentenAktion(args as Record<string, unknown>);
+      if (runtimeErgebnis) return runtimeErgebnis;
       const { fuehreSpecialistIdentitaetsAktion } = await import('@synapse/core');
       const identityResult = await fuehreSpecialistIdentitaetsAktion(args);
       if (identityResult) return identityResult;
@@ -4149,6 +4262,14 @@ async function handleToolCallKern(
           // Einzelner Spezialist
           const row = await getWrapperStatus(name, project).catch(() => null);
           if (!row) {
+            // P22-T116 (Schalter runtime_agenten_uebersicht): Identitaets-Agenten per Name finden, wie stdio.
+            const perName = await findeWrapperStatusPerName(name, project);
+            if (perName) {
+              const r2 = perName.row;
+              const connected2 = Date.now() - r2.lastActivity.getTime() < THREE_MIN_MS && r2.status !== 'crashed' && r2.status !== 'stopped';
+              return { success: true, specialist: { ...toSpecialist(r2), identity_id: r2.identityId ?? null }, connected: connected2,
+                wrapperStatus: { via: 'pg_identitaet', lastActivity: r2.lastActivity.toISOString() }, debug: perName.debug };
+            }
             return { success: false, message: `Spezialist "${name}" nicht gefunden.` };
           }
           const connected = Date.now() - row.lastActivity.getTime() < THREE_MIN_MS
@@ -4182,6 +4303,9 @@ async function handleToolCallKern(
             ? rows[0].lastActivity.toISOString()
             : new Date().toISOString(),
           ...ausblendHinweis(auswahl),
+          // P22-T116: Uebersicht aller Runtime-Agenten (nur Schalter EIN), wie stdio.
+          // P22-T125 R1: auch bei leerem Projekt (eigene Zeile des Aufrufers wird bei Schalter wrapper_status_ursache nachgeladen).
+          ...await leseRuntimeUebersicht(project, rows).then(u => (u ? { runtime_uebersicht: u } : {}), () => ({})),
         };
       }
 
@@ -4190,34 +4314,50 @@ async function handleToolCallKern(
         const name = reqStr(args, 'name');
         const message = reqStr(args, 'message');
         const topic = `synapse_specialist_wake_${name}`;
-        const payload = JSON.stringify({ message, from: 'rest-api', project, timestamp: Date.now() });
+        // P22-T119: echter Absender statt fest 'rest-api' (Schalter wake_echter_absender, Std AUS).
+        const { wakeAbsenderFuer } = await import('@synapse/core');
+        const wa = await wakeAbsenderFuer(project, effectiveAgentId);
+        const payload = JSON.stringify({ message, from: wa.absender, project, timestamp: Date.now() });
         let notifyOk = false;
         let inboxId: number | undefined;
         const wakeErrors: string[] = [];
 
+        // P22-T120 R2: Rueckadresse (Identitaet des Weckers) VORAB bestimmen, atomar im INSERT der wake-Zeile (Schalter wake_antwort_identitaet).
+        const { wakeRueckadresseVorab, wakeReihenfolge } = await import('@synapse/core');
+        const vorab = await wakeRueckadresseVorab(project, wa.absender);
         // Fast path: PG NOTIFY (wrapper.ts hat LISTEN synapse_specialist_wake_<name>)
-        try {
-          await getPool().query('SELECT pg_notify($1, $2)', [topic, payload]);
-          notifyOk = true;
-        } catch (e) {
-          wakeErrors.push(`notify: ${(e as Error).message}`);
-        }
-
+        const notify = async (): Promise<boolean> => {
+          try {
+            await getPool().query('SELECT pg_notify($1, $2)', [topic, payload]);
+            return true;
+          } catch (e) {
+            wakeErrors.push(`notify: ${(e as Error).message}`);
+            return false;
+          }
+        };
         // Persistent fallback: Inbox (wird beim naechsten Heartbeat verarbeitet)
-        try {
-          const r = await postToInbox('rest-api', name, message, project);
-          inboxId = r.id;
-        } catch (e) {
-          wakeErrors.push(`inbox: ${(e as Error).message}`);
-        }
+        const inbox = async (): Promise<number | undefined> => {
+          try {
+            return (await postToInbox(wa.absender, name, message, project, vorab.identity_id ? { fromIdentityId: vorab.identity_id } : undefined)).id;
+          } catch (e) {
+            wakeErrors.push(`inbox: ${(e as Error).message}`);
+            return undefined;
+          }
+        };
+        // Mit Rueckadresse: erst persistente Zeile (inkl. Rueckadresse), Notify NUR nach erfolgreichem INSERT, sonst success=false. Sonst Bestand.
+        const ablauf = await wakeReihenfolge(!!vorab.identity_id, inbox, notify);
+        notifyOk = ablauf.notifyOk; inboxId = ablauf.inboxId;
+        if (ablauf.rueckadresse_fehler) wakeErrors.push(ablauf.rueckadresse_fehler);
+        const rueckadresse = { ...vorab, gesetzt: !!vorab.identity_id && inboxId != null, fehler: ablauf.rueckadresse_fehler };
 
-        const ok = notifyOk || inboxId != null;
+        const ok = ablauf.ok;
         return {
           success: ok,
           name,
           notified: notifyOk,
           inboxId,
           errors: wakeErrors.length > 0 ? wakeErrors : undefined,
+          debug: { absender: wa.absender, absender_quelle: wa.quelle, principal_project: wa.principal_project, schalter: 'wake_echter_absender', rueckadresse },
           message: ok
             ? `Wake gesendet an "${name}" (notify=${notifyOk}, inbox=${inboxId != null})`
             : `Wake-Fehler fuer "${name}": ${wakeErrors.join(', ')}`,
@@ -4254,15 +4394,43 @@ async function handleToolCallKern(
       const queueableActions = ['spawn', 'spawn_batch', 'stop', 'purge', 'update_skill'];
 
       // P22-T82: ort 'container' -> Spawn im Runtime-Container ueber core (dieselbe Stelle wie stdio); ohne ort bzw. 'pc' unveraendert.
+      // P22-T183 B7a: API-Modell + Schalter api_agenten_lauf_intern EIN -> Lauf IM API-Prozess (core, derselbe Weg wie stdio); sonst Bestand.
+      if (actionStr === 'spawn') {
+        const { spawneAlsApiLauf } = await import('@synapse/core');
+        const a = args as Record<string, unknown>;
+        const apiLauf = await spawneAlsApiLauf({ ...a, project, agent_id: effectiveAgentId ?? a.agent_id } as Parameters<typeof spawneAlsApiLauf>[0]);
+        if (apiLauf) return apiLauf;
+      }
+      // P22-T183 B7d: stop fuer einen Agenten mit API-Lauf -> Status gestoppt; ohne Lauf Bestand (Daemon).
+      if (actionStr === 'stop') {
+        const { stoppeAlsApiLauf } = await import('@synapse/core');
+        const a = args as Record<string, unknown>;
+        const apiStop = await stoppeAlsApiLauf(project, a.name, effectiveAgentId ?? a.agent_id);
+        if (apiStop) return apiStop;
+      }
+      // P22-T334 K4 (Schalter spawn_ort_ableiten, Std AUS): ohne ort Ort aus dem Startort von Ziel bzw. Aufrufer ableiten; 'pc' ohne
+      // verbundenen PC-Daemon sofort abweisen statt 30 s expired; die Antwort nennt ort/ort_quelle. K6/K10: Fehlantworten mit Stand der
+      // Agentenverwaltung bzw. Beispielaufruf (eigene Schalter). AUS = Bestand.
+      let spawnOrtWahl: import('@synapse/core').SpawnOrtWahl | null = null;
       if (actionStr === 'spawn' || actionStr === 'spawn_batch') {
-        const { leseSpawnOrt, spawneImContainer, spawneBatchImContainer } = await import('@synapse/core');
+        const { leseSpawnOrt, spawneImContainer, spawneBatchImContainer, waehleSpawnOrt, pcDaemonAbweisung, mitSpawnOrt, ergaenzeFehlerHilfen } = await import('@synapse/core');
+        const roh = args as Record<string, unknown>;
         let ort: string | null;
-        try { ort = leseSpawnOrt((args as Record<string, unknown>).ort); } catch { return { success: false, error: 'ort_ungueltig', message: "ort: 'pc' (Standard) oder 'container'" }; }
+        try { ort = leseSpawnOrt(roh.ort); } catch { return { success: false, error: 'ort_ungueltig', message: "ort: 'pc' (Standard) oder 'container'" }; }
+        if (ort === null) {
+          spawnOrtWahl = await waehleSpawnOrt({ project, action: actionStr, name: roh.name, model: roh.model, specialists: roh.specialists });
+          if (spawnOrtWahl?.ort === 'container') ort = 'container';
+          else if (spawnOrtWahl) {
+            const abweisung = await pcDaemonAbweisung(project, spawnOrtWahl, actionStr);
+            if (abweisung) return ergaenzeFehlerHilfen(abweisung, { tool: 'specialist', action: actionStr, project });
+          }
+        }
         if (ort === 'container') {
-          const a: Record<string, unknown> = { ...(args as Record<string, unknown>), project, agent_id: effectiveAgentId ?? (args as Record<string, unknown>).agent_id };
-          return actionStr === 'spawn'
+          const a: Record<string, unknown> = { ...roh, project, agent_id: effectiveAgentId ?? roh.agent_id };
+          const r = actionStr === 'spawn'
             ? await spawneImContainer(a as unknown as Parameters<typeof spawneImContainer>[0])
             : await spawneBatchImContainer(project, a.specialists, a.agent_id);
+          return ergaenzeFehlerHilfen(spawnOrtWahl ? await mitSpawnOrt(r, spawnOrtWahl) : r, { tool: 'specialist', action: actionStr, project });
         }
       }
 
@@ -4297,7 +4465,11 @@ async function handleToolCallKern(
           projectPath: String(jobArgs.project_path ?? ''),
           keepAliveStandard: false,
         });
-        if (!gebaut.ok) return { success: false, error: 'invalid_spawn_args', message: gebaut.fehler };
+        if (!gebaut.ok) {
+          // P22-T334 K10/K6: Beispielaufruf bzw. Stand der Agentenverwaltung (Schalter aufruf_hilfen / agentenverwaltung_stand, Std AUS).
+          const { ergaenzeFehlerHilfen } = await import('@synapse/core');
+          return ergaenzeFehlerHilfen({ success: false, error: 'invalid_spawn_args', message: gebaut.fehler }, { tool: 'specialist', action: actionStr, project });
+        }
         jobArgs = gebaut.args;
       }
       try {
@@ -4307,15 +4479,16 @@ async function handleToolCallKern(
           args: jobArgs,
         });
         const result = await waitForSpecialistJob(id, actionStr === 'stop' ? 135_000 : 60_000);
-        if (result.status === 'done') {
-          return result.result ?? { success: true, message: 'Spezialist-Aktion erfolgreich' };
-        }
-        return {
-          success: false,
-          status: result.status,
-          error: result.error,
-          message: result.message ?? 'Spezialist-Aktion fehlgeschlagen oder timeout. Pruefe ob FileWatcher-Daemon laeuft und das Projekt aktiv ist.',
-        };
+        const fertig = result.status === 'done'
+          ? result.result ?? { success: true, message: 'Spezialist-Aktion erfolgreich' }
+          : {
+            success: false,
+            status: result.status,
+            error: result.error,
+            message: result.message ?? 'Spezialist-Aktion fehlgeschlagen oder timeout. Pruefe ob FileWatcher-Daemon laeuft und das Projekt aktiv ist.',
+          };
+        // P22-T334 K4: gewaehlter Ort (spawn_ort_ableiten) in der Antwort; ohne Wahl unveraendert.
+        return spawnOrtWahl ? await (await import('@synapse/core')).mitSpawnOrt(fertig, spawnOrtWahl) : fertig;
       } catch (err) {
         return { success: false, error: 'queue_failure', message: String(err) };
       }
@@ -4467,7 +4640,7 @@ async function handleToolCallKern(
       if (istKontextprofilAdminAction(action as string)) return (await fuehreHinweisprofilAdminAus(action as string, args, effectiveAgentId)) ?? fuehreKontextprofilAdminAus(action as string, args, effectiveAgentId);
       if (istJevAdminAction(action)) return await fuehreJevAdminAus(action as string, args, effectiveAgentId);
       // P22-T13 Paket D: Profilverwaltung (Akteur nur aus User-Herkunft/Tokenpruefung, nie aus Argumenten).
-      if (istW1bAdminAction(action as string)) return await fuehreW1bAdminAus(action as string, args);
+      if (istW1bAdminAction(action as string)) return await fuehreAdminSchlankAus(action as string, args, () => fuehreW1bAdminAus(action as string, args));
       switch (action) {
         case 'migrate':
           return { success: false, error: 'Action "migrate" ist nur ueber MCP Server (stdio) verfuegbar' };
@@ -4630,7 +4803,8 @@ async function handleToolCallKern(
           };
         }
         default:
-          return { success: false, error: `Unbekannte admin action: "${action}"` };
+          // P23-T10: kein enum mehr im Schema - unbekannte Aktion mit aehnlichen Treffern + Fall-Skill.
+          return await adminUnbekannteAktion(String(action ?? ''), ['migrate', 'restore', 'save_idea', 'confirm_idea', 'index_media', 'index_stats', 'detailed_stats', ...JEV_ADMIN_ACTIONS, ...KONTEXTPROFIL_ADMIN_ACTIONS, ...W1B_ADMIN_ACTIONS]);
       }
     }
 
@@ -4662,7 +4836,8 @@ async function handleToolCallKern(
     // Etappe C (P4-T67/T70): die Asset-Weiche aus core haengt NACH der Bestandsantwort nur Zusatzfelder an;
     // ohne Asset-Eintraege im Projekt bleibt jede Antwort byte-gleich. Spiegel: mcp-server consolidated/code-intel.ts.
     // P13-T34/A16: mitCodeIntelAnsicht liefert ohne ansicht-Parameter unveraendert den Bestand.
-    case 'code_intel': return mitCodeIntelAnsicht(action, args, effectiveAgentId, () => mitCodeIntelSchatten(action!, args, async () => ergaenzeCodeIntelAntwort(action, args, await (async (): Promise<Record<string, unknown>> => {
+    // P18-T109: project="rev-…" -> Reverse-Eintrag (Schalter reverse_intel_abruf); null = Bestand. Spiegel: mcp-server code-intel.ts.
+    case 'code_intel': return (str(args,'artefakt_id') ? await fuehreArtefaktDateiAufrufAus({...args,action:'code_intel',intel_action:action},effectiveAgentId) : null) ?? (await leiteReverseIntelUm('code_intel', args, effectiveAgentId)) ?? mitCodeIntelAnsicht(action, args, effectiveAgentId, () => mitCodeIntelSchatten(action!, args, async () => ergaenzeCodeIntelAntwort(action, args, await (async (): Promise<Record<string, unknown>> => {
       const project = reqStr(args, 'project');
       switch (action) {
         case 'tree': {
@@ -4813,6 +4988,7 @@ async function handleToolCallKern(
     // =================================================================
     case 'files_batch':
     case 'files': {
+      if(str(args,'artefakt_id'))return fuehreArtefaktDateiAufrufAus(args,effectiveAgentId);
       const project = reqStr(args, 'project');
       const agentId = resolveAgentId(str(args, 'agent_id')) ?? undefined;
       if (action === 'task_zuordnen') return ordneFileTasksZu({ project, agent_id: agentId, task_id: reqStr(args, 'task_id'),
@@ -4838,7 +5014,13 @@ async function handleToolCallKern(
       if (pfadFehler) return pfadFehler;
 
 
+      // P22-T216: Dateilisten mit Alias (file_path <-> files), Fehler mit Beispiel (core waehleReservierungsDateiliste).
+      const dateiliste = (name: 'file_path' | 'files', required: boolean): string[] => {
+        const alias = name === 'file_path' ? 'files' : 'file_path';
+        return waehleReservierungsDateiliste({ action: action ?? '', name, alias, wert: strArray(args, name), aliasWert: strArray(args, alias), required });
+      };
       const reservationPaths = (key: string, required = false): string[] => {
+        if (key === 'file_path' || key === 'files') return dateiliste(key, required);
         const raw = strArray(args, key);
         if (!raw || raw.length === 0) {
           if (required) throw new Error(`Parameter "${key}" ist erforderlich`);
@@ -4860,7 +5042,7 @@ async function handleToolCallKern(
       }
       if (action === "coedit_no_changes") {
         if (!agentId) throw new Error("agent_id ist fuer coedit_no_changes erforderlich");
-        return markCoeditNoChanges({ project, plan_id: reqStr(args, "plan_id"), agent_id: agentId, files: reservationPaths("files", true) });
+        return markCoeditNoChanges({ project, plan_id: reqStr(args, "plan_id"), agent_id: agentId, files: reservationPaths("files", true), zurueckziehen: bool(args, "zurueckziehen") === true });
       }
       if (action === "shared_plan_status") {
         if (!agentId) throw new Error("agent_id ist fuer shared_plan_status erforderlich");
@@ -5214,7 +5396,11 @@ async function handleToolCallKern(
             plan_id: planId,
             agent_id: agentId,
             ops: (opsRaw as import('@synapse/core').FileBatchOp[]).map((op) => ({ ...op, task_id: op.task_id ?? str(args, 'task_id') })),
+            task_id: str(args, 'task_id'),
             op_index: num(args, 'op_index'),
+            // P6-T51: ohne op_index haengt plan_update an; ersetzen_alle ersetzt alle eigenen Ops.
+            anhaengen: args.anhaengen === true,
+            ersetzen_alle: args.ersetzen_alle === true,
             open_for_coedit: typeof args.open_for_coedit === 'boolean' ? args.open_for_coedit as boolean : undefined,
             reason: str(args, 'reason'),
           });
@@ -5531,7 +5717,8 @@ async function handleToolCallKern(
           const replaceStr = reqStr(args, 'replace');
           // P15-T10: ohne replace_all muss der Suchtext genau einmal vorkommen — sonst nichts schreiben
           // (vorher: alle Vorkommen ersetzt, 0 Treffer meldete success:true).
-          const sr = searchReplaceEindeutig(currentContent, searchStr, replaceStr, bool(args, 'replace_all') === true);
+          const sr = searchReplaceEindeutig(currentContent, searchStr, replaceStr, bool(args, 'replace_all') === true,
+            { regex: args.regex === true, flags: typeof args.flags === 'string' ? args.flags : undefined });
           if (!sr.ok) {
             return {
               success: false,
@@ -5601,7 +5788,15 @@ async function handleToolCallKern(
       const shellAction = str(args, 'action') ?? 'exec';
 
       if (shellAction === 'get_stream') {
-        return { success: false, error: 'get_stream via REST-API noch nicht implementiert' };
+        // P22-T208/T243: neue Zeilen eines (auch laufenden) Jobs aus PG; Cursor seit_zeile, gedeckelt, mit Hinweis.
+        const jobId = str(args, 'id');
+        if (!jobId || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(jobId)) {
+          return { success: false, error: 'invalid_job_id', message: 'get_stream ueber die API braucht id = Job-UUID (aus der exec-Antwort bzw. shell(history)); stream_id gilt nur lokal (stdio).' };
+        }
+        const stand = await leseShellAusgabeNeu(jobId, { seit_zeile: num(args, 'seit_zeile'), tail_lines: num(args, 'tail_lines') });
+        if (stand === null) return { success: false, error: 'unknown_job', message: `Job ${jobId} nicht gefunden` };
+        if (stand === undefined) return { success: false, error: 'shell_ausgabe_funktion_aus', message: 'Produkt-Schalter shell_ausgabe_voll ist aus: Ausgabe laufender Jobs gibt es erst nach dem Ende per shell(get|log, id).' };
+        return { success: true, ...stand };
       }
 
       if (shellAction === 'history') {
@@ -5627,20 +5822,37 @@ async function handleToolCallKern(
         return { success: true, job };
       }
 
+      if (shellAction === 'log_loeschen') {
+        return {success:true,...await entferneLogStrom(reqStr(args,'project'),reqStr(args,'log_strom'),resolveAgentId(effectiveAgentId??str(args,'agent_id'))??'')};
+      }
+
       if (shellAction === 'log') {
+        const strom=str(args,'log_strom');
+        if(strom) {
+          const project=reqStr(args,'project');
+          const schalter=await logStromSchalter(project);
+          if(!schalter.aktiv)return {success:false,error:'log_strom_funktion_aus',schalter};
+          return {success:true,...await leseLogStromEnde(project,strom,num(args,'tail_lines'))};
+        }
         const id = reqStr(args, 'id');
         if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) {
           return { success: false, error: 'invalid_job_id', message: `"${id}" ist keine Job-UUID${/^[0-9a-f]{16}$/i.test(id) ? ' (das ist eine stream_id)' : ''} — nutze das id-Feld der exec-Antwort oder shell(history).` };
         }
         const query = str(args, 'query');
-        if (query) {
-          const result = await searchShellJobLog(id, query, {
+        const filter = str(args, 'filter');
+        if (query || filter) {
+          const result = await searchShellJobLog(id, query ?? '', {
             regex: bool(args, 'regex') === true,
             case_sensitive: bool(args, 'case_sensitive') === true,
             max_matches: num(args, 'max_matches'),
+            // P22-T243: Umgebung, Filter und Bereich der Suche (wirken mit Schalter shell_ausgabe_voll).
+            kontext_zeilen: num(args, 'kontext_zeilen'),
+            filter,
+            from_line: num(args, 'from_line'),
+            to_line: num(args, 'to_line'),
           });
           if (!result) return { success: false, error: 'unknown_job', message: `Job ${id} nicht gefunden` };
-          return { success: true, ...result };
+          return { success: !result.error, ...result };
         }
         const result = await getShellJobLogLines(id, num(args, 'from_line'), num(args, 'to_line'));
         if (!result) return { success: false, error: 'unknown_job', message: `Job ${id} nicht gefunden` };
@@ -5710,6 +5922,12 @@ async function handleToolCallKern(
 
       const project = reqStr(args, 'project');
       const command = reqStr(args, 'command');
+      const strom = str(args, 'log_strom');
+      if(strom !== undefined){
+        try{pruefeLogStromName(strom);}catch{return {success:false,error:'log_strom_name_ungueltig'};}
+        const s=await logStromSchalter(project);
+        if(!s.aktiv)return {success:false,error:'log_strom_funktion_aus',schalter:s};
+      }
       const cwdRel = str(args, 'cwd_relative');
       const tailLines = num(args, 'tail_lines');
       // SH-1: timeout_ms ist kein Tool-Parameter mehr. Es wurde von Agenten
@@ -5730,7 +5948,18 @@ async function handleToolCallKern(
         target = 'local';
       } else {
         const alive = await isDaemonAliveForProject(project).catch(() => false);
-        target = alive ? 'local' : 'workspace';
+        // P16-T24 (memory regel-container-pruefcontainer-ein-container-workspace-nur-auf-anweisung, User 08.11.2026):
+        // auto startet NIE einen Workspace als Ersatzweg. Ohne PC-Daemon klare Meldung; Workspace nur explizit
+        // (target:"workspace" / isolated:true) auf Anweisung des Users.
+        if (!alive) {
+          return {
+            success: false,
+            executed_via: 'keiner',
+            error: 'kein_pc_daemon',
+            message: 'Kein PC-Daemon erreichbar. Synapse startet keinen Workspace als Ersatz; ein Workspace nur auf Anweisung des Users (workspace start), danach target:"workspace".',
+          };
+        }
+        target = 'local';
       }
 
       if (target === 'workspace') {
@@ -5756,13 +5985,15 @@ async function handleToolCallKern(
             ...shellSicherungsParameter(args),
             workingDir: cwdRel ? `/workspace/${cwdRel.replace(/^\/+/, '')}` : undefined,
             workspace: str(args, 'workspace'),
+            log_strom: strom,
           });
           const tail = tailLines && r.stdout
             ? r.stdout.split('\n').slice(-tailLines)
             : r.stdout.split('\n');
           // P23-T3: stufe rueckfrage ohne Lage-Baum (Schalter tool_antworten_schlank).
           return await schlankeShellRueckfrageWennAktiv(project, {
-            success: r.exitCode === 0 && !r.timedOut,
+            success: r.exitCode === 0 && !r.timedOut && !r.log_strom_unvollstaendig,
+            ...(r.log_strom_unvollstaendig ? {log_strom_unvollstaendig:true,message:'Log-Strom-Uebertragung unvollstaendig.'} : {}),
             executed_via: 'workspace',
             status: r.status??(r.timedOut ? 'timeout' : (r.exitCode === 0 ? 'done' : 'failed')),
             ...shellSicherungsAntwortAus(r as unknown as Record<string,unknown>),
@@ -5772,7 +6003,8 @@ async function handleToolCallKern(
             exit_code: r.exitCode,
             ...(r.quellen_pruefung_ausstehend?{quellen_pruefung_ausstehend:true,...(r.id?{id:r.id}:{})}:{}),
             ...(r.quellen_wiederhergestellt?.length?{quellen_wiederhergestellt:r.quellen_wiederhergestellt,...(r.id?{id:r.id}:{})}:{}),
-            tail,
+            // P22-T243: ohne tail_lines war tail bisher die ganze stdout - jetzt gedeckelt (Schalter shell_ausgabe_voll).
+            ...await begrenzeShellTail(project, tail, tailLines),
             stderr_tail: r.stderr ? r.stderr.split('\n').slice(-20) : undefined,
             duration_ms: r.durationMs,
             ...(r.timedOut
@@ -5801,12 +6033,13 @@ async function handleToolCallKern(
         ...shellSicherungsParameter(args),
         cwd_relative: cwdRel,
         timeout_ms: timeoutMs,
-        tail_lines: tailLines,
+        tail_lines: await begrenzeShellTailLines(project, tailLines),
         // SH-4: gehoert in den Schluessel — derselbe Build im Container und auf
         // dem Daemon sind zwei Ergebnisse, nicht eines.
         target,
         workspace: str(args, 'workspace'),
         force: bool(args, 'force') === true,
+        log_strom: str(args, 'log_strom'),
         // Attribution: args.agent_id ist im Cloud-Pfad bereits aus dem Header
         // befuellt (deriveAgentIdFromHeaders) bzw. vom Caller gesetzt; Spezialist
         // faellt ueber resolveAgentId auf SYNAPSE_AGENT_NAME zurueck.
@@ -5829,7 +6062,8 @@ async function handleToolCallKern(
         status: result.status,
         stream_id: result.stream_id,
         exit_code: result.exit_code,
-        tail: result.tail,
+        // P22-T243: tail gedeckelt (Schalter shell_ausgabe_voll), volle Ausgabe per shell(log, id).
+        ...await begrenzeShellTail(project, result.tail, tailLines),
         error: result.error,
         // Beim Anhaengen erklaert die Meldung aus enqueue, WARUM kein eigener
         // Lauf gestartet wurde — die haette das Job-Ergebnis sonst ueberschrieben.
@@ -5936,7 +6170,8 @@ async function handleToolCallKern(
     // ARTEFAKT (Hauptagent) — Orchestrierung in services/agent-runtime/artefakt-tool.ts
     // =================================================================
     case 'artefakt': {
-      return zeigeArtefakt(args, effectiveAgentId);
+      // P22-T141: zeigen (Main-Session) plus vorlieben/vorbild/versuch (Design-Gedaechtnis, jede Identitaet).
+      return fuehreArtefaktAus(args, effectiveAgentId);
     }
 
     case 'guide': {
@@ -5953,7 +6188,8 @@ async function handleToolCallKern(
         };
       }
 
-      const toolGuide = TOOL_GUIDES[toolName];
+      // P22-T131: Ausweis-Parameter im Guide als agent_kennung bei Schalter agent_kennung_werbung EIN (global).
+      const toolGuide = await guideFuerKennung(TOOL_GUIDES[toolName]);
       if (!toolGuide) {
         return {
           success: false,
@@ -6293,6 +6529,23 @@ async function toolsListeErgebnis(headers: Record<string, unknown>, mainAccess: 
 }
 
 /**
+ * P22-T155 (R4): Abweisung VOR mitAgentToolAufruf (Hauptagenten-Profil, Sessionbindung) protokollieren. Absender nur lesend aus
+ * dem Ausweis (absenderFuerAbweisung, keine Rechte, kein Lauf); identity_id nur im Heimatprojekt des Ausweises. args_preview
+ * ohne Ausweisfelder, logToolCall schwaerzt wie bei jedem Aufruf. Best-effort.
+ */
+async function protokolliereFruehAbweisung(toolName: string, args: Record<string, unknown>, transportToken: string | undefined,
+  agentId: string | null, antwort: { error: string } & Record<string, unknown>): Promise<void> {
+  try {
+    const a = await absenderFuerAbweisung(args, transportToken);
+    const { token: _token, agent_kennung: _kennung, ...rest } = args;
+    const project = (typeof args.project === 'string' && args.project ? args.project : null) ?? a?.project ?? null;
+    await logToolCall({ agentId: a?.agent_id ?? agentId ?? (typeof args.agent_id === 'string' ? args.agent_id : null), project,
+      source: 'cloud', tool: toolName, action: typeof args.action === 'string' ? args.action : null, argsPreview: toolArgsVorschau(rest),
+      ok: false, error: antwort.error, result: JSON.stringify(antwort), absender: a && a.project === project ? a : null });
+  } catch { /* Audit ist best-effort */ }
+}
+
+/**
  * P10-T51 (K2, N5): EIN tools/call-Weg fuer POST / und POST /mcp/messages.
  * Vorher stand derselbe Block zweimal in den Routen; dem Root-Weg fehlte attachWerkzeugRegeln.
  * Die Huelle (Text + structuredContent aus demselben Objekt, kompakt, null-Felder weg,
@@ -6307,6 +6560,7 @@ async function fuehreToolsCallAus(
   access: MainToolAccess,
   agentTransportToken?: string,
   herkunft?: string,
+  plattformLauf?: string,
 ): Promise<unknown> {
   // P22-T13 K16.1: Originalargumente VOR jeder serverseitigen Vorbelegung sichern.
   const explizitArgs: Record<string, unknown> = { ...toolArgs };
@@ -6316,9 +6570,10 @@ async function fuehreToolsCallAus(
   const profilFehler = (access.profile === 'main-synapse' || access.error)
     ? mainToolAblehnung(toolName, toolArgs, access, MCP_TOOLS, { tokenAufruf: striktMain }) : null;
   if (profilFehler) {
-    return baueToolErgebnis({ success: false, error: profilFehler,
-      message: 'Werkzeug durch Hauptagenten-Profil oder Sessionbindung abgelehnt.' },
-      { tool: toolName, isError: true, strukturiert: true });
+    const ablehnung = { success: false, error: profilFehler,
+      message: 'Werkzeug durch Hauptagenten-Profil oder Sessionbindung abgelehnt.' };
+    void protokolliereFruehAbweisung(toolName, explizitArgs, agentTransportToken, access.agentId ?? derivedAgentId ?? null, ablehnung);
+    return baueToolErgebnis(ablehnung, { tool: toolName, isError: true, strukturiert: true });
   }
   if (access.agentId) toolArgs.agent_id = access.agentId;
   if (hauptagentSession && access.profile === 'artefakt-only') {
@@ -6330,11 +6585,17 @@ async function fuehreToolsCallAus(
         error: 'hauptagent_nur_artefakt',
         message: 'Diese Verbindung gehoert einer Hauptagenten-Session und ist auf das Tool "artefakt" beschraenkt.',
       };
+      void protokolliereFruehAbweisung(toolName, explizitArgs, agentTransportToken, access.agentId ?? null, ablehnung);
       return baueToolErgebnis(ablehnung, { tool: toolName, isError: true, strukturiert: true });
     }
     toolArgs.session_id = hauptagentSession;
   } else if (toolName === 'artefakt' && hauptagentSession) {
     toolArgs.session_id = hauptagentSession;
+  } else if (toolName === 'artefakt' && access.profile === 'main-synapse' && !access.error && access.identityId
+    && access.sessionId === 'identitaet-' + access.identityId) {
+    // P22-T138: der dauerhafte Main (P22-T70) schickt bewusst keinen Session-Header. mainToolAccess hat Bearer und Ausweis
+    // geprueft und 'identitaet-<id>' gesetzt; artefakt-tool.ts bildet das auf die Session des laufenden Turns ab.
+    toolArgs.session_id = access.sessionId;
   } else if (toolName === 'artefakt') {
     // Ohne Hauptagenten-Header gibt es keine Session-Bindung: ein selbst
     // mitgeschicktes session_id waere eine Identitaets-Behauptung.
@@ -6359,12 +6620,16 @@ async function fuehreToolsCallAus(
     args: toolArgs,
   };
   if (kontext.antwort?.success === false) {
+    // P22-T155: identity_id aus geprueftem ALS; bei frueher Abweisung ohne Principal (z. B. unbekannter_parameter) der lesend
+    // aufgeloeste Absender (kontext.absender, nur im Heimatprojekt des Ausweises). args_preview geschwaerzt wie bei jedem Aufruf.
+    const projekt = kontext.principal?.project ?? (typeof toolArgs.project === 'string' && toolArgs.project ? toolArgs.project : null)
+      ?? kontext.absender?.project ?? null;
     void logToolCall({
-      // Behaupteter Text fuer die Diagnose; identity_id stammt ausschliesslich aus geprueftem ALS.
-      agentId: kontext.principal?.agent_id ?? (typeof toolArgs.agent_id === 'string' ? toolArgs.agent_id : null),
-      project: kontext.principal?.project ?? (typeof toolArgs.project === 'string' ? toolArgs.project : null),
-      source: 'cloud', tool: toolName, action: String(toolArgs.action ?? ''), ok: false,
-      error: String(kontext.antwort.error), result: JSON.stringify(kontext.antwort) });
+      agentId: kontext.principal?.agent_id ?? kontext.absender?.agent_id
+        ?? (typeof toolArgs.agent_id === 'string' ? toolArgs.agent_id : null) ?? derivedAgentId ?? null,
+      project: projekt, source: 'cloud', tool: toolName, action: String(toolArgs.action ?? ''), ok: false,
+      argsPreview: toolArgsVorschau(toolArgs), error: String(kontext.antwort.error), result: JSON.stringify(kontext.antwort),
+      absender: kontext.absender && kontext.absender.project === projekt ? kontext.absender : null });
     return baueToolErgebnis(await haengeFallSkillHinweisAn(kontext.antwort, toolName, fallOpt), { tool: toolName, isError: true, strukturiert: true });
   }
   const effectiveAgentId = kontext.principal?.agent_id ?? (typeof toolArgs.agent_id === 'string'
@@ -6422,7 +6687,20 @@ async function fuehreToolsCallAus(
     // projiziert (neues Objekt; ohne Snapshot/Schalter antwortanpassung identisch = t109).
     const agentErgebnis = projiziereToolAntwort(await haengeFallSkillHinweisAn(toolResult, toolName, fallOpt), toolName, typeof toolArgs.action === 'string' ? toolArgs.action : undefined);
     // OpenAI-Empfehlung: strukturierte Ausgabe zusaetzlich zum Text (muss zum outputSchema passen).
-    result = haengeMcpBilderAn(baueToolErgebnis(agentErgebnis, { tool: toolName, strukturiert: true }), bilder);
+    // P22-T310: dieselbe Seitengroesse (Modellfenster) und derselbe Ueberlauf/Weiterlese-Aufruf fuer ALLE Agenten. Nur mit
+    // geprueftem Principal (Modell/Projekt bekannt); Schalter tool_ausgabe_seiten AUS oder unbekanntes Fenster = Bestand.
+    // Pruefer-Fix: bei aktiver Seitengrenze gilt NUR sie (auf der ungeschnittenen Antwort). Der T191-Ueberlauf (antwort_max_bytes)
+    // laeuft nur, wenn sie aus ist (debug null = Bestand byte-gleich) oder nicht greifen konnte (nicht_moeglich); sonst schnitte T191
+    // zuerst mit seinem Budget und T310 saehe nur noch eine Seite ohne seiten_bytes.
+    const p310Aktion = typeof toolArgs.action === 'string' ? toolArgs.action : undefined;
+    const p310Projekt = kontext.principal?.project ?? (typeof toolArgs.project === 'string' && toolArgs.project ? toolArgs.project : null);
+    const p310 = kontext.principal && p310Projekt
+      ? await begrenzeAntwortFuerAgent(agentErgebnis, { identity_id: kontext.principal.identitaet.id, agent_id: kontext.principal.agent_id ?? null,
+        project: p310Projekt, main: access.profile === 'main-synapse' }, toolName, p310Aktion ?? null)
+      : null;
+    const p310Greift = !!p310?.debug && p310.debug.art !== 'nicht_moeglich';
+    const p310Antwort = p310Greift && p310 ? p310.ergebnis : await begrenzeArtefaktWerkzeugAntwort(agentErgebnis, toolArgs, toolName, p310Aktion);
+    result = haengeMcpBilderAn(baueToolErgebnis(p310Antwort, { tool: toolName, strukturiert: true }), bilder);
   } catch (toolErr) {
     // Tool-Fehler (z.B. fehlender Pflicht-Parameter wie file_path) als
     // MCP tool-result mit isError zurueckgeben — NICHT als HTTP 500.
@@ -6463,12 +6741,36 @@ async function fuehreToolsCallAus(
     result: _logResult,
   });
   return result;
-  }, agentTransportToken, ERLAUBTE_PARAMETER.get(toolName), { originalArgs: explizitArgs, vorbelegt, herkunft });
+  }, agentTransportToken, ERLAUBTE_PARAMETER.get(toolName), { originalArgs: explizitArgs, vorbelegt, herkunft, plattformLauf });
+}
+
+/**
+ * P22-T183 B4: Werkzeuge des API-Laufs IM API-Prozess (kein HTTP, keine MCP-Bruecke). Dieselben Wege wie POST / mit Ausweis:
+ * tools/list = toolsListeErgebnis (Gate-Liste des Profils), tools/call = fuehreToolsCallAus (Profil, Gate, Audit). Keine neuen
+ * Rechte (Entscheid F3): main = Identitaetsweg des Hauptagenten wie mainToolAccess mit Identitaets-Bearer (die Identitaet hat der
+ * Lauf selbst geprueft), sonst der Ausweis-Weg eines Arbeitsagenten/Koordinators wie mit Bearer agent:identitaet + Ausweis.
+ */
+export function apiLaufZugang(identityId: string, main: boolean): MainToolAccess {
+  return main ? { profile: 'main-synapse', sessionId: 'identitaet-' + identityId, agentId: API_LAUF_MAIN_AGENT_ID, identityId }
+    : { profile: 'artefakt-only', sessionId: null, agentId: null };
+}
+const API_LAUF_KOPF = { 'user-agent': 'synapse-api-lauf', 'x-synapse-client': 'API-Lauf (synapse-api)' } as const;
+
+export async function apiLaufWerkzeugListe(ausweis: string, access: MainToolAccess): Promise<Array<{ name: string; description?: string; inputSchema?: Record<string, unknown> }>> {
+  const r = await toolsListeErgebnis({ ...API_LAUF_KOPF, 'x-synapse-agent-token': ausweis }, access);
+  return Array.isArray(r.tools) ? r.tools as Array<{ name: string; description?: string; inputSchema?: Record<string, unknown> }> : [];
+}
+
+export async function apiLaufWerkzeugAufruf(name: string, args: Record<string, unknown>, ausweis: string, access: MainToolAccess): Promise<unknown> {
+  return fuehreToolsCallAus(name, { ...args }, undefined, null, access, ausweis, herkunftsortAusKopf(API_LAUF_KOPF));
 }
 
 export async function mcpRoutes(fastify: FastifyInstance): Promise<void> {
   initialisiereAssetKonfliktHinweise();
   initialisiereW1bAnmeldungHinweise();
+  initialisiereLogStromHinweise();
+  // P10-T90: Zwangs-Pin-Hinweise (lesende/nicht gesperrte Ops unter einem Pflicht-Stamm) ueber die Hinweisquellen-Registry.
+  initialisiereZwangsPinHinweise();
   /**
    * GET /mcp/sse - SSE Endpoint für MCP
    */
@@ -6557,6 +6859,8 @@ export async function mcpRoutes(fastify: FastifyInstance): Promise<void> {
             mainAccess,
             typeof request.headers['x-synapse-agent-token'] === 'string' ? request.headers['x-synapse-agent-token'] : undefined,
             herkunftsortAusKopf(request.headers as Record<string, unknown>),
+            // P22-T117: Lauf-Nachweis des Plattform-Laufs (nur Modellanzeige bei chat(anmelden)).
+            typeof request.headers['x-synapse-plattform-lauf'] === 'string' ? request.headers['x-synapse-plattform-lauf'] : undefined,
           );
           break;
         }
@@ -6638,6 +6942,9 @@ export async function mcpRoutes(fastify: FastifyInstance): Promise<void> {
 
         case 'tools/call': {
           // P10-T51 (N5): derselbe Weg wie POST /mcp/messages, siehe fuehreToolsCallAus.
+          // P22-T314: Client weg -> laufende code_intel-Abfrage in PG abbrechen (gilt fuer den Rest dieser Anfrage).
+          // Der SSE-Weg /mcp/messages antwortet sofort mit accepted; dort ist das Schliessen kein Abbruch.
+          setzeAnfrageAbbruch(anfrageAbbruch(reply));
           result = await fuehreToolsCallAus(
             params?.name as string,
             (params?.arguments || {}) as Record<string, unknown>,
@@ -6646,6 +6953,8 @@ export async function mcpRoutes(fastify: FastifyInstance): Promise<void> {
             mainAccess,
             typeof request.headers['x-synapse-agent-token'] === 'string' ? request.headers['x-synapse-agent-token'] : undefined,
             herkunftsortAusKopf(request.headers as Record<string, unknown>),
+            // P22-T117: Lauf-Nachweis des Plattform-Laufs (nur Modellanzeige bei chat(anmelden)).
+            typeof request.headers['x-synapse-plattform-lauf'] === 'string' ? request.headers['x-synapse-plattform-lauf'] : undefined,
           );
           break;
         }

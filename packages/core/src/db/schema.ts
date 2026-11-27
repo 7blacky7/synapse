@@ -38,6 +38,7 @@ import {REVERSE_CODE_STUECKE_SCHEMA_SQL} from './reverse-code-stuecke-schema.js'
 import {REVERSE_VERKNUEPFUNGEN_SCHEMA_SQL} from './reverse-verknuepfungen-schema.js';
 import { AGENTENNETZWERK_SCHEMA_SQL } from './agentennetzwerk-schema.js';
 import {SHELL_ALT_SCHEMA_SQL} from './shell-altbestand-schema.js';
+import {SHELL_LOG_STROM_SCHEMA_SQL} from './shell-log-strom-schema.js'; import {SHELL_AUSGABE_SCHEMA_SQL} from './shell-ausgabe-schema.js';
 import { getPool } from './client.js';
 import {HEX_EXE_FORMATE_SCHEMA_SQL} from './hex-exe-formate-schema.js';
 import {HEX_FORMATE_SCHEMA_SQL} from './hex-formate-schema.js';
@@ -56,6 +57,33 @@ import { HAUPTAGENT_VERLAUF_SCHEMA_SQL } from './hauptagent-verlauf-schema.js';
 import { AGENT_ENTFERNUNG_SCHEMA_SQL, AGENT_UMBENENNUNG_SCHEMA_SQL } from './agent-entfernung-schema.js';
 import { AGENT_STARTKONTEXT_SCHEMA_SQL } from './agent-startkontext-schema.js';
 import { AGENT_CONTAINER_SCHEMA_SQL } from './agent-container-schema.js';
+import { AGENT_START_ORT_SCHEMA_SQL } from './agent-start-ort-schema.js';
+import { WRAPPER_ENDE_SCHEMA_SQL } from './wrapper-ende-schema.js'; import { ARTEFAKT_BEWERTUNG_SCHEMA_SQL, ARTEFAKT_BEWERTUNG_NOTIFY_SCHEMA_SQL } from './artefakt-bewertung-schema.js';
+import { ARTEFAKT_VORLAGEN_SCHEMA_SQL } from './artefakt-vorlagen-schema.js';
+import { ARTEFAKT_DATEIEN_SCHEMA_SQL } from './artefakt-dateien-schema.js';
+import { CACHE_WAECHTER_SCHEMA_SQL } from './cache-waechter-schema.js';
+import { QUELLENANMERKUNGEN_SCHEMA_SQL } from './quellenanmerkungen-schema.js';
+import { VERLAUF_STUECKE_SCHEMA_SQL } from './verlauf-stuecke-schema.js';
+import { CHAT_ZITATE_SCHEMA_SQL } from './chat-zitate-schema.js';
+import { AGENT_AKTUELLE_TASK_SCHEMA_SQL } from './agent-aktuelle-task-schema.js';
+import { AGENT_NAMENS_ALIAS_SCHEMA_SQL } from './agent-namens-alias-schema.js';
+import { WARTESCHLANGEN_ALTBESTAND_SCHEMA_SQL, WARTESCHLANGEN_ALTBESTAND_COEDIT_SCHEMA_SQL } from './warteschlangen-altbestand-schema.js';
+import { ZWANGS_PIN_SCHEMA_SQL } from './zwangs-pin-schema.js';
+// P22-T341: Einstellwerte des Embedding-Auftragswegs (183).
+import { EMBEDDING_AUFTRAG_EINSTELLUNGEN_SCHEMA_SQL } from './embedding-auftrag-einstellungen-schema.js';
+// P24-T23: Ort der Agenten-Runtimes (184).
+import { RUNTIME_KNOTEN_SCHEMA_SQL } from './runtime-knoten-schema.js';
+// P22-T287: Produkt-Schalter je Agent (182).
+import { AGENT_PROFIL_SCHALTER_ZIEL_SCHEMA_SQL } from './agent-profil-schalter-ziel-schema.js';
+import { API_AGENT_SCHLUESSEL_SCHEMA_SQL } from './api-agent-schluessel-schema.js';
+// P22-T179: Freigabe kostenpflichtiger API-Agenten je Identitaet (Schema 161).
+import { API_AGENT_FREIGABEN_SCHEMA_SQL } from './api-agent-freigaben-schema.js';
+import { SPEICHER_AEHNLICHKEIT_SCHEMA_SQL } from './speicher-aehnlichkeit-schema.js';
+// P3-T16: wiederkehrende Plaene (Schema 163).
+import { PLAN_WIEDERKEHR_SCHEMA_SQL } from './plan-wiederkehr-schema.js';
+// P22-T199: Co-Edit ohne Gate (Schema 168, file_batch_plans.op_zustaende/aus_plan_id).
+import { COEDIT_OHNE_GATE_SCHEMA_SQL } from './coedit-ohne-gate-schema.js';
+import { API_AGENT_LAUF_SCHEMA_SQL } from './api-agent-lauf-schema.js';
 import { HEX_SCHEMA_SQL } from './hex-schema.js';
 import {HEX_ANALYSEN_SCHEMA_SQL} from './hex-analysen-schema.js';
 import { MAIN_WARTESCHLANGE_SCHEMA_SQL } from './main-warteschlange-schema.js';
@@ -73,6 +101,9 @@ import {REVERSE_LESER_SCHEMA_SQL} from './reverse-leser-schema.js';
 import {REVERSE_LESER_NACHZUG_SCHEMA_SQL} from './reverse-leser-nachzug-schema.js';
 import {REVERSE_LESER_RUNTIME_SCHEMA_SQL} from './reverse-leser-runtime-schema.js';
 import {REVERSE_ANALYSE_POLICY_SCHEMA_SQL} from './reverse-analyse-policy-schema.js';
+import {REVERSE_FEHLERLOG_SCHEMA_SQL} from './reverse-fehlerlog-schema.js';
+import {REVERSE_BELEGUNG_SCHEMA_SQL} from './reverse-belegung-schema.js';
+import {REVERSE_AUFTRAEGE_VORGABEN_SCHEMA_SQL} from './reverse-auftraege-vorgaben-schema.js';
 import {REVERSE_F3_BEREINIGUNG_SCHEMA_SQL} from './reverse-f3-bereinigung-schema.js';
 import {REVERSE_PIPELINE_SCHEMA_SQL} from './reverse-pipeline-schema.js';
 import { PROJECT_RESTORE_SCHEMA_SQL } from './project-restore-schema.js';
@@ -81,6 +112,8 @@ import { ASSET_UPLOAD_SCHEMA_SQL } from './asset-upload-schema.js';
 import { ASSET_MANIFEST_SCHEMA_SQL } from './asset-manifest-schema.js';
 import { ASSET_INSPEKTIONS_SCHEMA_SQL } from './asset-inspektions-schema.js';
 import {ASSET_KONFLIKT_SCHEMA_SQL} from './asset-konflikt-schema.js';
+// P22-T237: Zustellung Share -> Projektordner (asset_host_checkpoints-Spalten, daemon_heartbeats.asset_sync_aktiv).
+import { ASSET_PC_ZUSTELLUNG_SCHEMA_SQL } from './asset-pc-zustellung-schema.js';
 import { BUILD_PRUEFUNG_SCHEMA_SQL } from './build-pruefung-schema.js';
 import { LOESCH_TOKEN_SCHEMA_SQL } from './loesch-token-schema.js';
 import { ASSET_ANSICHT_LINK_SCHEMA_SQL } from './asset-ansicht-link-schema.js';
@@ -99,6 +132,16 @@ export const MODELL_HAIKU_55_NACHZUG_SQL = `UPDATE model_registry
        pricing_input_usd_per_mtok = 0.10, pricing_output_usd_per_mtok = 0.50, pricing_cache_usd_per_mtok = 0.01, cutoff_date = '2026-06-01',
        effort_stufen = ARRAY['low', 'medium', 'high', 'xhigh', 'max'], default_effort = 'medium', updated_at = NOW()
  WHERE alias = 'haiku' AND full_id = 'claude-haiku-4-5-20251001'`;
+
+/**
+ * P22-T126 (rea3 389b0abe/0478c366, Gesamttabelle 65b907f6, gemessen CLI 2.1.310/Abo): Aliase opus, opus-5, opus-4.8, opus-4.7,
+ * sonnet-5 haben 1M Kontext wie die [1m]-Eintraege -> context_window 1000000, Korridor 80/97. Idempotent und eng: NUR solange der
+ * alte Wert 200000 steht (gepflegte Werte bleiben, zweiter Lauf 0 Zeilen). NICHT (gemessen 200k): haiku-4.5, sonnet-4.6, opus-4.6.
+ * Codex: keine Registry-Zeilen, kein gemessenes Fenster -> nichts. Kein Direkt-DB-Schreiben: laeuft beim Schema-Start.
+ */
+export const MODELL_KONTEXT_1M_NACHZUG_SQL = `UPDATE model_registry
+   SET context_window = 1000000, corridor_min = 80, corridor_max = 97, updated_at = NOW()
+ WHERE context_window = 200000 AND alias IN ('opus', 'opus-5', 'opus-4.8', 'opus-4.7', 'sonnet-5')`;
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS memories (
@@ -1129,6 +1172,9 @@ CREATE TABLE IF NOT EXISTS specialist_channels (
   UNIQUE(name, project)
 );
 
+-- P22-T254: Lesestand des einzelnen Users, getrennt von Agent-Mitgliedschaften.
+ALTER TABLE specialist_channels ADD COLUMN IF NOT EXISTS user_last_read_message_id BIGINT NOT NULL DEFAULT 0;
+
 CREATE TABLE IF NOT EXISTS specialist_channel_members (
   channel_id INTEGER REFERENCES specialist_channels(id) ON DELETE CASCADE,
   agent_name TEXT NOT NULL,
@@ -1340,6 +1386,7 @@ CREATE INDEX IF NOT EXISTS idx_shell_sicherungs_audit_objekt
 
 -- P10-T42 (sol-1): eigener additiver Shell-Altbestand-Markerabschnitt.
 ${SHELL_ALT_SCHEMA_SQL}
+${SHELL_LOG_STROM_SCHEMA_SQL}
 
 CREATE TABLE IF NOT EXISTS shell_jobs (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -1368,6 +1415,7 @@ CREATE TABLE IF NOT EXISTS shell_jobs (
 --   zur Projekt-Maschine den Log lesen.
 ALTER TABLE shell_jobs ADD COLUMN IF NOT EXISTS message TEXT;
 ALTER TABLE shell_jobs ADD COLUMN IF NOT EXISTS output TEXT;
+ALTER TABLE shell_jobs ADD COLUMN IF NOT EXISTS log_strom TEXT;
 ALTER TABLE shell_jobs ADD COLUMN IF NOT EXISTS output_truncated BOOLEAN DEFAULT false;
 -- agent_id: echte Attribution des dispatchenden Agenten (Multi-Agenten-Aufsicht).
 --   Cloud: aus Header abgeleitet (deriveAgentIdFromHeaders); Spezialist: SYNAPSE_AGENT_NAME;
@@ -1457,7 +1505,7 @@ CREATE TABLE IF NOT EXISTS shell_stream_chunks (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE INDEX IF NOT EXISTS idx_shell_stream_chunks_job ON shell_stream_chunks(job_id, chunk_index);
+CREATE INDEX IF NOT EXISTS idx_shell_stream_chunks_job ON shell_stream_chunks(job_id, chunk_index); ${SHELL_AUSGABE_SCHEMA_SQL}
 
 -- ==========================================================================
 -- Tool-Call Activity-Store: zentraler Audit-Log ALLER MCP-Tool-Aufrufe.
@@ -1979,6 +2027,8 @@ UPDATE model_registry
 
 -- P22-T75: haiku (CLI-Alias = neueste Version) von Haiku 4.5 auf 5.5 ziehen, nur solange er noch auf 4.5 steht; haiku-4.5 steht im Seed oben.
 ${MODELL_HAIKU_55_NACHZUG_SQL};
+-- P22-T126: opus/sonnet-5 auf 1M Kontext (idempotent, nur alter 200k-Stand).
+${MODELL_KONTEXT_1M_NACHZUG_SQL};
 
 -- ==========================================================================
 -- model_cutoffs: Wissensstand (knowledge cutoff) je Modell-ID, datengetrieben.
@@ -2789,6 +2839,7 @@ ${ASSET_UPLOAD_SCHEMA_SQL}
 ${ASSET_MANIFEST_SCHEMA_SQL}
 ${ASSET_INSPEKTIONS_SCHEMA_SQL}
 ${ASSET_KONFLIKT_SCHEMA_SQL}
+${ASSET_PC_ZUSTELLUNG_SCHEMA_SQL}
 -- P16-T16 E1: Spiegel schema-sql/101_build_pruefung.sql
 ${BUILD_PRUEFUNG_SCHEMA_SQL}
 -- P9-T31: Spiegel schema-sql/103_loesch_token.sql
@@ -3203,6 +3254,106 @@ ${AGENT_ENTFERNUNG_SCHEMA_SQL}
 ${AGENT_UMBENENNUNG_SCHEMA_SQL}
 ${AGENT_STARTKONTEXT_SCHEMA_SQL}
 ${AGENT_CONTAINER_SCHEMA_SQL}
+${AGENT_START_ORT_SCHEMA_SQL}
+${WRAPPER_ENDE_SCHEMA_SQL}${ARTEFAKT_BEWERTUNG_SCHEMA_SQL}
+${ARTEFAKT_BEWERTUNG_NOTIFY_SCHEMA_SQL}
+${ARTEFAKT_VORLAGEN_SCHEMA_SQL}
+-- P22-T256: nur Metadaten, keine Dateiinhalte in NOTIFY.
+CREATE OR REPLACE FUNCTION editor_plan_benachrichtigen() RETURNS trigger AS $fn$
+BEGIN
+ IF TG_OP = 'DELETE' THEN
+  PERFORM pg_notify('synapse_editor_plan',json_build_object('project',OLD.project,'plan_id',OLD.id::text,'op',TG_OP)::text);
+ ELSE
+  PERFORM pg_notify('synapse_editor_plan',json_build_object('project',NEW.project,'plan_id',NEW.id::text,'op',TG_OP)::text);
+ END IF;
+ RETURN NULL;
+END;
+$fn$ LANGUAGE plpgsql;
+DO $block$
+BEGIN
+ IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname='trg_editor_plan_benachrichtigen' AND tgrelid='file_batch_plans'::regclass) THEN
+  CREATE TRIGGER trg_editor_plan_benachrichtigen AFTER INSERT OR UPDATE OR DELETE ON file_batch_plans FOR EACH ROW EXECUTE FUNCTION editor_plan_benachrichtigen();
+ END IF;
+END;
+$block$;
+
+-- P22-T256: unveränderliches PG-Abbild für einen User-Editor, ohne Datei-/Agentenreservierung.
+CREATE TABLE IF NOT EXISTS editor_abbilder (
+  id UUID PRIMARY KEY,
+  project TEXT NOT NULL,
+  erstellt_am TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_editor_abbilder_project ON editor_abbilder(project, erstellt_am DESC);
+CREATE TABLE IF NOT EXISTS editor_abbild_dateien (
+  abbild_id UUID NOT NULL REFERENCES editor_abbilder(id) ON DELETE CASCADE,
+  file_path TEXT NOT NULL,
+  inhalt TEXT NOT NULL,
+  basis_hash TEXT NOT NULL,
+  maskiert BOOLEAN NOT NULL DEFAULT FALSE,
+  PRIMARY KEY (abbild_id, file_path)
+);
+-- P22-T272 (User 01.11.2026 ~13:40 MEZ "Ja, natuerlich wird es geloescht"): editor_pruefplaene (P22-T256, Rest des nie bestellten
+-- Tools editor_pruefplan) ist entfernt; seit P22-T264 liest/schreibt sie niemand. Indizes gehen mit der Tabelle, Trigger/Funktion
+-- gab es nicht mehr, keine eingehenden Fremdschluessel. Idempotent.
+DROP TABLE IF EXISTS editor_pruefplaene;
+-- P22-T264: Der Web-Editor speichert in EINEN normalen
+-- offenen files-Plan des Users; editor_userplan setzt nur file-batch.ts schreibeEditorUserPlan (belegte Web-Editor-Herkunft).
+ALTER TABLE file_batch_plans ADD COLUMN IF NOT EXISTS editor_userplan BOOLEAN NOT NULL DEFAULT FALSE;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_editor_userplan_offen ON file_batch_plans(project) WHERE editor_userplan AND status = 'open';
+
+
+
+-- P22-T164: Layout des authentifizierten Synapse-Users, pro Artefakt und Renderprojekt.
+CREATE TABLE IF NOT EXISTS user_live_artefakt_layout (
+  user_key TEXT NOT NULL,
+  artefakt_id UUID NOT NULL REFERENCES agent_artifacts(id) ON DELETE CASCADE,
+  project TEXT NOT NULL,
+  x DOUBLE PRECISION NOT NULL,
+  y DOUBLE PRECISION NOT NULL,
+  breite DOUBLE PRECISION NOT NULL,
+  hoehe DOUBLE PRECISION NOT NULL,
+  revision BIGINT NOT NULL DEFAULT 1,
+  aktualisiert TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (user_key, artefakt_id, project)
+);
+-- P22-T259 L3/L4 (User 01.11.2026, thought c737a806): Was auf der Leinwand liegt, haelt dieselbe Zeile (auf_leinwand). Neue
+-- Live-Artefakte erscheinen nicht mehr automatisch, der User legt sie mit "+" darauf und nimmt sie wieder herunter (Zeile bleibt mit
+-- Lage und Groesse). Einmal-Umstieg NUR beim Anlegen der Spalte: jedes heutige Katalogpaar ohne Zeile bekommt seine bisherige
+-- Standardlage (Reihenfolge und Formel wie LiveArtefakte.tsx), damit nach dem Deploy alle heutigen Kacheln an ihrem Platz bleiben.
+DO $block$
+BEGIN
+ IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='user_live_artefakt_layout' AND column_name='auf_leinwand') THEN
+  ALTER TABLE user_live_artefakt_layout ADD COLUMN auf_leinwand BOOLEAN NOT NULL DEFAULT TRUE;
+  IF to_regclass('artefakt_renderungen') IS NOT NULL AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='agent_artifacts' AND column_name='vorlage') THEN
+   INSERT INTO user_live_artefakt_layout(user_key,artefakt_id,project,x,y,breite,hoehe)
+   SELECT 'user', k.artefakt_id, k.project, ((k.nr-1)%2)*50, ((k.nr-1)/2)*340, 48, 320
+   FROM (SELECT p.artefakt_id, p.project, row_number() OVER (ORDER BY p.artefakt_id::text, p.project) AS nr FROM (
+     SELECT id AS artefakt_id, standard_project AS project FROM agent_artifacts
+     WHERE modus='live' AND vorlage IS NOT NULL AND standard_project IS NOT NULL AND standard_project <> ''
+     UNION
+     SELECT a.id, r.project FROM agent_artifacts a JOIN artefakt_renderungen r ON r.artefakt_id=a.id
+     WHERE a.modus='live' AND a.vorlage IS NOT NULL AND r.project <> '') p) k
+   ON CONFLICT (user_key,artefakt_id,project) DO NOTHING;
+  END IF;
+ END IF;
+END;
+$block$;
+
+${ARTEFAKT_DATEIEN_SCHEMA_SQL}
+${CACHE_WAECHTER_SCHEMA_SQL}
+${QUELLENANMERKUNGEN_SCHEMA_SQL}
+${VERLAUF_STUECKE_SCHEMA_SQL}
+${CHAT_ZITATE_SCHEMA_SQL}
+${AGENT_AKTUELLE_TASK_SCHEMA_SQL}
+${AGENT_NAMENS_ALIAS_SCHEMA_SQL}
+${WARTESCHLANGEN_ALTBESTAND_SCHEMA_SQL}
+${WARTESCHLANGEN_ALTBESTAND_COEDIT_SCHEMA_SQL}
+${API_AGENT_SCHLUESSEL_SCHEMA_SQL}
+${API_AGENT_FREIGABEN_SCHEMA_SQL}
+${SPEICHER_AEHNLICHKEIT_SCHEMA_SQL}
+${PLAN_WIEDERKEHR_SCHEMA_SQL}
+${COEDIT_OHNE_GATE_SCHEMA_SQL}
+${API_AGENT_LAUF_SCHEMA_SQL}
 ${HEX_SCHEMA_SQL}
 ${HEX_ANALYSEN_SCHEMA_SQL}
 ${HEX_FORMATE_SCHEMA_SQL}
@@ -3217,6 +3368,13 @@ ${REVERSE_LESER_SCHEMA_SQL}
 ${REVERSE_LESER_NACHZUG_SCHEMA_SQL}
 ${REVERSE_LESER_RUNTIME_SCHEMA_SQL}
 ${REVERSE_ANALYSE_POLICY_SCHEMA_SQL}
+${REVERSE_FEHLERLOG_SCHEMA_SQL}
+${REVERSE_BELEGUNG_SCHEMA_SQL}
+${REVERSE_AUFTRAEGE_VORGABEN_SCHEMA_SQL}
+${ZWANGS_PIN_SCHEMA_SQL}
+${AGENT_PROFIL_SCHALTER_ZIEL_SCHEMA_SQL}
+${EMBEDDING_AUFTRAG_EINSTELLUNGEN_SCHEMA_SQL}
+${RUNTIME_KNOTEN_SCHEMA_SQL}
 `;
 
 /** Fehlercodes, bei denen ein neuer Versuch sinnvoll ist: Deadlock, Sperre nicht zu bekommen, Serialisierung. */

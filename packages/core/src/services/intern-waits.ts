@@ -31,6 +31,7 @@ import { getPool } from '../db/client.js';
 import { emitEventOnce } from './events.js';
 import { embeddeThoughtNach } from './thoughts.js';
 import { opZumNeuPlanen, totWaitSql, type FileBatchOp } from './file-batch.js';
+import { schliesseWaitUndLeerenTraeger } from './coedit-wait-schliessen.js';
 
 export const WAITS_ACTIONS = ['waits_tot'] as const;
 export type WaitsAction = (typeof WAITS_ACTIONS)[number];
@@ -45,7 +46,8 @@ export const WAITS_BESCHREIBUNG =
   'Reservierung) vollstaendig zeigen — Besitzer, Ziel-Datei(en), Alter, Ops mit vollem Inhalt, Basis-Hash; ohne ausfuehren:true ' +
   'nur Vorschau. ausfuehren:true sichert JEDEN Wait zuerst als thought (tags wait-sicherung + Besitzer, Ops + Anleitung ' +
   'files(action:"plan", ops:<OPS_JSON>)), informiert den Besitzer per Event und schliesst erst danach Wait und leeren Traeger. ' +
-  'Nichts wird geloescht. ';
+  'Nichts wird geloescht. P6-T55: auch ERLEDIGTE Waits (Quell- UND Zielplan committed/cancelled/expired/stale, nie geschlossen) ' +
+  'erscheinen hier und werden genauso gesichert und geschlossen. ';
 
 /** Nur NEUE Parameter (project und ausfuehren nutzt die Action mit). */
 export const WAITS_PARAMETER: Record<string, unknown> = {
@@ -191,7 +193,7 @@ export async function toteWaitsListe(filter: {
   const res = await getPool().query<WaitZeile>(
     `SELECT ${WAIT_SPALTEN}
        FROM file_batch_waits w LEFT JOIN file_batch_plans c ON c.id = w.source_plan_id
-      WHERE ${totWaitSql('w')}
+      WHERE (${totWaitSql('w')} OR ${erledigtWaitSql('w')})
         AND ($1::text IS NULL OR w.project = $1)
         AND ($2::text IS NULL OR (CASE WHEN $2 LIKE 'identity:%' THEN w.waiting_identity_id=substring($2 from 10) ELSE w.waiting_identity_id IS NULL AND w.waiting_agent=$2 END))
         AND ($4::boolean OR (w.waiting_identity_id IS NULL AND w.primary_identity_id IS NULL))
@@ -200,6 +202,46 @@ export async function toteWaitsListe(filter: {
     [filter.project ?? null, filter.besitzer ?? null, filter.wait_tokens && filter.wait_tokens.length > 0 ? filter.wait_tokens : null, (aktuellerAgentAufruf()?.bezug ?? await leseAgentBezugModus()).modus !== 'alt'],
   );
   return fuelleAus(res.rows);
+}
+
+/**
+ * P6-T55: erledigter Wait = nicht geschlossen, mit Ziel, und Quell- UND Zielplan sind abgeschlossen (committed/cancelled/expired/stale).
+ * Er kann nie mehr beitragen; bisher schloss ihn niemand (Stau-Waechter coedit_waits, alte "dein Beitrag fehlt"-Events).
+ */
+export function erledigtWaitSql(w: string): string {
+  const fertig = `('committed','cancelled','expired','stale')`;
+  return `(${w}.status <> 'closed' AND ${w}.primary_plan_id IS NOT NULL
+    AND EXISTS (SELECT 1 FROM file_batch_plans q WHERE q.id = ${w}.source_plan_id AND q.status::text IN ${fertig})
+    AND EXISTS (SELECT 1 FROM file_batch_plans z WHERE z.id = ${w}.primary_plan_id AND z.status::text IN ${fertig}))`;
+}
+
+/**
+ * P6-T55: nach commit/cancel eines Plans dessen erledigte Waits (source_plan_id oder primary_plan_id = Plan) schliessen.
+ * Voll behandelte (alle Dateien beigetragen oder no_changes) direkt - nichts zu sichern; alle anderen ueber
+ * toteWaitsSichernUndSchliessen: erst Sicherung als thought (wait-sicherung), dann schliessen. Wirft nie.
+ */
+export async function schliesseErledigteWaits(planId: string): Promise<{ direkt: number; gesichert: number }> {
+  try {
+    const r = await getPool().query<{ wait_token: string; behandelt: boolean }>(
+      `SELECT w.wait_token::text AS wait_token, (w.shared_files <@ (w.contributed_files || w.no_change_files)) AS behandelt
+         FROM file_batch_waits w
+        WHERE (w.source_plan_id = $1::bigint OR w.primary_plan_id = $1::bigint) AND ${erledigtWaitSql('w')}`,
+      [planId],
+    );
+    const direkt = r.rows.filter((z) => z.behandelt).map((z) => z.wait_token);
+    if (direkt.length > 0) {
+      await getPool().query(
+        `UPDATE file_batch_waits SET status = 'closed', updated_at = NOW() WHERE wait_token = ANY($1::uuid[]) AND status <> 'closed'`,
+        [direkt],
+      );
+    }
+    const rest = r.rows.filter((z) => !z.behandelt).map((z) => z.wait_token);
+    const g = rest.length > 0 ? await toteWaitsSichernUndSchliessen({ wait_tokens: rest, agentId: 'auto-erledigte-waits' }) : { geschlossen: [] };
+    return { direkt: direkt.length, gesichert: g.geschlossen.length };
+  } catch (error) {
+    console.error('[intern-waits] P6-T55: erledigte Waits nicht geschlossen:', (error as Error).message);
+    return { direkt: 0, gesichert: 0 };
+  }
 }
 
 /** Text des Sicherungs-thoughts. Der OPS_JSON-Block ist maschinenlesbar und einspielbar. */
@@ -274,7 +316,7 @@ export async function toteWaitsSichernUndSchliessen(filter: {
       const frisch = await client.query<WaitZeile>(
         `SELECT ${WAIT_SPALTEN}
            FROM file_batch_waits w LEFT JOIN file_batch_plans c ON c.id = w.source_plan_id
-          WHERE w.wait_token = $1::uuid AND ${totWaitSql('w')}
+          WHERE w.wait_token = $1::uuid AND (${totWaitSql('w')} OR ${erledigtWaitSql('w')})
           FOR UPDATE OF w`,
         [kandidat.wait_token],
       );
@@ -316,21 +358,13 @@ export async function toteWaitsSichernUndSchliessen(filter: {
         }, client);
         eventId = ev?.id ?? null;
       }
-      // 4. erst jetzt schliessen
-      await client.query(
-        `UPDATE file_batch_waits SET status = 'closed', updated_at = NOW() WHERE wait_token = $1::uuid`,
-        [wait.wait_token],
-      );
-      const traeger = await client.query(
-        `UPDATE file_batch_plans c
-            SET status = 'cancelled', reason = CONCAT_WS(' ', c.reason, $2::text)
-          WHERE c.id = $1::bigint AND c.status = 'open' AND jsonb_array_length(c.ops) = 0
-            AND NOT EXISTS (
-              SELECT 1 FROM file_batch_waits w LEFT JOIN file_batch_plans t ON t.id = w.primary_plan_id
-               WHERE w.source_plan_id = c.id AND w.status <> 'closed'
-                 AND (w.primary_plan_id IS NULL OR t.status = 'open'))`,
-        [wait.traeger_plan_id, `[Traegerplan geschlossen durch intern waits_tot, Wait ${wait.wait_token} gesichert in thought ${thoughtId}]`],
-      );
+      // 4. erst jetzt schliessen - P27-T10: gemeinsamer Schliessweg (coedit-wait-schliessen.ts), auch fuer admin
+      //    warteschlangen_aufraeumen coedit_waits: Wait closed, dadurch leerer Traeger cancelled.
+      const schluss = await schliesseWaitUndLeerenTraeger(client, {
+        wait_token: wait.wait_token,
+        traeger_plan_id: wait.traeger_plan_id,
+        vermerk: `[Traegerplan geschlossen durch intern waits_tot, Wait ${wait.wait_token} gesichert in thought ${thoughtId}]`,
+      });
       await client.query('COMMIT');
       void embeddeThoughtNach(wait.project, thoughtId).catch(() => {
         /* Nachzug (embed-backlog) holt es nach: embedded_at bleibt NULL */
@@ -341,7 +375,7 @@ export async function toteWaitsSichernUndSchliessen(filter: {
         thought_id: thoughtId,
         event_id: eventId,
         traeger_plan_id: wait.traeger_plan_id,
-        traeger_verworfen: (traeger.rowCount ?? 0) > 0,
+        traeger_verworfen: schluss.traeger_verworfen,
         ops: wait.ops.length,
       });
     } catch (error) {

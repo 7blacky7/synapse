@@ -95,6 +95,21 @@ export const REVERSE_EINSTELLKATALOG = {
  parser_kandidaten_max:i('Parser',1,70,4,GE),
  s3_pg_budget_bytes:b('Bytes Analysebestand je Eintrag',1,B64,1073741824,GE),
  s3_nachzug_lease_ms:i('ms',1000,3600000,300000,G),
+ // P18-T98/T111: gedrosselter Nachzug mit niedrigster Prioritaet (reverse-nachzug-auto.ts); Schalter Standard aus.
+ s1_neu_parsen_auto:auswahl('Schalter',['aus','an'],'aus',G),
+ s1_neu_parsen_schritt:i('S1-Neu-Parsen-Auftraege offen bzw. je Takt',1,10000,50,G),
+ s3_auto:auswahl('Schalter',['aus','an'],'aus',G),
+ s3_auto_offen_max:i('offene Auto-S3-Auftraege',1,64,1,G),
+ s3_auto_schritt:i('Auto-S3-Einreihungen je Takt',1,64,1,G),
+ auto_nachzug_debug:auswahl('Schalter',['aus','an'],'aus',G),
+ // P18-T113: Eintragsbudget aus laufendem Zaehler (reverse-belegung.ts); debug vergleicht jede Lesung mit der echten Summe.
+ belegung_zaehler:auswahl('Schalter',['aus','an','debug'],'aus',G),
+ // Abgleich ist nachrangig: Sperr-/Statementfrist, bei Ueberschreitung uebersprungen (Fehlerlog), nie blockierend.
+ belegung_abgleich_lock_ms:i('ms',1,60000,200,G),
+ belegung_abgleich_timeout_ms:i('ms',100,300000,10000,G),
+ // Vorrang des Nachzugs: aussetzen erst UEBER diesen Rueckstaenden (0 = nicht pruefen); ein Dauer-Rest blockiert sonst fuer immer.
+ nachzug_vorrang_chunks_max:i('offene Code-Chunks (Embedding)',0,I32,1000,G,'nicht pruefen'),
+ nachzug_vorrang_parse_max:i('faellige Projektdateien (Parser)',0,I32,100,G,'nicht pruefen'),
  analyse_bis_schicht:auswahl('Schicht',['E','S0','S1','S2','S3'],'S1',GE,'SYNAPSE_REVERSE_BIS_SCHICHT'),
  // Runner-intern / Aufnahme / Übertragung / S1
  guard_intervall_ms:i('ms',10,5000,500,G),
@@ -133,6 +148,28 @@ export const REVERSE_EINSTELLKATALOG = {
  pipeline_scan_ms:i('ms',1000,86400000,60000,G),
  pipeline_durchlauf_ms:i('ms',1,86400000,48000,G,null,'SYNAPSE_REVERSE_DURCHLAUF_MS'),
  pipeline_discovery_block:i('Jobs',1,50000,100,G,null,'SYNAPSE_REVERSE_DISCOVERY_BATCH'),
+ // P22-T245 (User 31.10., memory regel-reverse-assets-einmalig-gedrosselt-nie-blockierend): fertig ist fertig, Format-Nachzug nur fuer neu
+ // abgedeckte Formate, Drossel und Betriebsvorrang (reverse-pipeline.ts). Schalter Standard aus = Verhalten vor T245.
+ pipeline_einmalig:auswahl('Schalter',['aus','an'],'aus',G),
+ pipeline_pause_ms:i('ms Pause nach jedem Auftrag',0,3600000,2000,G,'keine Pause'),
+ pipeline_lese_mb_s:i('MB/s geschaetzte Lesemenge',1,100000,20,G),
+ pipeline_last_max_milli:i('Load1 je CPU x1000',0,1000000,1000,G,'nicht pruefen'),
+ pipeline_latenz_max_ms:i('ms Event-Loop-Verzoegerung p99',0,600000,250,G,'nicht pruefen'),
+ pipeline_db_verbindungen:i('Verbindungen eigener DB-Pool',1,8,2,G),
+ // P22-T245 Abnahme f91640e2 B-2: bei einmalig entfaellt der Datei-Scan in entdecke(), solange sich der Datenstand nicht aendert;
+ // spaetestens nach dieser Frist wird trotzdem neu gescannt (0 = Abkuerzung aus, jeder Durchlauf scannt).
+ pipeline_entdecke_vollscan_ms:i('ms bis zum Pflicht-Scan ohne Aenderung',0,86400000,1800000,G,'Abkuerzung aus'),
+ // P22-T275 (User 01.11.2026): E grosser Medien (Images) laeuft nicht automatisch vor dem Nachzug. Ab dieser Mediengroesse reiht
+ // entdecke() E nur nachrangig ein (nachrang: Prioritaet nachzug, nur ohne Vorrang und ohne offenen Nachzug, hoechstens eins offen) bzw. gar
+ // nicht (anforderung: nur ueber reverse analysieren). 0 = keine Grenze (Verhalten vor T275). Wirkt unabhaengig von pipeline_einmalig.
+ e_auto_gross_ab_mb:i('MB Mediengroesse (10^6 Bytes)',0,I32,256,G,'keine Groessengrenze'),
+ e_auto_gross_modus:auswahl('Modus',['nachrang','anforderung'],'nachrang',G),
+ // P22-T275: Zeilen je Stapel-UPDATE der Pipeline-Marken (pipeline_gesehen_at, einmalig_geprueft) und je Leser-Kandidaten-Meldung.
+ pipeline_schreib_block_zeilen:i('Zeilen je Transaktion',1,50000,1000,G),
+ // P22-T245 Abnahme B-3 (2), Koordinator-Entscheidung: IO-Limit der Reverse-Container (Docker BlkioDeviceReadBps/WriteBps je
+ // Blockgeraet der Mounts), wirksam bei pipeline_einmalig an ab dem naechsten Containerstart (rest-api reverse-container-io.ts).
+ container_io_lese_mb_s:i('MB/s Lesen je Blockgeraet im Reverse-Container',0,100000,20,G,'kein Leselimit'),
+ container_io_schreib_mb_s:i('MB/s Schreiben je Blockgeraet im Reverse-Container',0,100000,20,G,'kein Schreiblimit'),
  inspektion_datei_bytes:b('Bytes',1,B64,268435456,GE),
  inspektion_read_schritt_bytes:b('Bytes',1,B64,67108864,GE),
  inspektion_hash_schritt_bytes:b('Bytes',1,B64,268435456,GE),

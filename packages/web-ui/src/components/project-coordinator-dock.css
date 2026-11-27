@@ -1,4 +1,110 @@
 .coordinator-dock-rail{position:absolute;z-index:55;right:0;display:flex;flex-direction:column;align-items:flex-end;gap:6px;pointer-events:none;transform:translateY(-8%)}.coordinator-dock-rail>*{pointer-events:auto}.coordinator-rail-handle{width:44px;height:24px;border:1px solid var(--border);border-right:0;background:var(--panel);color:var(--muted);cursor:ns-resize;touch-action:none}.coordinator-dock-tab{width:44px;height:42px;display:grid;grid-template-columns:28px minmax(0,1fr) 7px;align-items:center;gap:8px;border:1px solid var(--border);border-right:0;background:var(--strong);color:var(--text);padding:6px 8px;overflow:hidden;cursor:pointer;transition:width .18s ease,border-color .18s ease}.coordinator-dock-tab:hover,.coordinator-dock-tab:focus-visible{width:245px;border-color:var(--accent)}.coordinator-dock-tab>span{display:grid;place-items:center;width:27px;height:27px;border:1px solid var(--accent);color:var(--accent);font:800 8px "IBM Plex Mono",monospace}.coordinator-dock-tab>div{min-width:165px;text-align:left}.coordinator-dock-tab strong,.coordinator-dock-tab small{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.coordinator-dock-tab strong{font-size:9px}.coordinator-dock-tab small{margin-top:2px;color:var(--muted);font-size:7px}.coordinator-dock-tab>i{width:6px;height:6px;border-radius:50%;background:var(--success)}.coordinator-dock-tab.is-open{background:var(--panel)}
 .dock-empty{max-width:150px;margin:0;border:1px solid var(--border);border-right:0;background:var(--strong);color:var(--muted);padding:6px 8px;font:700 7px "IBM Plex Mono",monospace;text-align:right}
 .coordinator-info-window{height:auto;min-height:0;resize:none}
+/* P22-T137: am Kopf verschiebbar, Kopfzeile einzeilig; HTML-Antworten im Chat */
+.coordinator-info-window>header.coordinator-info-kopf{cursor:move;touch-action:none;user-select:none}
+.coordinator-info-window>header.coordinator-info-kopf span{min-width:0}
+.coordinator-info-window>header.coordinator-info-kopf small{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+/* P22-T281: Modell-Chip (HauptagentModellChip) im Fensterkopf wie im Hauptagent-Chat; der Name kürzt sich, der Chip bleibt lesbar. */
+.coordinator-info-window>header.coordinator-info-kopf>div:first-child{flex:1 1 auto;min-width:0}
+.coordinator-info-window>header.coordinator-info-kopf>.hauptagent-modell-chip{flex:0 1 auto;min-width:0;margin:0}
+.coordinator-info-window>header.coordinator-info-kopf>.hauptagent-modell-chip .chip-status{max-width:210px}
+.coordinator-info-window>header.coordinator-info-kopf>.hauptagent-modell-chip i{width:6px;height:6px}
+/* P22-T280 (User 08.11. „sehen immer noch genauso aus wie davor“): Koordinatorfenster im Aufbau und Stil des Hauptagent-Fensters.
+   Kopf = conversation-head/agent-identity (Kürzel-Kachel, Name, Projekt), Knöpfe wie chat-display-controls, Modell-Chip rechts;
+   Fokus = Akzentkante wie der Hauptagent-Chat; Heartbeat als Steuerleiste im Stil von hauptagent-steuerung. Nur Theme-Variablen. */
+.main-assistant-window.koordinator-dock-fenster>header.conversation-head{flex:0 0 auto;gap:8px;border-top:0;background:transparent}
+.koordinator-dock-fenster>header.conversation-head>.agent-identity{flex:1 1 auto;min-width:0}
+.koordinator-dock-fenster>header.conversation-head>.agent-identity>div{min-width:0}
+.koordinator-dock-fenster>header.conversation-head>.agent-identity strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.koordinator-dock-fenster:focus-within>header.conversation-head .agent-identity>span{border-color:var(--accent);background:var(--accent);color:var(--accent-contrast)}
+.main-assistant-window.koordinator-dock-fenster>header.conversation-head>button{flex:none;height:28px;padding:0 8px;border:1px solid var(--border);background:var(--panel);color:var(--muted);font:700 9px "IBM Plex Mono",monospace;text-transform:uppercase;cursor:pointer}
+.main-assistant-window.koordinator-dock-fenster>header.conversation-head>button:hover,.main-assistant-window.koordinator-dock-fenster>header.conversation-head>button:focus-visible{border-color:var(--accent);color:var(--accent)}
+.main-assistant-window.koordinator-dock-fenster:focus-within{border-color:var(--accent);box-shadow:0 0 0 1px color-mix(in srgb,var(--accent) 22%,transparent),0 24px 70px rgba(0,0,0,.58)}
+.koordinator-steuerung{flex-shrink:0;margin:8px 14px 0;padding:1px 10px;border-left:2px solid var(--accent);background:color-mix(in srgb,var(--accent) 6%,transparent);color:var(--muted);font:10px "IBM Plex Mono",monospace}
+.koordinator-steuerung>.agent-heartbeat-regler{font-size:10px}
+.koordinator-steuerung>.agent-heartbeat-regler>summary{padding:5px 0;color:var(--text);font-weight:700;text-transform:uppercase;letter-spacing:.04em}
+.koordinator-steuerung>.agent-heartbeat-regler>summary span{font-weight:400;text-transform:none;letter-spacing:0}
+.koordinator-steuerung>.agent-heartbeat-regler[open]{padding-bottom:8px}
+.main-assistant-window.koordinator-dock-fenster>header.conversation-head .hauptagent-modell-chip .chip-status{min-width:0;max-width:230px}
+.main-assistant-window.coordinator-info-window.koordinator-dock-fenster.mit-chat{width:min(560px,calc(100vw - 32px))}
+.koordinator-dock-fenster>.coordinator-chat-hinweis{flex-shrink:0;margin:8px 14px 0;padding:8px 10px;border:1px solid var(--border);background:var(--strong);color:var(--muted);font:10px "IBM Plex Mono",monospace}
+.agent-chat-html{display:block;margin:4px 0}
+/* P22-T146: Hinweis auf neue Nachrichten, wenn der User hochgescrollt ist (Fenster springt nicht mit) */
+.einheitlicher-agent-chat .chat-fenster-neue{position:sticky;bottom:6px;z-index:2;display:block;margin:6px auto 0;border:1px solid var(--accent);background:var(--strong);color:var(--text);padding:4px 10px;font:700 9px "IBM Plex Mono",monospace;cursor:pointer;box-shadow:0 6px 18px rgba(0,0,0,.24)}
+.einheitlicher-agent-chat .chat-fenster-neue:hover{background:var(--soft)}
+/* P22-T137: Groesse des Markdown-Texts im Chat steht in hauptagent-verlauf.css (.message > .klartext, auch Main-Chat). */
+/* P22-T137 (User 25.10.): im Dock-Fenster wie der Main-Agent in der Groesse ziehbar (Ecke unten rechts); die zweite Kopfzeile
+   des eingebetteten Chats (Kuerzel, Name, Modell, Projekt) entfaellt, der Fensterkopf traegt Name und Projekt schon. Channel-Fenster unberuehrt. */
+.koordinator-dock-fenster.mit-chat:has(> .agent-chat-shell--embedded){resize:both;overflow:hidden;min-width:360px;min-height:260px;max-width:calc(100vw - 16px);max-height:calc(100vh - 16px)}
+.koordinator-dock-fenster > .agent-chat-shell--embedded > .conversation-head{display:none}
 @media(max-width:760px){.coordinator-dock-tab:hover,.coordinator-dock-tab:focus-visible{width:190px}}
+
+/* P22-T112: Chat mit Plattform-Agenten im Fenster */
+.coordinator-info-window.mit-chat{width:min(440px,calc(100vw - 32px))}
+.plattform-agent-chat{display:flex;flex-direction:column;gap:6px;min-height:0;border-top:1px solid var(--border);padding:8px}
+.plattform-agent-chat-verlauf{display:flex;flex-direction:column;gap:6px;max-height:min(46vh,420px);overflow-y:auto}
+.plattform-agent-chat-msg{max-width:88%;border:1px solid var(--border);border-radius:6px;padding:5px 8px;background:var(--pane,transparent)}
+.plattform-agent-chat-msg.ein{align-self:flex-end}
+.plattform-agent-chat-msg.aus{align-self:flex-start}
+.plattform-agent-chat-msg.offen{opacity:.7}
+.plattform-agent-chat-msg small{display:block;color:var(--muted);font-size:10px}
+.plattform-agent-chat-msg p{margin:2px 0 0;white-space:pre-wrap;word-break:break-word;font-size:12px}
+.plattform-agent-chat-leer{margin:0;color:var(--muted);font-size:11px}
+.plattform-agent-chat-eingabe{display:flex;gap:6px}
+.plattform-agent-chat-eingabe textarea{flex:1;resize:vertical;min-height:38px;font:inherit;font-size:12px}
+
+/* P22-T124 L1: Nur der neue, eingebettete Plattformchat bekommt einen begrenzten
+   Flex-Raum. Main-Floating-Chat und der alte Plattformchat tragen den Modifier nicht. */
+.coordinator-info-window.mit-chat:has(> .agent-chat-shell--embedded) {
+  height: min(70vh, 640px);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+/* Sechs Klassen schlagen die Main-Geometrie (Desktop vier, mobil fuenf).
+   Keine Main-Position/Resize-Eigenschaften in das eingebettete Fenster uebernehmen. */
+.main-assistant-window.coordinator-info-window.mit-chat > .conversation.agent-chat-shell.agent-chat-shell--embedded {
+  position: relative;
+  inset: auto;
+  z-index: auto;
+  flex: 1 1 0;
+  width: 100%;
+  max-width: none;
+  transform: none;
+  resize: none;
+  height: auto;
+  min-width: 0;
+  min-height: 0;
+  margin: 0;
+  overflow: hidden;
+  border: 0;
+  box-shadow: none;
+  transition: none;
+}
+.coordinator-info-window.mit-chat > .agent-chat-shell--embedded > .message-feed {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow: auto;
+}
+.coordinator-info-window.mit-chat > .agent-chat-shell--embedded > .conversation-head,
+.coordinator-info-window.mit-chat > .agent-chat-shell--embedded > .agent-composer,
+.coordinator-info-window.mit-chat:has(> .agent-chat-shell--embedded) > footer {
+  flex-shrink: 0;
+}
+
+
+/* P22-T124 L3: Im mobilen Channel bleibt das Fenster im verfuegbaren Thread.
+   Nur der neue Direktchat; Desktop-Geometrie und Main-Chat bleiben unveraendert. */
+@media (max-width: 768px) {
+  .channel-thread .main-assistant-window.coordinator-info-window.mit-chat:has(> .agent-chat-shell--embedded) {
+    inset: 0;
+    width: 100%;
+    min-width: 0;
+    height: 100%;
+    max-height: 100%;
+    margin: 0;
+    /* Die Desktop-Startposition kommt als Inline-Transform aus der Fensterweiche. */
+    transform: none !important;
+  }
+}

@@ -12,11 +12,11 @@ Dieser Ordner enthält Hilfsskripte für Claude-Sitzungen und die Verwaltung von
 |---|---|
 | [`claude-session.sh`](claude-session.sh) | Startet Claude und verarbeitet vom Wrapper gesetzte Handoff-Marker, um bei Bedarf eine neue Sitzung mit übergebenem Kontext zu starten. |
 | [`context-counter.sh`](context-counter.sh) | PostToolUse-Hook, der den Kontextverbrauch aus einer StatusLine-Datei liest und Schwellenereignisse je Sitzung verfolgt. |
-| [`context-handoff.sh`](context-handoff.sh) | Bereitet Marker und Prompt für eine neue Claude-Sitzung vor und beendet die aktuelle Sitzung. Das Skript warnt ausdrücklich vor Ausführung über Synapse-Shell-Kontexte. |
+| ~~`context-handoff.sh`~~ | Entfernt (P22-T344). Ersatz: Selbst-Clear per cc-send an die eigene Wrapper-PID (Skill synapse-nutzung, Section context-handoff). |
 
 ## Schnittstellen nach außen
 
-Die Skripte greifen auf die Claude-CLI, Hook-Eingaben, StatusLine-Daten, Session-Marker und Wrapper-Umgebungsvariablen zu. `context-handoff.sh` kommuniziert mit `claude-session.sh` über Markerdateien; `context-counter.sh` liest den Kontextwert über eine temporäre Datei.
+Die Skripte greifen auf die Claude-CLI, Hook-Eingaben, StatusLine-Daten, Session-Marker und Wrapper-Umgebungsvariablen zu. `claude-session.sh` wertet nur noch Handoff-Markerdateien aus, die seit P22-T344 niemand mehr schreibt; `context-counter.sh` liest den Kontextwert über eine temporäre Datei.
 
 ## Abhängigkeiten
 

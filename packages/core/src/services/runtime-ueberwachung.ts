@@ -43,6 +43,10 @@ import { enqueueSpecialistJob } from './specialist-queue.js';
 import { RUNTIME_PROJEKTE_WURZEL, runtimeProjektPfad } from './runtime-daemon-zugang.js';
 import { randomUUID } from 'node:crypto';
 import { pruefeModellFuerRuntime } from './hauptagent-modelle.js';
+// P27-T3: Produkt-Diagnose des Stau-Waechters (Blattmodul, kein I/O) - funktioniert auch bei intern AUS.
+import { stauVerwaltungsStatus } from './warteschlangen-stau-stand.js';
+// P22-T287 S4: Tool-Ausgabe-Werte je Agent (admin runtime_ueberwachung mit ziel_ebene).
+import { zielEinstellungAngabe, zielEinstellungSicht, fuehreZielWerteAus, istZielFaehigerWert, SchalterZielFehler, ZIEL_EINSTELLUNG_BEREICHE, type ZielEinstellungAngabe } from './agent-profil-schalter-ziel.js';
 
 export const RUNTIME_UEBERWACHUNG_FUNKTION = 'runtime_ueberwachung' as const;
 export const UEBERWACHTE_RUNTIMES = ['claude', 'codex'] as const;
@@ -130,11 +134,44 @@ export async function setzeRuntimeUeberwachungSchalter(akteur: AusweisAkteur | n
 type EinstellungDef =
   | { art: 'zahl'; standard: number; min: number; max: number }
   | { art: 'bool'; standard: boolean }
-  | { art: 'liste'; standard: readonly string[]; erlaubt: readonly string[] };
+  | { art: 'liste'; standard: readonly string[]; erlaubt: readonly string[] }
+  // P27 (Koordinator 31.10.2026): Name -> Ganzzahl mit Grenzen (Schluessel [a-z0-9_], hoechstens max_eintraege).
+  | { art: 'map'; standard: Readonly<Record<string, number>>; min: number; max: number; max_eintraege: number };
+
+const kopiereStandard = (s: unknown): unknown => (Array.isArray(s) ? [...s] : s && typeof s === 'object' ? { ...(s as Record<string, unknown>) } : s);
 
 /** Container-Werte = U4-Spezifikation (thought 791212a9 Schritt 2c). */
 export const RUNTIME_UEBERWACHUNG_EINSTELLUNGEN = {
+  // P22-T195: Quellenanmerkungen; dieselben admin/intern-Einstellwege.
+  anmerkungen_seite: { art: 'zahl', standard: 50, min: 1, max: 200 },
+  anmerkungen_snapshot_bytes: { art: 'zahl', standard: 2000000, min: 10000, max: 20000000 },
+  // P22-T314: Grenzen jeder code_intel-Abfrage in PG (SET LOCAL je Abfrage, code-intel-grenzen.ts); unter dem Client-/Cloudflare-Timeout.
+  code_intel_statement_timeout_ms: { art: 'zahl', standard: 25000, min: 1000, max: 600000 },
+  code_intel_lock_timeout_ms: { art: 'zahl', standard: 2000, min: 100, max: 60000 },
+  // P22-T316: JIT fuer code_intel-Abfragen (Standard aus = SET LOCAL jit = off). Ghost-Schaetzungen liegen ohne Append-Statistik ueber
+  // jit_above_cost, die Kompilierung lohnt bei diesen Index-Lookups nicht.
+  code_intel_jit: { art: 'bool', standard: false },
+  // P22-T321: ab dieser Gesamtdauer (ms) nennt eine Schatten-Antwort ihre Zeit je Stufe (schatten_zeiten) und loggt sie; 0 = immer.
+  code_intel_schatten_zeiten_ab_ms: { art: 'zahl', standard: 1000, min: 0, max: 600000 },
+  // P22-T314 (Pruefer-Fix): Schonfrist, bevor eine Datei mit parsed_at < updated_at als GEAENDERT faellig wird (code.ts).
+  parse_geaendert_schonfrist_s: { art: 'zahl', standard: 120, min: 0, max: 3600 },
+  // P22-T312: Persona-Generator (persona-generator.ts) - Modell (Registry-Alias, Standard guenstig) und Ausgabelimit des einen Aufrufs.
+  persona_generator_modell: { art: 'liste', standard: ['api-haiku'], erlaubt: ['api-haiku', 'api-sonnet', 'api-opus', 'api-fable', 'or-deepseek-chat', 'ds-flash', 'ds-v4-pro'] },
+  persona_generator_max_tokens: { art: 'zahl', standard: 2000, min: 500, max: 8000 },
+  // P22-T314 (User-Vorgabe 7613eaee): code_intel wartet hoechstens so lange auf die kleine Typpruefung (files-Plan-Pruefung: typen_ms).
+  code_intel_typen_ms: { art: 'zahl', standard: 5000, min: 500, max: 120000 },
+  // P22-T192: User-Inbox; PG-Werte ueber bestehendes admin runtime_ueberwachung und Web-UI lesbar/setzbar.
+  user_inbox_seite: { art: 'zahl', standard: 40, min: 1, max: 200 },
+  user_inbox_abgleich_sekunden: { art: 'zahl', standard: 15, min: 5, max: 300 },
+  user_inbox_text_max: { art: 'zahl', standard: 20000, min: 100, max: 100000 },
   takt_sekunden: { art: 'zahl', standard: 15, min: 5, max: 300 },
+  // P22-T113 (Abnahme R6): Takt und Menge der Zustellung ueber den Startort-Daemon (agent-startort-zustellung.ts).
+  startort_zustell_takt_sekunden: { art: 'zahl', standard: 5, min: 1, max: 300 },
+  startort_zustell_je_takt: { art: 'zahl', standard: 3, min: 1, max: 20 },
+  // P22-T212: Vorpruefung der Mod-Inbox (Schalter mod_inbox_vorpruefung, mod-inbox.ts): Ruhezeit nach dem Turnende, bevor die Mod
+  // einreicht, und Verfallsfrist fuer Nachrichten, die in der Mod auf eine freie Sitzung warten.
+  mod_inbox_ruhe_ms: { art: 'zahl', standard: 1500, min: 200, max: 30000 },
+  mod_inbox_verfall_minuten: { art: 'zahl', standard: 30, min: 1, max: 1440 },
   // Muss ueber dem status.json-Takt (30 s) und dem Long-Poll des Daemons (~25 s) liegen.
   daemon_frisch_sekunden: { art: 'zahl', standard: 90, min: 45, max: 900 },
   probe_timeout_sekunden: { art: 'zahl', standard: 10, min: 2, max: 60 },
@@ -154,6 +191,21 @@ export const RUNTIME_UEBERWACHUNG_EINSTELLUNGEN = {
   container_pids_limit: { art: 'zahl', standard: 256, min: 64, max: 4096 },
   container_tmpfs_mb: { art: 'zahl', standard: 256, min: 64, max: 4096 },
   cli_behalten: { art: 'zahl', standard: 4, min: 0, max: 50 },
+  // P24-T23: Agenten-Runtime auf einem Tray-Knoten (rest-api agent-runtime/knoten-zugriff.ts, runtime-knoten-vermittler.ts). Grenzen je
+  // Container (der Knoten deckelt zusaetzlich auf sein Tray-Maximum) und Fristen der work_jobs-Auftraege runtime_auftrag.
+  knoten_container_memory_mb: { art: 'zahl', standard: 1536, min: 512, max: 65536 },
+  knoten_container_cpu_kerne: { art: 'zahl', standard: 4, min: 1, max: 64 },
+  knoten_claim_ms: { art: 'zahl', standard: 15000, min: 1000, max: 120000 },
+  knoten_op_frist_ms: { art: 'zahl', standard: 120000, min: 5000, max: 1800000 },
+  knoten_lange_op_frist_ms: { art: 'zahl', standard: 900000, min: 60000, max: 3600000 },
+  // P22-T190: wirksam nur bei expliziter runtime_tool_ausgabe-Freigabe, beim naechsten Wrapper-Start.
+  claude_mcp_output_tokens: { art: 'zahl', standard: 100000, min: 1000, max: 1000000 },
+  codex_tool_output_tokens: { art: 'zahl', standard: 100000, min: 1000, max: 1000000 },
+  // P22-T287 Paket 0 (Entscheidung Koordinator, Gesamtplan P1a 81516c3b): Obergrenze je Werkzeugergebnis im API-Lauf (api-tool-ausgabe.ts),
+  //   getrennt von Codex; gleiche Prozentregel (tool_ausgabe_kontext_prozent), je Identitaet ueber runtime_tool_ausgabe.
+  api_tool_output_tokens: { art: 'zahl', standard: 100000, min: 1000, max: 1000000 },
+  tool_ausgabe_kontext_prozent: { art: 'zahl', standard: 25, min: 1, max: 50 },
+  tool_ausgabe_guard_sekunden: { art: 'zahl', standard: 10, min: 2, max: 60 },
   // F5: CLI-Update entscheidet die API (der Container-Daemon startet mit SYNAPSE_RUNTIME_CLI_AUTOUPDATE=0).
   // P22-T60: wirkt auch bei Schalter runtime_ueberwachung AUS (User 90b05805 'Auto-Update immer an').
   cli_update_automatisch: { art: 'bool', standard: true },
@@ -169,10 +221,69 @@ export const RUNTIME_UEBERWACHUNG_EINSTELLUNGEN = {
   // P22-T73 (User 68259fd1): Warteschlange des Main-Chats. War der Main mindestens so lange nicht erreichbar (aelteste wartende
   // Nachricht), gehen alle wartenden Nachrichten als EIN Buendel-Turn; kuerzer = einzeln in Reihenfolge. 0 = immer Buendel.
   warteschlange_buendel_sekunden: { art: 'zahl', standard: 120, min: 0, max: 86400 },
+  // P22-T116 R8: Runtime-Agenten-Uebersicht/-Steuerung (runtime-agenten-grenzen.ts, Code-Standard dort gleich).
+  runtime_steuer_frist_minuten: { art: 'zahl', standard: 10, min: 1, max: 60 },
+  runtime_steuer_offen_max: { art: 'zahl', standard: 50, min: 1, max: 500 },
+  runtime_steuer_job_warte_sekunden: { art: 'zahl', standard: 20, min: 5, max: 300 },
+  runtime_prozess_seiten_max: { art: 'zahl', standard: 5, min: 1, max: 50 },
+  runtime_log_max_bytes: { art: 'zahl', standard: 16384, min: 1024, max: 262144 },
+  runtime_veraltet_minuten: { art: 'zahl', standard: 10, min: 1, max: 1440 },
+  runtime_stop_bestaetigen_sekunden: { art: 'zahl', standard: 5, min: 1, max: 120 },
+  // P22-T117: Wartezeit auf den Spawn beim Plattform-Modellwechsel.
+  runtime_modellwechsel_spawn_warte_sekunden: { art: 'zahl', standard: 90, min: 10, max: 600 },
+  // P22-T118: Wrapper-Ende (wrapper-ende.ts): Zeitfenster fuer Container-Ereignisse und Kappung des Betroffenen-Snapshots.
+  wrapper_ende_fenster_minuten: { art: 'zahl', standard: 30, min: 1, max: 1440 },
+  wrapper_ende_betroffene_max: { art: 'zahl', standard: 50, min: 1, max: 1000 },
+  // P22-T127 (Befund rea4 2341c3bb): eine einzelne Status-Probe knapp ueber probe_timeout (z. B. 10645 ms, Exit 124) loeste sofort
+  // container_restart aus und beendete laufende Agenten. Schalter (Std AUS): EIN = daemon_haengt fuehrt erst nach
+  // probe_fehler_bestaetigung Probe-Fehlern IN FOLGE zum Restart (Erfolg setzt zurueck); davor nur Ereignis probe_fehler.
+  // probe_fehler_fenster_minuten = groesste erlaubte Luecke zwischen zwei Fehlern der Folge (fehlende Beobachtungen, z. B. API
+  // neu gestartet); wirksam geklemmt auf mindestens 2 Takte + 2 Probe-Laufzeiten (probeFolgeLueckeMs), damit jede gueltige
+  // Kombination aus Takt/Timeout/Fenster/N die Schwelle erreichen kann (Abnahme rea4 5a1b2b38 R1).
+  // probe_fehler_max_minuten = harte Obergrenze: haelt die Folge so lange ununterbrochen an, wird immer neu gestartet.
+  probe_bestaetigung_aktiv: { art: 'bool', standard: false },
+  probe_fehler_bestaetigung: { art: 'zahl', standard: 3, min: 1, max: 20 },
+  probe_fehler_fenster_minuten: { art: 'zahl', standard: 5, min: 1, max: 120 },
+  probe_fehler_max_minuten: { art: 'zahl', standard: 10, min: 1, max: 240 },
+  // P27-T2/T3: Stau-Waechter der Warteschlangen (warteschlangen-waechter.ts); wirkt nur bei Schalter warteschlangen_stau EIN.
+  // Takt, Zeitgrenze je Quelle, Gesamtbudget, Parallelitaet; Schwelle 'kein Fortschritt' (PG-Wert gilt fuer alle Queues, sonst
+  // Code-Standard je Queue); Erstbeobachtung; Datenalter (aelter = unbekannt); Cache fuer Schalter/Einstellwerte; Hinweis-
+  // Wiederholung, Hoechstzahl je Antwort und Hoechstalter des Schnappschusses (T3).
+  stau_takt_sekunden: { art: 'zahl', standard: 15, min: 5, max: 300 },
+  stau_erhebung_timeout_ms: { art: 'zahl', standard: 5000, min: 200, max: 60000 },
+  stau_budget_ms: { art: 'zahl', standard: 10000, min: 500, max: 120000 },
+  stau_parallel: { art: 'zahl', standard: 4, min: 1, max: 16 },
+  stau_schwelle_minuten: { art: 'zahl', standard: 10, min: 1, max: 1440 },
+  stau_grace_sekunden: { art: 'zahl', standard: 60, min: 0, max: 3600 },
+  stau_daten_max_alter_sekunden: { art: 'zahl', standard: 90, min: 15, max: 3600 },
+  stau_einstellung_cache_sekunden: { art: 'zahl', standard: 60, min: 5, max: 3600 },
+  stau_hinweis_wiederholung_minuten: { art: 'zahl', standard: 15, min: 1, max: 1440 },
+  stau_hinweis_max: { art: 'zahl', standard: 3, min: 1, max: 10 },
+  stau_snapshot_max_alter_sekunden: { art: 'zahl', standard: 60, min: 15, max: 3600 },
+  // P27 (Koordinator 31.10.2026): Schwelle 'kein Fortschritt' je Warteschlange in Minuten (Name aus warteschlange_liste).
+  // Ein PG-Wert ersetzt die Code-Standards dieser Namen; fehlende Namen -> stau_schwelle_minuten (Rueckfall).
+  stau_schwellen_je_queue_minuten: {
+    art: 'map', min: 1, max: 1440, max_eintraege: 100,
+    standard: {
+      embedding_queue: 10, db_pool: 1, parser_pool: 10, worker: 15, build_nachlauf: 15, daemon_telemetrie: 2,
+      code_chunks: 15, parser: 30, wissen_nachzug: 15, verlauf: 30, shell_jobs: 15, specialist_jobs: 10, project_init_jobs: 10,
+      compute_admission: 5, work_jobs: 15, asset_inspektion: 10, loesch_ordner: 15, runtime_auftraege: 10, zustellungen: 15,
+      specialist_inbox: 15, main_warteschlange: 10, coedit_waits: 5, reverse_leser_nachzug: 30,
+      index: 5, asset: 10, asset_transfer: 15, mod_inbox: 5,
+    },
+  },
+  // P23-T10: admin-Katalogsuche (admin-katalog-suche.ts): Kosinus-Schwelle und Abstand zum besten Treffer in Promille (spezifischere
+  // Anfrage = weniger Treffer), Hoechstzahl Treffer je Antwort, Seitengroesse bei voll:true, Zeitbudget fuer das Einbetten des
+  // Katalogs (danach Rueckfall Wortsuche, Einbetten laeuft im Hintergrund weiter).
+  admin_suche_schwelle_promille: { art: 'zahl', standard: 450, min: 0, max: 1000 },
+  admin_suche_abstand_promille: { art: 'zahl', standard: 80, min: 0, max: 1000 },
+  admin_suche_max_treffer: { art: 'zahl', standard: 25, min: 1, max: 500 },
+  admin_suche_seite: { art: 'zahl', standard: 50, min: 1, max: 500 },
+  admin_suche_einbetten_ms: { art: 'zahl', standard: 8000, min: 200, max: 120000 },
 } as const satisfies Record<string, EinstellungDef>;
 export type RuntimeUeberwachungEinstellungName = keyof typeof RUNTIME_UEBERWACHUNG_EINSTELLUNGEN;
 export const RUNTIME_UEBERWACHUNG_EINSTELLUNG_NAMEN = Object.keys(RUNTIME_UEBERWACHUNG_EINSTELLUNGEN) as RuntimeUeberwachungEinstellungName[];
-type WertVon<D> = D extends { art: 'zahl' } ? number : D extends { art: 'bool' } ? boolean : string[];
+type WertVon<D> = D extends { art: 'zahl' } ? number : D extends { art: 'bool' } ? boolean : D extends { art: 'map' } ? Record<string, number> : string[];
 export type RuntimeUeberwachungWerte = { [K in RuntimeUeberwachungEinstellungName]: WertVon<typeof RUNTIME_UEBERWACHUNG_EINSTELLUNGEN[K]> };
 export type RuntimeUeberwachungEinstellungen = {
   [K in RuntimeUeberwachungEinstellungName]: { wert: RuntimeUeberwachungWerte[K]; quelle: 'standard' | 'einstellung'; gesetzt_von: string | null; gesetzt_am: string | null }
@@ -188,6 +299,19 @@ function pruefeWert(name: RuntimeUeberwachungEinstellungName, wert: unknown): un
     if (typeof wert !== 'boolean') fehler('einstellung_ungueltig', { name, erwartet: 'boolean' });
     return wert;
   }
+  if (d.art === 'map') {
+    if (!wert || typeof wert !== 'object' || Array.isArray(wert)) fehler('einstellung_ungueltig', { name, erwartet: 'objekt name->zahl' });
+    const eintraege = Object.entries(wert as Record<string, unknown>);
+    if (eintraege.length > d.max_eintraege) fehler('einstellung_ungueltig', { name, max_eintraege: d.max_eintraege });
+    const aus: Record<string, number> = {};
+    for (const [k, v] of eintraege) {
+      if (!/^[a-z0-9_]{1,60}$/.test(k) || typeof v !== 'number' || !Number.isInteger(v) || v < d.min || v > d.max) {
+        fehler('einstellung_ungueltig', { name, schluessel: k, min: d.min, max: d.max });
+      }
+      aus[k] = v as number;
+    }
+    return aus;
+  }
   if (!Array.isArray(wert) || wert.length === 0 || wert.some(v => typeof v !== 'string' || !d.erlaubt.includes(v)) || new Set(wert).size !== wert.length) {
     fehler('einstellung_ungueltig', { name, erlaubt: d.erlaubt });
   }
@@ -198,7 +322,7 @@ export async function leseRuntimeUeberwachungEinstellungen(db: Db = getPool()): 
   const aus = {} as Record<string, { wert: unknown; quelle: 'standard' | 'einstellung'; gesetzt_von: string | null; gesetzt_am: string | null }>;
   for (const n of RUNTIME_UEBERWACHUNG_EINSTELLUNG_NAMEN) {
     const s = RUNTIME_UEBERWACHUNG_EINSTELLUNGEN[n].standard;
-    aus[n] = { wert: Array.isArray(s) ? [...s] : s, quelle: 'standard', gesetzt_von: null, gesetzt_am: null };
+    aus[n] = { wert: kopiereStandard(s), quelle: 'standard', gesetzt_von: null, gesetzt_am: null };
   }
   const r = await db.query<{ name: string; wert: unknown; gesetzt_von: string; gesetzt_am: Date }>(
     'SELECT name, wert, gesetzt_von, gesetzt_am FROM runtime_ueberwachung_einstellungen');
@@ -218,7 +342,7 @@ export async function leseRuntimeUeberwachungWerte(db: Db = getPool()): Promise<
   const aus = {} as Record<string, unknown>;
   for (const n of RUNTIME_UEBERWACHUNG_EINSTELLUNG_NAMEN) {
     const s = RUNTIME_UEBERWACHUNG_EINSTELLUNGEN[n].standard;
-    aus[n] = e ? e[n].wert : (Array.isArray(s) ? [...s] : s);
+    aus[n] = e ? e[n].wert : kopiereStandard(s);
   }
   return aus as RuntimeUeberwachungWerte;
 }
@@ -371,7 +495,19 @@ export interface ContainerBeobachtung {
   image: string | null;
   agent_runtime_image: boolean;
   fehler: string | null;
+  /** P22-T118: konkrete Probe-Fehlerklasse (nur Diagnose; die Bewertung nutzt weiter prozess). */
+  probe_diagnose?: ProbeDiagnose | null;
 }
+
+/**
+ * P22-T118: Klasse eines Probe-Fehlers. 'prozess: haengt' fasste bisher Container-Watchdog-Timeout, Docker-Transport-Timeout,
+ * Stream-Abbruch und Exec-Fehler zusammen - jetzt einzeln belegbar, mit Exitcode, Dauer und stderr-Auszug.
+ */
+export type ProbeFehlerKlasse = 'timeout_container' | 'timeout_transport' | 'stream_abbruch' | 'exec_fehler' | 'pid_limit' | 'exit' | 'ausgabe_ungueltig' | 'status_veraltet';
+export interface ProbeDiagnose { klasse: ProbeFehlerKlasse; exit_code: number | null; dauer_ms: number | null; stderr: string | null; meldung: string | null;
+  /** P22-T127 R3: Teilzeiten der Probe in ms ab Start (API-Seite: exec_erstellt, stream_offen, erste_ausgabe, ende; Container-Seite:
+   *  supervisor_bereit = Node-Start des Watchdogs bis vor dem Kind-Spawn, kind_ende = Ende von synapse-runtime status). null = nicht erreicht. */
+  teilzeiten?: Record<string, number | null> | null }
 
 export interface RuntimeBeobachtung extends ContainerBeobachtung {
   api_verbunden: boolean;
@@ -389,9 +525,51 @@ export interface Entscheidung { zustand: UeberwachungZustand; ursache: string | 
 
 const NEUSTART_MASSNAHMEN: readonly Massnahme[] = ['wrapper_respawn', 'container_restart', 'container_start'];
 
+/** P22-T127: Folge der Probe-Fehler in Folge (gespeichert unter beobachtung.probe_fehler_folge). */
+export interface ProbeFehlerFolge { anzahl: number; seit: string; letzter: string }
+type FolgeWerte = Pick<RuntimeUeberwachungWerte, 'probe_fehler_fenster_minuten' | 'takt_sekunden' | 'probe_timeout_sekunden'>;
+
+/** Groesste erlaubte Luecke zwischen zwei Fehlern der Folge: Einstellung, mindestens 2 Takte + 2 Probe-Laufzeiten (+4 s Fristen). */
+export function probeFolgeLueckeMs(e: FolgeWerte): number {
+  const minimum = 2 * e.takt_sekunden * 1000 + 2 * (e.probe_timeout_sekunden + 4) * 1000;
+  return Math.max(e.probe_fehler_fenster_minuten * 60_000, minimum);
+}
+
+/**
+ * P22-T127: Folge inkl. der aktuellen Beobachtung (rein, testbar). Erfolg (prozess != haengt) -> null. Die Zaehlung ist 'in Folge'
+ * und haengt NICHT vom Fenster ab; neu begonnen wird nur, wenn seit dem letzten Fehler laenger als probeFolgeLueckeMs nichts
+ * beobachtet wurde. Altform (ISO-Liste aus der ersten Fassung) wird gelesen.
+ */
+export function probeFehlerFolge(b: Pick<ContainerBeobachtung, 'prozess'>, s: Pick<UeberwachungStand, 'beobachtung'>, e: FolgeWerte, jetzt = Date.now()): ProbeFehlerFolge | null {
+  if (b.prozess !== 'haengt') return null;
+  const jetztIso = new Date(jetzt).toISOString();
+  const roh = s.beobachtung ? (s.beobachtung as { probe_fehler_folge?: unknown }).probe_fehler_folge : null;
+  let alt: ProbeFehlerFolge | null = null;
+  if (Array.isArray(roh)) {
+    const z = roh.filter((x): x is string => typeof x === 'string' && Number.isFinite(Date.parse(x)));
+    if (z.length) alt = { anzahl: z.length, seit: z[0], letzter: z[z.length - 1] };
+  } else if (roh && typeof roh === 'object') {
+    const o = roh as Partial<ProbeFehlerFolge>;
+    if (typeof o.anzahl === 'number' && o.anzahl > 0 && typeof o.seit === 'string' && typeof o.letzter === 'string'
+      && Number.isFinite(Date.parse(o.seit)) && Number.isFinite(Date.parse(o.letzter))) alt = { anzahl: o.anzahl, seit: o.seit, letzter: o.letzter };
+  }
+  if (!alt || jetzt - Date.parse(alt.letzter) > probeFolgeLueckeMs(e)) return { anzahl: 1, seit: jetztIso, letzter: jetztIso };
+  return { anzahl: alt.anzahl + 1, seit: alt.seit, letzter: jetztIso };
+}
+
 export function bewerteRuntime(b: RuntimeBeobachtung, s: UeberwachungStand, e: RuntimeUeberwachungWerte, jetzt = Date.now()): Entscheidung {
   const roh = rohEntscheidung(b, s);
   if (!NEUSTART_MASSNAHMEN.includes(roh.massnahme)) return roh;
+  // P22-T127: einzelner Probe-Timeout ist nur eine Warnung; Restart erst bei bestaetigter Stoerung.
+  if (e.probe_bestaetigung_aktiv && roh.massnahme === 'container_restart' && roh.ursache === 'daemon_haengt') {
+    const f = probeFehlerFolge(b, s, e, jetzt);
+    const n = f?.anzahl ?? 0;
+    const dauerMs = f ? jetzt - Date.parse(f.seit) : 0;
+    // Harte Obergrenze: ununterbrochene Folge laenger als probe_fehler_max_minuten -> immer Restart.
+    if (n < e.probe_fehler_bestaetigung && dauerMs < e.probe_fehler_max_minuten * 60_000) {
+      return { ...roh, massnahme: 'keine', hinweis: `probe_unbestaetigt_${n}_von_${e.probe_fehler_bestaetigung}` };
+    }
+  }
   if (!e.neustart_erlaubt) return { ...roh, massnahme: 'keine', hinweis: 'neustart_aus' };
   const fensterMs = e.neustart_fenster_minuten * 60_000;
   const imFenster = s.versuche.filter(v => jetzt - Date.parse(v.zeit) < fensterMs);
@@ -535,14 +713,22 @@ export async function fuehreUeberwachungsTaktAus(d: UeberwachungsDienste, opt: {
         zeile.entscheidung = ent;
         if (trocken) { staende[rt] = { ...s, zustand: ent.zustand, ursache: ent.ursache }; continue; }
         // Stand fortschreiben
-        const neu: UeberwachungStand = { ...s, beobachtung: { ...c, api_verbunden: apiVerbunden, ack_haengt: ackHaengt, main_wrapper: wrapper }, letzter_fehler: c.fehler };
+        const folge = probeFehlerFolge(c, s, e, jetzt.getTime());
+        const neu: UeberwachungStand = { ...s, beobachtung: { ...c, api_verbunden: apiVerbunden, ack_haengt: ackHaengt, main_wrapper: wrapper, probe_fehler_folge: folge }, letzter_fehler: c.fehler };
+        // P22-T127: unbestaetigter Probe-Fehler -> nur Ereignis (Debug: Folge, Schwelle, Probe-Klasse/Dauer).
+        if (ent.hinweis?.startsWith('probe_unbestaetigt_')) {
+          await schreibeEreignis(pool, rt, 'probe_fehler', ent.ursache, { folge: folge?.anzahl ?? 0, folge_seit: folge?.seit ?? null, schwelle: e.probe_fehler_bestaetigung,
+            luecke_ms: probeFolgeLueckeMs(e), max_minuten: e.probe_fehler_max_minuten, fehler: c.fehler ?? null, probe: c.probe_diagnose ?? null });
+        }
         if (c.container === 'laeuft') neu.container_soll_laufen = true;
         neu.main_laeuft_seit = istMain ? soll.laeuft_seit : s.main_laeuft_seit;
         if (ent.zustand === 'ok') { neu.letzter_ok = jetzt.toISOString(); neu.versuche = []; }
         if (ent.zustand !== s.zustand || ent.ursache !== s.ursache) {
           neu.seit = jetzt.toISOString();
           const art = ent.zustand === 'ok' ? (s.zustand === 'unbekannt' ? 'erkannt_ok' : 'wiederhergestellt') : 'zustand_' + ent.zustand;
-          await schreibeEreignis(pool, rt, art, ent.ursache, { vorher: s.zustand, hinweis: ent.hinweis, container: c.container, prozess: c.prozess, api_verbunden: apiVerbunden });
+          // P22-T118: Fehlertext und Probe-Klasse dauerhaft im Ereignis (der Stand wird bei Wiederherstellung ersetzt).
+          await schreibeEreignis(pool, rt, art, ent.ursache, { vorher: s.zustand, hinweis: ent.hinweis, container: c.container, prozess: c.prozess, api_verbunden: apiVerbunden,
+            fehler: c.fehler ?? null, probe: c.probe_diagnose ?? null, status_alter_s: c.status_alter_s });
         }
         neu.zustand = ent.zustand;
         neu.ursache = ent.ursache;
@@ -564,6 +750,12 @@ export async function fuehreUeberwachungsTaktAus(d: UeberwachungsDienste, opt: {
           // Die Kette (fuehreKetteAus) laeuft nach der Bewertung aller Runtimes und vermerkt ihre Schritte selbst.
         } else if (ent.massnahme !== 'keine') {
           neu.versuche = [...s.versuche, { zeit: jetzt.toISOString(), art: ent.massnahme, ursache: ent.ursache }].slice(-20);
+          // P22-T118: laufende Wrapper VOR der Massnahme festhalten (danach sind sie weg).
+          const snap = (ent.massnahme === 'container_restart' || ent.massnahme === 'container_start')
+            ? await (await import('./wrapper-ende.js')).betroffeneWrapper(rt) : null;
+          // Kappung/Lesefehler sichtbar: betroffene_gesamt/_gekappt/_max/_fehler stehen neben der Liste.
+          const betroffeneVorher = snap ? snap.liste : null;
+          const betroffeneInfo = snap ? { betroffene_gesamt: snap.gesamt, betroffene_gekappt: snap.gekappt, betroffene_max: snap.max, betroffene_fehler: snap.fehler } : {};
           try {
             if (ent.massnahme === 'container_start') await d.starteContainer(rt);
             else if (ent.massnahme === 'container_restart') await d.neustartContainer(rt);
@@ -571,12 +763,14 @@ export async function fuehreUeberwachungsTaktAus(d: UeberwachungsDienste, opt: {
               await stelleMainLaufSicher({ identity_id: mainId, runtime: rt, modell: await d.standardModell(rt), warte_ms: 0 });
             }
             zeile.ausgefuehrt = ent.massnahme;
-            await schreibeEreignis(pool, rt, ent.massnahme, ent.ursache, { versuch: neu.versuche.length });
+            // P22-T118: Ursache der Massnahme belegbar + Verknuepfung zu den dabei laufenden Wrappern (Gegenstueck: wrapper.beendet_details.ereignis).
+            await schreibeEreignis(pool, rt, ent.massnahme, ent.ursache, { versuch: neu.versuche.length, fehler: c.fehler ?? null, probe: c.probe_diagnose ?? null,
+              betroffene_wrapper: betroffeneVorher, ...betroffeneInfo });
           } catch (err) {
             const meldung = ((err as Error).message ?? String(err)).slice(0, 500);
             zeile.fehler = meldung;
             neu.letzter_fehler = meldung;
-            await schreibeEreignis(pool, rt, ent.massnahme + '_fehlgeschlagen', ent.ursache, { meldung });
+            await schreibeEreignis(pool, rt, ent.massnahme + '_fehlgeschlagen', ent.ursache, { meldung, fehler: c.fehler ?? null, probe: c.probe_diagnose ?? null, betroffene_wrapper: betroffeneVorher, ...betroffeneInfo });
           }
         }
         await schreibeStand(pool, neu);
@@ -1057,8 +1251,9 @@ export async function leseRuntimeUeberwachung(o: { ereignisse?: number } = {}): 
     leseRuntimeUeberwachungSchalter(), leseRuntimeUeberwachungEinstellungen(), leseUeberwachungStaende(), leseUeberwachungEreignisse(o.ereignisse ?? 20),
     leseUmzuege(20),
   ]);
-  return { schalter, runtimes: Object.values(staende), ereignisse, umzuege, einstellungen, free_stufe: freeAusfuehrer ? 'registriert' : 'free_worker_fehlt (W6/T41)',
-    takt_in_diesem_prozess: dienste !== null, letzter_takt: letzterTakt };
+  const tool_ausgabe = await (await import('./runtime-tool-ausgabe.js')).leseRuntimeToolAusgabe();
+  return { schalter, tool_ausgabe, runtimes: Object.values(staende), ereignisse, umzuege, einstellungen, free_stufe: freeAusfuehrer ? 'registriert' : 'free_worker_fehlt (W6/T41)',
+    takt_in_diesem_prozess: dienste !== null, letzter_takt: letzterTakt, warteschlangen_stau: stauVerwaltungsStatus() };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1082,6 +1277,32 @@ function projektDes(akteur: AusweisAkteur, args: Record<string, unknown>): strin
   return akteur.art === 'identitaet' ? akteur.principal.project : null;
 }
 
+/** P22-T287 S4: Tool-Ausgabe-Werte je Agent (ziel_ebene); nur ZIEL_EINSTELLUNG_BEREICHE.runtime_tool_ausgabe, Grenzen wie der globale Wert. */
+async function runtimeZielAntwort(action: string, modus: string, za: ZielEinstellungAngabe, args: Record<string, unknown>, wer: AusweisAkteur,
+  project: string | null): Promise<Record<string, unknown>> {
+  if (!project) return fehler('project_fehlt');
+  let werte: Record<string, number | null> | null = null;
+  if (modus === 'setzen') {
+    const roh = args.ueberwachung_werte;
+    if (!roh || typeof roh !== 'object' || Array.isArray(roh)) return fehler('einstellung_fehlt');
+    werte = {};
+    for (const [name, wert] of Object.entries(roh as Record<string, unknown>)) {
+      if (!istZielFaehigerWert('runtime_tool_ausgabe', name)) fehler('wert_nicht_je_ziel', { name, erlaubt: [...ZIEL_EINSTELLUNG_BEREICHE.runtime_tool_ausgabe] });
+      werte[name] = pruefeWert(name as RuntimeUeberwachungEinstellungName, wert) as number;
+    }
+  } else if (modus === 'entfernen') {
+    const namen = args.ueberwachung_namen;
+    if (!Array.isArray(namen) || !namen.length) return fehler('einstellung_fehlt');
+    werte = Object.fromEntries(namen.map((n) => [String(n), null]));
+  } else {
+    await pruefeProfilVerwalter(wer, project);
+  }
+  const z = await fuehreZielWerteAus('runtime_tool_ausgabe', project, za, werte, args.grund, wer);
+  const sicht = zielEinstellungSicht(za);
+  const { leseRuntimeToolAusgabe } = await import('./runtime-tool-ausgabe.js');
+  return { success: true, action, modus, project, ...z, ...(sicht ? { tool_ausgabe: await leseRuntimeToolAusgabe(project, sicht) } : {}) };
+}
+
 /** Lesen und Setzen: User und Koordinator (F6, wie P22-T57). */
 export async function fuehreRuntimeUeberwachungAdminAus(action: string, args: Record<string, unknown>, akteur: W1bAkteur | AusweisAkteur | null): Promise<Record<string, unknown>> {
   try {
@@ -1090,6 +1311,9 @@ export async function fuehreRuntimeUeberwachungAdminAus(action: string, args: Re
     const project = projektDes(wer, args);
     const modus = typeof args.ueberwachung_modus === 'string' ? args.ueberwachung_modus : 'status';
     if (!(RUNTIME_UEBERWACHUNG_MODI as readonly string[]).includes(modus)) fehler('modus_unbekannt', { erlaubt: RUNTIME_UEBERWACHUNG_MODI });
+    // P22-T287 S4: Tool-Ausgabe-Werte je Agent (ziel_ebene + ziel_identity_id | ziel | typ_id); nur status/setzen/entfernen.
+    const za = zielEinstellungAngabe(args);
+    if (za && (modus === 'status' || modus === 'setzen' || modus === 'entfernen')) return await runtimeZielAntwort(action, modus, za, args, wer, project);
     switch (modus) {
       case 'status':
         await pruefeProfilVerwalter(wer, project);
@@ -1108,6 +1332,7 @@ export async function fuehreRuntimeUeberwachungAdminAus(action: string, args: Re
     }
   } catch (err) {
     if (err instanceof ProfilVerwaltungFehler) return { success: false, action, error: err.code, ...(err.details ? { details: err.details } : {}) };
+    if (err instanceof SchalterZielFehler) return { success: false, action, error: err.code, ...(err.details ? { details: err.details } : {}) };
     return { success: false, action, error: 'runtime_ueberwachung_fehler' };
   }
 }

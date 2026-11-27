@@ -15,11 +15,13 @@ import { AUSWEIS_FORMAT, ausweisPraefix, erzeugeAusweis } from './agent-ausweis-
 export { erzeugeAusweis as erzeugeAgentAusweis } from './agent-ausweis-format.js';
 import type { PoolClient } from 'pg';
 import { getPool } from '../db/client.js';
-import { internToolAktiv } from './intern-tool.js';
+import { internToolAktiv } from './intern-tool-aktiv.js';
 import { ausweisTokenAktiv } from './agent-profil-schalter.js';
 // P22-T45: Erstnutzungsfrist aus der EINEN Lesestelle (Einstellung erstnutzung_minuten); kein Importzyklus mehr.
 import { erstnutzungFristMs } from './agent-ausweis-fristen.js';
 import { leseAgentBezugModus, aktuellerAgentAufruf, type AgentBezugStand } from './agent-bezug.js';
+import { HAUPTAGENT_PROJEKT } from './virtuelle-projekte.js';
+import { istKoordinatorVerwaltungAusgenommen } from './koordinator-projektverwaltung.js';
 import { beginneIdentitaetsSitzung } from './agent-identitaet-sitzungen.js';
 import { selbstKonflikte, type Selbstangaben } from './agent-selbstfelder.js';
 
@@ -164,7 +166,21 @@ async function berechtigung(c: PoolClient, project: string, p?: AgentIdentitaetP
     "SELECT rolle FROM agent_identitaeten WHERE id=$1 AND project=$2 AND status='aktiv' FOR SHARE",
     [p.identity_id, project],
   );
-  if (!r.rows[0]) throw new AgentIdentitaetFehler('principal_ungueltig');
+  if (!r.rows[0]) {
+    // P22-T79 (Befund d93b8a2e): der Main verwaltet Agenten in <project> nur mit Freigabe der Ausweis-Grenze (main_verwaltung).
+    if (aktuellerAgentAufruf()?.main_verwaltung === project) {
+      const m = await c.query("SELECT 1 FROM agent_identitaeten WHERE id=$1 AND project=$2 AND rolle='main' AND status='aktiv' FOR SHARE",
+        [p.identity_id, HAUPTAGENT_PROJEKT]);
+      if (m.rows[0]) return { wer: p.identity_id, verwaltung: true, daemon: false };
+    }
+    // P22-T277: Koordinator eines anderen Projekts verwaltet <project> nur mit Freigabe der Ausweis-Grenze (koordinator_verwaltung).
+    if (aktuellerAgentAufruf()?.koordinator_verwaltung === project && !istKoordinatorVerwaltungAusgenommen(project)) {
+      const k = await c.query("SELECT 1 FROM agent_identitaeten WHERE id=$1 AND project<>$2 AND project<>$3 AND rolle='koordinator' AND status='aktiv' FOR SHARE",
+        [p.identity_id, project, HAUPTAGENT_PROJEKT]);
+      if (k.rows[0]) return { wer: p.identity_id, verwaltung: true, daemon: false };
+    }
+    throw new AgentIdentitaetFehler('principal_ungueltig');
+  }
   return { wer: p.identity_id, verwaltung: r.rows[0].rolle === 'koordinator', daemon: false };
 }
 async function audit(c: Pick<PoolClient, 'query'>, id: string, wer: string, aktion: string, alt: unknown, neu: unknown, grund?: string): Promise<void> {
@@ -237,6 +253,8 @@ export async function stelleAgentTokenAus(e: AgentTokenAusstellen, principal?: A
   if (name.trim().toLowerCase() === 'user') throw new AgentIdentitaetFehler('identitaet_parameter_ungueltig');
   // P22-T80 Nachbesserung: Sperrriegel - kein Ausweis unter dem Namen eines archivierten Eintrags (dynamisch: kein Importzyklus).
   if (await (await import('./agent-entfernung.js')).istGesperrterArchivName(name.trim())) throw new AgentIdentitaetFehler('archivname_gesperrt');
+  // P22-T173: der fruehere Name einer umbenannten Identitaet bleibt ihr Alias (Suche/Verweise eindeutig) - kein neuer Ausweis darauf.
+  if (!e.identity_id && await (await import('./agent-namens-alias.js')).aliasReserviertFuer(e.project, name.trim())) throw new AgentIdentitaetFehler('name_ist_alias');
   return transaktion(async (c) => {
     const recht = await berechtigung(c, e.project, principal);
     const privilegiert = recht.verwaltung || recht.daemon;
@@ -406,6 +424,27 @@ export async function meldeAgentMitTokenAn(token: string, project?: string, bezu
 /** Transportbindung bei Folgeaufrufen pruefen, ohne Kontext-Epoch zu erhoehen. */
 export async function pruefeAgentToken(token: string, project?: string, bezug?: AgentBezugStand, selbst?: Selbstangaben): Promise<AgentTokenAnmeldung> {
   return tokenIdentitaet(token, project, false, bezug, selbst);
+}
+/** P22-T155: Absender eines abgewiesenen Aufrufs fuer das Audit (tool_calls). */
+export interface AusweisAbsender { identity_id: string; agent_id: string; project: string; lauf_id: string | null; context_epoch: number | null }
+/**
+ * P22-T155: Absender eines ABGEWIESENEN Aufrufs nur fuer das Audit (tool_calls), z. B. unbekannter_parameter vor der
+ * Ausweispruefung. NUR LESEND: keine Anmeldung, kein Lauf, keine Epoch, kein zuletzt_benutzt/Bestaetigen, keine Rechte und kein
+ * ALS-Principal. Widerrufene/abgelaufene Ausweise und nicht aktive Identitaeten -> null; Lesefehler -> null.
+ */
+export async function absenderAusAusweis(token: string | undefined | null): Promise<AusweisAbsender | null> {
+  if (typeof token !== 'string' || !token) return null;
+  try {
+    const r = await getPool().query<{ identity_id: string; agent_id: string; project: string; context_epoch: number | null; lauf_id: string | null }>(
+      `SELECT i.id AS identity_id, i.agent_id, i.project, i.context_epoch,
+         (SELECT l.id FROM agent_identitaet_laeufe l WHERE l.identity_id=i.id AND l.status='aktiv' LIMIT 1) AS lauf_id
+        FROM agent_identitaet_tokens t JOIN agent_identitaeten i ON i.id=t.identity_id
+       WHERE t.token_offen=$1 AND t.widerrufen_am IS NULL AND (t.gueltig_bis IS NULL OR t.gueltig_bis>NOW()) AND i.status='aktiv'
+       LIMIT 1`, [token]);
+    const z = r.rows[0];
+    return z ? { identity_id: z.identity_id, agent_id: z.agent_id, project: z.project, lauf_id: z.lauf_id ?? null,
+      context_epoch: typeof z.context_epoch === 'number' ? z.context_epoch : null } : null;
+  } catch { return null; }
 }
 export async function widerrufeAgentToken(project: string, tokenId: string, principal: AgentIdentitaetPrincipal, grund: string): Promise<void> {
   await freigabe(project);

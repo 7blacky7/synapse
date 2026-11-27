@@ -9,6 +9,7 @@
  *   - B ohne aktive Koordinator-Identitaet: 'frei' = alles erlaubt (wie Legacy heute).
  *   - B mit Koordinator: 'visum' (automatisch, Frist visum_minuten von B, Standard 30; nach Ablauf bei der naechsten Anfrage
  *     neu) = nur lesende Aktionen + Channels (VISUM_ZUSCHNITT, Positivliste); sonst Abweisung visum_nur_lesen mit Aufruf.
+ *     P22-T335: mit Schalter visum_nachrichten (Zielprojekt) zusaetzlich Direktnachrichten chat send/inbox_send an jeden Agenten.
  *   - 'arbeitsfreigabe' (Einwanderung): vom Koordinator VON B (Identitaet in B) oder dem User erteilt, befristet
  *     (arbeitsfreigabe_stunden von B, Standard 24). Solange Rechte laut Profil/Rolle wie in der Heimat; danach wieder Visum.
  *   In B arbeitet der Agent im Legacy-Namensraum von B (Principal legacy, Projekt B); der Profilzuschnitt der Heimat gilt weiter.
@@ -23,7 +24,7 @@
  */
 import type { PoolClient } from 'pg';
 import { getPool } from '../db/client.js';
-import { internToolAktiv } from './intern-tool.js';
+import { internToolAktiv } from './intern-tool-aktiv.js';
 import { leseAusweisKern, leseProfilProduktSchalter, kernTtlMs, registriereSchalterGeschrieben } from './agent-profil-schalter.js';
 import { leseAusweisFristen } from './agent-ausweis-fristen.js';
 import { aktionRegel, type ToolZuschnitt } from './tool-gate.js';
@@ -117,7 +118,7 @@ const VISUM_AKTIONEN: Record<string, readonly string[]> = {
   skills: ['search', 'list', 'get_section', 'get_full'],
   // User c4ba1673 Punkt 2: Channels beitreten und schreiben ist im Visum erlaubt.
   channel: ['join', 'leave', 'post', 'feed', 'get', 'list', 'mark_read'],
-  chat: ['get', 'list', 'inbox_check'],
+  chat: ['get', 'list', 'inbox_check', 'quittieren'],
   event: ['pending', 'get', 'ack'],
   files: ['read', 'versions', 'get_version', 'history', 'plan_status', 'shared_plan_status', 'reservation_list'],
   files_batch: ['plan_status', 'shared_plan_status', 'history', 'reservation_list'],
@@ -140,6 +141,26 @@ export const VISUM_ZUSCHNITT: ToolZuschnitt = {
 };
 export function visumErlaubt(tool: string, action: string | undefined): boolean {
   return aktionRegel(tool, action, VISUM_ZUSCHNITT) === 'erlaubt';
+}
+/**
+ * P22-T335 (User 09.11.2026: „mit dem Visum eigentlich mit jedem schreiben“): mit Visum zusaetzlich Direktnachrichten an jeden
+ * Agenten des Projekts (chat send/inbox_send). Die Positivliste VISUM_ZUSCHNITT bleibt unveraendert; Arbeit im Projekt (Code,
+ * Tasks, Wissen) bleibt freigabepflichtig. Frueher entschieden war nur „lesen + Channels“ (c4ba1673 Punkt 2, cde685a9 3b);
+ * Direktnachrichten waren dort nicht eigens behandelt. Schalter visum_nachrichten im ZIELprojekt (projekt > global, Standard AUS).
+ */
+export const VISUM_NACHRICHTEN_FUNKTION = 'visum_nachrichten' as const;
+const VISUM_NACHRICHTEN: ReadonlySet<string> = new Set(['chat.send', 'chat.inbox_send']);
+export function visumNachrichtErlaubt(tool: string, action: string | undefined): boolean {
+  return VISUM_NACHRICHTEN.has(`${tool}.${action ?? ''}`);
+}
+/** Schalter visum_nachrichten fuer das Zielprojekt. Wirft nie; Lesefehler -> AUS mit letzter_fehler. */
+export async function leseVisumNachrichtenSchalter(project: string): Promise<{ aktiv: boolean; quelle: string; letzter_fehler: string | null }> {
+  try {
+    const s = await leseProfilProduktSchalter(VISUM_NACHRICHTEN_FUNKTION, project);
+    return { aktiv: s.aktiv && !s.letzter_fehler, quelle: s.quelle, letzter_fehler: s.letzter_fehler };
+  } catch {
+    return { aktiv: false, quelle: 'standard', letzter_fehler: 'schalter_nicht_lesbar' };
+  }
 }
 export function arbeitsfreigabeAufruf(project: string, identityId: string): string {
   return `admin(action:"arbeitsfreigabe_erteilen", project:"${project}", ziel_identity_id:"${identityId}", grund:"<Grund>")`;

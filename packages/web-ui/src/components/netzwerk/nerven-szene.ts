@@ -4,7 +4,13 @@
  * Positionen haengen nur von IDs und Gruppengroessen ab, nie von Zufall; Zuordnung nur aus API-Belegen.
  */
 import {planFade,planFarbe,planZustand} from './plan-nachleuchten';
+import { indexEbenen } from './index-ebenen';
 import type { NetzAgent, NetzEreignis, NetzPlan, NetzSnapshot } from '../../api/agentennetzwerk';
+import { ergebnisArt, istErfolg } from './ergebnis-effekte';
+// P22-T229: fremde Projekt-Sonnen der Visum-Agenten (gemeinsame Sonnen-Logik mit P22-T196).
+import { fremdSonnen, sonnenFarbe, type FremdSonne, type SonnenGedaechtnis } from './sonnen';
+/** P22-T156: erfolgreich nach der Ergebnisart (ok allein sagt nichts). */
+const erfolg = (e: NetzEreignis) => istErfolg(ergebnisArt(e));
 
 export type Rgb = [number, number, number];
 /** form: 0 Glut, 1 Ring, 2 Raute, 3 Quadrat, 4 Funke, 5 Sechseck, 6 Dreieck, 7 Zelle, 8 Stern, 9 Kern */
@@ -44,6 +50,16 @@ export function agentFarbe(a: NetzAgent) {
  const typ = (a.typ || '') + ' ' + (a.modell || '');
  return /claude|anthropic/i.test(typ) ? '#ffb98a' : /codex|gpt|openai/i.test(typ) ? '#6ee7d0' : /spezialist|specialist/i.test(typ) ? '#b9adff' : '#a9bfd6';
 }
+/** P22-T148: 'user' und 'system' sind keine Agenten und werden nie zu Knoten. */
+const KEIN_AGENT = new Set(['user', 'system']);
+export const keinAgent = (id: string | null | undefined) => !!id && KEIN_AGENT.has(id.toLowerCase());
+/** P22-T148: Art aus der API; aeltere Snapshots ohne Feld erkennt sie am Empfaenger 'user' bzw. an artefakt(zeigen). */
+export function ereignisArt(e: NetzEreignis): 'an_user' | 'artefakt' | null {
+ if (e.art) return e.art;
+ const tool = werkzeugName(e.tool);
+ if (tool === 'artefakt' && e.action === 'zeigen') return 'artefakt';
+ return tool === 'chat' && e.interaktion === 'senden' && e.empfaenger.some(x => x.toLowerCase() === 'user') ? 'an_user' : null;
+}
 
 export interface Knoten {
  id: string; name: string; rolle: string; project: string; x: number; y: number; radius: number; winkel: number;
@@ -52,6 +68,10 @@ export interface Knoten {
  eltern?: Knoten; teilnehmer?: string[];
  /** P22-T95: Schattenplan-Metadaten; fade < 1 = gerade committet, leuchtet aus. */
  plan?: NetzPlan; fade?: number;
+ /** P22-T229: fremde Projekt-Sonne (rolle 'sonne'); fade folgt sonnenFade je Frame. */
+ sonne?: FremdSonne;
+ /** P22-T239: Abstand der Agentenbahn um eine Projektsonne der Uebersicht (Weltpunkte); Groesse von Trabanten, Nebel und Wellen. */
+ umlauf?: number;
 }
 export interface Konstellation { name: string; x: number; y: number; winkel: number }
 export interface Szene {
@@ -61,6 +81,12 @@ export interface Szene {
  zelle: number;
  /** P22-T95: Knoten-ID eines Agenten -> juengster offener Plan, an dem er beitraegt. */
  planVonAgent: Map<string, string>; plaene: number;
+ /** P22-T149: Groessenfaktor des Projektsterns (linear aus den Dateien; 1 = 60.000 Dateien bzw. Rueckfall). */
+ stern: number;
+ /** P22-T229: sichtbare fremde Sonnen (Schalter netzwerk_visum_sonnen; AUS = leer) und Aufrufe ohne passende Sonne (Debug). */
+ fremd: FremdSonne[]; fremdOhneSonne: number;
+ /** P22-T196: Szene der globalen Uebersicht (globale-szene.ts): Kern = unsichtbarer Anker, keine Projektsonne/Trabanten/Nebel. */
+ global?: boolean;
 }
 
 const PHI = 0.6180339887, TAU = Math.PI * 2;
@@ -79,13 +105,21 @@ function verteile(liste: Array<{ w: number }>, max: number) {
 
 interface Gruppe { project: string; koordinator?: NetzAgent; sichtbar: NetzAgent[]; versteckt: NetzAgent[]; spanne: number; mitte: number }
 
-export function netzwerkSzene(s: NetzSnapshot, jetzt: number): Szene {
+export function netzwerkSzene(s: NetzSnapshot, jetzt: number, gedaechtnis?: SonnenGedaechtnis): Szene {
+ // P22-T229: mit Schalter netzwerk_visum_sonnen bringen Agenten mit fremder Heimat deren Sonne mit (sonnen.ts fremdSonnen).
+ const fremd = s.visum_sonnen?.aktiv ? fremdSonnen(s, jetzt, gedaechtnis) : null, sonnenProjekte = new Set(fremd?.sonnen.map(f => f.projekt) ?? []);
+ const heimatVon = (a: NetzAgent) => !fremd || a.rolle === 'main' ? undefined
+  : fremd.heimat.get(a.id) ?? (a.identity_id ? fremd.heimat.get(a.identity_id) : undefined) ?? fremd.heimat.get(a.agent) ?? fremd.heimat.get(a.name);
+ const gruppeVon = (a: NetzAgent) => heimatVon(a) ?? a.project;
  const aktiv = new Map<string, number>(), raten = new Map<string, number>(), letzterAufruf = new Map<string, NetzEreignis>();
  const agenten = new Map(s.agenten.map(a => [a.id, a])), namen = new Map<string, string>();
  for (const a of s.agenten) { namen.set(a.agent, a.id); namen.set(a.name, a.id); }
  const fenster = s.werte.aktivitaet_sekunden * 1000, schwelle = s.werte.inaktiv_sekunden * 1000;
  const alleEreignisse = [...new Map([...s.ereignisse, ...(s.channel_ereignisse ?? [])].map(e => [e.id, e])).values()];
  for (const e of alleEreignisse) {
+  if (!e.identity_id && keinAgent(e.agent)) continue;
+  // P22-T155: ohne Absender (kein Ausweis, kein Name) nie ein Knoten - auch bei aelteren Snapshots mit agent 'cloud'/'stdio'.
+  if (!e.identity_id && (!e.agent || e.agent === 'cloud' || e.agent === 'stdio' || e.agent === 'unbekannt')) continue;
   const id = e.identity_id || namen.get(e.agent) || e.agent, zeit = Date.parse(e.zeit);
   aktiv.set(id, Math.max(aktiv.get(id) || 0, zeit));
   if (jetzt - zeit <= fenster) raten.set(id, (raten.get(id) || 0) + 1);
@@ -93,7 +127,8 @@ export function netzwerkSzene(s: NetzSnapshot, jetzt: number): Szene {
   if (!agenten.has(id)) agenten.set(id, { id, agent: e.agent, name: e.agent, rolle: 'arbeitsagent', project: e.project, identity_id: e.identity_id, zuletzt_aktiv: e.zeit, kanaele: [] });
  }
  // Empfaenger echter DMs sind beteiligt, auch wenn sie selbst noch nichts aufgerufen haben.
- for (const e of s.ereignisse) if (e.ok && werkzeugName(e.tool) === 'chat' && e.interaktion === 'senden') for (const ziel of e.empfaenger) {
+ for (const e of s.ereignisse) if (erfolg(e) && werkzeugName(e.tool) === 'chat' && e.interaktion === 'senden') for (const ziel of e.empfaenger) {
+  if (keinAgent(ziel)) continue;
   const id = namen.get(ziel) || ziel; aktiv.set(id, Math.max(aktiv.get(id) || 0, Date.parse(e.zeit)));
   if (!agenten.has(id)) agenten.set(id, { id, agent: ziel, name: ziel, rolle: 'arbeitsagent', project: e.project, identity_id: null, zuletzt_aktiv: e.zeit, kanaele: [] });
  }
@@ -112,15 +147,17 @@ export function netzwerkSzene(s: NetzSnapshot, jetzt: number): Szene {
   avatar: agentAvatar(a.name), agent: a, letzterAufruf: letzterAufruf.get(a.id),
  }, [a.id, a.agent, a.name]);
  // P22-T95: das Projekt ist der Kern; der Hauptagent ist ein normaler Knoten auf dem inneren Ring.
- const kern = merke({ id: 'projekt:' + s.project, name: s.project, rolle: 'zentrum', project: s.project, x: 0, y: 0, radius: 34, winkel: 0, farbe: '#F97316', letzte: 0, aufrufe: 0, avatar: agentAvatar(s.project) }, ['projekt:' + s.project, 'workspace:' + s.project]);
+ // P22-T149: Sterngroesse linear aus den indexierten Dateien; die Klickflaeche bleibt mindestens 14 Weltpunkte.
+ const stern = indexEbenen(s).stern;
+ const kern = merke({ id: 'projekt:' + s.project, name: s.project, rolle: 'zentrum', project: s.project, x: 0, y: 0, radius: Math.max(14, 34 * stern), winkel: 0, farbe: '#F97316', letzte: 0, aufrufe: 0, avatar: agentAvatar(s.project) }, ['projekt:' + s.project, 'workspace:' + s.project]);
  knoten.push(kern);
 
  // Gruppen: je Koordinator eine, dazu die Projektgruppe fuer Agenten ohne Start-/Kommunikationsbeleg.
- const projekte = [...new Set([s.project, ...koord.map(a => a.project), ...arbeiter.map(a => a.project)])].sort();
+ const projekte = [...new Set([s.project, ...koord.map(a => a.project), ...arbeiter.map(gruppeVon), ...sonnenProjekte])].sort();
  const gruppen: Gruppe[] = [];
  if (main) gruppen.push({ project: s.project, koordinator: main, sichtbar: [], versteckt: [], spanne: 0, mitte: 0 });
  for (const project of projekte) {
-  const kp = koord.filter(a => a.project === project), wp = arbeiter.filter(a => a.project === project);
+  const kp = koord.filter(a => a.project === project), wp = arbeiter.filter(a => gruppeVon(a) === project);
   const belegt = (a: NetzAgent) => kp.find(k => k.id === a.koordination?.koordinator_id);
   for (const k of kp) {
    const w = wp.filter(a => belegt(a)?.id === k.id).sort((a, b) => a.id.localeCompare(b.id));
@@ -144,11 +181,22 @@ export function netzwerkSzene(s: NetzSnapshot, jetzt: number): Szene {
   winkel += i ? luft[i] + extra : 0;
   g.spanne = bedarf[i] * faktor * Math.min(dehnung, 2.6); g.mitte = winkel + g.spanne / 2; winkel += g.spanne;
  });
- const mehrere = projekte.length > 1, naben = new Map<string, Knoten>(), konstellationen: Konstellation[] = [];
+ // P22-T229: fremde Sonnen zaehlen nicht als Konstellation am Rand (eigenes Etikett an der Sonne).
+ const mehrere = projekte.filter(p => !sonnenProjekte.has(p)).length > 1, naben = new Map<string, Knoten>(), konstellationen: Konstellation[] = [];
+ const sonnenR = new Map<string, number>();
  for (const project of projekte) {
   const eigene = gruppen.filter(g => g.project === project);
   if (project === s.project) { naben.set(project, kern); konstellationen.push({ name: project, winkel: 0, ...polar(R0, 0) }); continue; }
   const w = eigene.length ? Math.atan2(eigene.reduce((n, g) => n + Math.sin(g.mitte), 0), eigene.reduce((n, g) => n + Math.cos(g.mitte), 0)) : 0;
+  const f = fremd?.sonnen.find(x => x.projekt === project);
+  if (f) {
+   // P22-T229: Heimat-Sonne abgesetzt HINTER ihren Agenten (Position nach der Zellenfuellung), mit Bahn zum Projektkern.
+   const sonne = merke({ id: 'projekt:' + project, name: project, rolle: 'sonne', project, x: 0, y: 0, radius: 22, winkel: w, farbe: sonnenFarbe(project), letzte: f.letzte, aufrufe: f.aufrufe,
+    avatar: agentAvatar(project), sonne: f, fade: f.fade, info: f.agenten.length + ' Agent' + (f.agenten.length === 1 ? '' : 'en') + ' mit ' + (f.zugang ?? 'Visum') + ' · ' + f.heimatAufrufe + ' von ' + f.aufrufe + ' Aufrufen im Heimatprojekt' },
+    ['projekt:' + project, 'workspace:' + project]);
+   knoten.push(sonne); naben.set(project, sonne); kanten.push([kern, sonne]);
+   continue;
+  }
   const p = mehrere ? polar(RK * 0.58, w) : { x: 0, y: 0 };
   const nabe = merke({ id: 'projekt:' + project, name: project, rolle: 'projekt', project, x: p.x, y: p.y, radius: 18, winkel: w, farbe: '#F97316', letzte: 0, aufrufe: 0, avatar: '' }, ['projekt:' + project, 'workspace:' + project]);
   knoten.push(nabe); naben.set(project, nabe);
@@ -168,8 +216,9 @@ export function netzwerkSzene(s: NetzSnapshot, jetzt: number): Szene {
   g.sichtbar.forEach((a, i) => {
    const r = Math.sqrt(R0 * R0 + i * flaeche), w = g.mitte + (frac(i * PHI + 0.5) - 0.5) * breite, p = polar(r, w);
    const k = ausAgent(a, p.x, p.y, 8, w); k.eltern = eltern; knoten.push(k); kanten.push([eltern, k]);
-   k.zuordnung = g.koordinator && a.koordination ? (a.koordination.quelle === 'specialist_jobs.spawn' ? 'Gestartet von ' : 'Kommunikation mit ') + eltern.name + ' · ' + a.koordination.quelle + ' #' + a.koordination.beleg_id : 'Projekt · kein Start-/Kommunikationsbeleg';
-   aussen = Math.max(aussen, r);
+   k.zuordnung = nabe.sonne ? 'Heimat ' + g.project + ' · ' + (nabe.sonne.zugang ?? 'Visum') + ' in ' + s.project
+    : g.koordinator && a.koordination ? (a.koordination.quelle === 'specialist_jobs.spawn' ? 'Gestartet von ' : 'Kommunikation mit ') + eltern.name + ' · ' + a.koordination.quelle + ' #' + a.koordination.beleg_id : 'Projekt · kein Start-/Kommunikationsbeleg';
+   aussen = Math.max(aussen, r); if (nabe.sonne) sonnenR.set(g.project, Math.max(sonnenR.get(g.project) ?? R0, r));
   });
   if (g.versteckt.length) {
    const r = Math.sqrt(R0 * R0 + g.sichtbar.length * flaeche) + 44, p = polar(r, g.mitte);
@@ -177,15 +226,20 @@ export function netzwerkSzene(s: NetzSnapshot, jetzt: number): Szene {
     letzte: jetzt, count: g.versteckt.length, avatar: String(g.versteckt.length), farbe: '#fdba74', eltern,
     aufrufe: g.versteckt.reduce((n, a) => n + (a.aufrufe_im_fenster ?? raten.get(a.id) ?? 0), 0), info: g.versteckt.length + ' aktive Agenten · gruppiert' };
    knoten.push(cluster); kanten.push([eltern, cluster]); verborgen += g.versteckt.length; aussen = Math.max(aussen, r + 20);
+   if (nabe.sonne) sonnenR.set(g.project, Math.max(sonnenR.get(g.project) ?? R0, r + 20));
    alias.set(cluster.id, cluster);
    for (const a of g.versteckt) for (const id of [a.id, a.agent, a.name]) alias.set(id, cluster);
   }
  }
+ // P22-T229: fremde Sonnen stehen aussen hinter ihren Agenten (ohne Agenten, z. B. beim Ausblenden: knapp ausserhalb des Agentenrings).
+ for (const kn of knoten) if (kn.sonne) {
+  const p = polar((sonnenR.get(kn.project) ?? R0 - 30) + 78, kn.winkel); kn.x = p.x; kn.y = p.y; aussen = Math.max(aussen, Math.hypot(p.x, p.y) + 40);
+ }
  // Channels sind Synapsen zwischen Kern und Koordinatoren, ausgerichtet auf ihre echten Teilnehmer.
- const kanalNamen = [...new Set(alleEreignisse.filter(e => e.ok && e.channel && jetzt - Date.parse(e.zeit) <= schwelle).map(e => e.channel!))].sort();
+ const kanalNamen = [...new Set(alleEreignisse.filter(e => erfolg(e) && e.channel && jetzt - Date.parse(e.zeit) <= schwelle).map(e => e.channel!))].sort();
  const sichtbar = kanalNamen.slice(0, s.werte.sichtbare_channels), RC = RK * 0.74;
  const kanaele = sichtbar.map((name, i) => {
-  const calls = alleEreignisse.filter(e => e.ok && e.channel === name && jetzt - Date.parse(e.zeit) <= schwelle);
+  const calls = alleEreignisse.filter(e => erfolg(e) && e.channel === name && jetzt - Date.parse(e.zeit) <= schwelle);
   const teilnehmer = [...new Set(calls.map(e => (alias.get(e.identity_id || e.agent) || alias.get(e.agent))?.id).filter((id): id is string => !!id && id !== kern.id))];
   const punkte = teilnehmer.map(id => alias.get(id)!).filter(k => k.rolle !== 'main');
   const w = mittelwinkel(punkte, -Math.PI / 2 + i * TAU / Math.max(1, sichtbar.length));
@@ -202,8 +256,8 @@ export function netzwerkSzene(s: NetzSnapshot, jetzt: number): Szene {
  }
  // P22-T95: offene files-Plaene (Schattenplaene) als Knoten zwischen Projekt und Agenten, ausgerichtet auf ihre Beitragenden.
  const planVonAgent = new Map<string, string>();
- // Auch zwischen Snapshots sofort committete Plaene bleiben als Metadaten-Knoten sichtbar.
- const plaene = (s.plaene ?? []).filter(p => planFade(p,jetzt,s)>0);
+ // P22-T149 (Fehlerfix zu P22-T102): beendete Plaene sind keine Knoten, sondern ein Abgang (Flug ins Projekt bzw. Explosion).
+ const plaene = (s.plaene ?? []).filter(p => p.status === 'open');
  const planItems = plaene.map((p, i) => {
   const teilnehmer = [...new Set(p.beitraege.map(id => alias.get(id)?.id).filter((id): id is string => !!id && id !== kern.id))];
   return { w: mittelwinkel(teilnehmer.map(id => alias.get(id)!), Math.PI / 2 + i * TAU / Math.max(1, plaene.length)), plan: p, teilnehmer };
@@ -222,9 +276,11 @@ export function netzwerkSzene(s: NetzSnapshot, jetzt: number): Szene {
   const k: Knoten = { id: 'channels', name: 'Weitere aktive Channels', rolle: 'channel-cluster', project: s.project, x: 0, y: RC * 0.45, radius: 14, winkel: Math.PI / 2, letzte: jetzt, avatar: '+' + (kanalNamen.length - sichtbar.length), farbe: '#a78bfa', aufrufe: 0, count: kanalNamen.length - sichtbar.length };
   knoten.push(k); for (const name of kanalNamen.slice(sichtbar.length)) alias.set('channel:' + name, k);
  }
- const radius = Math.max(R0 + 60, aussen + 56);
+ // P22-T162: eine bis 200 % grosse Projektsonne bleibt beim Einpassen im Bild (sichtbarer Kernring ca. 168 * stern Weltpunkte).
+ const radius = Math.max(R0 + 60, aussen + 56, 180 * stern);
  return { knoten, alias, kanten, projekte: mehrere ? konstellationen.map(k => ({ ...k, ...polar(radius - 18, k.winkel) })) : [], kern, radius, breite: radius * 2, hoehe: radius * 2,
-  verborgen, inaktiv: alle.length - (main ? 1 : 0) - koord.length - arbeiter.length, channels: kanalNamen.length, zelle: ZELLE, planVonAgent, plaene: planItems.length };
+  verborgen, inaktiv: alle.length - (main ? 1 : 0) - koord.length - arbeiter.length, channels: kanalNamen.length, zelle: ZELLE, planVonAgent, plaene: planItems.length, stern,
+  fremd: fremd?.sonnen ?? [], fremdOhneSonne: fremd?.ohneSonne ?? 0 };
 }
 
 export interface Punkt { x: number; y: number }

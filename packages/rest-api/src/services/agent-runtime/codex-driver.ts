@@ -1,16 +1,19 @@
 import Docker from 'dockerode';
-import { RuntimeStatusProbe, assertRuntimePidCapacity, captureRuntimeProbe, runtimeProbeDiagnostic } from './probe.js';
+import { RuntimeStatusProbe, runtimeProbeDiagnostic } from './probe.js';
+import { LokalDockerZugriff, setzeRuntimeZugriff, nurLokal, type ContainerRef, type RuntimeContainerZugriff, type RuntimeZugriffArt } from './container-zugriff.js';
+import { OrtZugriff } from './knoten-zugriff.js';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { AgentRuntimeRepository } from './repository.js';
 import { dauerhafterMainTurn } from './dauerhafter-main.js';
-import { istAgentRuntimeImage, leseRuntimeContainerGrenzen, runtimeContainerSpez } from './runtime-container-spez.js';
+import { altwegStartkontext, mitStartkontext } from './altweg-startkontext.js';
+import { istAgentRuntimeImage, leseRuntimeContainerGrenzen, runtimeContainerSpez, pruefeRuntimeServerFreigabe } from './runtime-container-spez.js';
 import { beobachteRuntimeContainer, fuehreCliUpdateImContainerAus } from './runtime-beobachtung.js';
 import { leseCliModelleImContainer, type CliModellListe } from './cli-modelle.js';
 import { StatusStabilisierer } from './status-stabil.js';
-import { effortFuerStart, leseCliKatalog, synapseModellId } from '@synapse/core';
+import { effortFuerStart, leseCliKatalog, synapseModellId, leseRuntimeToolAusgabe, toolAusgabeUmgebung, codexToolAusgabe, getModel } from '@synapse/core';
 import type { ContainerBeobachtung } from '@synapse/core';
 import type {
   AgentRuntimeDriver,
@@ -23,7 +26,7 @@ import type {
   TerminalSession,
 } from './types.js';
 
-import { agentRuntimeBasisRoot, pruefeRuntimeRootPersistenz } from './runtime-root.js';
+import { agentRuntimeBasisRoot } from './runtime-root.js';
 import { bilderFeld, neuerBildVerweisMerker, ohneBilddaten } from './werkzeug-bilder.js';
 
 const DEFAULT_IMAGE = 'node:22-bookworm-slim';
@@ -165,8 +168,9 @@ export function parseCodexJsonLine(line: string): ParsedCodexEvent {
   return {};
 }
 
-export function buildCodexCommand(runtimeSessionId: string | null, effort: string | null = null): string[] {
+export function buildCodexCommand(runtimeSessionId: string | null, effort: string | null = null, toolOutputTokens: number | null = null): string[] {
   const common = ['codex', 'exec', '--json', '--skip-git-repo-check', '--sandbox', 'read-only', '-C', '/projects'];
+  if (toolOutputTokens && Number.isSafeInteger(toolOutputTokens) && toolOutputTokens > 0) common.push('-c', 'tool_output_token_limit=' + toolOutputTokens);
   // P22-T65: codex-cli 0.163 hat kein exec-Flag fuer die Stufe, nur den config-Schluessel; ohne Stufe byte-gleich.
   if (effort && /^[a-z]{2,16}$/.test(effort)) common.push('-c', 'model_reasoning_effort=' + JSON.stringify(effort));
   return runtimeSessionId
@@ -177,15 +181,32 @@ export function buildCodexCommand(runtimeSessionId: string | null, effort: strin
 export class CodexRuntimeDriver implements AgentRuntimeDriver {
   readonly runtime = 'codex' as const;
   readonly label = 'Codex CLI';
-  private readonly docker: Docker;
+  private readonly zugriff: RuntimeContainerZugriff;
   private readonly statusProbe = new RuntimeStatusProbe<RuntimeStatus>();
   private readonly modellProbe = new RuntimeStatusProbe<CliModellListe>(60_000);
 
   constructor(
     private readonly repository: AgentRuntimeRepository,
     docker?: Docker,
+    zugriff?: RuntimeContainerZugriff,
   ) {
-    this.docker = docker ?? new Docker({ socketPath: process.env.DOCKER_SOCKET || '/var/run/docker.sock' });
+    // P24-T23 (2a): Container nur ueber den Zugriff; ohne Angabe der bisherige lokale Docker (Verhalten gleich).
+    // P24-T23 (2b): ohne Docker-Angabe (Betrieb) entscheidet der Ort der Runtime (agent_runtime_instances.ort) zwischen lokalem
+    // Docker (Bestand) und Tray-Knoten; mit Docker-Angabe (Tests) bleibt es der lokale Zugriff.
+    this.zugriff = zugriff ?? (docker
+      ? new LokalDockerZugriff(docker)
+      : new OrtZugriff(this.runtime, new LokalDockerZugriff(new Docker({ socketPath: process.env.DOCKER_SOCKET || '/var/run/docker.sock' }))));
+    setzeRuntimeZugriff(this.runtime, this.zugriff);
+  }
+
+  /** P24-T23: Docker-Client fuer Wege ohne Knoten-Umsetzung (Altweg-Turn, Terminal-TTY). */
+  private lokal(weg: string): Docker {
+    return nurLokal(this.zugriff, this.runtime, weg);
+  }
+
+  /** P24-T23: aktueller Ort (lokal | knoten); die Runtime-Ueberwachung startet Knoten-Runtimes nie selbst. */
+  async ort(): Promise<RuntimeZugriffArt> {
+    return (await this.zugriff.aufloesen?.()) ?? this.zugriff.art;
   }
 
   async configure(input: { rootPath: string; image?: string }): Promise<RuntimeStatus> {
@@ -246,9 +267,8 @@ export class CodexRuntimeDriver implements AgentRuntimeDriver {
     this.statusProbe.invalidate();
     const config = await this.ensureConfig();
     try {
-      const container = this.docker.getContainer(config.containerName);
-      const info = await container.inspect();
-      if (info.State?.Running) await container.stop({ t: 10 }).catch(() => undefined);
+      const info = await this.zugriff.inspiziere(config.containerName);
+      if (info.State?.Running) await this.zugriff.stoppe(config.containerName, 10).catch(() => undefined);
     } catch {
       // Ein noch nie erstellter oder bereits entfernter Container ist bereits gestoppt.
     }
@@ -283,7 +303,9 @@ export class CodexRuntimeDriver implements AgentRuntimeDriver {
   /** P22-T58: leichte Beobachtung fuer die Runtime-Ueberwachung (inspect + Status-Probe, ohne CLI-/Login-Proben). */
   async beobachte(o: { probe_timeout_ms: number; daemon_frisch_ms: number }): Promise<ContainerBeobachtung> {
     const config = await this.repository.get('codex');
-    return beobachteRuntimeContainer(this.docker, config, {
+    // P24-T23: Knoten-Runtime aus dem Heartbeat des Knotens (kein Auftrag je Ueberwachungstakt).
+    if ((await this.ort()) === 'knoten' && this.zugriff.beobachteAusHeartbeat) return this.zugriff.beobachteAusHeartbeat(config);
+    return beobachteRuntimeContainer(this.zugriff, config, {
       ...o, env: this.runtimeEnv(),
       istEigener: (info) => { try { this.assertOwnedContainer(config!, info); return true; } catch { return false; } },
     });
@@ -292,7 +314,7 @@ export class CodexRuntimeDriver implements AgentRuntimeDriver {
   /** P22-T58 F5: CLI-Update aus der API (synapse-runtime cli update codex latest). */
   async cliUpdate(o: { timeout_ms: number }): Promise<{ ok: boolean; exit_code: number | null; ausgabe: string }> {
     const config = await this.repository.get('codex');
-    return fuehreCliUpdateImContainerAus(this.docker, config, 'codex', {
+    return fuehreCliUpdateImContainerAus(this.zugriff, config, 'codex', {
       ...o, env: this.runtimeEnv(),
       istEigener: (info) => { try { this.assertOwnedContainer(config!, info); return true; } catch { return false; } },
     });
@@ -303,7 +325,7 @@ export class CodexRuntimeDriver implements AgentRuntimeDriver {
     if (o.neu) this.modellProbe.invalidate();
     return this.modellProbe.run(async () => {
       const config = await this.repository.get('codex');
-      return leseCliModelleImContainer(this.docker, config, 'codex', {
+      return leseCliModelleImContainer(this.zugriff, config, 'codex', {
         env: this.runtimeEnv(),
         istEigener: (info) => { try { this.assertOwnedContainer(config!, info); return true; } catch { return false; } },
       });
@@ -314,10 +336,9 @@ export class CodexRuntimeDriver implements AgentRuntimeDriver {
   async neustart(): Promise<void> {
     this.statusProbe.invalidate();
     const config = await this.ensureConfig();
-    const container = this.docker.getContainer(config.containerName);
-    const info = await container.inspect();
+    const info = await this.zugriff.inspiziere(config.containerName);
     this.assertOwnedContainer(config, info);
-    await container.restart({ t: 20 });
+    await this.zugriff.neustart(config.containerName, 20);
     await this.repository.updateObserved('codex', { containerId: info.Id, status: 'running', lastError: null });
     this.statusProbe.invalidate();
   }
@@ -352,13 +373,13 @@ export class CodexRuntimeDriver implements AgentRuntimeDriver {
     let diagnostic: RuntimeStatus['diagnostic'];
 
     try {
-      await this.docker.ping();
-      const container = this.docker.getContainer(config.containerName);
-      const info = await container.inspect();
+      await this.zugriff.ping();
+      const container: ContainerRef = { name: config.containerName, id: config.containerName };
+      const info = await this.zugriff.inspiziere(container.name);
       containerId = info.Id;
       containerState = info.State?.Running ? 'running' : info.State?.Status === 'created' ? 'created' : 'stopped';
       if (info.State?.Running) {
-        await assertRuntimePidCapacity(container, info.HostConfig?.PidsLimit);
+        await this.zugriff.pruefePidKapazitaet(container.name, info.HostConfig?.PidsLimit);
         const versionResult = await this.execCapture(container, ['codex', '--version'], 5_000);
         installed = versionResult.exitCode === 0;
         version = installed ? (versionResult.stdout || versionResult.stderr).trim() : null;
@@ -413,7 +434,13 @@ export class CodexRuntimeDriver implements AgentRuntimeDriver {
     await this.ensureRunning(container);
     await this.ensureTrustStore(container);
     const command = input.command?.trim() || 'exec /bin/sh';
-    const exec = await container.exec({
+    // P24-T23: Knoten-Runtime -> Terminal-Relais ueber die Knoten-Verbindung (Long-Poll), kein Docker-Socket uebers Netz.
+    if ((await this.ort()) === 'knoten' && this.zugriff.terminal) {
+      const t = await this.zugriff.terminal(container.name, { cmd: ['/bin/sh', '-c', command], env: this.runtimeEnv(),
+        workingDir: '/projects', cols: this.clamp(input.cols, 20, 400, 120), rows: this.clamp(input.rows, 8, 200, 30) });
+      return { id: randomUUID(), runtime: 'codex', stream: t.stream, exec: t.exec, createdAt: new Date() };
+    }
+    const exec = await this.lokal('terminal').getContainer(container.name).exec({
       // Kein Login-Shell-Flag: -l würde den expliziten Runtime-PATH überschreiben
       // und /root/.local/bin/codex im interaktiven Terminal unsichtbar machen.
       Cmd: ['/bin/sh', '-c', command],
@@ -458,8 +485,14 @@ export class CodexRuntimeDriver implements AgentRuntimeDriver {
     await this.ensureRunning(container);
     await this.ensureTrustStore(container);
 
-    const exec = await container.exec({
-      Cmd: buildCodexCommand(session.runtimeSessionId, await this.altwegEffort()),
+    const toolEnv = toolAusgabeUmgebung(await leseRuntimeToolAusgabe('synapse-hauptagent'));
+    const kontext = (await getModel('codex').catch(() => null))?.contextWindow;
+    const toolAusgabe = codexToolAusgabe(toolEnv, kontext);
+    emit({ event: 'runtime', data: { tool_ausgabe: toolAusgabe.debug } });
+    // P22-T288 W5: neue Sitzung der Main-Identitaet -> Startkontext aus dem Verlauf einmal vor die erste Nachricht (bei resume nie).
+    const startkontext = await altwegStartkontext(session, emit);
+    const exec = await this.lokal('altweg_turn').getContainer(container.name).exec({
+      Cmd: buildCodexCommand(session.runtimeSessionId, await this.altwegEffort(), toolAusgabe.tokens),
       AttachStdin: true,
       AttachStdout: true,
       AttachStderr: true,
@@ -473,7 +506,7 @@ export class CodexRuntimeDriver implements AgentRuntimeDriver {
     signal?.addEventListener('abort', abort, { once: true });
     const stdout = new PassThrough();
     const stderr = new PassThrough();
-    this.docker.modem.demuxStream(stream, stdout, stderr);
+    this.lokal('altweg_turn').modem.demuxStream(stream, stdout, stderr);
 
     let runtimeSessionId = session.runtimeSessionId;
     let context: Record<string, unknown> | null = session.context;
@@ -516,7 +549,7 @@ export class CodexRuntimeDriver implements AgentRuntimeDriver {
     });
 
     try {
-      stream.write(message);
+      stream.write(mitStartkontext(message, startkontext));
       stream.end();
       await new Promise<void>((resolve, reject) => {
         stream.once('end', resolve);
@@ -545,34 +578,28 @@ export class CodexRuntimeDriver implements AgentRuntimeDriver {
   }
 
   private async ensureImage(image: string): Promise<void> {
-    try {
-      await this.docker.getImage(image).inspect();
-      return;
-    } catch {
-      const stream = await this.docker.pull(image);
-      await new Promise<void>((resolve, reject) => {
-        this.docker.modem.followProgress(stream, (error) => error ? reject(error) : resolve());
-      });
-    }
+    await this.zugriff.stelleImageSicher(image);
   }
 
-  private async ensureContainer(config: RuntimeConfiguration): Promise<Docker.Container> {
+  private async ensureContainer(config: RuntimeConfiguration): Promise<ContainerRef> {
+    // P24-T18 Schalter runtime_server_aus gilt nur fuer den lokalen Docker der API; Knoten-Runtimes (P24-T23) sind nicht betroffen.
+    if ((await this.ort()) === 'lokal') await pruefeRuntimeServerFreigabe('codex');
     try {
-      const existing = this.docker.getContainer(config.containerName);
-      const info = await existing.inspect();
+      const info = await this.zugriff.inspiziere(config.containerName);
       this.assertOwnedContainer(config, info);
-      return existing;
+      return { name: config.containerName, id: config.containerName };
     } catch (error) {
       if (!/no such container/i.test((error as Error).message)) throw error;
       const root = validateRuntimeRoot(config.rootPath);
       // ⭐ Persistenz-Wache: NIE wieder still eine Runtime ins RAM legen (19208).
-      await pruefeRuntimeRootPersistenz(this.docker, config.image, root);
+      await this.zugriff.pruefeRootPersistenz(config.image, root);
       if (istAgentRuntimeImage(config.image)) {
         // P22-T58 (Nachtrag 5045840e): Agent-Runtime-Image wie U4 anlegen – sonst liefe im Container kein Daemon.
-        return this.docker.createContainer(runtimeContainerSpez('codex',
+        const neu = await this.zugriff.legeAn(runtimeContainerSpez('codex',
           { containerName: config.containerName, image: config.image, root, binds: persistentRuntimeBinds(root) }, await leseRuntimeContainerGrenzen()));
+        return { name: config.containerName, id: neu.id };
       }
-      return this.docker.createContainer({
+      const neu = await this.zugriff.legeAn({
         name: config.containerName,
         Image: config.image,
         Labels: {
@@ -602,6 +629,7 @@ export class CodexRuntimeDriver implements AgentRuntimeDriver {
           Tmpfs: { '/tmp': 'size=256m,exec' },
         },
       });
+      return { name: config.containerName, id: neu.id };
     }
   }
 
@@ -620,57 +648,46 @@ export class CodexRuntimeDriver implements AgentRuntimeDriver {
     if (!owned) throw new Error('Containername ist durch einen fremden oder abweichend konfigurierten Container belegt');
   }
 
-  private async ensureRunning(container: Docker.Container): Promise<void> {
-    const info = await container.inspect();
-    if (!info.State?.Running) await container.start();
+  private async ensureRunning(container: ContainerRef): Promise<void> {
+    const info = await this.zugriff.inspiziere(container.name);
+    if (!info.State?.Running) await this.zugriff.starte(container.name);
   }
 
   private async removeContainer(config: RuntimeConfiguration): Promise<void> {
     try {
-      const container = this.docker.getContainer(config.containerName);
-      const info = await container.inspect();
+      const info = await this.zugriff.inspiziere(config.containerName);
       this.assertOwnedContainer(config, info);
-      await container.remove({ force: true });
+      await this.zugriff.entferne(config.containerName);
     } catch (error) {
       if (!/no such container/i.test((error as Error).message)) throw error;
     }
     await this.repository.clearContainer('codex');
   }
 
-  private async ensureTrustStore(container: Docker.Container): Promise<void> {
+  private async ensureTrustStore(container: ContainerRef): Promise<void> {
     const sourcePath = process.env.AGENT_RUNTIME_CA_BUNDLE || '/etc/ssl/certs/ca-certificates.crt';
     const certificateBundle = await readFile(sourcePath);
     if (certificateBundle.length === 0) {
       throw new Error('CA-Zertifikatsspeicher ist leer: ' + sourcePath);
     }
 
-    const exec = await container.exec({
-      Cmd: ['/bin/sh', '-c', 'mkdir -p /root/.local/share && cat > /root/.local/share/ca-certificates.crt'],
-      AttachStdin: true,
-      AttachStdout: true,
-      AttachStderr: true,
-      Tty: false,
-      Env: this.runtimeEnv(),
-      WorkingDir: '/projects',
+    const info = await this.zugriff.execMitEingabe(container.name, {
+      cmd: ['/bin/sh', '-c', 'mkdir -p /root/.local/share && cat > /root/.local/share/ca-certificates.crt'],
+      env: this.runtimeEnv(),
+      workingDir: '/projects',
+      eingabe: certificateBundle,
     });
-    const stream = await exec.start({ hijack: true, stdin: true }) as unknown as NodeJS.ReadWriteStream;
-    stream.end(certificateBundle);
-    await new Promise<void>((resolve, reject) => {
-      stream.once('end', resolve);
-      stream.once('error', reject);
-    });
-    const info = await exec.inspect();
-    if (info.ExitCode !== 0) {
+    if (info.exitCode !== 0) {
       throw new Error('CA-Zertifikatsspeicher konnte nicht in das persistente Runtime-HOME geschrieben werden');
     }
   }
 
   private async execCapture(
-    container: Docker.Container,
+    container: ContainerRef,
     command: string[],
     timeoutMs = 30_000,
   ): Promise<{ stdout: string; stderr: string; exitCode: number | null }> {
-    return captureRuntimeProbe(this.docker, container, command, this.runtimeEnv(), timeoutMs);
+    return this.zugriff.execCapture(container.name, command, this.runtimeEnv(), timeoutMs);
   }
 
   private safeJson(line: string): unknown {

@@ -4,6 +4,8 @@ import { loadAllAgentViewModels, loadAllWorkspaceViewModels } from '../api/contr
 import { AgentRuntimeControl } from './CodexRuntimeControl';
 import { ModelPoolTable } from './ModelPoolTable';
 import { AusweisFristenPanel } from './AusweisFristenPanel';
+import { ContainerKontingentPanel } from './ContainerKontingentPanel';
+import { ArtefaktDateienPanel } from './ArtefaktDateienPanel';
 import { HexEinstellungenPanel } from './HexEinstellungenPanel';
 import { ReverseEinstellungenPanel } from './ReverseEinstellungenPanel';
 import { AusweisVisaPanel } from './AusweisVisaPanel';
@@ -18,7 +20,7 @@ import '../control-plane-settings.css';
 type Theme = 'dark' | 'light';
 // P8-T25: Nur Bereiche mit echter Wirkung. Hosts, Testsysteme, Workspace-Defaults
 // und Ressourcenlimits hatten keinen Speicherort und sind entfernt.
-type SettingsCategory = 'reverse' | 'hex' | 'main' | 'heartbeat' | 'ausweis' | 'all-agents' | 'all-workspaces' | 'runtimes' | 'model-pool' | 'auth' | 'appearance';
+type SettingsCategory = 'artefakte' | 'reverse' | 'hex' | 'main' | 'api' | 'heartbeat' | 'ausweis' | 'container' | 'all-agents' | 'all-workspaces' | 'runtimes' | 'model-pool' | 'auth' | 'appearance';
 
 const ACCENT_PRESETS = [
   { name: 'Orange', color: '#f97316' },
@@ -80,28 +82,32 @@ function AllWorkspacesPanel() {
 
 export function ControlPlaneSettingsView({ settings, onChange, theme, onTheme, project }: { settings: SettingsViewModel; onChange: (patch: Partial<SettingsViewModel>) => void; theme: Theme; onTheme: (theme: Theme) => void; project: string }) {
   const [ausweisZiel, setAusweisZiel] = useState<AusweisZiel | null>(() => nimmWartendesAusweisZiel());
-  const [category, setCategory] = useState<SettingsCategory>(() => (ausweisZiel ? 'ausweis' : 'main'));
+  const [category, setCategory] = useState<SettingsCategory>(() => (ausweisZiel?.bereich === 'api' ? 'api' : ausweisZiel ? 'ausweis' : 'main'));
   // P22-T68: Deep-Link aus Agententeam/Channel, auch wenn die Einstellungen schon offen sind.
   useEffect(() => {
     const oeffnen = () => {
       const ziel = nimmWartendesAusweisZiel();
       if (!ziel) return;
       setAusweisZiel(ziel);
-      setCategory('ausweis');
+      setCategory(ziel.bereich === 'api' ? 'api' : 'ausweis');
     };
     window.addEventListener(AUSWEIS_OEFFNEN_EVENT, oeffnen);
     return () => window.removeEventListener(AUSWEIS_OEFFNEN_EVENT, oeffnen);
   }, []);
   const [settingsQuery, setSettingsQuery] = useState('');
   const categories: Array<{ id: SettingsCategory; label: string; detail: string; group: string }> = [
-    { id: 'main', label: 'Main-Agent', detail: 'Runtime einrichten, zuweisen, API-Budget', group: 'Agentensteuerung' },
+    { id: 'main', label: 'Main-Agent', detail: 'Runtime einrichten und zuweisen', group: 'Agentensteuerung' },
+    // P22-T175: API-Budget (nur User), erlaubte Modelle, Kosten und 'API-Key vorhanden ja/nein' als eigener Bereich.
+    { id: 'api', label: 'API-Agenten', detail: 'API-Budget, erlaubte Modelle, Kosten, API-Key vorhanden', group: 'Agentensteuerung' },
     { id: 'heartbeat', label: 'Heartbeat & Steuerung', detail: 'Heartbeat, Schalter, Wechsel, Verbrauch', group: 'Agentensteuerung' },
-    { id: 'ausweis', label: 'Agenten-Ausweis', detail: 'Ausweise und Profile verwalten, Fristen, Visa und Arbeitsfreigaben', group: 'Agentensteuerung' },
+    { id: 'ausweis', label: 'Agenten-Kennung', detail: 'Kennungen und Profile verwalten, Fristen, Visa und Arbeitsfreigaben', group: 'Agentensteuerung' },
+    { id: 'container', label: 'Container-Agenten', detail: 'Kontingent der Spezialisten im Runtime-Container je Projekt', group: 'Agentensteuerung' },
     { id: 'all-agents', label: 'Alle Agenten', detail: 'Laufzustände aller aktiven Projekte', group: 'Infrastruktur' },
     { id: 'all-workspaces', label: 'Alle Workspaces', detail: 'Workspaces aller Projekte', group: 'Infrastruktur' },
     { id: 'runtimes', label: 'Runtimes', detail: 'Claude Code und Codex steuern', group: 'Infrastruktur' },
     { id: 'model-pool', label: 'Modell-Pool', detail: 'Verfügbare Modelle und Freigaben', group: 'Infrastruktur' },
     { id: 'reverse', label: 'Reverse-Bibliothek', detail: 'Globale Freigabe für einzelne PE-Ressourcen', group: 'Zugänge & Grenzen' },
+    { id: 'artefakte', label: 'Artefakte & Antworten', detail: 'Dateizugriff, große Antworten, Leseseiten und Aufbewahrung', group: 'Zugänge & Grenzen' },
     { id: 'hex', label: 'Hex-Werkzeug', detail: 'Freigabe und Budgets für die Byteanalyse der Agenten', group: 'Zugänge & Grenzen' },
     { id: 'auth', label: 'Authentifizierung', detail: 'Anmeldung der Runtimes', group: 'Zugänge & Grenzen' },
     { id: 'appearance', label: 'Darstellung', detail: 'Theme, Akzent und Dichte', group: 'Oberfläche' },
@@ -117,7 +123,9 @@ export function ControlPlaneSettingsView({ settings, onChange, theme, onTheme, p
       <main>
         <header><div><span>GLOBAL</span><h2>{categories.find((item) => item.id === category)?.label}</h2></div><div className="settings-head-status"><StatusChip stand="live" /></div></header>
         <div className="cp-settings-content">
+          {category === 'artefakte' && <ArtefaktDateienPanel project={project} />}
           {category === 'hex' && <HexEinstellungenPanel project={project} />}
+          {category === 'container' && <ContainerKontingentPanel project={project} />}
           {category === 'reverse' && <ReverseEinstellungenPanel project={project} />}
           {category === 'all-agents' && <AllAgentsPanel />}
           {category === 'all-workspaces' && <AllWorkspacesPanel />}
@@ -130,11 +138,23 @@ export function ControlPlaneSettingsView({ settings, onChange, theme, onTheme, p
               <div className="runtime-settings-list"><AgentRuntimeControl runtime="claude" compact /><AgentRuntimeControl runtime="codex" compact /></div>
               <button type="button" onClick={() => setCategory('runtimes')}>Alle Runtime-Einstellungen öffnen</button>
             </section>
-            <ApiBudgetPanel />
+            <section aria-label="API-Agenten">
+              <h3>API-Agenten</h3>
+              <p>Budget, erlaubte Modelle, Kosten und ob der API-Key vorhanden ist, stehen im eigenen Bereich.</p>
+              <button type="button" onClick={() => setCategory('api')}>API-Agenten öffnen</button>
+            </section>
           </>}
+          {category === 'api' && <ApiBudgetPanel />}
           {category === 'heartbeat' && <HauptagentSteuerung />}
-          {category === 'runtimes' && <div className="runtime-settings-list"><AgentRuntimeControl runtime="codex" compact /><AgentRuntimeControl runtime="claude" compact /></div>}
-          {category === 'auth' && <div className="runtime-settings-list"><AgentRuntimeControl runtime="claude" compact /><AgentRuntimeControl runtime="codex" compact /></div>}
+          {(category === 'runtimes' || category === 'auth') && <section key={category} className="runtime-settings-section" aria-label={category === 'auth' ? 'Runtime-Anmeldungen' : 'Runtime-Verwaltung'}>
+            <header className="runtime-settings-intro">
+              <h3>{category === 'auth' ? 'CLI-Zugänge' : 'Runtime-Container'}</h3>
+              <p>{category === 'auth' ? 'Anmeldestatus prüfen und bei Bedarf das Login-Terminal öffnen.' : 'Container verwalten, CLI-Modelle einsehen und dem Hauptagenten zuweisen.'} Das Modell des Hauptagenten wird in seiner Steuerung gewählt.</p>
+            </header>
+            <div className="runtime-settings-list">
+              {(category === 'auth' ? ['claude', 'codex'] as const : ['codex', 'claude'] as const).map((runtime) => <AgentRuntimeControl key={runtime} runtime={runtime} compact />)}
+            </div>
+          </section>}
           {category === 'appearance' && <div className="cp-fields">
             <ToggleField label="Dunkles Design" hint="Hell/Dunkel unabhängig von der Akzentfarbe" checked={theme === 'dark'} onChange={(value) => onTheme(value ? 'dark' : 'light')} />
             <Field label="Akzentfarbe" hint="Gilt sofort für Navigation, Fenster, aktive Zustände und HTML-Flächen" wide>

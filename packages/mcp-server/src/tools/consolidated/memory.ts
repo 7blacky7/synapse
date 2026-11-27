@@ -13,7 +13,7 @@
 
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 import { ConsolidatedTool, str, reqStr, bool, num, strArray, objArray } from './types.js';
-import { getProjectRecordById } from '@synapse/core';
+import { getProjectRecordById, bereiteRegelVor } from '@synapse/core';
 import {
   writeMemory,
   readMemory,
@@ -83,6 +83,18 @@ const memoryTool: ConsolidatedTool = {
           type: 'boolean',
           description: 'Nur fuer list: ausschliesslich Memory-Namen liefern',
         },
+        bestaetigt: {
+          type: 'boolean',
+          description: 'Nur fuer write: im Modus pruefen_vor_anlegen (Produkt-Schalter speicher_aehnlichkeit_pruefen) eine User-Idee trotz aehnlicher Eintraege anlegen. Sonst wirkungslos.',
+        },
+        anlass: {
+          description: 'Nur write mit category rules (P22-T315): welcher Tool-Aufruf war falsch, z. B. "files.plan" oder Liste. Die Regel wird daraus per bei:-Marke an diese Aufrufe gebunden (je Lauf einmal). Pflicht fuer neue Regeln bei Schalter regel_anlass_pflicht.',
+          oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }],
+        },
+        anlass_text: {
+          type: 'string',
+          description: 'Nur write mit category rules: was genau falsch lief (wird als Zeile ANLASS: an den Inhalt gehaengt).',
+        },
         codeLimit: {
           type: 'number',
           description: 'Max. Code-Chunks (optional, Standard: 10 für read_with_code)',
@@ -111,6 +123,8 @@ const memoryTool: ConsolidatedTool = {
               content: { type: 'string' },
               category: { type: 'string', enum: ['documentation', 'note', 'architecture', 'decision', 'rules', 'other'] },
               tags: { type: 'array', items: { type: 'string' } },
+              anlass: { oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }] },
+              anlass_text: { type: 'string' },
             },
             required: ['name', 'content'],
           },
@@ -142,6 +156,8 @@ const memoryTool: ConsolidatedTool = {
             content?: string;
             category?: 'documentation' | 'note' | 'architecture' | 'decision' | 'rules' | 'other';
             tags?: string[];
+            anlass?: unknown;
+            anlass_text?: unknown;
           };
           const items = objArray<WriteItem>(args, 'items');
           if (items && items.length > 0) {
@@ -153,8 +169,11 @@ const memoryTool: ConsolidatedTool = {
               try {
                 if (!it.name || typeof it.name !== 'string') throw new Error('name fehlt oder ist kein String');
                 if (!it.content || typeof it.content !== 'string') throw new Error('content fehlt oder ist kein String');
-                const tags = Array.isArray(it.tags) ? it.tags.filter((t): t is string => typeof t === 'string') : [];
-                await writeMemory(project, it.name, it.content, it.category ?? 'note', tags);
+                const roh = Array.isArray(it.tags) ? it.tags.filter((t): t is string => typeof t === 'string') : [];
+                // P22-T315: Anlass/bei:-Verknuepfung fuer Regeln (regel-anlass.ts); abgewiesen -> Item-Fehler.
+                const vor = await bereiteRegelVor(project, it.name, { category: it.category ?? 'note', tags: roh, content: it.content, anlass: it.anlass, anlass_text: it.anlass_text });
+                if (!vor.ok) throw new Error(vor.message ?? vor.fehler ?? 'regel_anlass');
+                await writeMemory(project, it.name, vor.content, it.category ?? 'note', vor.tags);
                 results.push({ index: i, ok: true, name: it.name });
                 applied++;
               } catch (err) {
@@ -183,9 +202,13 @@ const memoryTool: ConsolidatedTool = {
             | 'other'
             | undefined;
           const tags = strArray(args, 'tags');
-
-          const result = await writeMemory(project, name, content, category, tags);
-          return { message: result };
+          // P22-T315: Anlass/bei:-Verknuepfung fuer Regeln (regel-anlass.ts); Schalter regel_anlass_pflicht EIN -> neue Regel ohne Anlass abgewiesen.
+          const vor = await bereiteRegelVor(project, name, { category: category ?? 'note', tags: tags ?? [], content, anlass: args.anlass, anlass_text: args.anlass_text });
+          if (!vor.ok) return { success: false, error: vor.fehler, message: vor.message, regel_anlass: { schalter: vor.schalter, marken: vor.marken, ungueltig: vor.ungueltig } };
+          const result = await writeMemory(project, name, vor.content, category, vor.tags);
+          return category === 'rules'
+            ? { message: result, regel_anlass: { schalter: vor.schalter, marken: vor.marken, neu_verknuepft: vor.neu_verknuepft, quelle: 'regel-anlass.ts' } }
+            : { message: result };
         }
 
         case 'read': {

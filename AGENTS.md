@@ -1,6 +1,6 @@
 # Synapse-Arbeitsablauf
 
-Mit Agenten-Ausweis (`sai_…`): Start, Neustart, Compaction und jeder Kontextwechsel/-verlust = nur `chat(action:"anmelden", token:<Ausweis>)`. Jede Anmeldung ist eine Neuanmeldung (neuer Lauf); kein Skill vorab laden, kein `chat(register)`, kein `admin(index_stats, sitzung:"fortsetzung")`. Die Antwort liefert Regeln, Profil und festgelegte Skills (Koordinator zusaetzlich Handoff, aktiven Plan, Top 3). Danach den Ausweis bei jedem Synapse-Aufruf als `token` mitgeben.
+Mit Agenten-Ausweis (`sai_…`): Start, Neustart, Compaction und jeder Kontextwechsel/-verlust = nur `chat(action:"anmelden", agent_kennung:<Ausweis>)`. Jede Anmeldung ist eine Neuanmeldung (neuer Lauf); kein Skill vorab laden, kein `chat(register)`, kein `admin(index_stats, sitzung:"fortsetzung")`. Die Antwort liefert Regeln, Profil und festgelegte Skills (Koordinator zusaetzlich Handoff, aktiven Plan, Top 3). Danach den Ausweis bei jedem Synapse-Aufruf als `agent_kennung` mitgeben (alter Name `token` geht weiter).
 
 Ohne Ausweis (Legacy):
 

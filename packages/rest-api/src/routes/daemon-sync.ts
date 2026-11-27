@@ -23,6 +23,7 @@
 
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import {
+  pruefeAgentToken, importiereSitzungsEintraege, meldeModSitzung, leseModInboxVorpruefung, pruefeModInboxErledigt, MOD_INBOX_PRUEF_MAX,
   projekteDesHosts,
   loeseAgentZiel, leseAgentBezugModus, mitAgentAufrufKontext, type AgentZiel,
   istSyncPfad,
@@ -53,6 +54,7 @@ import {
   resetProjectParse,
   reparseProject,
 } from '@synapse/core';
+import {cacheWaechterSchalter,meldeCacheWaechter,CacheWaechterFehler} from '@synapse/core';
 import type { WatcherEreignisEintrag, ExtractedDocument } from '@synapse/core';
 
 /** Gleiche Signatur wie der Pruefer in routes/daemon-jobs.ts. */
@@ -280,6 +282,82 @@ export async function daemonSyncRoutes(fastify: FastifyInstance, pruefeDaemon: D
       default:
         return reply.code(400).send({ success: false, error: 'aktion_unbekannt', erlaubt: ['claim', 'abschluss', 'expire', 'registrieren'] });
     }
+  });
+
+  // ── P22-T133: lokale CLI-Sitzung -> Agenten-Verlauf ──
+  // Body { host, daemon_id, ausweis, runtime?, eintraege[1..500] } (cli-verlauf.ts im Daemon). Die Identitaet kommt
+  // aus dem Ausweis, nie aus dem Body; gespeichert wie der Wrapper-Spiegel (importiereSitzungsEintraege, ref einmalig).
+  fastify.post<{ Body: Body }>('/api/daemon/cli-verlauf', async (request, reply) => {
+    const body = (request.body ?? {}) as Body & { ausweis?: unknown; runtime?: unknown; eintraege?: unknown };
+    const d = await pruefeDaemon(request, reply, body.host, body.daemon_id);
+    if (!d) return reply;
+    const eintraege = Array.isArray(body.eintraege) ? body.eintraege : null;
+    if (!istText(body.ausweis, 200) || !eintraege || eintraege.length === 0 || eintraege.length > 500) {
+      return reply.code(400).send({ success: false, error: 'cli_verlauf_ungueltig' });
+    }
+    let identityId: string;
+    try { identityId = (await pruefeAgentToken(body.ausweis)).identitaet.id; }
+    catch { return reply.code(403).send({ success: false, error: 'ausweis_ungueltig' }); }
+    // P22-T135: herkunft cli -> Eingaben bekommen ihren Absender (User an der CLI bzw. Kopf der zugestellten Nachricht).
+    const r = await importiereSitzungsEintraege(identityId, eintraege, { runtime: istText(body.runtime, 32) ? body.runtime : 'claude', herkunft: 'cli' });
+    return { success: true, ...r };
+  });
+
+  // ── P22-T134: Mod-Inbox – Sitzungen mit wartender Claude-Code-Mod melden ──
+  // Body { host, daemon_id, sitzungen[1..50]: { sitzung, ausweis } } (mod-inbox.ts im Daemon). Die Identitaet kommt aus dem
+  // Ausweis, nie aus dem Body; die API merkt sich Identitaet -> Host fuer die Zustellung (core mod-inbox.ts, Schalter mod_inbox).
+  fastify.post<{ Body: Body }>('/api/daemon/mod-inbox', async (request, reply) => {
+    const body = (request.body ?? {}) as Body & { sitzungen?: unknown };
+    const d = await pruefeDaemon(request, reply, body.host, body.daemon_id);
+    if (!d) return reply;
+    const liste = Array.isArray(body.sitzungen) ? body.sitzungen as Array<{ sitzung?: unknown; ausweis?: unknown } | null> : null;
+    if (!liste || liste.length === 0 || liste.length > 50) {
+      return reply.code(400).send({ success: false, error: 'mod_inbox_ungueltig' });
+    }
+    const sitzungen: Array<Record<string, unknown>> = [];
+    for (const roh of liste) {
+      const sitzung = roh?.sitzung;
+      const ausweis = roh?.ausweis;
+      if (!istText(sitzung, 64) || !istText(ausweis, 200)) continue;
+      let identityId: string;
+      let cacheProject: string;
+      try { const anmeldung=await pruefeAgentToken(ausweis);identityId=anmeldung.identitaet.id;cacheProject=anmeldung.identitaet.project; }
+      catch { sitzungen.push({ sitzung, aktiv: false, identity_id: null, grund: 'ausweis_ungueltig' }); continue; }
+      // P22-T144: daemon_id erkennt einen Daemon-Neustart (verwaiste Zustell-Jobs freigeben, Erinnerung an offene Quittungen).
+      sitzungen.push({ sitzung, ...(await meldeModSitzung({ host: d.host, sitzung, identity_id: identityId, daemon_id: d.daemonId })), cache_waechter:await cacheWaechterSchalter(cacheProject) });
+    }
+    return { success: true, sitzungen };
+  });
+
+  // ── P22-T212: Vorpruefung der Mod-Inbox – welche wartenden Nachrichten sind schon quittiert? ──
+  // Body { host, daemon_id, ausweis, schluessel[1..100] } (mod-inbox.ts im Daemon, Route /mod-inbox/pruefe). Identitaet nur aus
+  // dem Ausweis. Schalter mod_inbox_vorpruefung AUS -> aktiv:false, alles offen (die Mod reicht wie bisher ein).
+  fastify.post<{ Body: Body }>('/api/daemon/mod-inbox/offen', async (request, reply) => {
+    const body = (request.body ?? {}) as Body & { ausweis?: unknown; schluessel?: unknown };
+    const d = await pruefeDaemon(request, reply, body.host, body.daemon_id);
+    if (!d) return reply;
+    const schluessel = Array.isArray(body.schluessel) ? body.schluessel.filter((s): s is string => istText(s, 200)) : null;
+    if (!istText(body.ausweis, 200) || !schluessel || schluessel.length === 0 || schluessel.length > MOD_INBOX_PRUEF_MAX) {
+      return reply.code(400).send({ success: false, error: 'mod_inbox_pruefung_ungueltig' });
+    }
+    let identityId: string;
+    let project: string;
+    try { const a = await pruefeAgentToken(body.ausweis); identityId = a.identitaet.id; project = a.identitaet.project; }
+    catch { return reply.code(403).send({ success: false, error: 'ausweis_ungueltig' }); }
+    const v = await leseModInboxVorpruefung(project);
+    if (!v.aktiv) return { success: true, aktiv: false, erledigt: [], offen: schluessel };
+    return { success: true, aktiv: true, ...(await pruefeModInboxErledigt(identityId, schluessel)) };
+  });
+
+  // P22-T194: Herkunft ausschließlich aus dem vorhandenen autorisierten Daemon-Zugang.
+  fastify.post<{Body:Body}>('/api/daemon/cache-waechter',async(request,reply)=>{
+    const b=request.body??{},d=await pruefeDaemon(request,reply,b.host,b.daemon_id);if(!d)return reply;
+    if(!istText(b.ausweis,200)||!istText(b.lauf_id,64)||!istText(b.sitzung,64))return reply.code(400).send({success:false,error:'cache_herkunft_fehlt'});
+    let identity:string;
+    try{identity=(await pruefeAgentToken(b.ausweis)).identitaet.id;}catch{return reply.code(403).send({success:false,error:'ausweis_ungueltig'});}
+    try{return await meldeCacheWaechter({identity_id:identity,lauf_id:b.lauf_id,sitzung:b.sitzung,
+      herkunft:{weg:'tray_daemon',host:d.host,daemon_id:d.daemonId,runtime:'claude',lauf_art:'cli'},messung:b.messung});}
+    catch(e){return reply.code(e instanceof CacheWaechterFehler?409:500).send({success:false,error:e instanceof CacheWaechterFehler?e.code:'cache_meldung_fehler'});}
   });
 
   // ── Tray (lokale Daemon-API, api.ts) ───────────────────────────────────────────────────────

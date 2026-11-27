@@ -13,6 +13,7 @@ import { getPool } from '../db/client.js';
 import { reverseAusfuehrer, zerlegeReverseFehlercode, leseReverseAufsicht } from './reverse-ausfuehrer.js';
 import { registriereWorker, workerPausiert } from './worker-steuerung.js';
 import { REVERSE_EINSTELLKATALOG } from './reverse-einstellkatalog.js';
+import { loggeReverseMassnahme } from './reverse-fehlerlog.js';
 
 type Row = Record<string, unknown>;
 type Db = Pick<Pool, 'query' | 'connect'>;
@@ -49,7 +50,9 @@ function envZahl(name: string, fallback: number, min = 0): number {
 const zahl = (v: unknown) => (v === null || v === undefined ? null : Number(v));
 const iso = (v: unknown) => (v instanceof Date ? v.toISOString() : v === null || v === undefined ? null : String(v));
 
-export interface ReverseDiagnoseOptionen { reverseId?: string | null; limit?: number; pool?: Db }
+export interface ReverseDiagnoseOptionen { reverseId?: string | null; limit?: number; pool?: Db;
+  /** P22-T245 Nacharbeit E3: Vorschau einmalig berechnen (nur reverse(diagnose) setzt das; entstoereReverse nie). */
+  einmalig?: boolean }
 export interface ReverseDiagnoseEintrag extends Row {
   auftrag_id: string | null; p20_auftrag_id: string | null; reverse_id: string | null; schicht: string | null; kind: string | null;
   zustand: string; work_zustand: string | null; alter_s: number | null; lease_bis: string | null; owner: string | null;
@@ -63,7 +66,19 @@ const verlauf: ReverseMassnahme[] = [];
 let letzterAutoLauf: { am: string; massnahmen: number; fehler?: string; uebersprungen?: string } | null = null;
 /** P18-T86: diagnose_verlauf_speicher; jede Diagnose aktualisiert den wirksamen Wert. */
 let verlaufMax = Number(REVERSE_EINSTELLKATALOG.diagnose_verlauf_speicher.standard);
-function merke(m: ReverseMassnahme): void { verlauf.unshift(m); if (verlauf.length > verlaufMax) verlauf.length = verlaufMax; }
+function merke(m: ReverseMassnahme): void {
+  verlauf.unshift(m); if (verlauf.length > verlaufMax) verlauf.length = verlaufMax;
+  // P18-T109: dauerhaft im zentralen Fehlerlog (nur Schalter reverse_fehlerlog EIN, blockiert nie).
+  // Abnahme R3b: Eintrag/Datei/Schicht werden aus dem Ziel-Auftrag bzw. Work-Job aufgeloest.
+  void loggeReverseMassnahme(m);
+}
+
+/** P22-T245 E: Vorschau einmalig/Nachzug/Drossel; dynamisch (reverse-pipeline importiert diesen Entstoerer statisch). Wirft nie.
+ * Nacharbeit E3: ohne Pool-Uebergabe, die Vorschau nimmt den eigenen kleinen Pool der Pipeline (nie den Haupt-Pool). */
+async function einmaligVorschau(): Promise<Row> {
+  try { const { reverseEinmaligVorschau } = await import('./reverse-pipeline.js'); return await reverseEinmaligVorschau(); }
+  catch (e) { return { fehler: (e as Error).message }; }
+}
 
 async function tabelleDa(db: Pick<Pool, 'query'>, name: string): Promise<boolean> {
   return !!(await db.query('SELECT to_regclass($1) AS t', [name])).rows[0]?.t;
@@ -199,6 +214,8 @@ export async function diagnoseReverse(o: ReverseDiagnoseOptionen = {}): Promise<
     fortschritt_live: live ?? { aktiv: false, letzter_fehler: 'reverse_fortschritt_schalter_nicht_lesbar' },
     aufsicht: { zeitlimits_s: aus?.zeitlimits ?? null, hart_puffer_s: puffer, nachlauf_s: einstellung('nachlauf_s'), einstellungen_fehler: einst?.letzter_fehler ?? (einst ? null : 'reverse_einstellungen_nicht_lesbar'), hinweis: 'P18-T87: harte Frist und Storno setzt der Executor durch; diagnose zeigt ueber_zeitlimit/storno_angefordert.' },
     haenger_verdacht: eintraege.filter(e => (e.live as Row | undefined)?.haenger_verdacht === true).length,
+    // P22-T245 E (Koordinator 34623 (1)): auch bei Schalter aus - vor dem Einschalten bzw. vor dem Loesen des Halts pruefen.
+    ...(o.einmalig ? { einmalig: await einmaligVorschau() } : {}),
     automatik: { aktiv: entstoererAktiv() && !!auto?.aktiv, worker_gestartet: entstoererAktiv(), schalter: auto, letzter_lauf: letzterAutoLauf,
       massnahmen: verlauf.slice(0, reverseZahl(s, 'diagnose_verlauf_anzeige')) },
   };

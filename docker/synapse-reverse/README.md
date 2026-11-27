@@ -1,5 +1,20 @@
 # synapse-reverse container (RV11)
 
+### Zulauf vor einem Reverse-Image-Wechsel (P18-T97)
+
+`reverse_pipeline_halt` ist ein dauerhafter globaler Produkt-Schalter (Standard AUS, nur ausdrücklich; keine intern-/Env-Übersteuerung).
+EIN sperrt neue Fachzulassungen. Setter und Fachpfade teilen einen PG-Transaktionslock: der Setter-Commit ist der Cut.
+Vorher atomar gebundene Pending dürfen weiter geclaimt werden; laufende Eltern veröffentlichen ihr Ergebnis, legen aber keine Folgeaufträge an.
+Ungebundene Jobs des generischen P20-Endpunkts laufen nie und bleiben im Drain-Zähler sichtbar. Das gilt auch bei Halt AUS.
+`reverse status` zeigt nach Projektbindung `zulauf.halt`, globale Pending/Running-Zähler und begrenzte Bindungsdiagnosen.
+Die Zähler sind nur das logische Tor; physisches Containerende muss der Koordinator zusätzlich belegen.
+
+Betriebsfolge: Halt-Vorlauf-API deployen, Halt EIN mit Auditgrund setzen, Pending/Running auf 0 drainen und physisches Ende belegen,
+dann `reverse_siedler3` global AUS auditieren, erst danach Legacy-Abbau/Image/Runtime wechseln. Rollback behält diese Halt-fähige API.
+Explizite isolierte Leser-Testläufe bleiben ein gesondert autorisierter Weg; während des Drains werden keine Tests gestartet.
+Diese Implementierung setzt selbst keinen Schalter und startet weder Deploy noch Container.
+
+
 This image provides static extraction and analysis tools. Original programs are data and are never launched. P20 must enforce network disabled, read-only rootfs, user 65532, cap_drop ALL, no-new-privileges, quotas, and the mount policy in thought 51ea56f7.
 
 ## Build
@@ -39,7 +54,7 @@ The existing E runner can extract individual PE resource leaves with `pe_ressour
 
 The global product switch `reverse_pe_ressourcen` defaults to OFF and must be enabled explicitly (the switch `alle` does not enable it). Manage it through `admin(profil_schalter_setzen, profil_funktion:"reverse_pe_ressourcen", ebene:"global", aktiv, grund)` or Settings → Reverse-Bibliothek. The optional internal switch of the same name, mode `freigegeben`, is a temporary override only when the API started with the intern tool enabled. Expiration, disabled intern mode or an unavailable override returns to the product value. The executor passes the effective value and its source to each E job as `optionen.pe_ressourcen` and `optionen.pe_ressourcen_stand`.
 
-**Extraction cost and retained data:** Changing either global switch (`reverse_pe_ressourcen` or `reverse_siedler3`), including switching OFF, schedules full E extraction again for every complete medium in automatically analysed library entries. The F2 cache correction also causes one initial E rerun after upgrading. Existing concurrency, time and size limits still apply. Switching OFF prevents new derivatives for that feature; previously extracted files remain available with their original provenance and hashes. They are not deleted. Narrowing the rerun to affected formats is tracked in P18-T43. Unchanged imported files retain their IDs and content hashes; their completed S3 analyses remain reusable.
+**Extraction cost and retained data:** Changing the effective global PE-resource switch, including switching OFF, changes the E profile and schedules full E extraction for automatically analysed complete media when admission is open. The retired Siedler switch no longer changes this profile. Image/tool version changes also require the durable admission halt before deployment. Existing derived files, IDs, provenance and hashes are retained; completed analyses remain reusable.
 
 For each PE found during recursive E extraction, output goes beside the source under `<source>~ressourcen/` (a numbered suffix avoids existing directories). Numeric directory-entry indices form safe filenames; original type/name/language remain in metadata. Every leaf has an unchanged `.bin` and source offset, length, SHA-256 and codepage. ICON adds ICO/PNG, BITMAP adds BMP, and STRING/DIALOG/VERSION add UTF-8 text. Version text includes localized strings, the original fixed-info bytes and structured file/product versions. Unknown resource types remain raw. Existing E date/byte/depth/ratio/time budgets apply to the combined output. Corrupt nodes preserve good siblings and produce a partial result with diagnostics.
 
@@ -65,50 +80,41 @@ Tests: node packages/core/tests/reverse-rea1-p18-t74-rv14.test.mjs uses a privat
 Coordinator probe: probe-ghidra.sh <existing-image> <original-exe> <working-sources>, with FORCE_FALLBACK=1 for the test-only subclass that forces entry to fail while retaining real Ghidra instructions/graph. Originals mount read-only; all container output is tmpfs. TESTEXPORT_TAR=1 emits generated analysis files as a tar stream; pipe stdout directly into a local scratch directory, never a tool log. A rebuilt reverse image is needed to use the new exporter in production.
 
 
-## Siedler 3 GFX/SND/MAP (P18-T72)
+## Siedler 3: externer Leser (P18-T97)
 
-The global product switch `reverse_siedler3` defaults to OFF and is excluded from `alle`.
-Use the existing admin product-switch action or Settings → Reverse-Bibliothek to enable it
-for new E jobs. The optional internal switch of the same name, mode `freigegeben`, can
-temporarily override ON or OFF only while the intern tool is enabled and its deadline
-has not expired. Runner results report `siedler3.aktiv/stand/ergebnisse/fehlercode`.
+Der eingebaute Decoder und sein Image-COPY wurden entfernt. Formatwissen liegt ausschließlich
+im versionierten Paket reverse-leser/siedler3/ mit Manifest/Registryvertrag; Fachbelege stehen
+am Reverse-Eintrag rev-die-siedler-3-229a52 als Erkenntnisse/@ref.
+Der generische Runner lädt keinen Siedler-Decoder und kennt keine Siedler-Dispatch-/Statuszweige.
+Explizite alte Requests mit werkzeug:siedler3 oder optionen.siedler3=true scheitern sichtbar
+mit format_nicht_unterstuetzt / reverse_siedler3_stillgelegt, bevor ein Ausgabeordner entsteht.
+Ein alter false-Wert samt passivem Stand bleibt gemäß Vertrag folgenlos; neue API-Requests senden diese Felder nicht mehr.
 
-`siedler3.py` is a static, read-only parser in the existing E runner. Both directly
-submitted and nested containers use the same manifest/import, output count/bytes/depth,
-expansion ratio, parser RAM and job deadline. No additional storage or executable loader
-is introduced. Existing originals stay intact. Output is placed in a collision-free
-`<source>~inhalt/` directory and gets `herkunft` plus `siedler3` metadata (source
-offset, length, SHA-256 of that range, format and image/audio properties).
-`reverse(dateien)` returns this provenance; the normal asset inspect/ansicht paths
-consume PNG and WAV outputs.
+reverse_siedler3 bleibt als historischer Kompatibilitätsname sichtbar: effektiv immer AUS,
+Produkt/intern-EIN und -AUS werden vor jedem Schreiben abgewiesen. Vorhandene PG-Werte und alle alten Dateien/Hashes/Belege
+bleiben erhalten. E-Profil und neue Executorrequests enthalten nur noch die PE-Funktion.
+Siedler-Ausgaben entstehen ausschließlich über registrierte allgemeine Leser; Quake-PAK
+belegt denselben unveränderten generischen Ausführungsvertrag.
 
-* GFX magic 041304000c000000: six index tables, absolute sequence offsets and relative
-  frame offsets. Landscape, GUI and sprite RGB565/RGB555 RLE images become RGBA PNG.
-  Torso indices become grayscale masks and shadows translucent masks, not falsely
-  labelled fully coloured/composited sprites. Width/height and displacement stay in
-  metadata. Unknown record kinds and two auxiliary metadata blocks remain raw BIN.
-  The JSON index preserves table pointers; malformed independent image records remain
-  raw with a partial-result error instead of suppressing later valid images.
-* SND magic 4415010002000000: table count is read from the file (the examined original
-  has 119 groups). Absolute variant offsets lead to PCM records with a 16-byte format
-  header. The record length includes the 4-byte length and format header. Outputs are
-  RIFF/WAVE PCM with correct data length/padding, channels, rate and sample depth.
-  Some original records end with an incomplete PCM frame: full frames become WAV,
-  the complete original record also becomes BIN with an explicit partial-result error.
-  Unsupported format headers remain BIN; subsequent variants are still processed.
-* MAP has no fixed magic: extension .map, version 10/11 and plausible block header are
-  required. The clear block directory is reported in struktur.json. Encrypted payloads
-  are neither decrypted nor represented as decoded map assets. Result is explicitly
-  `teilweise/verschluesselt`.
+Nach abgeschlossenem V6 ersetzt der eigene feste Fixtureindex
+reverse-leser/tests/fixtures/siedler3-golden-v1.json das ausführbare Legacy-Oracle.
+Die120 Zufallsfälle prüfen unabhängig Pixel/Quellverbrauch/Offsets; feste PNG-Bytegoldens
+einschließlich des historisch belegten Shadow17x6-Falls sowie WAV/Rohbytes bleiben zusätzlich streng.
+Der alte Test-Einstieg leitet auf diese externen Regressionen weiter; --export ist entfernt.
+Tests erst in der ausdrücklich ausgerufenen Testphase ausführen.
 
-Format evidence was read through the KI browser from the MIT-licensed
-[JSettlers reader](https://github.com/jsettlers/settlers-remake/tree/master/jsettlers.graphics/src/main/java/jsettlers/graphics/image/reader),
-[SoundManager](https://github.com/jsettlers/settlers-remake/blob/master/jsettlers.graphics/src/main/java/jsettlers/graphics/sound/SoundManager.java)
-and [OriginalMapFileContentReader](https://github.com/jsettlers/settlers-remake/blob/master/jsettlers.logic/src/main/java/jsettlers/logic/map/loading/original/OriginalMapFileContentReader.java).
-Header/offset assumptions were checked with the Synapse hex API against the Siedler 3
-library (GFX id755, SND id492, MAP id103). GFX header descriptor:
-`3ae70584-66b7-4cf9-8cd4-df3d3501c29e`, version1. Decoder implementation is independent;
-no Java runtime or JSettlers package is installed.
+### Gemeinsamer Image-/Runtimewechsel: nur durch den Koordinator
+
+Halt-Vorlauf A zuerst deployen, reverse_pipeline_halt EIN auditieren. WorkJob-Pending/Running
+UND lokale API-Aufträge (S0/S1/S3-Nachzug, offene/laufende Arbeit und lebende Leases) müssen
+auf null drainen. Physisches Ende zusätzlich belegen. Ungebundene generische Pending halten
+das Tor rot. Dann Legacy-Schalter global und effektiv AUS auditieren.
+Erst jetzt B mit neu gebautem Reverse-Image und dazu passendem neuem RO-Runtime-Pin
+aus den Nachher-Versionen bereitstellen. Alter Runtime-Runner und neues Image dürfen nicht
+gemischt werden; im alten Runner steckt noch der entfernte Legacy-Import.
+Checkpoint-/Leser-/P20-/Routecode bleibt unverändert; T103-Signalproben gehören zur Testphase.
+Rollback: Halt-fähige A-API, altes Image und dazugehöriger alter Runtime-Pin, Legacy effektiv AUS.
+Kein automatisches Neu-E/Nachziehen oder Löschen; Halt AUS erst nach gesonderter Betriebsfreigabe.
 
 ## Externe Leser: Teil B (noch standardmäßig AUS)
 
@@ -233,3 +239,64 @@ Alte Generationen werden nicht gelöscht. Member-Resume und die gesicherte
 Abnahme muss Transport-/DB-Proben von echten Unraid-Sandboxproben unterscheiden.
 Erforderlich: Netzversuch, Fremdschreiben, Endlosschleife, Riesenausgabe,
 Symlink, fehlendes/kaputtes Ende, falsche Hashes sowie zwei isolierte Jobs.
+
+
+### P18-T103: geordneter SIGTERM (Abnahme separat)
+
+Der echte Runner installiert als PID1 einen SIGTERM-Latch mit Wakeup-Pipe. Im Import
+entstehen keine Signalhandler/FDs. Idle nimmt nach TERM keinen Auftrag mehr an und endet
+143; normale EOF bleibt0. Der Handler führt selbst weder I/O noch Journal-/Lockarbeit aus.
+Aktive Werkzeuge erhalten TERM, bei Bedarf KILL mit reap innerhalb der gepinnten
+prozess_wait_ms; Polling nutzt guard_intervall_ms. Der äußere Stop-/Lease-Fence bleibt
+im unveränderten P20/T105-Weg. Neue Env-Zeitbudgets werden nicht eingeführt.
+
+Checkpoint-E stoppt vor der nächsten Arbeitseinheit. Nur vollständig bestätigte Member
+erscheinen im gehashten Manifest; Datei-fsync, bereit-Commit, rename/Ordner-fsync und
+fertig-Commit bleiben in dieser Reihenfolge. Unbestätigte Zwischenfiles bleiben erhalten.
+Ein konsistenter Signalcheckpoint meldet teilweise/signal_sigterm, nie eine erfolgreiche
+leere Tabelle. Der Executor hält nach bestätigtem Teilimport; kein Auto-Release. Resume
+braucht unveränderte Herkunft/Runtime/Einstellungen und das bisherige importiert_sha-ACK.
+Alte Runtime-Journale werden nach Deploy nicht auf einen neuen Pin umgedeutet.
+E ohne Journal und S3 behalten Rohreste, ohne einen Resume-Cursor zu erfinden.
+
+Ein Leserabbruch erzeugt KEINEN künstlichen JSONL-Endmarker. leser_runner_sigterm bezeichnet
+das Signal des Parents; leser_exit und Diagnose signal/exit_code bleiben der tatsächlich
+beobachtete Kindstatus VOR Cleanup. Cleanupfehler ersetzen keinen früheren Grund.
+Vollständige gespeicherte Protokollzeilen werden gesichert, Fragmente nicht als gültige
+Records gezählt. Hostvalidierung/physisches Ende/Fence bleiben zwingend; ein Abbruch
+ersetzt keine aktuelle Generation. Leser-Resume mit cursor_key bleibt ausdrücklich offen.
+
+Tests werden erst in der gebündelten Testphase gestartet:
+docker/synapse-reverse/test_runner_signale.py, packages/rest-api/tests/reverse-signal-p18-t103.test.mjs
+und reverse-signal-p18-t103-v6.test.mjs. Eigene Prozessfixtures beweisen keine PID1-Semantik.
+Echte V6-Proben gegen den exakten Image-/Runtimepin erfolgen nur im gesondert autorisierten
+Fenster. Zähe native Calls können kooperative Checks verzögern; Exit137 ist kein bestandener
+SIGTERM-Test. Unsichere Bytes/fehlender Endbeleg bleiben als Restbefund sichtbar.
+
+Kein eigener Image-Neubau: gemäß411f7b6c erst nach V6 Legacy separat abbauen, dann EIN
+gemeinsames Image bauen und genau dieses mit Idle/E-vor-nach-fsync/Leser-Signalen abnehmen.
+Im damaligen T103-Schritt blieben Dockerfile/Legacy-Hunks unverändert; der spätere P18-T97-Abbau ist oben dokumentiert. Alle sechs
+P20-Schutzdateien müssen vor/nach jedem Commit bytegleich zur Basis3d3d377f sein.
+Projektpfade, Schalter und Blockübernahme werden nicht verändert.
+
+
+#### Reviewfix R1–R3 (6fe31bd2)
+
+S3-Signalrückhalt wird vor dem terminalen Status unter Policy-/Lease-Fence in
+reverse_auftraege.uebernahme gespeichert (retention + job-/quellgebundener Beleg).
+Nur dieser explizite Rückhalt wird im normalen Aufräumtakt berücksichtigt; andere
+terminale S3-Arbeit bleibt unverändert. Scheitert die Sicherung, kein terminaler
+Statuswechsel und kein Cleanup. Ein verlorener Fence publiziert keinen Rückhalt.
+
+Der Handler merkt zusätzlich die monotone Signalzeit (nur Clock/Skalare, kein I/O).
+Ein einmaliger absoluter Ablauf wird aus diesem Zeitpunkt und dem gepinnten
+prozess_wait_ms gebildet und an Leser und Sweep geteilt. TERM/KILL/Poll-Latenz
+verbrauchen dieselbe Restzeit; ein weiterer Sweep erhält kein neues Zeitkonto.
+Docker stopSeconds verwendet denselben PG-Wert auf volle Sekunden aufgerundet.
+Native/fsync-Latenz bleibt durch diese kooperativen Grenzen nicht hart garantiert.
+
+Spätes Parent-TERM nach Leserreturn verwendet denselben festen Parentcode mit
+unverändertem Kindexit/Protokollverweis; ein bereits beobachteter Kindfehler gewinnt.
+Vor Kindstart sind Kindfelder null. Ein Signal-Ende erfindet keinen Leser-Endmarker.
+R1 prüft N2 gegen synapse_test mit echten Cleanup-Takten/Bytehashes/Leaseverlust;
+R2/R3 prüft N1 mit Fake-Uhr und echter Runner-Publikationsgrenze.

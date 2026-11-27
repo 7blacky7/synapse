@@ -4,6 +4,8 @@ import {createHash} from 'node:crypto';
 import {getPool} from '../db/client.js';
 import {daemonUebersicht,sendeAnDaemon} from './daemon-bruecke.js';
 import {syncDateiLokal} from './intern-diagnose-daemon.js';
+import {leseProfilProduktSchalterGepuffert} from './agent-profil-schalter.js';
+import {zielDesAufrufers} from './agent-profil-schalter-ziel.js';
 
 export interface FsPruefung {
   status: 'gleich' | 'drift' | 'ungeprueft';
@@ -36,6 +38,45 @@ export function fsPruefungNachCommit(vor:FsPruefung,dateien:Array<{file_path:str
   return {...vor,zeitpunkt:'vor_commit',
     hinweis:'pg_hash/fs_hash unter dateien = Stand VOR dem Schreiben (Drift-Pruefung). Stand nach dem Commit: nach_commit; die Platte gilt nur mit wait_sync:true und verbundenem lokalen Daemon als geprueft.',
     nach_commit:{status,dateien:nach}};
+}
+/**
+ * P6-T52 (User 26.11.2026, Korrektur: Kontext sparen JE KENNUNG): Produkt-Schalter fs_hashes_ausblenden (STANDARD EIN, ziel-faehig P22-T287).
+ * EIN: fs_pruefung in files-Antworten (plan, plan_update, coedit_add, commit inkl. nach_commit UND fs_drift-Fehler) OHNE pg_hash/fs_hash:
+ *   status 'gleich' als Kurzform {status,alle_gleich,dateien:<n>,sync_abgewartet?,zeitpunkt?,nach_commit?{status,dateien:<n>}};
+ *   sonst knapp je Datei {file_path,status,grund?,was_tun?,sync_abgewartet?,pruef_fehler?}, nach_commit je Datei {file_path,fs_status};
+ *   kein Hash, kein Diff, kein Hash-Hinweistext.
+ * AUS = Hashes sichtbar (Bestand). Wirkung je Kennung: Zielebene identitaet (Ausweis) bzw. agent/typ vor projekt/global; projekt/global
+ *   sind nur Vorgabe. Gelesen fuer den AUFRUFENDEN Agenten (zielDesAufrufers = Principal des laufenden Aufrufs, nicht das Projekt).
+ *   Zielregeln wirken nur bei schalter_identitaet EIN im Projekt (P22-T287); sonst gilt die Vorgabe fuer alle.
+ * Lesefehler -> volle Antwort (Bestand). Wirft nie. Idempotent (hashes_ausgeblendet gesetzt -> unveraendert).
+ * DEBUG: hashes_ausgeblendet samt schalter_quelle, schalter_ebene, schalter_ziel_ebene.
+ */
+export const FS_HASHES_AUSBLENDEN_FUNKTION='fs_hashes_ausblenden' as const;
+type FsPruefungAntwort=FsPruefung&{zeitpunkt?:string;hinweis?:string;nach_commit?:{status:string;dateien:unknown[]};hashes_ausgeblendet?:string};
+const KNAPP_FELDER=['file_path','status','grund','was_tun','sync_abgewartet','pruef_fehler'] as const;
+/** Rein: fs_pruefung ohne Hashes/Diff (gleich -> Kurzform mit Zaehlern, sonst knapp je Datei). */
+export function ohneHashes(fp:FsPruefungAntwort):Record<string,unknown> {
+  const nach=fp.nach_commit;
+  if(fp.status==='gleich'&&(!nach||nach.status!=='noch_nicht_synchron')) {
+    // sync_abgewartet (P6-T3) bleibt als Zaehler sichtbar: der Agent sieht, dass auf einen PG->FS-Rueckstand gewartet wurde.
+    const abgewartet=fp.dateien.filter(d=>d.sync_abgewartet===true).length;
+    return {status:'gleich',alle_gleich:true,dateien:fp.dateien.length,...(abgewartet>0?{sync_abgewartet:abgewartet}:{}),
+      ...(fp.zeitpunkt?{zeitpunkt:fp.zeitpunkt}:{}),
+      ...(nach?{nach_commit:{status:nach.status,dateien:nach.dateien.length}}:{})};
+  }
+  const dateien=fp.dateien.map(d=>Object.fromEntries(KNAPP_FELDER.filter(k=>d[k]!==undefined).map(k=>[k,d[k]])));
+  return {status:fp.status,dateien,...(fp.zeitpunkt?{zeitpunkt:fp.zeitpunkt}:{}),
+    ...(nach?{nach_commit:{status:nach.status,dateien:(nach.dateien as Array<Record<string,unknown>>).map(d=>({file_path:d.file_path,fs_status:d.fs_status}))}}:{})};
+}
+export async function fsPruefungFuerAntwort<T extends FsPruefungAntwort>(project:string|null|undefined,fp:T):Promise<T> {
+  try {
+    if(fp.hashes_ausgeblendet)return fp;
+    const p=project??null;
+    const s=await leseProfilProduktSchalterGepuffert(FS_HASHES_AUSBLENDEN_FUNKTION,p,p?await zielDesAufrufers(p):null);
+    if(!s.aktiv)return fp;
+    return {...ohneHashes(fp),hashes_ausgeblendet:FS_HASHES_AUSBLENDEN_FUNKTION,schalter_quelle:s.quelle,
+      ...(s.ebene?{schalter_ebene:s.ebene}:{}),...(s.ziel_ebene?{schalter_ziel_ebene:s.ziel_ebene}:{})} as unknown as T;
+  } catch { return fp; }
 }
 export async function pruefeFsDrift(project:string,pfade:string[]):Promise<FsPruefung> {
   const files=[...new Set(pfade)];
@@ -102,6 +143,7 @@ export async function pruefeFsDrift(project:string,pfade:string[]):Promise<FsPru
   await Promise.all(Array.from({length:Math.min(4,files.length)},worker));
   result.dateien.sort((a,b)=>files.indexOf(String(a.file_path))-files.indexOf(String(b.file_path)));
   result.status=result.dateien.some(d=>d.status==='drift')?'drift':result.dateien.some(d=>d.status==='ungeprueft')?'ungeprueft':'gleich';
-  if(result.status==='drift')throw new FsDriftFehler(result);
+  // P6-T52: auch der Drift-Fehler nennt fuer eine Kennung mit fs_hashes_ausblenden EIN keine Hashes (Aufrufkontext gilt hier).
+  if(result.status==='drift')throw new FsDriftFehler(await fsPruefungFuerAntwort(project,result));
   return result;
 }

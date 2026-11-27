@@ -3,15 +3,17 @@
  * MCP Server Implementation mit 13 konsolidierten Tools
  */
 
-import { randomUUID } from 'crypto';
+import { SERVER_INSTANCE_ID } from './server-instanz.js';
 import { mitAgentToolAufruf, bereiteAgentToolAufrufVor, ergaenzeAgentTokenParameter, beworbeneAgentTools, gateToolListe } from '@synapse/core';
 // P22-T56: tools/list je Verbindung (stdio: Ausweis in SYNAPSE_AGENT_TOKEN oder gemeinsame CLI-Verbindung).
 import { entscheideToolListeVerbindung, toolListeMeta } from '@synapse/core';
-import { haengeAusloeserTextHinweiseAn, initialisiereAssetKonfliktHinweise, initialisiereW1bAnmeldungHinweise } from '@synapse/core';
+import { haengeAusloeserTextHinweiseAn, initialisiereAssetKonfliktHinweise, initialisiereW1bAnmeldungHinweise, initialisiereLogStromHinweise, initialisiereZwangsPinHinweise } from '@synapse/core';
 // P23-T5: Fall-Skill-Hinweis bei Fehlbedienung (Tabelle Fehlercode -> Fall-Skill, je Weg Ausweis/Legacy).
 import { haengeFallSkillHinweisAn, haengeFallSkillTextHinweisAn, type FallSkillOptionen } from '@synapse/core';
 // P22-T13 Paket C: Hinweisentscheidung vor First-Use-Marke und gemeinsame Agentenprojektion (wie REST).
 import { hinweisAktiv, projiziereTextAntwort } from '@synapse/core';
+// P10-T88: Aehnlichkeitspruefung beim Speichern (Schalter speicher_aehnlichkeit, Standard AUS); gleicher Wrapper wie REST.
+import { mitSpeicherAehnlichkeit } from '@synapse/core';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import {
@@ -37,6 +39,7 @@ import {
   getPendingEventHints,
   pruefeEventEskalation,
   TOOL_GUIDES,
+  guideFuerKennung,
   stelleSchemaSicher,
   logToolCall,
   toolArgsVorschau,
@@ -69,18 +72,18 @@ import {
   jevTool,
   filesTool,
   shellTool,
-  guideTool,
+  guideTool, artefaktTool, anmerkungenTool, begrenzeStdioArtefaktAntwort,
 } from './tools/consolidated/index.js';
 // PA-1: unbekannte Parameter melden statt still verwerfen. Aus core — dieselbe Funktion
 // benutzt die REST-Strecke, damit die beiden Wege nicht auseinanderlaufen.
-import { pruefeUnbekannteParameter, baueErlaubteParameter } from '@synapse/core';
+import { pruefeUnbekannteParameter, baueErlaubteParameter, baueJsonParameterTypen, koerziereJsonParameter } from '@synapse/core';
 // P13-T34/A16: ansicht (Bild inline/Link) nur ueber die API, Antwort unveraendert durchreichen.
 import { hatAnsichtParameter } from '@synapse/core';
 import { rufeAnsichtApi } from './tools/consolidated/ansicht-api.js';
 
 /** Eindeutige ID dieser Server-Instanz — bei Neustart neu generiert.
  *  Wird fuer Session-basiertes Onboarding verwendet: neue Instance = neues Onboarding. */
-export const SERVER_INSTANCE_ID = randomUUID();
+export { SERVER_INSTANCE_ID }; // P25-T9: Wert aus server-instanz.ts (Importzyklus onboarding -> server)
 
 /** Tracking: Welche (Session, Tool)-Kombination wurde bereits mit Guide-Hint versehen?
  *  Schluessel: `${sessionKey}:${toolName}`. sessionKey = agent_id (wenn gesetzt) oder
@@ -114,6 +117,9 @@ function buildFirstUseHint(toolName: string): Record<string, unknown> | null {
 export function createServer(): Server {
   initialisiereAssetKonfliktHinweise();
   initialisiereW1bAnmeldungHinweise();
+  initialisiereLogStromHinweise();
+  // P10-T90: Zwangs-Pin-Hinweise ueber die Hinweisquellen-Registry (wie REST).
+  initialisiereZwangsPinHinweise();
   const server = new Server(
     {
       name: 'synapse-mcp',
@@ -151,12 +157,18 @@ export function createServer(): Server {
     filesTool.definition,
     shellTool.definition,
     guideTool.definition,
+    artefaktTool.definition,
+    anmerkungenTool.definition,
   ];
 
   // PA-1: Nachschlagetabelle fuer die Parameter-Pruefung — aus DENSELBEN Definitionen, die
   // unten an ListTools gehen. Eine zweite, von Hand gepflegte Liste liefe sofort auseinander.
   ergaenzeAgentTokenParameter(ALLE_DEFINITIONEN);
   const ERLAUBTE_PARAMETER = baueErlaubteParameter(
+    ALLE_DEFINITIONEN as Array<{ name: string; inputSchema?: { properties?: Record<string, unknown> } }>,
+  );
+  // P22-T160: Objekt-/Listen-Parameter je Tool (JSON-Text eines Clients mit altem Schema wird zurueckgewandelt).
+  const JSON_PARAMETER_TYPEN = baueJsonParameterTypen(
     ALLE_DEFINITIONEN as Array<{ name: string; inputSchema?: { properties?: Record<string, unknown> } }>,
   );
 
@@ -186,12 +198,15 @@ export function createServer(): Server {
       args: kontext.args,
     };
     if (kontext.antwort?.success === false) {
+      // P22-T155: wie REST - Absender aus geprueftem ALS bzw. bei frueher Abweisung lesend aus dem Ausweis (kontext.absender,
+      // nur im Heimatprojekt); args_preview geschwaerzt (token ist aus kontext.args entfernt, logToolCall schwaerzt).
+      const projekt = kontext.principal?.project ?? (typeof kontext.args.project === 'string' && kontext.args.project ? kontext.args.project : null)
+        ?? kontext.absender?.project ?? null;
       void logToolCall({
-      // Behaupteter Text fuer die Diagnose; identity_id stammt ausschliesslich aus geprueftem ALS.
-      agentId: kontext.principal?.agent_id ?? (typeof kontext.args.agent_id === 'string' ? kontext.args.agent_id : null),
-      project: kontext.principal?.project ?? (typeof kontext.args.project === 'string' ? kontext.args.project : null),
-        source: 'stdio', tool: name, action: String(kontext.args.action ?? ''), ok: false,
-        error: String(kontext.antwort.error), result: JSON.stringify(kontext.antwort) });
+        agentId: kontext.principal?.agent_id ?? kontext.absender?.agent_id ?? (typeof kontext.args.agent_id === 'string' ? kontext.args.agent_id : null),
+        project: projekt, source: 'stdio', tool: name, action: String(kontext.args.action ?? ''), ok: false,
+        argsPreview: toolArgsVorschau(kontext.args), error: String(kontext.antwort.error), result: JSON.stringify(kontext.antwort),
+        absender: kontext.absender && kontext.absender.project === projekt ? kontext.absender : null });
       return kompaktiereTextErgebnis({ content: [{ type: 'text', text: JSON.stringify(await haengeFallSkillHinweisAn(kontext.antwort, name, fallOpt)) }], isError: true }, name);
     }
     const args = kontext.args;
@@ -199,6 +214,18 @@ export function createServer(): Server {
     if (name === 'hex' && !kontext.antwort) return await hexTool.handler(kontext.aktiv ? { ...args, token: request.params.arguments?.token ?? process.env.SYNAPSE_AGENT_TOKEN } : args) as { content: Array<{ type: 'text'; text: string }>; structuredContent?: Record<string, unknown>; isError?: boolean };
     // RV9: API verantwortet DB, Audit und Antwort-Hooks; stdio reicht die fertige Antwort weiter.
     if (name === 'reverse' && !kontext.antwort) return await reverseTool.handler(kontext.aktiv ? { ...args, project: args.project, agent_id: args.agent_id, token: request.params.arguments?.token ?? process.env.SYNAPSE_AGENT_TOKEN } : args) as { content: Array<{ type: 'text'; text: string }>; structuredContent?: Record<string, unknown>; isError?: boolean };
+    if ((name==='files'||name==='code_intel') && typeof args.artefakt_id==='string' && !kontext.antwort) return await artefaktTool.handler({
+      ...args,...(name==='code_intel'?{action:'code_intel',intel_action:args.action}:{}),
+      agent_kennung:request.params.arguments?.agent_kennung??request.params.arguments?.token??process.env.SYNAPSE_AGENT_TOKEN,
+    }) as {content:Array<{type:'text';text:string}>;structuredContent?:Record<string,unknown>;isError?:boolean};
+    // P22-T195: Quellenanmerkungen werden nur von der API geschrieben.
+    if (name === 'anmerkungen' && !kontext.antwort) return await anmerkungenTool.handler({...args,
+      agent_kennung: request.params.arguments?.agent_kennung ?? request.params.arguments?.token ?? process.env.SYNAPSE_AGENT_TOKEN,
+    }) as { content:Array<{type:'text';text:string}>;structuredContent?:Record<string,unknown>;isError?:boolean };
+    // P22-T191: Artefakte haben denselben API-Dispatcher und dieselben Rechte auf beiden Strecken.
+    if (name === 'artefakt' && !kontext.antwort) return await artefaktTool.handler({
+      ...args, ...(kontext.aktiv ? { agent_kennung: request.params.arguments?.agent_kennung ?? request.params.arguments?.token ?? process.env.SYNAPSE_AGENT_TOKEN } : {}),
+    }) as { content: Array<{type:'text';text:string}>; structuredContent?: Record<string,unknown>; isError?:boolean };
     const _t0 = Date.now();
 
     // Globale Parameter fuer Agent-Onboarding extrahieren
@@ -217,7 +244,8 @@ export function createServer(): Server {
     let toolGuideHint: Record<string, unknown> | null = null;
     // P22-T13 Paket C: abgeschalteter tool_guide wird weder gebaut noch als gezeigt markiert.
     if (!firstUseHinted.has(firstUseKey) && hinweisAktiv('tool_guide')) {
-      toolGuideHint = buildFirstUseHint(name);
+      // P22-T131: First-Use-Guide mit agent_kennung bei Schalter agent_kennung_werbung EIN.
+      toolGuideHint = await guideFuerKennung(buildFirstUseHint(name), kontext.principal?.project ?? null);
       // Auch bei null markieren — kein "Retry" wenn Tool im Guide fehlt
       firstUseHinted.add(firstUseKey);
     }
@@ -455,6 +483,8 @@ export function createServer(): Server {
     // Die Pruefung steht VOR dem switch und vor jedem Seiteneffekt. Sie soll den Aufruf
     // verhindern, nicht ihn hinterher kommentieren.
     // ═══════════════════════════════════════════════════════════════════════════════════
+    // P22-T160: wie REST - Objekt-/Listen-Parameter als JSON-Text laut Schema zurueckwandeln (vor PA-1 und jedem Handler).
+    koerziereJsonParameter(JSON_PARAMETER_TYPEN.get(name), args as Record<string, unknown> | undefined);
     const parameterBefund = pruefeUnbekannteParameter(
       name,
       ERLAUBTE_PARAMETER.get(name) ?? new Set<string>(),
@@ -508,16 +538,16 @@ export function createServer(): Server {
           return withOnboarding(await searchTool.handler(args as Record<string, unknown>));
 
         case 'memory':
-          return withOnboarding(await memoryTool.handler(args as Record<string, unknown>));
+          return withOnboarding(await mitSpeicherAehnlichkeit('memory', args as Record<string, unknown>, () => memoryTool.handler(args as Record<string, unknown>)));
 
         case 'thought':
-          return withOnboarding(await thoughtTool.handler(args as Record<string, unknown>));
+          return withOnboarding(await mitSpeicherAehnlichkeit('thought', args as Record<string, unknown>, () => thoughtTool.handler(args as Record<string, unknown>)));
 
         case 'proposal':
-          return withOnboarding(await proposalTool.handler(args as Record<string, unknown>));
+          return withOnboarding(await mitSpeicherAehnlichkeit('proposal', args as Record<string, unknown>, () => proposalTool.handler(args as Record<string, unknown>)));
 
         case 'plan':
-          return withOnboarding(await planTool.handler(args as Record<string, unknown>));
+          return withOnboarding(await mitSpeicherAehnlichkeit('plan', args as Record<string, unknown>, () => planTool.handler(args as Record<string, unknown>)));
 
         case 'chat': {
           const chatAction = (args as Record<string, unknown>)?.action as string;
@@ -837,13 +867,14 @@ export function createServer(): Server {
     // Einrueckung, success ergaenzt) — derselbe Helfer wie auf dem REST-Weg.
     // P22-T13 Paket C (K16.4/K16.7): Audit (logToolCall oben) bleibt vollstaendig; nur die Agentenauslieferung
     // wird projiziert. Ohne Snapshot/Schalter antwortanpassung unveraendert (t109).
-    return kompaktiereTextErgebnis(
+    const endAntwort = kompaktiereTextErgebnis(
       projiziereTextAntwort(await attachResponseHooks(
         baseResp as { content: Array<{ type: string; text: string }>; isError?: boolean },
       ), name, typeof args?.action === 'string' ? args.action : undefined),
       name,
       typeof args?.action === 'string' ? args.action : undefined,
     );
+    return begrenzeStdioArtefaktAntwort(endAntwort,{...args,agent_kennung:request.params.arguments?.agent_kennung??request.params.arguments?.token??process.env.SYNAPSE_AGENT_TOKEN},name);
     }, process.env.SYNAPSE_AGENT_TOKEN, ERLAUBTE_PARAMETER.get(name));
   });
 

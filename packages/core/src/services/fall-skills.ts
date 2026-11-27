@@ -24,7 +24,7 @@
  */
 import { getPool } from '../db/client.js';
 import { internToolAktiv } from './intern-tool.js';
-import { leseProfilProduktSchalter, kernTtlMs, registriereSchalterGeschrieben } from './agent-profil-schalter.js';
+import { leseProfilProduktSchalter, leseProfilProduktSchalterGepuffert, kernTtlMs, registriereSchalterGeschrieben } from './agent-profil-schalter.js';
 import { kuerzeToolDefinition } from './tool-beschreibungen-kurz.js';
 import { aktuellerAgentPrincipal } from './agent-bezug.js';
 import { meldeFehlerfall, toolFamilie, type ToolFallKontext } from './erklaerungen.js';
@@ -41,6 +41,9 @@ export interface FallSkillSchalterStand {
   funktion: string;
   project: string | null;
   aktiv: boolean;
+  /** P22-T287 S3b (N2): Treffer einer Zielregel (fuer schalter_quelle auch beim Puffertreffer). */
+  ziel_ebene?: 'identitaet' | 'agent' | 'typ';
+  ziel?: string;
   quelle: 'standard' | 'produkt-schalter' | 'intern';
   bis: string | null;
   letzter_fehler: string | null;
@@ -52,14 +55,28 @@ export function leereFallSkillSchalterPuffer(): void { PUFFER.clear(); }
 registriereSchalterGeschrieben(leereFallSkillSchalterPuffer);
 
 /** EINE Lesestelle je Funktion. */
-export async function leseFallSkillSchalter(art: FallSkillSchalterArt, project?: string | null): Promise<FallSkillSchalterStand> {
+export async function leseFallSkillSchalter(art: FallSkillSchalterArt, project?: string | null,
+  zielVorgabe?: { identity_id?: string | null; agent_id?: string | null } | null): Promise<FallSkillSchalterStand> {
   const funktion = FALL_SKILL_FUNKTIONEN[art];
   const p = typeof project === 'string' && project.trim() ? project.trim() : null;
-  const schluessel = funktion + '\u0000' + (p ?? '');
+  // P22-T287 S3: schlank/hinweis/fremd entscheiden fuer den AUFRUFER (eigene Antwort/Hinweise) -> Ziel ausdruecklich, im Schluessel;
+  // kurz (tools/list je Verbindung) und uebrige Arten ohne Ziel.
+  // S3b (H4): Ziel nur bei schalter_identitaet EIN, sonst Puffer je Projekt wie vor T287.
+  const zielModul = await import('./agent-profil-schalter-ziel.js');
+  // P22-T287 T1: kurz (tools/list) NUR mit ausdruecklichem Ziel = Identitaet des Ausweises der Verbindung (nie Aufrufkontext).
+  const zielArt = (['schlank', 'hinweis', 'fremd'] as readonly string[]).includes(art) || (art === 'kurz' && !!zielVorgabe);
+  const ziel = p && zielArt
+    && (await leseProfilProduktSchalterGepuffert(zielModul.SCHALTER_ZIEL_FUNKTION, p, null)).aktiv
+    ? (art === 'kurz' ? (zielVorgabe ?? null) : await zielModul.zielDesAufrufers(p)) : null;
+  const schluessel = funktion + '\u0000' + (p ?? '') + (ziel ? '\u0000' + (ziel.identity_id ?? '') + '\u0000' + (ziel.agent_id ?? '') : '');
   const ttl = kernTtlMs();
   const jetzt = Date.now();
   const c = ttl > 0 ? PUFFER.get(schluessel) : undefined;
-  if (c && c.bis > jetzt) return c.stand;
+  if (c && c.bis > jetzt) {
+    // S3b (N2): Debug-Quelle auch beim Puffertreffer.
+    if (c.stand.ziel_ebene && c.stand.ziel && p) await zielModul.merkeSchalterQuelle(funktion, p, { ebene: c.stand.ziel_ebene, ziel: c.stand.ziel, aktiv: c.stand.aktiv });
+    return c.stand;
+  }
   let stand: FallSkillSchalterStand = { funktion, project: p, aktiv: false, quelle: 'standard', bis: null, letzter_fehler: null };
   let intern = false;
   if (internToolAktiv()) {
@@ -76,9 +93,9 @@ export async function leseFallSkillSchalter(art: FallSkillSchalterArt, project?:
     } catch { stand = { ...stand, letzter_fehler: 'intern_schalter_nicht_lesbar' }; }
   }
   if (!intern) {
-    const prod = await leseProfilProduktSchalter(funktion, p);
+    const prod = await leseProfilProduktSchalter(funktion, p, ziel);
     stand = { ...stand, aktiv: prod.aktiv && !prod.letzter_fehler, quelle: prod.quelle === 'produkt-schalter' ? 'produkt-schalter' : 'standard',
-      letzter_fehler: prod.letzter_fehler ?? stand.letzter_fehler };
+      letzter_fehler: prod.letzter_fehler ?? stand.letzter_fehler, ...(prod.ziel_ebene && prod.ziel ? { ziel_ebene: prod.ziel_ebene, ziel: prod.ziel } : {}) };
   }
   if (ttl > 0 && !stand.letzter_fehler) PUFFER.set(schluessel, { bis: jetzt + ttl, stand });
   return stand;
@@ -105,6 +122,8 @@ export const FALL_SKILL_TABELLE: readonly FallSkillEintrag[] = [
   {codes:['parameter_nicht_verwendet'],tools:['hex'],skill:'fall-hex-parameter'},
   {codes:['quelle_fehlt','quelle_ungueltig','quelle_mehrdeutig','quelle_nicht_gefunden','pfad_ungueltig','nicht_gebunden','hex_deaktiviert','api_erforderlich'],tools:['hex'],skill:'fall-hex-quelle'},
   {codes:['cursor_ungueltig','cursor_abgelaufen','quelle_geaendert'],tools:['hex'],skill:'fall-hex-fortsetzung'},
+  // P23-T10: admin - unbekannte Aktion bzw. Produkt-Schalter (freie Namen statt enum) -> Suche erklaeren.
+  { codes: ['aktion_unbekannt', 'profil_funktion_unbekannt'], tools: ['admin'], skill: 'fall-admin-schalter-suchen' },
   // Identitaet / Weg
   { codes: ['agent_token_fehlt', 'identitaet_konflikt', 'token_ungueltig', 'token_abgelaufen'], skill: 'fall-querschnitt-ausweis-token' },
   { codes: ['shell_rueckfrage'], tools: ['shell'], ausweis: 'fall-shell-rueckfrage-ausweis', legacy: 'fall-shell-rueckfrage-legacy' },
@@ -123,6 +142,9 @@ export const FALL_SKILL_TABELLE: readonly FallSkillEintrag[] = [
   { codes: ['contribution_failed', 'coedit_conflict', 'waiting_for_contributors', 'coedit_wait'], tools: FILES, skill: 'fall-files-coedit' },
   { codes: ['late_line_ops_unmappable', 'stale', 'hash_konflikt', 'conflict'], tools: FILES, skill: 'fall-files-spaet' },
   { codes: ['plan_failed', 'plan_update_failed'], tools: FILES, skill: 'fall-files-plan-gescheitert' },
+  // P6-T51 (User 31.10.2026): kein Fehler - der ERSTE plan_update je Sitzung zeigt die Wege (anhaengen/op_index/ersetzen_alle).
+  // Steht nach plan_failed: scheitert der Aufruf, gewinnt der Fehler-Skill.
+  { codes: ['erste_nutzung_plan_update'], tools: FILES, skill: 'fall-files-plan-update' },
   { codes: ['expired', 'plan_abgelaufen'], tools: FILES, skill: 'fall-files-plan-ablauf' },
   { codes: ['history_leer_mit_agent_id'], tools: FILES, legacy: 'fall-files-history-filter-legacy' },
   // shell
@@ -130,6 +152,8 @@ export const FALL_SKILL_TABELLE: readonly FallSkillEintrag[] = [
   { codes: ['shell_gesperrt', 'befehl_gesperrt'], tools: ['shell'], skill: 'fall-shell-projektdateien' },
   // code_intel
   { codes: ['ausgabe_gekappt'], tools: ['code_intel'], skill: 'fall-ci-ausgabe-gross' },
+  // search action verlauf (P22-T157)
+  { codes: ['verlauf_ausweis_noetig', 'verlauf_id_unbekannt', 'verlauf_id_ungueltig', 'zeit_ungueltig', 'query_fehlt', 'verlauf_suche_fehlgeschlagen'], tools: ['search'], skill: 'fall-search-verlauf' },
   // jev / code_check / specialist / project
   { codes: ['kategorie_verboten', 'optionen_ungueltig', 'erste_id_fehlt', 'runde_ungueltig'], tools: ['jev'], skill: 'fall-jev-entscheiden' },
   { codes: ['selbsttest_fehlgeschlagen', 'dublette', 'erkennung_ungueltig'], tools: ['code_check'], skill: 'fall-cc-muster-anlegen' },
@@ -161,6 +185,8 @@ export function sammleFehlercodes(tool: string, antwort: Record<string, unknown>
     if (antwort.applied === false && typeof antwort.message === 'string' && antwort.message.includes('existiert bereits')) codes.add('datei_existiert');
     const eintraege = Array.isArray(antwort.entries) ? antwort.entries : Array.isArray(antwort.history) ? antwort.history : null;
     if (args.action === 'history' && typeof args.agent_id === 'string' && args.agent_id && eintraege && eintraege.length === 0) codes.add('history_leer_mit_agent_id');
+    // P6-T51: Erstnutzungs-Ausloeser (kein Fehlercode; die Entprellung je Sitzung und Skill macht ihn zum einmaligen Hinweis).
+    if (args.action === 'plan_update') codes.add('erste_nutzung_plan_update');
   }
   return [...codes];
 }
@@ -329,7 +355,8 @@ export async function haengeFallSkillHinweisAn<T>(antwort: T, tool: string, opt:
       if (GEZEIGT.has(key)) {
         zaehler.entprellt++;
         // P23-T7: derselbe Fehlercode trotz Hinweis im selben Lauf erneut -> der Fall-Skill reichte nicht.
-        if (GEZEIGT_CODE.has(codeKey)) meldeToolFall(tool, treffer.ausloeser, treffer.name, 'wiederholt', antwort as Record<string, unknown>, opt);
+        // P6-T51: Erstnutzungs-Ausloeser wiederholen sich normal (jeder weitere plan_update) - das ist kein ungenuegender Hinweis.
+        if (GEZEIGT_CODE.has(codeKey) && !treffer.ausloeser.startsWith('erste_nutzung_')) meldeToolFall(tool, treffer.ausloeser, treffer.name, 'wiederholt', antwort as Record<string, unknown>, opt);
         else merke(GEZEIGT_CODE, codeKey);
         return antwort;
       }
@@ -366,10 +393,10 @@ export async function haengeFallSkillTextHinweisAn<R extends { content?: Array<{
 
 /** tools/list: kurze Beschreibungen, wenn der Schalter wirkt. Kopien; Struktur unveraendert. */
 export async function wendeKurzeBeschreibungenAn<T extends { name: string; description?: string; inputSchema?: { properties?: Record<string, unknown> } }>(
-  defs: T[], project?: string | null,
+  defs: T[], project?: string | null, ziel?: { identity_id?: string | null; agent_id?: string | null } | null,
 ): Promise<T[]> {
   try {
-    if (!(await leseFallSkillSchalter('kurz', project ?? null)).aktiv) return defs;
+    if (!(await leseFallSkillSchalter('kurz', project ?? null, ziel ?? null)).aktiv) return defs;
     return defs.map((d) => kuerzeToolDefinition(d));
   } catch {
     return defs;

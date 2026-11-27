@@ -460,7 +460,10 @@ func startDedicatedOllama(modelDir string, gpuIndex int) error {
 		return fmt.Errorf("Ollama ist nicht installiert: https://ollama.com/download")
 	}
 	cmd := exec.Command(bin, "serve")
-	cmd.Env = append(os.Environ(), "OLLAMA_HOST="+gpuOllamaHost, "OLLAMA_MODELS="+normalizedModelDir, fmt.Sprintf("CUDA_VISIBLE_DEVICES=%d", gpuIndex))
+	// P22-T341 F: OLLAMA_NUM_PARALLEL=8 ist die Obergrenze (genutzt wird der PG-Wert knoten_parallel, Standard 4);
+	// OLLAMA_KEEP_ALIVE=-1 haelt das Modell geladen, sonst kostet der erste Auftrag nach Leerlauf mehr als die Suchfrist.
+	cmd.Env = append(os.Environ(), "OLLAMA_HOST="+gpuOllamaHost, "OLLAMA_MODELS="+normalizedModelDir, fmt.Sprintf("CUDA_VISIBLE_DEVICES=%d", gpuIndex),
+		"OLLAMA_NUM_PARALLEL=8", "OLLAMA_KEEP_ALIVE=-1")
 	logf, _ := os.OpenFile(filepath.Join(filepath.Dir(gpuConfigPath()), "gpu-ollama.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
 	if logf != nil {
 		cmd.Stdout = logf

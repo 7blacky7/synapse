@@ -209,7 +209,7 @@ export function createWorkJobService(deps: WorkJobDependencies = {}) {
     };
     return transactionClient ? insert(transactionClient) : tx(insert);
   }
-  async function claim(who: WorkIdentity, options: {limit?:number;leaseSeconds?:number} = {}): Promise<WorkJob[]> {
+  async function claim(who: WorkIdentity, options: {limit?:number;leaseSeconds?:number;kinds?:string[];priorities?:string[]} = {}): Promise<WorkJob[]> {
     const h = hooks();
     // Keine Policy/Inhalts-/Stagingprüfung vorhanden => keinerlei zusätzliche Arbeit freigeben.
     if (!h.authorizeJob || !h.inputStillCurrent || !h.outputIsStaged || !h.resourceDomain) return [];
@@ -230,13 +230,20 @@ export function createWorkJobService(deps: WorkJobDependencies = {}) {
         `SELECT *,clock_timestamp() AS work_now FROM work_jobs
          WHERE (state='pending' OR (state IN ('leased','staged') AND lease_until<=clock_timestamp()))
            AND (deadline IS NULL OR deadline>clock_timestamp())
+           AND ($3::text[] IS NULL OR kind = ANY($3::text[]))
+           AND ($4::text[] IS NULL OR priority = ANY($4::text[]))
          ORDER BY GREATEST(0,(CASE priority WHEN 'interaktiv' THEN 0 WHEN 'hintergrund' THEN 1 ELSE 2 END)
              -FLOOR(EXTRACT(EPOCH FROM (clock_timestamp()-created_at))/$1)),created_at,id
-         LIMIT $2 FOR UPDATE SKIP LOCKED`,[c.agingSeconds,c.scanLimit]);
+         LIMIT $2 FOR UPDATE SKIP LOCKED`,[c.agingSeconds,c.scanLimit,options.kinds?.length?options.kinds:null,
+           // P22-T341: optionaler Prioritaets-Filter (Knoten mit nur noch Such-Reserve frei claimt nur 'interaktiv').
+           options.priorities?.length?options.priorities:null]);
       const result: WorkJob[] = [];
       for (const row of selected.rows) {
         if (result.length >= limit) break;
         const current = job(row);
+        // P22-T341: optionaler Arten-Filter des Knotens (leer/fehlend = alle wie bisher). Steht auch im SQL ($3), damit
+        // fremde Arten nicht gesperrt werden (SKIP LOCKED zwischen Pruef- und Embedding-Schleife); hier nur Absicherung.
+        if (options.kinds?.length && !options.kinds.includes(current.kind)) continue;
         if (!await allowWorkJobClaim(current,client)) continue;
         const grant = await authorize(node,current,client);
         if (!grant || grant.resourceDomain !== domain || !Number.isSafeInteger(grant.maxConcurrent) ||

@@ -11,6 +11,9 @@
  * lifecycle.execute {kommando:'extrahieren'} -> uebernehmeEErgebnis unter Lease-Fence -> stage -> complete.
  * Alles aus, solange SYNAPSE_REVERSE_ENABLED nicht '1' ist.
  */
+import {ReversePipelineDienst} from '@synapse/core';
+const pruefeReverseFachbindung=ReversePipelineDienst.pruefeFachbindung;
+const ReverseAdmissionFehler=ReversePipelineDienst.AdmissionFehler;
 import {sperreReversePolicy,pruefeReversePolicyAuftrag,halteReversePolicyAuftrag,istReversePolicyFehler} from '@synapse/core';
 import {createHash} from 'node:crypto';
 import {mkdir,chmod,chown,rm,readdir,open,lstat} from 'node:fs/promises';
@@ -18,12 +21,13 @@ import path from 'node:path';
 import os from 'node:os';
 import Docker from 'dockerode';
 import type {Pool} from 'pg';
-import {leseReverseSiedler3Schalter,leseReversePeRessourcenSchalter,getPool,getAssetKonfiguration,registerVirtualProject,registerToolDescriptor,setToolActivation,validateToolDescriptor,
+import {leseReversePeRessourcenSchalter,getPool,getAssetKonfiguration,registerVirtualProject,registerToolDescriptor,setToolActivation,validateToolDescriptor,
  configureWorkJobHooks,createWorkJobService,validateWorkResources,registriereWorker,workerPausiert,uebernehmeEErgebnis,
  reverseEGruppe,ReverseEUebernahmeFehler,ergaenzeReverseRuntime,REVERSE_FEHLERCODES,REVERSE_EXECUTOR_UNTERSTUETZT,meldeReverseAusfuehrer,
  reverseFehlerDeterministisch,uebernehmeS3Ergebnis,reverseS3AusgabeKey,ReverseS3UebernahmeFehler,reverseResourceNeedRoh,
  leseReverseFortschrittSchalter,normalisiereReverseFortschritt,speichereReverseFortschritt,reverseStornoAngefordert,
- leseReverseAufsicht,leseReverseEinstellwerte,leseReverseBlockSchalter,leseReverseProduktSchalter,reverseZahl,reverseBudget,
+ reverseDrosselTor,reverseDrosselBuche,
+ leseReverseAufsicht,leseReverseEinstellwerte,leseReverseBlockSchalter,leseReverseProduktSchalter,reverseZahl,reverseBudget,reverseBigInt,
  uebernehmeEInBloecken,reverseManifestVerweis,pruefeReverseManifest,leseReverseManifest,REVERSE_EINSTELLKATALOG,type ReverseEinstellSnapshot,
  type ToolDescriptor,type WorkJob,type WorkJobHooks,type WorkJobClient,type WorkNodeAuthority,type WorkIdentity,
  type WorkJobService,type WorkJobPool,type WorkResourceNeed,type ReverseContainerInfo,type ReverseEManifestEintrag} from '@synapse/core';
@@ -34,6 +38,7 @@ import {ReverseContainerRecovery} from './reverse-container-recovery.js';
 import {configureToolLifecycleAdapters,getToolLifecycle} from './tool-lifecycle-runtime.js';
 import {ServerExecutor} from './server-executor.js';
 import {ReverseLeserExecutor,LESER_TOOL} from './reverse-leser-executor.js';
+import {reverseAuftragBytes,reverseDrosselAktiv,reverseIoGrenzen,reverseIoStartFehler} from './reverse-container-io.js';
 
 export const REVERSE_PROJEKT='reverse-bibliothek';
 export const REVERSE_CAPABILITY='reverse_bibliothek';
@@ -353,11 +358,12 @@ export class ReverseExecutor {
  hooks():WorkJobHooks{
   return {
    resourceDomain:nodeId=>this.wer&&nodeId===this.wer.nodeId?this.domain(nodeId):undefined,
-   authorizeJob:async(node:WorkNodeAuthority,job:WorkJob)=>{
+   authorizeJob:async(node:WorkNodeAuthority,job:WorkJob,client:WorkJobClient)=>{
     const w=this.wer;
     if(!w||this.beendet||node.node_id!==w.nodeId||String(node.boot_id)!==w.bootGeneration||node.service_token_hash!==w.authHash)return null;
     if(job.capability!==REVERSE_CAPABILITY||job.project!==REVERSE_PROJEKT||job.scope!=='reverse'||!this.k.kinds.includes(job.kind)||job.resourceNeed.gpu)return null;
-    const max=this.k.parallel+ganz(process.env,'SYNAPSE_WORK_INTERACTIVE_RESERVE',1,0);
+    if(await pruefeReverseFachbindung(client,job))return null; // Vorhandener Claim-Client; kein Poolread oder Halt-Lock.
+     const max=this.k.parallel+ganz(process.env,'SYNAPSE_WORK_INTERACTIVE_RESERVE',1,0);
     const n=reverseContainerBedarf(this.k);
     return {resourceDomain:this.domain(w.nodeId),maxConcurrent:max,budget:{cpu:n.cpu*max,ram:n.ram*max,vram:0,gpu:false}};
    },
@@ -448,23 +454,58 @@ export class ReverseExecutor {
   const frei=this.k.parallel-this.laufend.size;
   if(frei<=0)return {geprueft:true,geweckt:0,gestartet:0};
   // Der Claim-Guard verlangt einen warmen Job-Container; offene Aufträge deshalb zuerst wecken.
-  const offen=(await this.pool.query(`SELECT id FROM work_jobs WHERE capability=$1 AND project=$2 AND kind=ANY($3::text[])
+  const admissionWerte=await leseReverseEinstellwerte({},this.pool);if(admissionWerte.letzter_fehler)return leer('reverse_fachbindung_nicht_lesbar');
+  // P22-T245 Nacharbeit B2a (Entscheidung 34651): Container-Arbeit (E/S3) unter dieselbe Drossel und denselben Betriebsvorrang wie die
+  // Pipeline (wirksam bei pipeline_einmalig an; nicht lesbare Einstellungen ruhen schon oben). Ruht -> nichts wecken, nichts claimen.
+  const tor=reverseDrosselTor('e',admissionWerte);if(!tor.frei)return leer('reverse_drossel:'+tor.grund);
+   const offen=(await this.pool.query(`SELECT id FROM work_jobs WHERE capability=$1 AND project=$2 AND kind=ANY($3::text[])
    AND state='pending' AND (deadline IS NULL OR deadline>clock_timestamp()) ORDER BY created_at,id LIMIT $4`,
-   [REVERSE_CAPABILITY,REVERSE_PROJEKT,this.k.kinds,frei])).rows;
-  const freigegeben:typeof offen=[];
+   [REVERSE_CAPABILITY,REVERSE_PROJEKT,this.k.kinds,reverseZahl(admissionWerte,'status_auftraege_max')])).rows;
+  const freigegeben:typeof offen=[];let recoveryBindung:string|undefined;
   for(const row of offen){const job=await this.jobs.get(String(row.id),REVERSE_PROJEKT);if(!job)continue;
-   try{await this.policyPruefen(job);freigegeben.push(row);}catch(e){if(!istReversePolicyFehler(e))throw e;await this.policyHalten(job,this.wer,e.code);}}
-  let geweckt=0;
+   const bindung=await pruefeReverseFachbindung(this.pool,job);if(bindung){recoveryBindung=bindung;continue;}
+    try{await this.policyPruefen(job);if(freigegeben.length<frei)freigegeben.push(row);}catch(e){if(!istReversePolicyFehler(e))throw e;await this.policyHalten(job,this.wer,e.code);}}
+  let geweckt=0,recoveryHinweis:string|undefined;
   // P18-T64: der globale Container wird einmal geweckt; nur der alte Descriptor braucht einen Container je Auftrag.
-  for(const row of this.altScope?freigegeben:freigegeben.slice(0,1)){try{if(this.deps.recovery&&!await this.deps.recovery.before(REVERSE_TOOL_ID,String(row.id)))continue;await lc.wake(REVERSE_TOOL_ID,REVERSE_PROJEKT,String(row.id));geweckt++;}catch(e){console.error('[reverse-executor] Wecken fehlgeschlagen:',(e as Error).message);}}
+  for(const row of this.altScope?freigegeben:freigegeben.slice(0,1)){try{if(this.deps.recovery&&!await this.deps.recovery.before(REVERSE_TOOL_ID,String(row.id))){recoveryHinweis=this.deps.recovery.beforeGrund(REVERSE_TOOL_ID,String(row.id));continue;}await lc.wake(REVERSE_TOOL_ID,REVERSE_PROJEKT,String(row.id));geweckt++;}catch(e){console.error('[reverse-executor] Wecken fehlgeschlagen:',(e as Error).message);}}
   const claims=await this.jobs.claim(this.wer,{limit:frei,leaseSeconds:this.k.leaseSeconds});
   const wer=this.wer;
   for(const job of claims){
+   // P22-T245 Nacharbeit B2a + Abnahme f91640e2 B-3 (1): nach jedem Container-Auftrag mit der bekannten Menge buchen (reverseAuftragBytes:
+   // E = Quellgroesse des Mediums + entpackte Dateien, sonst Dateigroesse), damit pipeline_lese_mb_s im Mittel greift. Die Spitzenrate im
+   // Container begrenzt das IO-Limit (reverse-container-io.ts). Der Platz wird erst nach der Buchung frei.
+   const start=Date.now();
    const lauf=this.fuehreAus(lc,wer,job).catch(e=>console.error('[reverse-executor] Auftrag fehlgeschlagen:',job.id,(e as Error).message))
-    .finally(()=>{this.laufend.delete(job.id);});
+    .finally(async()=>{const dauer=Date.now()-start;
+     try{reverseDrosselBuche('e',admissionWerte,reverseDrosselAktiv(admissionWerte)?await reverseAuftragBytes(this.pool,'e',job):0,dauer);}
+     finally{this.laufend.delete(job.id);}});
    this.laufend.set(job.id,lauf);
   }
-  return {geprueft:true,geweckt,gestartet:claims.length};
+  return {geprueft:true,geweckt,gestartet:claims.length,...((recoveryBindung??recoveryHinweis)?{hinweis:recoveryBindung??recoveryHinweis}:{})};
+ }
+ /** T103-R1: checkpoint BEFORE terminal state; a crash/fence loss never makes raw work disposable. */
+ private async halteS3Signal(job:WorkJob,wer:WorkIdentity):Promise<void>{
+  const storageKey=path.relative(this.k.reverseRoot,path.join(this.k.arbeitRoot,job.id));
+  if(!UUID.test(job.id)||storageKey.startsWith('..')||path.isAbsolute(storageKey))throw Error('reverse_signal_rueckhalt_scope');
+  const einstellungen=await leseReverseEinstellwerte({eintrag_id:job.inputRef.id},this.pool);
+  if(einstellungen.letzter_fehler)throw Error(einstellungen.letzter_fehler);
+  const c=await this.pool.connect();
+  try{
+   await c.query('BEGIN');
+   await this.policyPruefen(job,c);
+   if(!await this.leaseLebt(c,job,wer,true)){await c.query('ROLLBACK');return;}
+   const beleg={version:1,job_id:job.id,versuch:job.attempt,eintrag_id:job.inputRef.id,
+    datei_id:job.inputRef.revision,quell_sha256:job.inputRef.sha256,storage_key:storageKey,
+    grund:'signal_sigterm',erhalten:true,cursor_unbestaetigt:true,automatisch_fortsetzen:false};
+   const params=[job.id,JSON.stringify(beleg),job.inputRef.id,job.inputRef.revision];
+   if(reverseZahl(einstellungen,'e_uebernahme_block_zeilen')<1||BigInt(Buffer.byteLength(JSON.stringify(params)))>reverseBigInt(einstellungen,'materialisierung_tx_bytes'))throw Error('reverse_signal_rueckhalt_budget');
+   const result=await c.query("UPDATE reverse_auftraege SET uebernahme=COALESCE(uebernahme,'{}'::jsonb)||jsonb_build_object('retention',true,'fortsetzung_gesperrt',true,'signal_rueckhalt',$2::jsonb),updated_at=clock_timestamp() WHERE p20_auftrag_id=$1 AND eintrag_id=$3 AND datei_id::text=$4 AND schicht='S3'",params);
+   if(result.rowCount!==1)throw Error('reverse_signal_rueckhalt_fehlt');
+   await c.query('COMMIT');
+  }catch(e){await c.query('ROLLBACK').catch(()=>undefined);throw e;}
+  finally{c.release();}
+  // A second fenced TX is intentional: retention is durable before any terminal state.
+  await this.scheitern(job,wer,'signal_sigterm',true);
  }
  /** K3: Arbeitsordner ohne offenen Auftrag (verlorene Lease, Abbruch) entfernen. */
  async raeumeArbeitAuf():Promise<number>{
@@ -483,6 +524,9 @@ export class ReverseExecutor {
   for(const row of eRest)behalten.add(String(row.id).toLowerCase());
   const policyRest=(await this.pool.query("SELECT DISTINCT p20_auftrag_id::text AS id FROM reverse_auftraege WHERE p20_auftrag_id=ANY($1::uuid[]) AND (policy_pin IS NULL OR fehlercode LIKE 'policy_%')",[namen])).rows;
   for(const row of policyRest)behalten.add(String(row.id).toLowerCase());
+  // T103-R1: only explicitly fenced, source-bound S3 signal retention survives cleanup.
+  const s3Signal=(await this.pool.query("SELECT DISTINCT p20_auftrag_id::text AS id FROM reverse_auftraege WHERE p20_auftrag_id=ANY($1::uuid[]) AND schicht='S3' AND uebernahme->>'retention'='true' AND uebernahme#>>'{signal_rueckhalt,job_id}'=p20_auftrag_id::text",[namen])).rows;
+  for(const row of s3Signal)behalten.add(String(row.id).toLowerCase());
   let n=0;
   for(const name of namen){
    if(behalten.has(name.toLowerCase())){if(!this.altScope)await sperreArbeitsOrdner(path.join(this.k.arbeitRoot,name));continue;}
@@ -649,7 +693,7 @@ export class ReverseExecutor {
   * Fehlerbudget: retry_max Versuche OHNE Fortschritt; deterministische Fehler (Manifest geaendert, Eintragsquote) sofort.
   */
  /** P18-T93: gehaltene E-Arbeit ist ein sichtbarer Abschluss, keine automatische Adoption. */
- private async eHalten(job:WorkJob,wer:WorkIdentity,grund:string,extra:Record<string,unknown>={}):Promise<void>{
+ private async eHalten(job:WorkJob,wer:WorkIdentity,grund:string,extra:Record<string,unknown>={},abschlussart:'gehalten'|'werkzeug'='gehalten',oeffentlicherFehler?:{code:unknown;format_detail?:unknown}):Promise<void>{
   const {eAbschluss,eCheckpoint,eFachauftrag,eRetentionsJournal,eRueckhaltBeleg,eMutation}=await import('@synapse/core');
   const einstellungen=await leseReverseEinstellwerte({eintrag_id:job.inputRef.id},this.pool);
   const e={jobId:job.id,reverseId:job.inputRef.id,mediumId:job.inputRef.revision,einstellungen,pruefeLease:async(c:import('pg').PoolClient)=>{await this.policyPruefen(job,c);return this.leaseLebt(c,job,wer,true);}};
@@ -659,7 +703,7 @@ export class ReverseExecutor {
    rueckhalt=await eRueckhaltBeleg(this.k.reverseRoot,e,job.inputRef.sha256,reverseZahl(einstellungen,'manifest_record_bytes'))
     ??await eRetentionsJournal(this.k.reverseRoot,ausgabe,e,grund,reverseZahl(einstellungen,'manifest_record_bytes'));
   }catch(err){
-   rueckhalt={erhalten:true,storage_key:path.relative(this.k.reverseRoot,ausgabe),bytes:null,grund,loeschen:false,
+   rueckhalt={erhalten:false,storage_key:path.relative(this.k.reverseRoot,ausgabe),bytes:null,grund,loeschen:false,
     automatisch_fortsetzen:false,fehler:{errno:(err as NodeJS.ErrnoException).code??'UNBEKANNT',meldung:(err as Error).message}};
   }
   const f=await eFachauftrag(this.pool,e),cp=f.uebernahme??{};
@@ -673,18 +717,35 @@ export class ReverseExecutor {
   const offen=String(rueckhalt.offen??(ex?BigInt(String(ex.offen??'0'))+(rest>0n?rest:0n):abschluss?.offen??(rest>0n?rest:'0')));
   rueckhalt={...rueckhalt,offen,offen_unbekannt:!ex&&!artefakt&&rueckhalt.offen===undefined&&abschluss?.offen===undefined};
   await eCheckpoint(this.pool as Pool,e,{retention:true,fortsetzung_gesperrt:true,rueckhalt,letzter_fehler:ursache,...extra});
+  const oeffentlicheUrsache=vorher?.grund?ursache:oeffentlicherFehler?fehlercode(oeffentlicherFehler.code,oeffentlicherFehler.format_detail):ursache;
+  const rohCode=grund==='storno'?'abgebrochen':grund==='zeitlimit'||oeffentlicheUrsache==='deadline'?'zeitlimit':oeffentlicheUrsache==='datei_zu_gross'?'zu_gross':oeffentlicheUrsache;
+  const basis=rohCode.split(':')[0];
+  const code=grund==='storno'?'abgebrochen':basis==='werkzeug_fehler'?'werkzeug_fehler':(REVERSE_FEHLERCODES as readonly string[]).includes(basis)?rohCode:'werkzeug_fehler';
+  const cache=(await this.pool.query('SELECT versuche FROM reverse_analyse_cache WHERE fingerabdruck=$1',[f.fingerabdruck])).rows[0];
+  const erschoepft=Math.max(Number(cache?.versuche??0),job.attempt,Number(cp.fehlversuche??0))>=reverseZahl(einstellungen,'retry_max');
+  // Nur ein tatsächlicher wiederholbarer Werkzeugfehler bekommt den bisherigen T64-Neuversuch.
+  // Gehaltene Pins/Cursor/Signale bleiben gesperrt; neue Versuche adoptieren niemals den alten Rohstand.
+  const wiederholbar=abschlussart==='werkzeug'&&!reverseFehlerDeterministisch(code)&&!erschoepft&&!rueckhalt.fehler;
+  const fachstatus=grund==='storno'?'abgebrochen':wiederholbar?'wartet':'fehler';
   await eAbschluss(this.pool as Pool,e,{dateien:String(cp.dateien??abschluss?.dateien??'0'),abgewiesen:String(cp.verworfen??abschluss?.abgewiesen??rueckhalt.abgewiesen??'0'),
-   offen,grund:ursache,rueckhalt,fertig:false});
-  if(grund==='storno'||grund==='zeitlimit'){
-   // E-Metadaten sind bereits begrenzt abgeschlossen. Auch diese beiden konstanten Steuerzeilen je eine TX.
-   await eMutation(this.pool as Pool,e,"INSERT INTO work_job_audit(id,job_id,event,detail) SELECT gen_random_uuid(),$1,$2,$3::jsonb WHERE NOT EXISTS(SELECT 1 FROM work_job_audit WHERE job_id=$1 AND event=$2 AND detail->>'versuch'=$4)",
-    [job.id,'reverse_e_erhalten',JSON.stringify({grund,versuch:String(job.attempt)}),String(job.attempt)]);
-   await eMutation(this.pool as Pool,e,"UPDATE work_jobs SET state=$2,error_code=$3,lease_until=NULL,staged_output_ref=NULL,updated_at=clock_timestamp() WHERE id=$1",
-    [job.id,grund==='storno'?'cancelled':'failed',grund==='storno'?'abgebrochen':'zeitlimit']);
-   return;
-  }
-  const out={scope:'reverse',id:job.id,revision:String(job.attempt),sha256:job.inputRef.sha256};
-  if(await this.jobs.stage(wer,job.id,job.claimToken!,out))await this.jobs.complete(wer,job.id,job.claimToken!,job.inputRef);
+   offen,grund:code,rueckhalt,fertig:false,status:'fehler'});
+  // Bestehende Matrix mit je einer gefencten Mutation, auch bei PG-Budget1/2.
+  // Der Rohgrund bleibt separat erhalten; ein öffentlicher Fallback überschreibt ihn nicht.
+  await eCheckpoint(this.pool as Pool,e,{abschluss:{dateien:String(cp.dateien??abschluss?.dateien??'0'),
+   abgewiesen:String(cp.verworfen??abschluss?.abgewiesen??rueckhalt.abgewiesen??'0'),offen,grund:ursache,fertig:false}});
+  await eMutation(this.pool as Pool,e,"UPDATE reverse_auftraege SET status=$2,fehlercode=$3 WHERE id=$1 AND eintrag_id=$4",
+   [f.id,fachstatus,code,e.reverseId]);
+  await eMutation(this.pool as Pool,e,"UPDATE reverse_schichten SET status=$2,fehlercode=$3 WHERE auftrag_id=$1 AND medium_id=$4 AND datei_id IS NULL AND schicht='E' AND aktuell",
+   [f.id,wiederholbar?'wartet':'fehler',code,e.mediumId]);
+  // P18-T115 (Review 028940c6/B1, T86-Vertrag): endgueltiges Ende (Versuchsgrenze oder fachlicher Fehler) setzt wie scheitern(endgueltig)
+  // auch den Analyse-Cache auf fehler (kein Neueinreihen); gehaltene Arbeit mit Restbudget bleibt wie in T93.
+  if(fachstatus==='fehler'&&(erschoepft||reverseFehlerDeterministisch(code)))
+   await eMutation(this.pool as Pool,e,"UPDATE reverse_analyse_cache SET status='fehler',fehlercode=$2 WHERE p20_auftrag_id=$1",[job.id,code]);
+  const event=grund==='storno'?'cancelled':'failed';
+  await eMutation(this.pool as Pool,e,"INSERT INTO work_job_audit(id,job_id,event,detail) SELECT gen_random_uuid(),$1,$2,$3::jsonb WHERE NOT EXISTS(SELECT 1 FROM work_job_audit WHERE job_id=$1 AND event=$2 AND detail->>'versuch'=$4)",
+   [job.id,event,JSON.stringify({grund:ursache,fehlercode:code,executor:'reverse',retention:true,versuch:String(job.attempt)}),String(job.attempt)]);
+  await eMutation(this.pool as Pool,e,"UPDATE work_jobs SET state=$2,error_code=$3,lease_until=NULL,staged_output_ref=NULL,updated_at=clock_timestamp() WHERE id=$1",
+   [job.id,grund==='storno'?'cancelled':'failed',code]);
  }
 
  private async fuehreEBlockAus(lc:ToolLifecycle,wer:WorkIdentity,job:WorkJob,quelle:ReverseQuelle):Promise<void>{
@@ -716,8 +777,10 @@ export class ReverseExecutor {
     await mkdir(this.k.arbeitRoot,{recursive:true,mode:0o711});await runnerOrdner(ausgabe);
     const aufs=await leseReverseAufsicht();
     aufsicht=this.aufsicht(lc,job,reverseHarteFrist(this.k,job.kind,aufs.hart_puffer_s.wert));
-    const [pe,siedler,live]=await Promise.all([leseReversePeRessourcenSchalter(),leseReverseSiedler3Schalter(),this.liveFortschritt(job,token)]);
-    const ergebnis=await lc.execute(REVERSE_TOOL_ID,REVERSE_PROJEKT,job.id,wer,token,async()=>{await this.policyPruefen(job);return ({
+    const [pe,live]=await Promise.all([leseReversePeRessourcenSchalter(),this.liveFortschritt(job,token)]);
+    let ergebnis:Record<string,unknown>;
+    try{
+    ergebnis=await lc.execute(REVERSE_TOOL_ID,REVERSE_PROJEKT,job.id,wer,token,async()=>{await this.fordereFachbindung(job);await this.policyPruefen(job);return ({
      kommando:'extrahieren',schicht:'E',blockuebernahme:true,einstellungen:einst,
      fortsetzung:{bindung:{job_id:job.id,eintrag_id:quelle.reverseId,medium_id:quelle.mediumId,quellhash:job.inputRef.sha256,
       werkzeug:f.werkzeug,werkzeug_version:f.werkzeug_version,profil_version:f.profil_version},
@@ -726,8 +789,19 @@ export class ReverseExecutor {
      ...(live?{fortschritt:{takt_s:live.takt_s}}:{}),eingabe:'/bib/'+quelle.storageKey,
      eingabe_name:quelle.dateien[0].name||undefined,ausgabe:'/arbeit/'+job.id,
      begleitdateien:quelle.dateien.slice(1).map(d=>({pfad:'/bib/'+d.storageKey,name:d.name})),
-     optionen:{wav_pregap:this.k.wavPregap,pe_ressourcen:pe.aktiv,pe_ressourcen_stand:pe,siedler3:siedler.aktiv,siedler3_stand:siedler},
+     optionen:{wav_pregap:this.k.wavPregap,pe_ressourcen:pe.aktiv,pe_ressourcen_stand:pe},
     });},live?.melde);
+    }catch(err){
+     // P18-T115 (Review 028940c6/B1, P18-T86): Runner ohne sicheres Ende. Der Fehlversuch ist oben vorab gezaehlt; die Lease bleibt bis
+     // zum Ablauf stehen (kein release), solange der Container womoeglich noch laeuft. Erst Entstoerer/Lease-Ablauf gibt frei.
+     // Zulassung, Policy, nachweislich nicht gesendet (P18-T105), Frist/Eingriff und nicht abgesetzt laufen weiter ueber den aeusseren catch.
+     const m=(err as Error)?.message;
+     if(err instanceof ReverseAdmissionFehler||istReversePolicyFehler(err)||reverseNichtGesendet(err)||aufsicht.grund()
+      ||m==='tool_runner_timeout'||m==='tool_not_ready'||m==='tool_runner_capacity')throw err;
+     if(!alt)await sperreArbeitsOrdner(arbeit);
+     console.error('[reverse-executor] Ausführung ohne sicheres Ende:',job.id,m);
+     return;
+    }
     if(!alt)await sperreArbeitsOrdner(arbeit);
     aufsicht.ende();
     if(!lebt)return;
@@ -760,6 +834,8 @@ export class ReverseExecutor {
    if(!lebt)return;
    cp=(await eFachauftrag(this.pool,e)).uebernahme??{};
    const ex=cp.extraktion as Record<string,unknown>|undefined;
+   // T103: a signal checkpoint is a held boundary, never an automatic restart.
+   if(cp.runner_fehlercode==='signal_sigterm'){await this.eHalten(job,wer,'signal_sigterm');return;}
    if(ex&&!ex.fertig){
     if(ex.fortsetzbar&&(await leseReverseBlockSchalter()).aktiv){
      await eCheckpoint(this.pool as Pool,e,{artefakt:null,manifest_sha:null,position:'0',fertig:false,
@@ -776,6 +852,7 @@ export class ReverseExecutor {
    const out={scope:'reverse',id:job.id,revision:String(job.attempt),sha256:artefakt.sha256};
    if(await this.jobs.stage(wer,job.id,token,out))await this.jobs.complete(wer,job.id,token,job.inputRef);
   }catch(err){
+   if(err instanceof ReverseAdmissionFehler)throw err; // Kein scheitern/policyHalten für ungebundene IDs.
    if(!alt)await sperreArbeitsOrdner(arbeit);
    if(!lebt)return;
    if(istReversePolicyFehler(err)){await this.policyHalten(job,wer,err.code);return;}
@@ -810,8 +887,11 @@ export class ReverseExecutor {
   await eMutation(this.pool as Pool,e,"UPDATE work_jobs SET state='failed',error_code=$2,lease_until=NULL,staged_output_ref=NULL,updated_at=clock_timestamp() WHERE id=$1",[job.id,code]);
  }
 
+ private async fordereFachbindung(job:WorkJob):Promise<void>{
+  const code=await pruefeReverseFachbindung(this.pool,job);if(code)throw new ReverseAdmissionFehler(code);
+ }
  private async fuehreAus(lc:ToolLifecycle,wer:WorkIdentity,job:WorkJob):Promise<void>{
-  try{await this.fuehreAusMitPolicy(lc,wer,job);}catch(e){if(!istReversePolicyFehler(e))throw e;await this.policyHalten(job,wer,e.code);}
+  try{await this.fordereFachbindung(job);await this.fuehreAusMitPolicy(lc,wer,job);}catch(e){if(e instanceof ReverseAdmissionFehler){console.warn('[reverse-executor]',job.id,e.code);return;}if(!istReversePolicyFehler(e))throw e;await this.policyHalten(job,wer,e.code);}
  }
  private async fuehreAusMitPolicy(lc:ToolLifecycle,wer:WorkIdentity,job:WorkJob):Promise<void>{
   const token=job.claimToken!;
@@ -858,17 +938,18 @@ export class ReverseExecutor {
   try{
    let ergebnis:Record<string,unknown>;
    try{
-    const [peStand,siedlerStand,live]=await Promise.all([leseReversePeRessourcenSchalter(),leseReverseSiedler3Schalter(),this.liveFortschritt(job,token)]);
+    const [peStand,live]=await Promise.all([leseReversePeRessourcenSchalter(),this.liveFortschritt(job,token)]);
     // P18-T93: Auch E-AUS verwendet den eintragsspezifischen PG-Snapshot im Runner.
     const eEinstellungen=await leseReverseEinstellwerte({eintrag_id:quelle.reverseId},this.pool);
     if(eEinstellungen.letzter_fehler)throw new Error(eEinstellungen.letzter_fehler);
-    ergebnis=await lc.execute(REVERSE_TOOL_ID,REVERSE_PROJEKT,job.id,wer,token,async()=>{await this.policyPruefen(job);return ({kommando:'extrahieren',schicht:'E',einstellungen:eEinstellungen,...(live?{fortschritt:{takt_s:live.takt_s}}:{}),
+    ergebnis=await lc.execute(REVERSE_TOOL_ID,REVERSE_PROJEKT,job.id,wer,token,async()=>{await this.fordereFachbindung(job);await this.policyPruefen(job);return ({kommando:'extrahieren',schicht:'E',einstellungen:eEinstellungen,...(live?{fortschritt:{takt_s:live.takt_s}}:{}),
      eingabe:'/bib/'+quelle.storageKey,eingabe_name:quelle.dateien[0].name||undefined,ausgabe:'/arbeit/'+job.id,
      begleitdateien:quelle.dateien.slice(1).map(d=>({pfad:'/bib/'+d.storageKey,name:d.name})),
-     optionen:{wav_pregap:this.k.wavPregap,pe_ressourcen:peStand.aktiv,pe_ressourcen_stand:peStand,siedler3:siedlerStand.aktiv,siedler3_stand:siedlerStand},
+     optionen:{wav_pregap:this.k.wavPregap,pe_ressourcen:peStand.aktiv,pe_ressourcen_stand:peStand},
      grenzen:{zeitlimit_s:this.k.zeitlimitS,max_dateien:this.k.maxDateien,max_bytes:this.k.maxBytes,max_verschachtelung:this.k.maxVerschachtelung,
       nachlauf_s:nachlaufS}});},live?.melde);
    }catch(e){
+    if(e instanceof ReverseAdmissionFehler)throw e; // Ungebundene generische Jobs bleiben sichtbar und unverändert.
     if(!alt)await sperreArbeitsOrdner(arbeit);
     if(istReversePolicyFehler(e)){await this.policyHalten(job,wer,e.code);return;}
     if(reverseNichtGesendet(e)){
@@ -891,7 +972,8 @@ export class ReverseExecutor {
    const status=String(ergebnis.status);
    // P18-T87: Storno kam vor dem Ergebnis an -> Ergebnis verwerfen, der Auftrag bleibt abgebrochen.
    if(aufsicht.grund()==='storno'){await this.eHalten(job,wer,'storno');return;}
-   if(ergebnis.retention){await this.eHalten(job,wer,String(ergebnis.fehlercode??(ergebnis.retention as Record<string,unknown>).grund??'teilweise'),{runner_abbruch:ergebnis.retention});return;}
+   if(ergebnis.fehlercode==='signal_sigterm'){await this.eHalten(job,wer,'signal_sigterm',{runner_abbruch:ergebnis.retention??null});return;}
+   if(ergebnis.retention){await this.eHalten(job,wer,String(ergebnis.fehlercode??(ergebnis.retention as Record<string,unknown>).grund??'teilweise'),{runner_abbruch:ergebnis.retention},ergebnis.status==='fehler'?'werkzeug':'gehalten');return;}
    const manifest=Array.isArray(ergebnis.manifest)?ergebnis.manifest as ReverseEManifestEintrag[]:[];
    if((status==='fertig'||(status==='teilweise'&&manifest.length>0))&&lebt){
     if(ergebnis.abbruch)console.warn('[reverse-executor] Lauf vorzeitig beendet, Teilergebnis wird uebernommen:',job.id,JSON.stringify(ergebnis.abbruch).slice(0,500));
@@ -904,11 +986,15 @@ export class ReverseExecutor {
      if(istReversePolicyFehler(e)){await this.policyHalten(job,wer,e.code);return;}
      // W5: fachlicher Fehler -> endgültig; sonst freigeben, bis der Versuchszähler erreicht ist.
      console.error('[reverse-executor] Übernahme fehlgeschlagen:',job.id,(e as Error).message);
-     if(e instanceof ReverseEUebernahmeFehler||job.attempt>=this.k.retryMax)await this.eHalten(job,wer,e instanceof ReverseEUebernahmeFehler?fehlercode(e.code):'werkzeug_fehler');
+     if(e instanceof ReverseEUebernahmeFehler||job.attempt>=this.k.retryMax)await this.eHalten(job,wer,e instanceof ReverseEUebernahmeFehler?fehlercode(e.code):'werkzeug_fehler',{},e instanceof ReverseEUebernahmeFehler?'werkzeug':'gehalten');
      else aufraeumen=await this.jobs.release(wer,job.id,token);
      return;
     }
     if(!r){console.warn('[reverse-executor] Späte Rückmeldung nach Lease-Ablauf verworfen:',job.id);return;}
+    const teil=r as typeof r&{rueckhalt?:Record<string,unknown>;grund?:string};
+    if(teil.rueckhalt||status==='teilweise'){
+     await this.eHalten(job,wer,String(teil.grund??ergebnis.fehlercode??'teilweise'));return;
+    }
     aufraeumen=true;
     const out={scope:'reverse',id:job.id,revision:String(job.attempt),sha256:createHash('sha256').update(JSON.stringify(manifest)).digest('hex')};
     if(!await this.jobs.stage(wer,job.id,token,out)){console.warn('[reverse-executor] Staging abgewiesen:',job.id);return;}
@@ -918,7 +1004,9 @@ export class ReverseExecutor {
    }
    if(!lebt){console.warn('[reverse-executor] Lease verloren, Ergebnis verworfen:',job.id);return;}
    meldeRunnerFehler(job.kind,job.id,ergebnis);
-   await this.eHalten(job,wer,status==='teilweise'?String(ergebnis.fehlercode??'deadline'):fehlercode(ergebnis.fehlercode,ergebnis.format_detail));
+   const rohgrund=String(ergebnis.fehlercode??(status==='teilweise'?'deadline':'werkzeug_fehler'));
+   await this.eHalten(job,wer,rohgrund,ergebnis.format_detail===undefined?{}:{format_detail:ergebnis.format_detail},
+    status==='fehler'?'werkzeug':'gehalten',status==='teilweise'?undefined:{code:ergebnis.fehlercode,format_detail:ergebnis.format_detail});
   }finally{
    clearInterval(timer);aufsicht.ende();
    // Teil C: Arbeitsreste werden hier niemals gelöscht. Der zentrale E-Guard verlangt bestätigten Vollabschluss.
@@ -1000,12 +1088,13 @@ export class ReverseExecutor {
     const live=await this.liveFortschritt(job,token);
     // P18-T86: S3-Grenzen (s3_zeitlimit_s, s3_lauf_bytes, ...) als Einstellungs-Snapshot des Eintrags; grenzen nur Transportfrist/Nachlauf.
     const s3Einst=await leseReverseEinstellwerte({eintrag_id:quelle.reverseId},this.pool);
-    ergebnis=await lc.execute(REVERSE_TOOL_ID,REVERSE_PROJEKT,job.id,wer,token,async()=>{await this.policyPruefen(job);return ({werkzeug:'analyzeHeadless',schicht:'S3',...(live?{fortschritt:{takt_s:live.takt_s}}:{}),
+    ergebnis=await lc.execute(REVERSE_TOOL_ID,REVERSE_PROJEKT,job.id,wer,token,async()=>{await this.fordereFachbindung(job);await this.policyPruefen(job);return ({werkzeug:'analyzeHeadless',schicht:'S3',...(live?{fortschritt:{takt_s:live.takt_s}}:{}),
      ...(s3Einst.letzter_fehler?{}:{einstellungen:s3Einst}),
      eingabe:'/bib/'+quelle.storageKey,ausgabe:'/arbeit/'+job.id,
      grenzen:{zeitlimit_s:this.k.s3ZeitlimitS,max_bytes:this.k.s3MaxBytes,max_dateien:this.k.maxDateien,
       nachlauf_s:nachlaufS}});},live?.melde);
    }catch(e){
+    if(e instanceof ReverseAdmissionFehler)throw e; // Ungebundene generische Jobs bleiben sichtbar und unverändert.
     if(!alt)await sperreArbeitsOrdner(arbeit);
     if(istReversePolicyFehler(e)){await this.policyHalten(job,wer,e.code);return;}
     if(reverseNichtGesendet(e)){
@@ -1026,6 +1115,7 @@ export class ReverseExecutor {
    const status=String(ergebnis.status);
    // P18-T87: Storno kam vor dem Ergebnis an -> Ergebnis verwerfen, der Auftrag bleibt abgebrochen.
    if(aufsicht.grund()==='storno'){aufraeumen=await this.eingriffBeenden(job,wer,'storno');return;}
+   if(ergebnis.fehlercode==='signal_sigterm'){await this.halteS3Signal(job,wer);return;}
    const manifest=Array.isArray(ergebnis.manifest)?ergebnis.manifest as ReverseEManifestEintrag[]:[];
    if(status==='fertig'&&lebt){
     if(!await this.jobs.renew(wer,job.id,token,this.k.leaseSeconds).catch(()=>false)){console.warn('[reverse-executor] Lease verloren, S3-Ergebnis verworfen:',job.id);return;}
@@ -1081,21 +1171,39 @@ export class ReverseExecutor {
  * P21-T15: dieselbe Identität ist Ersatz-Ausführer für Hex (live gibt es keinen Parser-Serverknoten). Gleichzeitige
  * Aufrufe (Reverse-Takt und Hex-Anbindung) teilen sich einen Lauf, damit start() nie doppelt rotiert.
  */
-export function reverseServerIdentitaet(env:NodeJS.ProcessEnv=process.env):()=>Promise<WorkIdentity|null>{
- const server=new ServerExecutor({envPrefix:'SYNAPSE_REVERSE_',nurCpu:true,lokaleAdmission:false,hex:'ersatz'});let gestartet=false,gemeldet=false;
+/** Refresh darf I/O ausführen; snapshot ist synchron und im Claim strikt I/O-frei. */
+export interface ReverseIdentitaetsProvider {
+ ():Promise<WorkIdentity|null>;
+ snapshot():Readonly<WorkIdentity>|null;
+ beende():void;
+}
+export function reverseServerIdentitaet(env:NodeJS.ProcessEnv=process.env,
+ server:Pick<ServerExecutor,'identity'|'fence'|'start'|'refresh'>=new ServerExecutor({envPrefix:'SYNAPSE_REVERSE_',nurCpu:true,lokaleAdmission:false,hex:'ersatz'})):ReverseIdentitaetsProvider{
+ let gestartet=false,gemeldet=false,beendet=false;
+ let snapshot:Readonly<WorkIdentity>|null=null;
  const konflikt=!!server.identity.nodeId&&server.identity.nodeId===env.SYNAPSE_SERVER_NODE_ID?.trim();
  let lauf:Promise<WorkIdentity|null>|null=null;
  const einmal=async():Promise<WorkIdentity|null>=>{
-  if(!server.identity.nodeId){if(!gemeldet){gemeldet=true;console.warn('[reverse-executor] SYNAPSE_REVERSE_NODE_ID fehlt – keine Claims.');}return null;}
-  if(konflikt){if(!gemeldet){gemeldet=true;console.error('[reverse-executor] SYNAPSE_REVERSE_NODE_ID darf nicht SYNAPSE_SERVER_NODE_ID sein – keine Claims.');}return null;}
+  if(beendet)return null;
+  if(!server.identity.nodeId){snapshot=null;if(!gemeldet){gemeldet=true;console.warn('[reverse-executor] SYNAPSE_REVERSE_NODE_ID fehlt – keine Claims.');}return null;}
+  if(konflikt){snapshot=null;if(!gemeldet){gemeldet=true;console.error('[reverse-executor] SYNAPSE_REVERSE_NODE_ID darf nicht SYNAPSE_SERVER_NODE_ID sein – keine Claims.');}return null;}
   try{
    if(!gestartet){await server.start();gestartet=true;}
-   else if(!await server.refresh())return null;
-  }catch(e){if(!gemeldet){gemeldet=true;console.error('[reverse-executor] Server-Identität abgelehnt:',(e as Error).message);}return null;}
+   else if(!await server.refresh()){snapshot=null;return null;}
+  }catch(e){snapshot=null;if(!gemeldet){gemeldet=true;console.error('[reverse-executor] Server-Identität abgelehnt:',(e as Error).message);}return null;}
   const f=server.fence;
-  return f?{nodeId:f.nodeId,bootGeneration:f.bootId,authHash:f.tokenHash}:null;
+  snapshot=!beendet&&f?Object.freeze({nodeId:f.nodeId,bootGeneration:f.bootId,authHash:f.tokenHash}):null;
+  return snapshot;
  };
- return ()=>lauf??=einmal().finally(()=>{lauf=null;});
+ return Object.assign(()=>beendet?Promise.resolve(null):(lauf??=einmal().finally(()=>{lauf=null;})),{
+  snapshot:():Readonly<WorkIdentity>|null=>{
+   // Keine Promise des laufenden Refresh abwarten: dieser kann hinter dem Claim-FOR-SHARE warten.
+   const f=server.fence;
+   if(beendet||!f||snapshot&&(snapshot.nodeId!==f.nodeId||snapshot.bootGeneration!==f.bootId||snapshot.authHash!==f.tokenHash))snapshot=null;
+   return snapshot;
+  },
+  beende:()=>{beendet=true;snapshot=null;},
+ });
 }
 /**
  * Vor initToolLifecycle aufrufen: konfiguriert Docker-Mounts/Ressourcen, Hooks und die Abholschleife.
@@ -1115,9 +1223,11 @@ export function starteReverseExecutor():{beende:()=>Promise<void>}|null{
   hostRoot,lifecycle:getToolLifecycle,identitaet});
  const alteMounts=reverseMountResolver(konfig,hostRoot);
  let transport:ReverseContainerTransport;
- const recovery=new ReverseContainerRecovery({identity:identitaet,ready:b=>transport?.ready(b)??false});
+ const recovery=new ReverseContainerRecovery({identity:identitaet,claimIdentity:identitaet.snapshot,ready:b=>transport?.ready(b)??false});
  transport=new ReverseContainerTransport({socketPath:process.env.SYNAPSE_TOOL_DOCKER_SOCKET,resolveMounts:(d,c)=>d.tool_id===LESER_TOOL?leser.mounts(d,c):alteMounts(d,c),
-  lokaleImages:process.env.SYNAPSE_REVERSE_IMAGE_LOKAL==='1',binding:(id,job)=>recovery.binding(id,job),stopSeconds:()=>recovery.stopSeconds()});
+  lokaleImages:process.env.SYNAPSE_REVERSE_IMAGE_LOKAL==='1',binding:(id,job)=>recovery.binding(id,job),stopSeconds:()=>recovery.stopSeconds(),
+  // P22-T245 Abnahme B-3 (2): IO-Limit fuer reverse-e und reverse-leser (Einstellungen container_io_*, wirksam bei pipeline_einmalig an).
+  ioGrenzen:mounts=>reverseIoGrenzen(mounts),ioStartFehler:reverseIoStartFehler});
  leser.recoveryAnbinden(recovery);
  try{configureToolLifecycleAdapters({executor:transport,resources:{acquire:(d,c)=>d.tool_id===LESER_TOOL?leser.ressourcen.acquire(d,c):reverseRessourcen.acquire(d,c),
    release:t=>t.startsWith('reverse-leser:')?leser.ressourcen.release(t):reverseRessourcen.release(t)}});}
@@ -1163,5 +1273,5 @@ export function starteReverseExecutor():{beende:()=>Promise<void>}|null{
  const planen=()=>{if(beendet)return;timer=setTimeout(()=>{run();planen();},konfig.tickMs);timer.unref();};
  planen();
  console.log('[reverse-executor] aktiv: Kinds '+konfig.kinds.join(',')+', parallel '+konfig.parallel);
- return {beende:async()=>{beendet=true;if(timer)clearTimeout(timer);clearInterval(hexTimer);abmelden();ohneStatus();abmeldenAusfuehrer();ohneTransportGuard();await Promise.all([executor.beende(),leser.beende()]);}};
+ return {beende:async()=>{beendet=true;identitaet.beende();if(timer)clearTimeout(timer);clearInterval(hexTimer);abmelden();ohneStatus();abmeldenAusfuehrer();ohneTransportGuard();await Promise.all([executor.beende(),leser.beende()]);}};
 }

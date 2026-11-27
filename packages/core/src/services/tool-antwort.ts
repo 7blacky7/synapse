@@ -21,13 +21,15 @@
 
 
 import { getPool } from '../db/client.js';
+import { haengeUserAnmerkungenAn } from './quellenanmerkungen.js';
 import { REVERSE_NULL_FELDER } from './reverse-tool.js';
 import { getUnreadChatHint } from './chat-unread.js';
 import { claimUnreadChannelHints } from './channel-unread.js';
 import { claimShellJobHints, markShellJobSeenForToolCall } from './shell-hints.js';
-import { hinweisAktiv } from './agent-zuschnitt-kontext.js';
+import { aktuellerZuschnittSnapshot, hinweisAktiv } from './agent-zuschnitt-kontext.js';
 import { holeBuildNachlaufHinweise } from './build-pruefung.js';
 import { gleicheAusweisChannelsImAufrufAb } from './ausweis-channels.js';
+import { holeStauHinweise } from './warteschlangen-stau-hinweis.js';
 
 const HINWEIS_JOB_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -41,6 +43,8 @@ export async function ergaenzeToolHinweise(
   args: Record<string, unknown>,
   agentId?: string | null,
 ): Promise<unknown> {
+  // P22-T195: fachliche Quellenbeilage gilt auch ohne Hinweis-/Onboarding-Identitaet.
+  result = await haengeUserAnmerkungenAn(toolName, args, result);
   if (!agentId || (!istSchlichtesObjekt(result) && !Array.isArray(result))) return result;
   const extras: Record<string, unknown> = {};
   let project = typeof args.project === 'string' ? args.project : '';
@@ -108,6 +112,27 @@ export async function ergaenzeToolHinweise(
   // P16-T23: Ergebnis der eigenen grossen Pruefung nach dem commit (Nachlauf) - genau einmal, bei jedem Tool.
   const nachlauf = hinweisAktiv('build_nachlauf', agentId) ? holeBuildNachlaufHinweise(agentId) : [];
   if (nachlauf.length > 0) extras.build_nachlauf = nachlauf;
+  // P27-T3: Info-Hinweis Warteschlangen-Stau NUR aus dem Schnappschuss des Waechters (synchron, kein I/O). Profil-Entscheidung
+  // VOR dem Abholen (AUS verbraucht nichts). Reichweite: wie alle Extras nur mit Agent-ID und Objekt-/Listenantwort, auch bei
+  // fachlichen Fehlerantworten; ein Fehler hier aendert die fachliche Antwort nie.
+  // P22-T287 (07e01c38): zusaetzlich je Kennung - eine Regel warteschlangen_stau AUS fuer den AUFRUFER blendet den Hinweis aus
+  // (Waechter selbst bleibt global; ohne Regel bzw. Mechanik AUS = Bestand).
+  const stauProjekt = project || aktuellerZuschnittSnapshot()?.project || null;
+  if (hinweisAktiv('warteschlangen_stau', agentId)
+    && (await (await import('./ziel-aufrufer-regel.js')).zielRegelFuer('warteschlangen_stau', stauProjekt)) !== false) {
+    try {
+      const stau = holeStauHinweise(agentId, stauProjekt);
+      if (stau.length > 0) extras.warteschlangen_stau = stau;
+    } catch { /* Info-Hinweis darf die Antwort nie kippen. */ }
+  }
+  // P22-T287 S3: Debug-Quelle der Schalter je Agent - NUR wenn in diesem Aufruf eine Zielregel (identitaet/agent/typ) gegriffen hat.
+  // P22-T287 B3: abschaltbar je Profil (Katalog schalter_quelle), Entscheidung VOR dem Lesen.
+  if (hinweisAktiv('schalter_quelle', agentId)) {
+    try {
+      const quelle = await (await import('./agent-profil-schalter-ziel.js')).schalterQuelleDesAufrufs();
+      if (quelle.length > 0) extras.schalter_quelle = quelle;
+    } catch { /* Debug darf die Antwort nie kippen. */ }
+  }
   if (Object.keys(extras).length === 0) return result;
   // Eine fachliche Liste bleibt vollständig; nur bei echten Hinweisen braucht sie eine Hülle.
   return Array.isArray(result) ? { result, ...extras } : { ...result, ...extras };

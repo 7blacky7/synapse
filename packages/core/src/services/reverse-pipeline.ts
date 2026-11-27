@@ -2,6 +2,7 @@
  * RV8: API-only scheduler and light S0/S1 inspection. PG transactions never perform FS or Docker work.
  * Container jobs are durable P20 requests, fenced by its server-side authority hooks.
  */
+import {fordereReverseAdmission,reverseAdmission,ReverseAdmissionFehler,belegeReverseAdmission,pruefeReverseFachbindung} from './reverse-pipeline-halt.js';
 import {aktuelleAgentAkteurIdentityId} from './agent-bezug.js';
 import {createHash,randomUUID} from 'node:crypto';
 import type {Pool,PoolClient} from 'pg';
@@ -18,17 +19,24 @@ import {createWorkJobService,validateWorkResources,type WorkResourceNeed} from '
 import {starteApiAuftragsLoop,type ApiAuftragsLoop} from './api-auftrags-loop.js';
 import {reverseKindAusfuehrbar,reverseFehlerDeterministisch,zerlegeReverseFehlercode,reverseResourceNeedRoh,reverseStornoAnfordern} from './reverse-ausfuehrer.js';
 import {leseReverseEinstellungen} from './reverse-einstellungen.js';
-import {reverseEinstellSnapshot,leseReverseEinstellwerte,leseReverseBlockSchalter,reverseZahl,reverseBudget,type ReverseEinstellSnapshot} from './reverse-einstellwerte.js';
+import {reverseEinstellSnapshot,leseReverseEinstellwerte,leseReverseBlockSchalter,reverseZahl,reverseBudget,reverseWert,type ReverseEinstellSnapshot} from './reverse-einstellwerte.js';
+import {cpus,loadavg} from 'node:os';
+import {reverseEinmaligSchicht,reverseBelastungsGrund,reverseDrosselStand,reverseDrosselWarteMs,reverseNeuerInspektor,reverseFormatNeuAbgedeckt,type ReverseSchichtZeile,type ReverseEinmaligGrund} from './reverse-einmalig.js';
+export {reverseDrosselStand,reverseDrosselWarteMs,reverseNeuerInspektor,reverseFormatNeuAbgedeckt} from './reverse-einmalig.js';
+import {monitorEventLoopDelay,type IntervalHistogram} from 'node:perf_hooks';
+import {Pool as PgPool} from 'pg';
+import {getConfig} from '../config.js';
 import {materialisiereS1InBloecken,veroeffentlicheS1Generation,materialisiereParserS1InBloecken} from './reverse-s1-bloecke.js';
 import {leseReverseParserSchalter,publiziereReverseParser,REVERSE_PARSER_VERSION} from './reverse-parser-adapter.js';
 import {leseReversePeRessourcenSchalter} from './reverse-pe-schalter.js';
-import {leseReverseSiedler3Schalter} from './reverse-siedler3-schalter.js';
 import {leseProfilProduktSchalter} from './agent-profil-schalter.js';
 import {starteReverseEntstoerer} from './reverse-entstoerer.js';
 import {analysiereRv27} from './hex-rv27.js';
 import {normalisiereS1,uebernehmeNormalisiert} from './reverse-normalisierer/s1.js';
 
 import {bereiteReversePolicyPin,pruefeReversePolicyAuftrag,sperreReversePolicy,halteReversePolicyAuftrag,istReversePolicyFehler,ReversePolicyFehler} from './reverse-analyse-policy.js';
+import {reverseNachzugAutoTakt,reverseNachzugVorrang,reverseNachzugOffenGesamt} from './reverse-nachzug-auto.js';
+import {loggeReverseFehler} from './reverse-fehlerlog.js';
 
 type Row=Record<string,unknown>;
 interface AnalysePayload {result:Omit<AssetResult,'file_path'>;strings:string[];metadata:Row;status:string;dauer_ms:number}
@@ -65,7 +73,14 @@ interface Job extends Row {id:string;eintrag_id:string;datei_id:string|null;medi
 /** ausfuehrbareKinds: nur Tests; sonst gilt die Ausführer-Registry (P18-T64). */
 export interface ReversePipelineOptionen {pool?:Pool;konfiguration?:AssetKonfiguration;speicher?:AssetSpeicher;ausfuehrbareKinds?:string[]}
 export class ReversePipelineDienst{
- private readonly pool:Pool;
+ /** Vorhandener Core-Export als Anschluss für den API-Executor, kanonische Implementierung bleibt im Halt-Modul. */
+ static readonly pruefeFachbindung=pruefeReverseFachbindung;
+ static readonly AdmissionFehler=ReverseAdmissionFehler;
+ private pool:Pool;
+ /** P22-T245: Pool aus dem Konstruktor (Injektion in Tests) bzw. Haupt-Pool; bei pipeline_einmalig an nutzt die Pipeline ohne Injektion
+  * einen eigenen kleinen Pool (Koordinator 34623 (2): Reverse-Arbeit darf den Haupt-Pool der API nicht fuellen). */
+ private readonly basisPool:Pool;
+ private readonly poolInjiziert:boolean;
  private readonly cfg:AssetKonfiguration;
  private readonly speicher:AssetSpeicher;
  private readonly workers:AssetInspektionsWorker[];
@@ -82,12 +97,20 @@ export class ReversePipelineDienst{
  private parserAdapter=false;
  private readonly kinds?:string[];
  private beendet=false;
+ /** P22-T245: pipeline_einmalig (reverse_einstellungen, Standard aus): Einmaligkeit, Format-Nachzug, Drossel, Betriebsvorrang. */
+ private einmalig=false;
+ private drossel={pauseMs:0,mbS:20,lastMilli:0,latenzMs:0};
+ /** P22-T245 (34623 (3)): Einstellungen nicht lesbar = fail-closed, kein Durchlauf. */
+ private einstellFehler:string|null=null;
+ /** P22-T245 Abnahme B-2: Datenstand beim letzten LEEREN Datei-Scan von entdecke() (nur bei einmalig); gleich = Scan entfaellt. */
+ private leerStand:{stand:string;am:number}|null=null;
+ private readonly latenz:IntervalHistogram=monitorEventLoopDelay({resolution:20});
  constructor(o:ReversePipelineOptionen={}){
-  this.pool=o.pool??getPool();this.cfg=o.konfiguration??getAssetKonfiguration();this.kinds=o.ausfuehrbareKinds;
+  this.basisPool=o.pool??getPool();this.pool=this.basisPool;this.poolInjiziert=!!o.pool;this.cfg=o.konfiguration??getAssetKonfiguration();this.kinds=o.ausfuehrbareKinds;
   this.speicher=o.speicher??new AssetSpeicher({konfiguration:this.cfg});
   this.version=hash(standardRegistry.list().map(i=>[i.id,i.version]).sort());
   this.leaseMs=this.cfg.inspektion.timeoutMs*2+WORKER_GNADENFRIST_MS+this.cfg.speicher.timeoutMs;
-  this.workers=[];this.uebernehmeWerte(this.ein);
+  this.workers=[];this.latenz.enable();this.uebernehmeWerte(this.ein);
  }
  /**
   * P18-T86: Pipeline-Werte aus einem Einstellungs-Snapshot (Env ist nur noch Migrationsvorschlag). Bei Standardwerten bleibt das
@@ -103,14 +126,23 @@ export class ReversePipelineDienst{
   this.profile=hash({engine:'reverse-api-s0s1-v2-rv14',version:process.env.SYNAPSE_REVERSE_PROFIL_VERSION??'1',limits:this.cfg.inspektion,
    stringsBytes:this.stringsBytes,stringsMin:this.w.stringsMin,...(abweichend?{stichprobe:this.w.stichprobe,entropie_millibit:this.w.entropieMilli}:{})});
   while(this.workers.length<this.w.parallel)this.workers.push(new AssetInspektionsWorker());
+  // P22-T245: Schalter pipeline_einmalig samt Drossel; bei an eigener kleiner DB-Pool statt Haupt-Pool (nur ohne injizierten Pool).
+  this.einmalig=reverseWert(s,'pipeline_einmalig')==='an';
+  this.drossel={pauseMs:z('pipeline_pause_ms'),mbS:z('pipeline_lese_mb_s'),lastMilli:z('pipeline_last_max_milli'),latenzMs:z('pipeline_latenz_max_ms')};
+  if(!this.poolInjiziert)this.pool=this.einmalig?reverseEigenerPool(z('pipeline_db_verbindungen')):this.basisPool;
+  reverseDrosselStand.schalter=this.einmalig?'an':'aus';
+  reverseDrosselStand.werte={...this.drossel,dbVerbindungen:z('pipeline_db_verbindungen'),eigenerPool:this.einmalig&&!this.poolInjiziert};
  }
  /** Je Durchlauf die globalen Werte neu lesen; nicht lesbar oder inkonsistent: bisherige Werte bleiben. */
  private async einstellungen():Promise<void>{
    this.s1Bloecke=(await leseReverseBlockSchalter(this.pool)).aktiv;
    this.parserAdapter=(await leseReverseParserSchalter(this.pool)).aktiv;
   const s=await leseReverseEinstellwerte({},this.pool);
-  if(s.letzter_fehler){console.warn('[Reverse-Pipeline] Einstellungen nicht verwendbar, bisherige Werte bleiben:',s.letzter_fehler);return;}
+  // P22-T245 (34623 (3)): nicht lesbar = fail-closed (durchlauf() arbeitet dann nicht), nie mit alten oder Standardwerten Vollgas.
+  if(s.letzter_fehler){console.warn('[Reverse-Pipeline] Einstellungen nicht verwendbar, Durchlauf ruht:',s.letzter_fehler);this.einstellFehler=String(s.letzter_fehler);return;}
+  this.einstellFehler=null;
   if(s.revision!==this.ein.revision)this.uebernehmeWerte(s);
+  reverseDrosselStand.stand={werkzeug:this.version,profil_s0:this.profilFuer('S0'),profil_s1:this.profilFuer('S1')};
  }
  private async tx<T>(fn:(db:PoolClient)=>Promise<T>):Promise<T>{
   const db=await this.pool.connect();try{await db.query('BEGIN');const r=await fn(db);await db.query('COMMIT');return r;}
@@ -118,21 +150,37 @@ export class ReversePipelineDienst{
  }
  /** E output depends on the effective global feature values, not on the requesting project. */
  private async eProfil():Promise<string>{
-  const [pe,siedler]=await Promise.all([leseReversePeRessourcenSchalter(),leseReverseSiedler3Schalter()]);
-  return hash({basis:this.profile,pe_ressourcen:pe.aktiv,siedler3:siedler.aktiv});
+  const pe=await leseReversePeRessourcenSchalter();
+   return hash({basis:this.profile,pe_ressourcen:pe.aktiv});
  }
  /** P18-T88: S1 im Blockweg ist ein anderes (vollständiges) Ergebnis und bekommt einen eigenen Fingerabdruck; S0/S2/S3 bleiben unverändert. */
  private s1BlockProfil():string{return hash([this.profile,'s1-bloecke-v1']);}
  private s1ParserProfil():string{return 'parser-s1:'+hash([this.profile,REVERSE_PARSER_VERSION]);}
  private profilFuer(stage:string):string{return stage==='S1'&&this.parserAdapter?this.s1ParserProfil():stage==='S1'&&this.s1Bloecke?this.s1BlockProfil():this.profile;}
- private async naechste(db:PoolClient,rid:string,file:string|null,medium:string|null,target:string):Promise<string|null>{
-  if(!file)return 'E';
-  const layers=(await db.query('SELECT schicht,status,werkzeug_version,profil_version FROM reverse_schichten WHERE datei_id=$1 AND aktuell',[file])).rows;
-  for(const stage of STAGES.slice(1)){
-   if(STAGES.indexOf(stage)>STAGES.indexOf(target as typeof STAGES[number]))return null;
-   const row=layers.find(x=>x.schicht===stage);if(!row||!OK.includes(row.status)||row.profil_version!==this.profilFuer(stage)||row.werkzeug_version!==(stage==='S0'||stage==='S1'?this.version:reverseContainerWerkzeugVersion()))return stage;
+ private async naechste(db:PoolClient,rid:string,file:string|null,medium:string|null,target:string,automatisch=false):Promise<string|null>{
+  // P22-T245 B: bei pipeline_einmalig an gilt fuer automatische Anfragen "fertig ist fertig": ein Werkzeug- oder Profilwechsel
+  // loest weder erneutes Entpacken (E) noch Neuinspektion (S0-S3) aus. Manuelles reverse(analysieren) und Nachzug bleiben wie bisher.
+  const einmalig=this.einmalig&&automatisch;
+  if(!file){
+   if(einmalig&&medium&&(await db.query("SELECT 1 FROM reverse_schichten WHERE medium_id=$1 AND datei_id IS NULL AND schicht='E' AND aktuell AND status IN ('fertig','teilweise') LIMIT 1",[medium])).rowCount)return null;
+   return 'E';
   }
-  return null;
+  const layers=(await db.query('SELECT schicht,status,werkzeug_version,profil_version FROM reverse_schichten WHERE datei_id=$1 AND aktuell',[file])).rows;
+  const aktuell=(stage:string,row:Row|undefined)=>!!row&&OK.includes(String(row.status))&&row.profil_version===this.profilFuer(stage)
+   &&row.werkzeug_version===(stage==='S0'||stage==='S1'?this.version:reverseContainerWerkzeugVersion());
+  // P22-T245 Nacharbeit: dieselbe reine Entscheidung wie die Vorschau (reverse-einmalig.ts). Bei einmalig: S0 nur fuer ein bisher
+  // unerkanntes, jetzt abgedecktes Format; S1 nur nach neu inspiziertem S0 (anderer Inspektor-Werkzeugstand), nie wegen eines reinen
+  // Profil-/Parser-Versionswechsels (Entscheidung 34651 B1 (ii)).
+  const grund:{wert?:ReverseEinmaligGrund}={};
+  const stufe=await reverseEinmaligSchicht({schichten:layers as ReverseSchichtZeile[],ziel:target,einmalig,werkzeug:this.version,
+   aktuell:(stage,row)=>aktuell(stage,row as unknown as Row|undefined),formatNeu:()=>this.formatNeuAbgedeckt(db,file),grund});
+  if(grund.wert==='format_nachzug')reverseDrosselStand.nachzug_erkannt++;
+  return stufe;
+ }
+ /** P22-T245 C: gespeicherte Erkennung (format) und Magic der S0-Schicht gegen die aktuelle Registry. */
+ private async formatNeuAbgedeckt(db:PoolClient,file:string):Promise<boolean>{
+  const d=(await db.query("SELECT pfad,format,metadaten->>'magic_hex' AS magic FROM reverse_dateien WHERE id=$1",[file])).rows[0];
+  return reverseFormatNeuAbgedeckt(d);
  }
  /** P18-T64: gibt es einen angemeldeten Ausführer für diesen Container-Kind? */
  private kindOk(stage:string):boolean{return reverseKindAusfuehrbar('reverse-'+stage,this.kinds);}
@@ -149,12 +197,21 @@ export class ReversePipelineDienst{
   await db.query("INSERT INTO reverse_analyse_cache(fingerabdruck,sha256,schicht,werkzeug,werkzeug_version,profil_version) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING",[j.fingerabdruck,sha,stage,j.werkzeug,j.werkzeug_version,j.profil_version]);
   const cached=(await db.query('SELECT * FROM reverse_analyse_cache WHERE fingerabdruck=$1 FOR UPDATE',[j.fingerabdruck])).rows[0];
   let workId=cached.p20_auftrag_id,letzterFehler:string|null=null;
+  // R4: Erfolg einer belegten Vorgängergeneration verbraucht kein Fehlerbudget.
+  // Nur den Zähler übernehmen; Job/Fachlink bleiben durch den folgenden Eigentümerfilter getrennt.
+  if(stage==='E'&&workId){
+   const vorher=(await db.query('SELECT w.id::text,w.kind,w.capability,w.project,w.scope,w.input_ref AS "inputRef",w.profile_id AS "profileId",w.state,r.status AS fachstatus FROM work_jobs w JOIN reverse_auftraege r ON r.p20_auftrag_id=w.id WHERE w.id=$1',[workId])).rows[0];
+   if(vorher?.state==='completed'&&vorher.fachstatus==='fertig'&&!await pruefeReverseFachbindung(db,vorher))cached.versuche=0;
+  }
+   // Kein fremder/alter Job wird nachträglich mit einem Zulassungsbeleg versehen.
+   if(workId){const owner=(await db.query("SELECT id,uebernahme->'admission' AS admission FROM reverse_auftraege WHERE p20_auftrag_id=$1",[workId])).rows;
+    if(owner.length!==1||String(owner[0].id)!==String(j.id)||!owner[0].admission)workId=null;}
   if(workId&&j.policy_pin){const owners=await db.query("SELECT 1 FROM reverse_auftraege WHERE p20_auftrag_id=$1 AND (policy_pin IS NULL OR fehlercode LIKE 'policy_%') LIMIT 1",[workId]);if(owners.rowCount)workId=null;}
   if(workId){
    const work=(await db.query('SELECT state,error_code FROM work_jobs WHERE id=$1',[workId])).rows[0];
    // A completed E job has already imported its files and will never call the importer for a new Fachauftrag.
    // Start a fresh generation (including after a successful previous run), while live pending/leased jobs still deduplicate.
-   if(stage==='E'&&work?.state==='completed'){workId=null;cached.versuche=0;}
+   if(stage==='E'&&work?.state==='completed')workId=null;
    if(work?.state==='cancelled'||work?.state==='failed'||work?.state==='expired'){letzterFehler=work.state==='failed'&&work.error_code?String(work.error_code):null;workId=null;}
   }
   if(!workId){
@@ -177,12 +234,13 @@ export class ReversePipelineDienst{
     // P18-T69: Container-Work-Jobs laufen immer im Systemprojekt (der Executor nimmt nur reverse-bibliothek an); das anfragende
     // Projekt bleibt in reverse_auftraege.projekt. Vorher blieben manuelle Anforderungen aus einem Projekt ewig pending.
     project:'reverse-bibliothek',scope:'reverse',inputRef:{scope:'reverse',id:String(j.eintrag_id),revision:String(j.datei_id??j.medium_id),sha256:sha},
-    resourceNeed:resources,priority:j.prioritaet as 'interaktiv'|'hintergrund'|'nachzug',idempotencyKey:'reverse:'+String(j.fingerabdruck)+':'+runde},db);
+    resourceNeed:resources,priority:j.prioritaet as 'interaktiv'|'hintergrund'|'nachzug',idempotencyKey:'reverse:'+String(j.fingerabdruck)+':'+runde+':'+randomUUID()},db);
    workId=work.id;
    await db.query('UPDATE reverse_analyse_cache SET p20_auftrag_id=$2,quell_auftrag_id=$3,versuche=$4,updated_at=clock_timestamp() WHERE fingerabdruck=$1',[j.fingerabdruck,workId,j.id,generation]);
   }
   await db.query('UPDATE reverse_auftraege SET p20_auftrag_id=$2,fehlercode=NULL WHERE id=$1',[j.id,workId]);
-  if(j.prioritaet==='interaktiv')await db.query("UPDATE work_jobs SET priority='interaktiv',updated_at=clock_timestamp() WHERE id=$1 AND state='pending'",[workId]);
+  if(stage==='E'||stage==='S3')await belegeReverseAdmission(db,String(workId),String(j.id));
+   if(j.prioritaet==='interaktiv')await db.query("UPDATE work_jobs SET priority='interaktiv',updated_at=clock_timestamp() WHERE id=$1 AND state='pending'",[workId]);
   return workId;
  }
  /** S1 inspector output remains usable while optional container enrichment waits. */
@@ -207,9 +265,17 @@ export class ReversePipelineDienst{
   return BigInt(n)<BigInt(reverseZahl(s,'queue_offene_max'));
  }
  private async queue(db:PoolClient,a:ReverseAnalyseAnfrage):Promise<Row>{
+  // Nur die mutationsfreie frühe Ablehnung darf normal zurückkehren.
+  try{await fordereReverseAdmission(db);}catch(e){
+   if(e instanceof ReverseAdmissionFehler)return {status:'gehalten',fehlercode:e.code,auftrag_id:null};throw e;
+  }
   try{return await this.queueMitPolicy(db,a);}catch(e){
    if(!istReversePolicyFehler(e))throw e;
    if(e.auftragId)await halteReversePolicyAuftrag(db,e.auftragId,a.reverseId,e.code);
+   // P18-T98: bisher stumm (Siedler 30 h ohne Auftrag). Ein Fehlerlog-Eintrag je blockierendem Auftrag bzw. Eintrag, Wiederholungen
+   // zaehlen hoch; eigene Verbindung, nicht abgewartet, wirft nie, nur bei Schalter reverse_fehlerlog.
+   void loggeReverseFehler({eintrag_id:a.reverseId,datei:e.auftragId?'vorgabe:'+e.auftragId:null,schicht:a.bisSchicht,komponente:'policy',name:'queue_policy',
+    grund:e.code,detail:'zuletzt '+(a.dateiId?'datei '+a.dateiId:'medium '+String(a.mediumId))+' ('+a.agentId+')',quelle:'reverse-pipeline'});
    return {status:'fehler',fehlercode:e.code,auftrag_id:e.auftragId??null,schicht_angefragt:a.bisSchicht};
   }
  }
@@ -219,7 +285,7 @@ export class ReversePipelineDienst{
   a={...a,bisSchicht:pin.wirksam_bis,project:pin.project??'reverse-bibliothek'};
   if(a.policyManuell&&pin.wirksam_bis==='S3'){const nachzug=await this.reiheS3NachzugEin(db,a,neuId,pin);if(nachzug)return nachzug;}
   // The combined Ghidra backend may run only when the effective policy includes S3.
-  const offen=await this.naechste(db,a.reverseId,a.dateiId,a.mediumId,a.bisSchicht);
+  const offen=await this.naechste(db,a.reverseId,a.dateiId,a.mediumId,a.bisSchicht,!a.policyManuell&&String(a.prioritaet)!=='nachzug');
   const stage=offen==='S2'?'S3':offen;
   if(!stage){
    if(a.policyManuell)await db.query("INSERT INTO reverse_auftraege(id,eintrag_id,datei_id,medium_id,schicht,prioritaet,status,ausloeser,projekt,ziel_schicht,policy_pin) VALUES($1,$2,$3,$4,$5,$6,'fertig',$7,$8,$5,$9::jsonb)",[neuId,a.reverseId,a.dateiId,a.dateiId?null:a.mediumId,a.bisSchicht,a.prioritaet,'agent:'+a.agentId,a.project,JSON.stringify(pin)]);
@@ -240,7 +306,7 @@ export class ReversePipelineDienst{
   const profil=stage==='E'?await this.eProfil():this.profilFuer(stage);
   // E publishes physical files for one entry/medium; unlike code analysis it cannot share an imported output across entries.
   const fp=reverseAnalyseFingerabdruck(stage==='E'?hash([sha,a.reverseId,a.mediumId]):sha,stage,tool,version,profil);
-  const exhausted=(await db.query("SELECT r.id,COALESCE(c.fehlercode,r.fehlercode) AS fehlercode FROM reverse_auftraege r LEFT JOIN reverse_analyse_cache c ON c.fingerabdruck=r.fingerabdruck WHERE r.eintrag_id=$1 AND r.datei_id IS NOT DISTINCT FROM $2::bigint AND r.medium_id IS NOT DISTINCT FROM $3::bigint AND r.fingerabdruck=$4 AND r.status='fehler' AND r.versuch>=$5 LIMIT 1",[a.reverseId,a.dateiId,a.dateiId?null:a.mediumId,fp,this.retry])).rows[0];
+  const exhausted=(await db.query(local?"SELECT r.id,COALESCE(c.fehlercode,r.fehlercode) AS fehlercode FROM reverse_auftraege r LEFT JOIN reverse_analyse_cache c ON c.fingerabdruck=r.fingerabdruck WHERE r.eintrag_id=$1 AND r.datei_id IS NOT DISTINCT FROM $2::bigint AND r.medium_id IS NOT DISTINCT FROM $3::bigint AND r.fingerabdruck=$4 AND r.status='fehler' AND r.versuch>=$5 LIMIT 1":"SELECT r.id,COALESCE(c.fehlercode,r.fehlercode) AS fehlercode FROM reverse_auftraege r LEFT JOIN reverse_analyse_cache c ON c.fingerabdruck=r.fingerabdruck WHERE r.eintrag_id=$1 AND r.datei_id IS NOT DISTINCT FROM $2::bigint AND r.medium_id IS NOT DISTINCT FROM $3::bigint AND r.fingerabdruck=$4 AND r.status='fehler' AND r.versuch>=$5 AND NOT EXISTS(SELECT 1 FROM reverse_auftraege n WHERE n.eintrag_id=r.eintrag_id AND n.datei_id IS NOT DISTINCT FROM r.datei_id AND n.medium_id IS NOT DISTINCT FROM r.medium_id AND n.schicht=r.schicht AND (n.created_at,n.id)>(r.created_at,r.id)) ORDER BY r.created_at DESC,r.id DESC LIMIT 1",[a.reverseId,a.dateiId,a.dateiId?null:a.mediumId,fp,this.retry])).rows[0];
   if(exhausted&&!a.policyManuell){
    // P18-T66/E2: echten Code melden und die Schicht nicht dauerhaft auf 'wartet' stehen lassen.
    const code=String(exhausted.fehlercode??'werkzeug_fehler');
@@ -249,9 +315,10 @@ export class ReversePipelineDienst{
   }
   await db.query('SELECT pg_advisory_xact_lock(hashtext($1))',['reverse-pipeline:'+a.reverseId+':'+(a.dateiId??'m'+a.mediumId)+':'+stage]);
   // Adopt RV9 waiting requests instead of creating a parallel executable job.
-  let j=(await db.query("SELECT * FROM reverse_auftraege WHERE eintrag_id=$1 AND datei_id IS NOT DISTINCT FROM $2::bigint AND ($2::bigint IS NOT NULL OR medium_id IS NOT DISTINCT FROM $4::bigint) AND schicht=$3 AND status IN ('offen','wartet','laeuft','fehler') AND (fingerabdruck IS NULL OR ausfuehrung=$5) ORDER BY (status IN ('offen','wartet','laeuft')) DESC,created_at DESC,id DESC LIMIT 1 FOR UPDATE",[a.reverseId,a.dateiId,stage,a.dateiId?null:a.mediumId,local?'api':'container'])).rows[0];
+  // R5: nur die jüngste Fachgeneration des bestehenden Ausführungswegs; alte Rückhaltzeilen bleiben historisch.
+  let j=(await db.query(local?"SELECT * FROM reverse_auftraege WHERE eintrag_id=$1 AND datei_id IS NOT DISTINCT FROM $2::bigint AND ($2::bigint IS NOT NULL OR medium_id IS NOT DISTINCT FROM $4::bigint) AND schicht=$3 AND status IN ('offen','wartet','laeuft','fehler') AND (fingerabdruck IS NULL OR ausfuehrung=$5) ORDER BY (status IN ('offen','wartet','laeuft')) DESC,created_at DESC,id DESC LIMIT 1 FOR UPDATE":"SELECT * FROM reverse_auftraege WHERE eintrag_id=$1 AND datei_id IS NOT DISTINCT FROM $2::bigint AND ($2::bigint IS NOT NULL OR medium_id IS NOT DISTINCT FROM $4::bigint) AND schicht=$3 AND (fingerabdruck IS NULL OR ausfuehrung=$5) ORDER BY created_at DESC,id DESC LIMIT 1 FOR UPDATE",[a.reverseId,a.dateiId,stage,a.dateiId?null:a.mediumId,local?'api':'container'])).rows[0];
   // Defer manual replacement until admission; a rejected request must not invalidate the old pin.
-  let ersetzt:Row|undefined,ersetzCode:ReversePolicyFehler['code']='policy_geaendert';
+  let ersetzt:Row|undefined,ersetzCode:ReversePolicyFehler['code']='policy_geaendert',generationWechsel=false;
   if(j){
    try{await pruefeReversePolicyAuftrag(db,String(j.id),a.reverseId,stage);}catch(e){
     if(!istReversePolicyFehler(e))throw e;
@@ -271,11 +338,28 @@ export class ReversePipelineDienst{
   // P18-T66/E1: ein neuer Werkzeugstand (anderer Fingerabdruck) belebt auch fachliche Fehler des alten Werkzeugs wieder.
   const wiederbeleben=j?.status==='fehler'&&!String(j.fehlercode??'').startsWith('policy_')&&!ohneAusfuehrer&&(j.fehlercode==='kein_ausfuehrer'||(!!j.fingerabdruck&&j.fingerabdruck!==fp));
   if(j?.status==='fehler'&&j.fingerabdruck===fp&&!wiederbeleben)return {auftrag_id:j.id,status:'fehler',fehlercode:j.fehlercode};
+  // T64/T66 entscheidet VOR dem Generationswechsel: Fach-Endgültigkeit bleibt erhalten.
+  if(j&&!local&&j.p20_auftrag_id){
+   const old=(await db.query('SELECT state,error_code FROM work_jobs WHERE id=$1',[j.p20_auftrag_id])).rows[0];
+   if(old?.state==='failed'&&old.error_code&&j.fingerabdruck===fp&&reverseFehlerDeterministisch(String(old.error_code))){
+    const code=String(old.error_code);
+    await db.query("UPDATE reverse_analyse_cache SET status='fehler',fehlercode=$2 WHERE fingerabdruck=$1",[fp,code]);
+    await this.endgueltig(db,j.id,code);
+    return {auftrag_id:j.id,status:'fehler',fehlercode:code};
+   }
+   // Nur der nach alter Semantik zulässige Retry erhält einen neuen Fach/Job/Beleg-Kontext.
+   if(old&&['failed','expired','cancelled','completed'].includes(String(old.state))){
+    ersetzt=j;generationWechsel=true;j=undefined;
+   }
+  }
   if((!j||wiederbeleben)&&!await this.queuePlatz(db,ersetzt)){
    if(a.policyManuell)throw new ReverseFehler('warteschlange_voll');
    return {success:false,status:'fehler',fehlercode:'warteschlange_voll',auftrag_id:null,schicht_angefragt:a.bisSchicht};
   }
-  if(ersetzt)await halteReversePolicyAuftrag(db,String(ersetzt.id),a.reverseId,ersetzCode);
+  if(ersetzt){
+   if(generationWechsel)await db.query("UPDATE reverse_auftraege SET status=CASE WHEN status IN('offen','wartet','laeuft') THEN 'fehler' ELSE status END,fehlercode=CASE WHEN status IN('offen','wartet','laeuft') THEN 'reverse_generation_abgeloest' ELSE fehlercode END,lease_token=NULL,lease_bis=NULL,updated_at=clock_timestamp() WHERE id=$1",[ersetzt.id]);
+   else await halteReversePolicyAuftrag(db,String(ersetzt.id),a.reverseId,ersetzCode);
+  }
   if(!j)j=(await db.query("INSERT INTO reverse_auftraege(eintrag_id,datei_id,medium_id,schicht,prioritaet,status,ausloeser,trigger_identity_id,id,policy_pin) VALUES($1,$2,$3,$4,$5,'wartet',$6,$7,$8,$9::jsonb) RETURNING *",[a.reverseId,a.dateiId,a.dateiId?null:a.mediumId,stage,a.prioritaet,'agent:'+a.agentId,aktuelleAgentAkteurIdentityId(a.agentId),neuId,JSON.stringify(pin)])).rows[0];
   await db.query("UPDATE reverse_auftraege SET medium_id=CASE WHEN datei_id IS NOT NULL THEN NULL ELSE medium_id END,fingerabdruck=$2,ziel_schicht=COALESCE(ziel_schicht,$3),projekt=COALESCE(projekt,$4),ausfuehrung=$5,werkzeug=$6,werkzeug_version=$7,profil_version=$8,prioritaet=CASE WHEN prioritaet='interaktiv' OR $9='interaktiv' THEN 'interaktiv' ELSE prioritaet END,updated_at=clock_timestamp() WHERE id=$1",
    [j.id,fp,a.bisSchicht,a.project,local?'api':'container',tool,version,profil,a.prioritaet]);
@@ -361,6 +445,7 @@ export class ReversePipelineDienst{
  }
  /** Caller holds the same Fachtransaction as tool audit; PG only. */
  async analysieren(a:ReverseAnalyseAnfrage,db:PoolClient):Promise<Row>{
+  await fordereReverseAdmission(db);
   a={...a,policyManuell:true};
   await sperreReversePolicy(db,a.reverseId,true);
   // A new explicit request owns a new immutable pin; no automatic revival of legacy requests.
@@ -401,19 +486,106 @@ export class ReversePipelineDienst{
   const verwaist=(await this.pool.query("SELECT r.id,r.eintrag_id,r.medium_id::text,r.projekt,r.ziel_schicht,r.prioritaet FROM reverse_auftraege r JOIN work_jobs w ON w.id=r.p20_auftrag_id JOIN reverse_eintraege e ON e.id=r.eintrag_id WHERE r.schicht='E' AND r.datei_id IS NULL AND r.status IN ('offen','wartet') AND w.state='completed' AND e.status='bestaetigt' ORDER BY r.created_at,r.id LIMIT $1",[this.w.discovery])).rows;
   for(const j of verwaist)await this.tx(db=>this.queue(db,{reverseId:j.eintrag_id,dateiId:null,mediumId:j.medium_id,project:j.projekt??'reverse-bibliothek',agentId:'reverse-pipeline',bisSchicht:j.ziel_schicht??reverseBisSchichtGrenze(this.ein),prioritaet:j.prioritaet,policyElternId:j.id}));
   const eProfil=await this.eProfil();
-  const files=(await this.pool.query("SELECT d.id::text,d.eintrag_id,d.medium_id::text,e.analyse_policy FROM reverse_dateien d JOIN reverse_eintraege e ON e.id=d.eintrag_id WHERE e.status='bestaetigt' AND d.storage_key IS NOT NULL AND d.sha256 IS NOT NULL AND COALESCE((e.analyse_policy->>'automatisch')::boolean,true) AND (NOT EXISTS(SELECT 1 FROM reverse_schichten done WHERE done.datei_id=d.id AND done.schicht='S3' AND done.aktuell AND done.status IN ('fertig','teilweise') AND done.profil_version=$2) OR $3::text IS NOT NULL AND EXISTS(SELECT 1 FROM reverse_schichten s1 WHERE s1.datei_id=d.id AND s1.schicht='S1' AND s1.aktuell AND s1.status IN ('fertig','teilweise') AND s1.profil_version<>$3)) AND NOT EXISTS(SELECT 1 FROM reverse_auftraege ab WHERE ab.datei_id=d.id AND ab.status='abgebrochen' AND NOT EXISTS(SELECT 1 FROM reverse_auftraege nz WHERE nz.datei_id=d.id AND nz.created_at>ab.created_at)) ORDER BY d.pipeline_gesehen_at NULLS FIRST,d.updated_at,d.id LIMIT $1",[this.w.discovery,this.profile,this.parserAdapter?this.s1ParserProfil():this.s1Bloecke?this.s1BlockProfil():null])).rows;
+  // P22-T245 Nacharbeit: Marke fuer "bei einmalig geprueft, nichts zu tun" (siehe unten); null bei aus = Altverhalten.
+  const einmaligMarke=this.einmalig?this.version+':'+reverseBisSchichtGrenze(this.ein):null;
+  // P22-T245 Abnahme f91640e2 B-2: kein Leerlauf-Vollscan. Fand der letzte Scan bei einmalig nichts und ist der Datenstand (Aenderungs-
+  // zaehler der beteiligten Tabellen, Werkzeug/Profil/Grenze) gleich, entfaellt der Scan (Prod 4,4 s je Minute). Spaetestens nach
+  // pipeline_entdecke_vollscan_ms wird trotzdem gescannt; bei aus oder nicht bestimmbarem Stand gilt das Altverhalten.
+  const parameter=[this.w.discovery,this.profile,!this.parserAdapter&&this.s1Bloecke?this.s1BlockProfil():null,this.parserAdapter?this.s1ParserProfil():null,einmaligMarke];
+  const stand=einmaligMarke?await this.entdeckeStand(parameter):null,vollscanMs=reverseZahl(this.ein,'pipeline_entdecke_vollscan_ms');
+  if(!stand)this.leerStand=null;
+  const ueberspringen=!!stand&&vollscanMs>0&&this.leerStand?.stand===stand&&Date.now()-this.leerStand.am<vollscanMs;
+  if(ueberspringen)reverseDrosselStand.entdecke.uebersprungen++;
+  const files=ueberspringen?[]:(await this.pool.query("SELECT d.id::text,d.eintrag_id,d.medium_id::text,e.analyse_policy FROM reverse_dateien d JOIN reverse_eintraege e ON e.id=d.eintrag_id WHERE e.status='bestaetigt' AND d.storage_key IS NOT NULL AND d.sha256 IS NOT NULL AND COALESCE((e.analyse_policy->>'automatisch')::boolean,true) AND (NOT EXISTS(SELECT 1 FROM reverse_schichten done WHERE done.datei_id=d.id AND done.schicht='S3' AND done.aktuell AND done.status IN ('fertig','teilweise') AND done.profil_version=$2) OR $3::text IS NOT NULL AND EXISTS(SELECT 1 FROM reverse_schichten s1 WHERE s1.datei_id=d.id AND s1.schicht='S1' AND s1.aktuell AND s1.status IN ('fertig','teilweise') AND s1.profil_version<>$3)) AND NOT ($4::text IS NOT NULL AND EXISTS(SELECT 1 FROM reverse_schichten p1 WHERE p1.datei_id=d.id AND p1.schicht='S1' AND p1.aktuell AND p1.status IN ('fertig','teilweise') AND p1.profil_version<>$4)) AND NOT EXISTS(SELECT 1 FROM reverse_auftraege ab WHERE ab.datei_id=d.id AND ab.status='abgebrochen' AND NOT EXISTS(SELECT 1 FROM reverse_auftraege nz WHERE nz.datei_id=d.id AND nz.created_at>ab.created_at)) AND ($5::text IS NULL OR d.metadaten->>'einmalig_geprueft' IS DISTINCT FROM $5||':'||md5(COALESCE(e.analyse_policy::text,''))) ORDER BY d.pipeline_gesehen_at NULLS FIRST,d.updated_at,d.id LIMIT $1",parameter)).rows;
+  if(stand&&!ueberspringen){
+   reverseDrosselStand.entdecke.vollscans++;
+   if(files.length)this.leerStand=null;
+   else if(this.leerStand?.stand!==stand||Date.now()-this.leerStand.am>=vollscanMs){
+    this.leerStand={stand,am:Date.now()};reverseDrosselStand.entdecke.leer_seit=new Date().toISOString();reverseDrosselStand.entdecke.letzter_stand=stand;
+   }
+  }
+  // P18-T98: bei Parser-Adapter EIN laeuft das Neu-Parsen fertiger S1-Schichten nur noch ueber die Drossel (reverse-nachzug-auto,
+  // s1_neu_parsen_auto/-schritt, Prioritaet nachzug); entdecke() laesst diese Dateien ($4) aus. Neue Dateien ohne S1 bleiben hier.
   // P18-T88: $4 = S1-Blockprofil bei Schalter AN - vorhandene S1-Ergebnisse des anderen Profils laufen einmal neu (auch bei Ziel S2/S3).
-  for(const d of files)await this.tx(async db=>{await sperreReversePolicy(db,d.eintrag_id);await db.query('UPDATE reverse_dateien SET pipeline_gesehen_at=clock_timestamp() WHERE id=$1',[d.id]);return this.queue(db,{reverseId:d.eintrag_id,dateiId:d.id,mediumId:d.medium_id,
-   project:'reverse-bibliothek',agentId:'reverse-pipeline',bisSchicht:reverseBisSchichtGrenze(this.ein),prioritaet:'hintergrund'});});
-  // Teil E: Metadatenereignis; dauerhafter Keyset-Scan im vorhandenen Leser-Executor.
-  const {meldeReverseLeserKandidat}=await import('./reverse-leser-nachzug.js');
-  for(const d of files)await meldeReverseLeserKandidat(this.pool,String(d.eintrag_id),String(d.id));
-  const media=(await this.pool.query("SELECT m.id::text,m.eintrag_id FROM reverse_medien m JOIN reverse_eintraege e ON e.id=m.eintrag_id WHERE e.status='bestaetigt' AND m.status='vollstaendig' AND m.art<>'ordner' AND COALESCE((e.analyse_policy->>'automatisch')::boolean,true) AND NOT EXISTS(SELECT 1 FROM reverse_schichten s WHERE s.medium_id=m.id AND s.schicht='E' AND s.aktuell AND s.status IN ('fertig','teilweise') AND s.werkzeug_version IS NOT DISTINCT FROM $2 AND s.profil_version IS NOT DISTINCT FROM $3) AND NOT EXISTS(SELECT 1 FROM reverse_auftraege ab WHERE ab.medium_id=m.id AND ab.datei_id IS NULL AND ab.schicht='E' AND ab.status='abgebrochen' AND NOT EXISTS(SELECT 1 FROM reverse_auftraege nz WHERE nz.medium_id=m.id AND nz.datei_id IS NULL AND nz.schicht='E' AND nz.created_at>ab.created_at)) ORDER BY m.pipeline_gesehen_at NULLS FIRST,m.id LIMIT $1",[this.w.discovery,reverseContainerWerkzeugVersion(),eProfil])).rows;
+  // P22-T275 (User 01.11.: Nachweise gesammelt in Stuecken): pipeline_gesehen_at und die einmalig-Marke nicht mehr je Datei, sondern nach
+  // dem Block als Stapel-UPDATE (pipeline_schreib_block_zeilen). Markiert wird nur, wessen Transaktion die Admission passiert und queue()
+  // beendet hat; auch wenn ein spaeterer Auftrag wirft (finally).
+  const gesehen:string[]=[],geprueft:string[]=[];
+  try{
+  for(const d of files)await this.tx(async db=>{const halt=await reverseAdmission(db);if(halt.aktiv||halt.letzter_fehler)return;await sperreReversePolicy(db,d.eintrag_id);const r=await this.queue(db,{reverseId:d.eintrag_id,dateiId:d.id,mediumId:d.medium_id,
+   project:'reverse-bibliothek',agentId:'reverse-pipeline',bisSchicht:reverseBisSchichtGrenze(this.ein),prioritaet:'hintergrund',
+   // P18-T112: abgeschlossene Legacy-Auftraege ohne Pin (z. B. manuelles E eines Mediums vor P18-T104) halten neue Dateien nicht
+   // mehr fest; offene Altauftraege halten weiter. Die Medien-E-Schleife unten bleibt bewusst ohne diese Ausnahme.
+   ohneLegacyAbgeschlossen:true});
+   // P22-T245 Nacharbeit: bei einmalig an und nichts zu tun Marke setzen (Werkzeugstand:Grenze:Policy). entdecke() zieht die Datei
+   // danach nicht mehr endlos im Kreis; ein neuer Registry-Stand, eine andere Grenze oder Policy prueft sie genau einmal neu.
+   gesehen.push(String(d.id));
+   if(einmaligMarke&&r&&r.status==='fertig'&&r.auftrag_id==null)geprueft.push(String(d.id));
+   return r;});
+  }finally{
+   await this.schreibeMarken('UPDATE reverse_dateien SET pipeline_gesehen_at=clock_timestamp() WHERE id=ANY($1::bigint[])',gesehen);
+   if(einmaligMarke)await this.schreibeMarken("UPDATE reverse_dateien d SET metadaten=COALESCE(d.metadaten,'{}'::jsonb)||jsonb_build_object('einmalig_geprueft',$2::text||':'||md5(COALESCE(e.analyse_policy::text,''))) FROM reverse_eintraege e WHERE d.id=ANY($1::bigint[]) AND e.id=d.eintrag_id",geprueft,[einmaligMarke]);
+  }
+  // Teil E: Metadatenereignis; dauerhafter Keyset-Scan im vorhandenen Leser-Executor. P22-T275: gebuendelt je Block.
+  const {meldeReverseLeserKandidaten}=await import('./reverse-leser-nachzug.js');
+  await meldeReverseLeserKandidaten(this.pool,files.map(d=>({eintrag_id:String(d.eintrag_id),id:String(d.id)})),reverseZahl(this.ein,'pipeline_schreib_block_zeilen'));
+  // P22-T275 (User 01.11.: grosse Images duerfen nicht allen Vorrang nehmen): E ab e_auto_gross_ab_mb laeuft nicht als Hintergrund vor dem
+  // Nachzug. nachrang = Prioritaet nachzug, nur ohne Vorrang (reverseNachzugVorrang) und ohne offenen Nachzug, hoechstens eins je Durchlauf;
+  // anforderung = nie automatisch (reverse analysieren bleibt interaktiv). Offene automatische Hintergrund-E solcher Medien werden auf
+  // nachzug herabgestuft (auch ihr wartender Work-Job), laufende bleiben unberuehrt.
+  const grossMb=reverseZahl(this.ein,'e_auto_gross_ab_mb'),grossBytes=grossMb>0?String(BigInt(grossMb)*1000000n):null,grossModus=String(reverseWert(this.ein,'e_auto_gross_modus'));
+  Object.assign(reverseDrosselStand.e_gross,{grenze_mb:grossMb,modus:grossMb>0?grossModus:null});
+  if(grossBytes){
+   const h=(await this.pool.query(`WITH h AS (UPDATE reverse_auftraege r SET prioritaet='nachzug',updated_at=clock_timestamp() FROM reverse_medien m
+     WHERE m.id=r.medium_id AND r.datei_id IS NULL AND r.schicht='E' AND r.status IN ('offen','wartet') AND r.prioritaet='hintergrund'
+      AND r.ausloeser='agent:reverse-pipeline' AND COALESCE(m.groesse,0)>=$1::bigint RETURNING r.p20_auftrag_id),
+    w AS (UPDATE work_jobs j SET priority='nachzug',updated_at=clock_timestamp() FROM h WHERE j.id=h.p20_auftrag_id AND j.state='pending' AND j.priority='hintergrund' RETURNING 1)
+    SELECT (SELECT count(*) FROM h)::int AS n`,[grossBytes])).rows[0]?.n??0;
+   if(Number(h)>0){reverseDrosselStand.e_gross.herabgestuft+=Number(h);reverseDrosselStand.e_gross.letzter_grund='herabgestuft:'+h;}
+  }
+  const media=(await this.pool.query("SELECT m.id::text,m.eintrag_id,COALESCE(m.groesse,0)::text AS groesse FROM reverse_medien m JOIN reverse_eintraege e ON e.id=m.eintrag_id WHERE e.status='bestaetigt' AND m.status='vollstaendig' AND m.art<>'ordner' AND COALESCE((e.analyse_policy->>'automatisch')::boolean,true) AND NOT EXISTS(SELECT 1 FROM reverse_schichten s WHERE s.medium_id=m.id AND s.schicht='E' AND s.aktuell AND s.status IN ('fertig','teilweise') AND s.werkzeug_version IS NOT DISTINCT FROM $2 AND s.profil_version IS NOT DISTINCT FROM $3) AND NOT EXISTS(SELECT 1 FROM reverse_auftraege ab WHERE ab.medium_id=m.id AND ab.datei_id IS NULL AND ab.schicht='E' AND ab.status='abgebrochen' AND NOT EXISTS(SELECT 1 FROM reverse_auftraege nz WHERE nz.medium_id=m.id AND nz.datei_id IS NULL AND nz.schicht='E' AND nz.created_at>ab.created_at)) ORDER BY (COALESCE(m.groesse,0)>=COALESCE($4::bigint,9223372036854775807)),m.pipeline_gesehen_at NULLS FIRST,m.id LIMIT $1",[this.w.discovery,reverseContainerWerkzeugVersion(),eProfil,grossBytes])).rows;
   // P18-T87: Ist der juengste Auftrag einer Datei bzw. eines Mediums (E) abgebrochen, reiht die Automatik nichts neu ein (beide
   // Abfragen oben); eine neue Analyse gibt es dann nur ueber ein ausdrueckliches reverse(analysieren).
   // P18-T71: Ein neues Reverse-Image (anderer Werkzeugstand) reiht E fertiger Medien einmal neu ein (verschachtelte Container);
   // gibt es schon einen E-Auftrag mit diesem Stand (auch gescheitert), bleibt es dabei - keine Endlosschleife.
-  for(const m of media)await this.tx(async db=>{await sperreReversePolicy(db,m.eintrag_id);await db.query('UPDATE reverse_medien SET pipeline_gesehen_at=clock_timestamp() WHERE id=$1',[m.id]);return this.queue(db,{reverseId:m.eintrag_id,dateiId:null,mediumId:m.id,project:'reverse-bibliothek',agentId:'reverse-pipeline',bisSchicht:reverseBisSchichtGrenze(this.ein),prioritaet:'hintergrund'});});
+  let nachrangFrei:boolean|null=null;
+  for(const m of media){
+   const gross=grossBytes!==null&&BigInt(String(m.groesse??'0'))>=BigInt(grossBytes);
+   if(gross){
+    if(grossModus==='anforderung'){reverseDrosselStand.e_gross.zurueckgehalten++;reverseDrosselStand.e_gross.letzter_grund='anforderung';continue;}
+    if(nachrangFrei===null){
+     const v=await reverseNachzugVorrang(this.pool,this.ein),n=v?0:await reverseNachzugOffenGesamt(this.pool);
+     nachrangFrei=!v&&n===0;if(!nachrangFrei)reverseDrosselStand.e_gross.letzter_grund=v??'nachzug_offen:'+n;
+    }
+    if(!nachrangFrei){reverseDrosselStand.e_gross.zurueckgehalten++;continue;}
+    nachrangFrei=false;
+   }
+   const r=await this.tx(async db=>{const halt=await reverseAdmission(db);if(halt.aktiv||halt.letzter_fehler)return;await sperreReversePolicy(db,m.eintrag_id);await db.query('UPDATE reverse_medien SET pipeline_gesehen_at=clock_timestamp() WHERE id=$1',[m.id]);return this.queue(db,{reverseId:m.eintrag_id,dateiId:null,mediumId:m.id,project:'reverse-bibliothek',agentId:'reverse-pipeline',bisSchicht:reverseBisSchichtGrenze(this.ein),prioritaet:gross?'nachzug':'hintergrund'});});
+   if(gross&&r){reverseDrosselStand.e_gross.eingereiht++;reverseDrosselStand.e_gross.letzter_grund='nachrang_eingereiht:'+m.id;}
+  }
+ }
+ /** P22-T275: Stapel-UPDATE in Bloecken von pipeline_schreib_block_zeilen; $1 = ID-Liste, weitere Parameter folgen. Wirft nie: Marken
+  * steuern nur Reihenfolge und Drossel, ein fehlender Stapel wird im naechsten Durchlauf nachgeholt. */
+ private async schreibeMarken(sql:string,ids:string[],weitere:unknown[]=[]):Promise<void>{
+  const block=Math.max(1,reverseZahl(this.ein,'pipeline_schreib_block_zeilen'));
+  for(let i=0;i<ids.length;i+=block){
+   const teil=ids.slice(i,i+block);
+   try{await this.pool.query(sql,[teil,...weitere]);reverseDrosselStand.schreib_bloecke.stapel++;reverseDrosselStand.schreib_bloecke.zeilen+=teil.length;}
+   catch(e){console.warn('[Reverse-Pipeline] Marken-Stapel fehlgeschlagen:',String((e as Error)?.message??e).slice(0,200));}
+  }
+ }
+ /**
+  * P22-T245 Abnahme B-2: billiger Datenstand fuer die Leerlauf-Abkuerzung von entdecke(): Aenderungszaehler (pg_stat_user_tables,
+  * Einfuegen+Aendern+Loeschen) der Tabellen, von denen die Dateiauswahl abhaengt, plus Profil-/Grenz-Parameter. Die Zaehler laufen
+  * hoechstens Sekunden nach; eine so verspaetete Aenderung loest den Scan im naechsten Durchlauf aus. null = nicht bestimmbar (scannen).
+  */
+ private async entdeckeStand(parameter:unknown[]):Promise<string|null>{
+  try{
+   const r=(await this.pool.query(`SELECT string_agg(t.n||':'||COALESCE((SELECT (s.n_tup_ins+s.n_tup_upd+s.n_tup_del)::text FROM pg_stat_user_tables s
+     WHERE s.relid=to_regclass(t.n)),'?'),',' ORDER BY t.n) AS stand FROM unnest(ARRAY['reverse_auftraege','reverse_dateien','reverse_eintraege','reverse_schichten']) AS t(n)`)).rows[0]?.stand;
+   if(typeof r!=='string'||r.includes(':?'))return null;
+   return hash([r,this.version,parameter.slice(1)]);
+  }catch{return null;}
  }
  private async claim():Promise<Job|undefined>{
   return this.tx(async db=>{
@@ -481,7 +653,7 @@ export class ReversePipelineDienst{
   await db.query("UPDATE reverse_auftraege SET status=$3,lease_token=NULL,lease_bis=NULL,fehlercode=NULL,updated_at=clock_timestamp() WHERE id=$1 AND lease_token=$2",[j.id,j.lease_token,payload.status]);
   await db.query("SELECT pg_notify('synapse_reverse_changed',$1)",[j.eintrag_id]);
  }
- private async bearbeite(worker:AssetInspektionsWorker,j:Job):Promise<void>{
+ private async bearbeite(worker:AssetInspektionsWorker,j:Job,zaehler?:{bytes:number}):Promise<void>{
   if(j.werkzeug==='reverse-S3-nachzug'){await this.uebernehmeS3Nachzug(j);return;}
   let source:Awaited<ReturnType<AssetSpeicher['oeffneInspektionsQuelle']>>|undefined;
   let ownsCache=false;
@@ -590,6 +762,7 @@ export class ReversePipelineDienst{
     await quelle.pruefeUnveraendert();
    }
    await this.tx(async db=>{
+    const halt=await reverseAdmission(db);
     await pruefeReversePolicyAuftrag(db,j.id,j.eintrag_id,j.schicht);
     const live=(await db.query("SELECT 1 FROM reverse_auftraege WHERE id=$1 AND lease_token=$2 AND status='laeuft' AND lease_bis>clock_timestamp() FOR UPDATE",[j.id,j.lease_token])).rows[0];
     if(!live)return;
@@ -600,6 +773,7 @@ export class ReversePipelineDienst{
      if(!c.rowCount)throw new Error('Reverse-Cachelease verloren');
     }
     await this.materialisiere(db,j,payload,block);
+    if(halt.aktiv||halt.letzter_fehler)return; // Elternresultat bleibt publiziert; kein neuer Folgeauftrag.
     if(j.schicht==='S1')await this.s1Werkzeuge(db,j);
     await this.queue(db,{reverseId:j.eintrag_id,dateiId:j.datei_id,mediumId:j.medium_id,project:j.projekt??'reverse-bibliothek',agentId:'reverse-pipeline',bisSchicht:j.ziel_schicht??reverseBisSchichtGrenze(this.ein),prioritaet:j.prioritaet,policyElternId:j.id});
    });
@@ -620,24 +794,191 @@ export class ReversePipelineDienst{
    const failed=await this.pool.query("UPDATE reverse_auftraege SET status='fehler',fehlercode='werkzeug_fehler',lease_token=NULL,lease_bis=NULL,updated_at=clock_timestamp() WHERE id=$1 AND lease_token=$2",[j.id,j.lease_token]);
    if(ownsCache)await this.pool.query("UPDATE reverse_analyse_cache SET status='fehler',fehlercode='werkzeug_fehler',lease_token=NULL,lease_bis=NULL,updated_at=clock_timestamp() WHERE fingerabdruck=$1 AND lease_token=$2",[j.fingerabdruck,j.lease_token]);
    if(failed.rowCount)await this.pool.query("UPDATE reverse_schichten SET status='fehler',fehlercode='werkzeug_fehler' WHERE auftrag_id=$1 AND aktuell AND status IN ('offen','wartet','laeuft')",[j.id]);
-  }finally{await source?.schliessen();}
+  }finally{
+   // P22-T245 D: geschaetzte Lesemenge fuer das MB/s-Budget. Inspektion liest hoechstens maxReadBytes (auch ffprobe ueber die FD),
+   // Parser- und Blockweg lesen die ganze Datei.
+   if(zaehler&&source)zaehler.bytes=parser||block?source.size:Math.min(source.size,this.cfg.inspektion.maxReadBytes);
+   await source?.schliessen();
+  }
+ }
+ /** P18-T98/T111: Nachzug in eigener Transaktion über den automatischen queue-Weg (Halt und Policy-Sperre wie entdecke). */
+ async nachziehen(a:ReverseAnalyseAnfrage,db?:PoolClient):Promise<Row>{
+  const lauf=async(c:PoolClient):Promise<Row>=>{
+   const halt=await reverseAdmission(c);if(halt.aktiv||halt.letzter_fehler)return {status:'gehalten',fehlercode:null};
+   await sperreReversePolicy(c,a.reverseId);return this.queue(c,{...a,policyManuell:false});
+  };
+  return db?lauf(db):this.tx(lauf);
+ }
+ /** P18-T98/T111: gedrosselter Nachzug (Schalter in reverse_einstellungen, Standard aus); wirft nie. */
+ private async nachzugAuto():Promise<void>{
+  await reverseNachzugAutoTakt({pool:this.pool,ein:this.ein,parserProfil:this.parserAdapter?this.s1ParserProfil():null,s3Kennung:reverseContainerWerkzeugVersion(),inspektorStand:this.version,einreihen:a=>this.nachziehen(a)});
  }
  async durchlauf():Promise<void>{
-  if(this.beendet)return;await this.einstellungen();await this.entdecke();
+  if(this.beendet)return;await this.einstellungen();
+  // P22-T245 (34623 (3)): fail-closed - Einstellungen nicht lesbar = keine Reverse-Arbeit in diesem Durchlauf.
+  if(this.einstellFehler){reverseDrosselStand.letzter_grund='einstellungen_nicht_lesbar:'+this.einstellFehler;reverseDrosselStand.letzte_pause_am=new Date().toISOString();return;}
+  // P22-T245 D: Betriebsvorrang - bei hoher Last oder Latenz ruhen Entdeckung und Bearbeitung ganz.
+  if(this.einmalig&&this.betriebBelastet())return;
+  await this.entdecke();await this.nachzugAuto();
   // P18-T68: je Worker so lange Aufträge holen, bis keiner mehr wartet oder das Zeitbudget des Durchlaufs um ist.
   // Vorher genau EIN Auftrag je Worker und Scanintervall (gemessen: 1 Datei/60 s bei ~0,3 s Inspektion).
   const ende=Date.now()+this.w.durchlaufMs;
   await Promise.all(this.workers.slice(0,this.w.parallel).map(async w=>{
-   while(!this.beendet&&Date.now()<ende){const j=await this.claim();if(!j)break;await this.bearbeite(w,j);}
+   while(!this.beendet&&Date.now()<ende){const j=await this.claim();if(!j)break;
+    const start=Date.now(),zaehler={bytes:0};await this.bearbeite(w,j,zaehler);
+    // P22-T245 D: Pause und Lese-Budget nach jedem Auftrag, danach erneut Betriebsvorrang.
+    if(this.einmalig){await this.drosseln(Date.now()-start,zaehler.bytes);if(this.betriebBelastet())break;}
+   }
   }));
  }
- async beende():Promise<void>{this.beendet=true;await Promise.all(this.workers.map(w=>w.beende()));}
+ /** P22-T245 D: Last (Load1 je CPU) oder Event-Loop-Latenz (p99 seit der letzten Messung) ueber dem Grenzwert; nicht lesbar = belastet. */
+ private betriebBelastet():boolean{
+  let last:number,latenz:number;
+  try{last=Math.round(loadavg()[0]/Math.max(1,cpus().length)*1000);latenz=this.latenz.count>0?Math.round(this.latenz.percentile(99)/1e6):0;this.latenz.reset();}
+  catch{last=NaN;latenz=NaN;}
+  if(!Number.isFinite(last)||!Number.isFinite(latenz)){reverseDrosselStand.pausen_betrieb++;reverseDrosselStand.letzter_grund='last_nicht_lesbar';reverseDrosselStand.letzte_pause_am=new Date().toISOString();return true;}
+  reverseDrosselStand.letzte_messung={load_je_cpu_milli:last,latenz_p99_ms:latenz,am:new Date().toISOString()};
+  const grund=reverseBelastungsGrund(last,latenz,this.drossel);
+  if(!grund)return false;
+  reverseDrosselStand.pausen_betrieb++;reverseDrosselStand.letzter_grund=grund;reverseDrosselStand.letzte_pause_am=new Date().toISOString();
+  return true;
+ }
+ /** P22-T245 D: Pause bzw. MB/s-Budget nach einem Auftrag; in Sekundenschritten, damit beende() nicht lange wartet. */
+ private async drosseln(dauerMs:number,bytes:number):Promise<void>{
+  const warte=reverseDrosselWarteMs(this.drossel.pauseMs,this.drossel.mbS,bytes,dauerMs);
+  reverseDrosselStand.auftraege++;reverseDrosselStand.bytes+=bytes;reverseDrosselStand.pause_ms_summe+=warte;
+  for(let rest=warte;rest>0&&!this.beendet;rest-=1000)await new Promise(r=>setTimeout(r,Math.min(1000,rest)));
+ }
+ async beende():Promise<void>{this.beendet=true;this.latenz.disable();await Promise.all(this.workers.map(w=>w.beende()));}
 }
+// ─── P22-T245: einmalig + gedrosselt (Bestand/Entwurf thought c3f75f0f, Freigabe #t128-team 34623) ──────────────────────
+
+// P22-T245 Nacharbeit: reverseDrosselStand, reverseDrosselWarteMs, reverseNeuerInspektor und reverseFormatNeuAbgedeckt liegen in
+// reverse-einmalig.ts (gemeinsam mit E- und Leser-Executor) und werden oben unveraendert re-exportiert.
+/** P22-T245: Werkzeugstand der S0/S1-Inspektion (wie this.version im Dienst). */
+export function reverseInspektorVersion():string{return hash(standardRegistry.list().map(i=>[i.id,i.version]).sort());}
+let eigenerPool:Pool|null=null;
+/** P22-T245 (34623 (2)): eigener kleiner Pool der Pipeline; die Groesse gilt ab der ersten Anlage (Prozessstart). */
+function reverseEigenerPool(max:number):Pool{
+ if(!eigenerPool){
+  eigenerPool=new PgPool({connectionString:getConfig().database.url,max:Math.max(1,max),idleTimeoutMillis:10_000,connectionTimeoutMillis:60_000,application_name:'synapse-reverse-pipeline'});
+  eigenerPool.on('error',e=>console.error('[Reverse-Pipeline] eigener Pool:',e.message));
+ }
+ return eigenerPool;
+}
+/** P22-T275: aktueller Vorrang-Grund des Nachzugs (gemessen, nicht zwischengespeichert) plus Ergebnis des letzten Takts dieses Prozesses. */
+async function reverseNachzugVorrangJetzt(db?:Pick<Pool,'query'>):Promise<Row>{
+ const pool:Pick<Pool,'query'>=db??reverseEigenerPool(2);
+ const s=await leseReverseEinstellwerte({},pool);
+ return {grund:s.letzter_fehler?'einstellungen_nicht_lesbar':await reverseNachzugVorrang(pool,s),letzter_takt:{...reverseDrosselStand.nachzug},gemessen_am:new Date().toISOString()};
+}
+let vorschauCache:{am:number;wert:Row}|null=null;
+/** Nur fuer Tests: Zwischenspeicher der Vorschau verwerfen. */
+export function vergissReverseEinmaligVorschau():void{vorschauCache=null;}
+/**
+ * P22-T245 E (34623 (1)) + Nacharbeit (34651 E1/E3): Vorschau VOR dem Einschalten. MISST je Datei mit derselben reinen Entscheidung wie
+ * naechste() (reverseEinmaligSchicht, einmalig an, automatisch), was bei pipeline_einmalig an laufen wuerde, aufgeteilt nach Grund;
+ * altschichten_erneut_ohne_grund ist ein Messwert (Soll 0), kein Literal. Dazu, was die Einmaligkeit unterdrueckt (S1-Neu-Parsen,
+ * S3-Auto, Altschichten). Nur auf Anfrage (reverse(diagnose)), nie im Entstoerer-Automaten; ohne uebergebenen Pool der eigene kleine
+ * Pool der Pipeline statt des Haupt-Pools. Keyset in Bloecken von 5000 mit Pause im Event-Loop. 120 s zwischengespeichert.
+ * Profilstand nur, wenn die Pipeline in diesem Prozess laeuft (sonst zaehlt nur der Werkzeugstand).
+ */
+export async function reverseEinmaligVorschau(db?:Pick<Pool,'query'>):Promise<Row>{
+ if(vorschauCache&&Date.now()-vorschauCache.am<120_000)return {...vorschauCache.wert,aus_zwischenspeicher:true,nachzug_vorrang:await reverseNachzugVorrangJetzt(db)};
+ const pool:Pick<Pool,'query'>=db??reverseEigenerPool(2);
+ const s=await leseReverseEinstellwerte({},pool);
+ const werkzeug=reverseDrosselStand.stand?.werkzeug??reverseInspektorVersion(),container=reverseContainerWerkzeugVersion();
+ const p0=reverseDrosselStand.stand?.profil_s0??null,p1=reverseDrosselStand.stand?.profil_s1??null;
+ const ziel=reverseBisSchichtGrenze(s.letzter_fehler?undefined:s);
+ const schichten=(await pool.query(`SELECT s.schicht,count(*)::int AS gesamt,count(*) FILTER (WHERE s.werkzeug_version IS DISTINCT FROM (CASE WHEN s.schicht IN ('S0','S1') THEN $1 ELSE $2 END)
+   OR ($3::text IS NOT NULL AND s.schicht='S0' AND s.profil_version IS DISTINCT FROM $3) OR ($4::text IS NOT NULL AND s.schicht='S1' AND s.profil_version IS DISTINCT FROM $4))::int AS alter_stand
+  FROM reverse_schichten s WHERE s.aktuell AND s.status IN ('fertig','teilweise') GROUP BY 1 ORDER BY 1`,[werkzeug,container,p0,p1])).rows as Array<{schicht:string;gesamt:number;alter_stand:number}>;
+ // Messung je Datei (entdecke-Kandidaten: bestaetigt, gespeichert, automatische Policy) mit derselben Entscheidung wie naechste().
+ const aktuell=(stufe:string,z:ReverseSchichtZeile|undefined)=>{
+  if(!z||!OK.includes(String(z.status)))return false;
+  const p=stufe==='S1'?p1:p0;
+  if(p!==null&&z.profil_version!==p)return false;
+  return z.werkzeug_version===(stufe==='S0'||stufe==='S1'?werkzeug:container);
+ };
+ const zaehler:Record<'neu'|'wiederholung'|'format_nachzug'|'s1_nach_s0'|'ohne_grund',number>={neu:0,wiederholung:0,format_nachzug:0,s1_nach_s0:0,ohne_grund:0};
+ const je=new Map<string,number>(),beispiele:string[]=[];let geprueft=0,formatGeprueft=0,nachzugFormat=0,ab='0';
+ const zaehleEndung=(d:{pfad:string;format:string|null;magic:string|null})=>{
+  const endung=(String(d.pfad).match(/\.([^./]+)$/)?.[1]??'').toLowerCase(),k=endung+' -> '+(reverseNeuerInspektor(d)??'?');je.set(k,(je.get(k)??0)+1);
+ };
+ const parserProfil=p1&&p1.startsWith('parser-s1:')?p1:null,s1NachzugAn=!s.letzter_fehler&&reverseWert(s,'s1_neu_parsen_auto')==='an';
+ for(;;){
+  const rows=(await pool.query(`SELECT d.id::text AS id,d.pfad,d.format,d.metadaten->>'magic_hex' AS magic,d.metadaten->'nachzug_auto'->>'s1_kennung' AS s1_kennung,
+    COALESCE((SELECT json_agg(json_build_object('schicht',x.schicht,'status',x.status,'werkzeug_version',x.werkzeug_version,'profil_version',x.profil_version))
+     FROM reverse_schichten x WHERE x.datei_id=d.id AND x.aktuell),'[]'::json) AS schichten
+   FROM reverse_dateien d JOIN reverse_eintraege e ON e.id=d.eintrag_id
+   WHERE e.status='bestaetigt' AND d.storage_key IS NOT NULL AND d.sha256 IS NOT NULL AND COALESCE((e.analyse_policy->>'automatisch')::boolean,true)
+    AND d.id>$1::bigint ORDER BY d.id LIMIT 5000`,[ab])).rows as Array<{id:string;pfad:string;format:string|null;magic:string|null;s1_kennung:string|null;schichten:ReverseSchichtZeile[]}>;
+  for(const d of rows){
+   geprueft++;
+   // P22-T245 Abnahme f91640e2 B-1: derselbe Ausschluss wie entdecke() ($4). Bei Parser-Profil laufen Dateien mit fertiger S1 eines anderen
+   // Profils NICHT ueber entdecke, sondern nur ueber den S1-Nachzug (reverseS1FormatNachzugTakt): bei einmalig nur bisher unerkannte,
+   // jetzt abgedeckte Formate und nur mit s1_neu_parsen_auto an. Gezaehlt wird also nur, was dort wirklich laeuft.
+   if(parserProfil&&(d.schichten??[]).some(x=>x.schicht==='S1'&&OK.includes(String(x.status))&&x.profil_version!==parserProfil)){
+    if(s1NachzugAn&&d.s1_kennung!==parserProfil&&(d.format==null||d.format==='unbekannt')){
+     formatGeprueft++;if(reverseFormatNeuAbgedeckt(d)){zaehler.format_nachzug++;nachzugFormat++;zaehleEndung(d);}
+    }
+    continue;
+   }
+   const grund:{wert?:ReverseEinmaligGrund}={};
+   const stufe=await reverseEinmaligSchicht({schichten:d.schichten??[],ziel,einmalig:true,werkzeug,aktuell,grund,
+    formatNeu:()=>{if(d.format==null||d.format==='unbekannt')formatGeprueft++;return reverseFormatNeuAbgedeckt(d);}});
+   if(!stufe)continue;
+   const g=grund.wert&&grund.wert!=='alt'?grund.wert:'ohne_grund';
+   zaehler[g]++;
+   if(g==='ohne_grund'&&beispiele.length<10)beispiele.push(d.id+':'+stufe);
+   if(g==='format_nachzug')zaehleEndung(d);
+  }
+  if(rows.length<5000)break;ab=rows[rows.length-1].id;
+  await new Promise(r=>setImmediate(r));
+ }
+ // P22-T275: davon grosse Medien (e_auto_gross_ab_mb), deren E nur nachrangig bzw. auf Anforderung laeuft.
+ const gMb=s.letzter_fehler?0:reverseZahl(s,'e_auto_gross_ab_mb'),gModus=s.letzter_fehler||gMb<=0?null:String(reverseWert(s,'e_auto_gross_modus'));
+ const medienZ=(await pool.query(`SELECT count(*)::int AS n,count(*) FILTER (WHERE $1::bigint IS NOT NULL AND COALESCE(m.groesse,0)>=$1::bigint)::int AS gross
+   FROM reverse_medien m JOIN reverse_eintraege e ON e.id=m.eintrag_id WHERE e.status='bestaetigt' AND m.status='vollstaendig' AND m.art<>'ordner'
+   AND NOT EXISTS(SELECT 1 FROM reverse_schichten s WHERE s.medium_id=m.id AND s.datei_id IS NULL AND s.schicht='E' AND s.aktuell AND s.status IN ('fertig','teilweise'))`,[gMb>0?String(BigInt(gMb)*1000000n):null])).rows[0];
+ const medien=Number(medienZ?.n??0),medienGross=Number(medienZ?.gross??0);
+ // Unterdrueckt durch die Einmaligkeit (wuerde bei aus laufen): S1-Neu-Parsen (reverse-nachzug-auto.ts) und S3-Auto bei neuem Containerstand.
+ const s1NeuParsen=!s.letzter_fehler&&reverseWert(s,'s1_neu_parsen_auto')==='an'&&parserProfil?Number((await pool.query(`SELECT count(*)::int AS n FROM reverse_dateien d JOIN reverse_eintraege e ON e.id=d.eintrag_id
+   WHERE e.status='bestaetigt' AND d.storage_key IS NOT NULL AND d.sha256 IS NOT NULL
+    AND EXISTS(SELECT 1 FROM reverse_schichten x WHERE x.datei_id=d.id AND x.schicht='S1' AND x.aktuell AND x.status IN ('fertig','teilweise') AND x.profil_version<>$1)
+    AND COALESCE(d.metadaten->'nachzug_auto'->>'s1_kennung','')<>$1`,[parserProfil])).rows[0]?.n??0):null;
+ const s3Auto=!s.letzter_fehler&&reverseWert(s,'s3_auto')==='an'?Number((await pool.query(`SELECT count(*)::int AS n FROM reverse_dateien d WHERE d.format='pe'
+   AND EXISTS(SELECT 1 FROM reverse_schichten x WHERE x.datei_id=d.id AND x.schicht='S3' AND x.aktuell AND x.status IN ('fertig','teilweise') AND x.werkzeug_version IS DISTINCT FROM $1)`,[container])).rows[0]?.n??0):null;
+ const alt=schichten.reduce((n,z)=>n+Number(z.alter_stand),0);
+ const erneut=zaehler.neu+zaehler.wiederholung+zaehler.format_nachzug+zaehler.s1_nach_s0+zaehler.ohne_grund+medien;
+ const wert:Row={
+  schalter:s.letzter_fehler?'nicht_lesbar':reverseWert(s,'pipeline_einmalig'),einstellungen_fehler:s.letzter_fehler??null,
+  stand:{werkzeug_inspektoren:werkzeug,werkzeug_container:container,profil_s0:p0,profil_s1:p1,ziel_schicht:ziel,quelle:reverseDrosselStand.stand?'laufende_pipeline':'registry_ohne_profil'},
+  schichten,
+  bei_aus_erneut_obergrenze:alt,
+  bei_an:{erneut_gesamt:erneut,altschichten_erneut_ohne_grund:zaehler.ohne_grund,ohne_grund_beispiele:beispiele,
+   format_nachzug_s0:zaehler.format_nachzug,s1_folge_nachzug:zaehler.format_nachzug,s1_nach_neuem_s0:zaehler.s1_nach_s0,
+   format_nachzug_ueber_s1_nachzug:nachzugFormat,neue_dateien_ohne_schicht:zaehler.neu,wiederholung_nicht_fertig:zaehler.wiederholung,neue_medien_ohne_e:medien,neue_medien_ohne_e_gross:medienGross,
+   format_nachzug_je_endung:[...je.entries()].sort((a,b)=>b[1]-a[1]).slice(0,30).map(([k,n])=>({endung_inspektor:k,dateien:n}))},
+  unterdrueckt_durch_einmalig:{altschichten:alt,s1_neu_parsen_auto:s1NeuParsen===null?'s1_neu_parsen_auto_aus_oder_ohne_parser_profil':Math.max(0,s1NeuParsen-nachzugFormat),s3_auto:s3Auto??'s3_auto_aus'},
+  dateien_geprueft:geprueft,format_nachzug_geprueft:formatGeprueft,
+  // P22-T275: warum der Nachzug gerade aussetzt (gemessen) und wie grosse Medien-E behandelt werden.
+  nachzug_vorrang:await reverseNachzugVorrangJetzt(pool),
+  e_gross:{grenze_mb:gMb,modus:gModus,medien_ohne_e:medienGross,stand:{...reverseDrosselStand.e_gross}},
+  drossel:{...reverseDrosselStand},
+  berechnet_am:new Date().toISOString(),
+  hinweis:'P22-T245: bei_an ist gemessen (dieselbe Entscheidung wie naechste(), je Datei): erneut_gesamt = neue Dateien/Medien, Wiederholung nicht fertiger Schichten, Format-Nachzug (bisher unerkannt, jetzt abgedeckt) und S1 nach neu inspiziertem S0; altschichten_erneut_ohne_grund muss 0 sein. format_nachzug_ueber_s1_nachzug = Teil von format_nachzug_s0, der wie in entdecke() ($4) ueber den S1-Nachzug laeuft (Abnahme f91640e2 B-1). unterdrueckt_durch_einmalig = was ohne Schalter zusaetzlich liefe. S1-Folge des Format-Nachzugs laeuft nach dem S0. Vor dem Loesen von reverse_pipeline_halt pruefen.',
+ };
+ vorschauCache={am:Date.now(),wert};
+ return wert;
+}
+
+
 /** Called only by the API lifecycle, never stdio or the PC daemon. */
 export function starteReversePipeline():ApiAuftragsLoop|null{
  const cfg=getAssetKonfiguration();if(!cfg.reverse.aktiv)return null;
  const dienst=new ReversePipelineDienst({konfiguration:cfg});
- configureReverseRuntime({analysieren:(a,db)=>dienst.analysieren(a,db),abbrechen:(j,agent,db)=>dienst.abbrechen(j,agent,db),containerStatus:rid=>dienst.containerStatus(rid)});
+ configureReverseRuntime({analysieren:(a,db)=>dienst.analysieren(a,db),nachziehen:a=>dienst.nachziehen(a),abbrechen:(j,agent,db)=>dienst.abbrechen(j,agent,db),containerStatus:rid=>dienst.containerStatus(rid)});
  const loop=starteApiAuftragsLoop({intervallMs:cfg.sync.scanIntervallMs,arbeit:()=>imHintergrund(()=>dienst.durchlauf()),fehler:()=>console.error('[Reverse-Pipeline] Durchlauf fehlgeschlagen')});
  // P18-T64: automatischer Entstörer (gleiche Regeln wie reverse(entstoeren)) läuft im selben API-Prozess.
  const entstoerer=starteReverseEntstoerer();

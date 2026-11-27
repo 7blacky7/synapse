@@ -46,6 +46,7 @@
  *   Alle anderen Daemon-Routen (shell, sync, Restore ...) lehnen ihn wie bisher mit daemon_token_erforderlich ab.
  */
 
+import { meldeAssetSyncImHeartbeat } from '@synapse/core';
 import { mitAgentAufrufKontext, leseAgentBezugModus, loeseAgentZiel, getWrapperStatus, setzeHeartbeatKonfiguration, beendeIdentitaetsSitzung, type AgentZiel } from '@synapse/core';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import {
@@ -69,6 +70,9 @@ import {
   reapOrphanedRunningJobs,
   schliesseDaemonJobWecker,
   schliesseShellJobFuerDaemon,
+  haengeLogStromTeilAn,
+  haengeShellAusgabeTeilAn,
+  ShellAusgabeFehler,
   schliesseSpecialistJobFuerDaemon,
   wrapperReapKandidaten,
 } from '@synapse/core';
@@ -96,6 +100,8 @@ import {
   entferneInboxImProjekt,
   upsertDaemonHeartbeat,
   clearDaemonHeartbeat,
+  meldeWarteschlangenTelemetrie,
+  vergissWarteschlangenTelemetrie,
   istVirtuellesProjekt,
   istVirtuellerRegistryPfad,
   // P22-T5: Runtime-Daemon-Principal
@@ -286,6 +292,45 @@ export async function daemonJobsRoutes(fastify: FastifyInstance, optionen: Daemo
     },
   );
 
+  fastify.post<{ Body: { host?:string; daemon_id?:string; id?:string; folge?:number; inhalt?:string } }>(
+    '/api/daemon/shell/log-strom', async (request,reply) => {
+      const b=request.body??{};
+      const d=await pruefeDaemon(request,reply,b.host,b.daemon_id);
+      if(!d)return reply;
+      if(typeof b.id!=='string'||!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(b.id)||!Number.isInteger(b.folge)||typeof b.inhalt!=='string')
+        return reply.code(400).send({success:false,error:'log_strom_teil_ungueltig'});
+      const r=await getPool().query<{project:string;log_strom:string|null;claimed_by:string|null;status:string}>('SELECT project,log_strom,claimed_by,status FROM shell_jobs WHERE id=$1::uuid',[b.id]);
+      const job=r.rows[0];
+      if(!job||job.claimed_by!==d.daemonId||job.status!=='running'||!job.log_strom)
+        return reply.code(403).send({success:false,error:'log_strom_job_nicht_berechtigt'});
+      try {const gespeichert=await haengeLogStromTeilAn(job.project,job.log_strom,b.id,b.folge!,b.inhalt);return {success:true,gespeichert};}
+      catch(e){return reply.code(400).send({success:false,error:e instanceof Error?e.message:'log_strom_fehler'});}
+    });
+
+  // P22-T243 (+P22-T208): ein Teil der vollen Ausgabe eines EIGENEN laufenden Jobs (Pruefung wie log-strom). Antwort traegt
+  // die Einstellwerte (teil_bytes, live_intervall_s, ...); Schalter aus -> 409 shell_ausgabe_funktion_aus (Daemon nimmt den Altweg).
+  fastify.post<{ Body: { host?: string; daemon_id?: string; id?: string; folge?: number; inhalt?: string; art?: string; ausgelassen_bytes?: number; ausgelassen_zeilen?: number } }>(
+    '/api/daemon/shell/ausgabe-teil', async (request, reply) => {
+      const b = request.body ?? {};
+      const d = await pruefeDaemon(request, reply, b.host, b.daemon_id);
+      if (!d) return reply;
+      if (typeof b.id !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(b.id) || !Number.isInteger(b.folge) || typeof b.inhalt !== 'string'
+        || (b.art !== undefined && b.art !== 'ausgabe' && b.art !== 'ende'))
+        return reply.code(400).send({ success: false, error: 'ausgabe_teil_ungueltig' });
+      const r = await getPool().query<{ claimed_by: string | null; status: string }>('SELECT claimed_by,status FROM shell_jobs WHERE id=$1::uuid', [b.id]);
+      const job = r.rows[0];
+      if (!job || job.claimed_by !== d.daemonId || job.status !== 'running')
+        return reply.code(403).send({ success: false, error: 'ausgabe_job_nicht_berechtigt' });
+      try {
+        const zahl = (v: unknown): number | undefined => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? v : undefined;
+        return { success: true, ...await haengeShellAusgabeTeilAn(b.id, { folge: b.folge!, inhalt: b.inhalt, art: b.art === 'ende' ? 'ende' : 'ausgabe',
+          ausgelassen_bytes: zahl(b.ausgelassen_bytes), ausgelassen_zeilen: zahl(b.ausgelassen_zeilen) }) };
+      } catch (e) {
+        if (e instanceof ShellAusgabeFehler) return reply.code(e.code === 'shell_ausgabe_funktion_aus' || e.code === 'ausgabe_teil_luecke' ? 409 : 400).send({ success: false, error: e.code, ...e.details });
+        throw e;
+      }
+    });
+
   fastify.post<{ Body: { host?: string; daemon_id?: string; aktion?: string } }>(
     '/api/daemon/shell/wartung',
     async (request, reply) => {
@@ -360,7 +405,7 @@ export async function daemonJobsRoutes(fastify: FastifyInstance, optionen: Daemo
   );
 
   // P9-T27 Welle 2: Daemon-Heartbeat (daemon_heartbeats) fuer die Projekte dieses Hosts
-  fastify.post<{ Body: { host?: string; daemon_id?: string; aktion?: string; projekte?: string[] | string; pid?: number } }>(
+  fastify.post<{ Body: { host?: string; daemon_id?: string; aktion?: string; projekte?: string[] | string; pid?: number; asset_sync_aktiv?: unknown; warteschlangen?: unknown } }>(
     '/api/daemon/heartbeat',
     async (request, reply) => {
       const body = request.body ?? {};
@@ -381,9 +426,28 @@ export async function daemonJobsRoutes(fastify: FastifyInstance, optionen: Daemo
         for (const p of projekte) {
           try { await upsertDaemonHeartbeat(p, d.host, pid); } catch (err) { fehler.push(`${p}: ${(err as Error).message}`); }
         }
-        return { success: fehler.length === 0, aktion: 'melden', projekte, ...(fehler.length ? { fehler } : {}) };
+        // P22-T237: Tray-Schalter Asset-Sync je Projekt mitschreiben (nur Auskunft fuer die Asset-Zustellung). Fehlt das Feld
+        // (aelterer Daemon), bleibt daemon_heartbeats.asset_sync_aktiv unveraendert; Fehler nur im Log, Antwort wie bisher.
+        if (Array.isArray(body.asset_sync_aktiv)) {
+          const an = new Set(body.asset_sync_aktiv.filter((x): x is string => typeof x === 'string'));
+          for (const p of projekte) {
+            try { await meldeAssetSyncImHeartbeat(p, d.host, an.has(p)); }
+            catch (err) { request.log.warn(`[heartbeat] asset_sync_aktiv ${p}: ${(err as Error).message}`); }
+          }
+        }
+        // P27-T6: Warteschlangen-Telemetrie v1 (Stau-Waechter) mit dem AUTHENTIFIZIERTEN Host (Host im Rumpf zaehlt nicht).
+        // Nur Speicher, keine PG-Schreibung; ein Fehler aendert die Heartbeat-Antwort nicht.
+        let telemetrie: Record<string, unknown> | undefined;
+        if (body.warteschlangen !== undefined) {
+          try { telemetrie = meldeWarteschlangenTelemetrie(d.host, body.warteschlangen); }
+          catch (err) { telemetrie = { fehler: (err as Error).message.slice(0, 200) }; }
+        }
+        return { success: fehler.length === 0, aktion: 'melden', projekte, ...(fehler.length ? { fehler } : {}),
+          ...(telemetrie ? { warteschlangen_telemetrie: telemetrie } : {}) };
       }
       if (body.aktion === 'loeschen') {
+        // P27-T6: bewusst gestoppter Daemon -> Telemetrie verwerfen (kein 'meldet nicht', kein 'behoben').
+        vergissWarteschlangenTelemetrie(d.host);
         for (const p of projekte) { try { await clearDaemonHeartbeat(p); } catch { /* wie im Daemon: ignorieren */ } }
         return { success: true, aktion: 'loeschen', projekte };
       }
@@ -606,7 +670,13 @@ export async function daemonJobsRoutes(fastify: FastifyInstance, optionen: Daemo
           const ausweis = await W12_DIENSTE.ausweis.ausweisFuerStart(project, i.id, { art: 'daemon' });
           // Klartext nur in dieser TLS-/LAN-Antwort an den geprüften Daemon,
           // nie im Queue-Job, Completion, Wrapperstatus oder Projektordner.
-          return { success: true, aktion, freigegeben: true, token: ausweis.token, schalter,
+          const { leseRuntimeToolAusgabe, toolAusgabeUmgebung, leseRuntimeSynapseMods, runtimeModsUmgebung, cacheWaechterSchalter } = await import('@synapse/core');
+          const tool_ausgabe_env = d.runtime ? toolAusgabeUmgebung(await leseRuntimeToolAusgabe(project, { identity_id: i.id })) : { SYNAPSE_TOOL_AUSGABE_AKTIV: '0' };
+          const runtime_mod_env = runtimeModsUmgebung(await leseRuntimeSynapseMods(d.runtime?.runtime === 'claude' ? project : null));
+          if (d.runtime?.runtime !== 'claude') runtime_mod_env.SYNAPSE_RUNTIME_SYNAPSE_MODS_STAND = '';
+          // t223-Nachbesserung: Startstand cache_waechter fuer die Wrapper-Telemetrie (nur Claude-Runtime; AUS = kein Abruf).
+          runtime_mod_env.SYNAPSE_CACHE_WAECHTER_START = d.runtime?.runtime === 'claude' && (await cacheWaechterSchalter(project)).aktiv ? '1' : '0';
+          return { success: true, aktion, freigegeben: true, token: ausweis.token, schalter, tool_ausgabe_env, runtime_mod_env,
             ...(bezug.modus !== 'alt' ? { identity_id: i.id, agent_bezug_modus: bezug.modus } : {}) };
         } catch (err) {
           return reply.code(409).send({ success: false,

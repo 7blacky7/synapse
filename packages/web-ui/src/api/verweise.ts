@@ -1,7 +1,8 @@
 import { apiFetch } from './auth';
+import { leseAnmerkungQuelle } from './quellenanmerkungen';
 
 /** P8-T31: Verweise in Texten aufloesen (gebuendelt, gecacht) und als Klartext lesen. */
-export type VerweisArt = 'thought' | 'memory' | 'task' | 'plan' | 'doc' | 'event' | 'nachricht' | 'chat' | 'asset';
+export type VerweisArt = 'thought' | 'memory' | 'task' | 'plan' | 'doc' | 'event' | 'nachricht' | 'chat' | 'asset' | 'artefakt';
 
 export interface VerweisTreffer {
   art: VerweisArt;
@@ -32,6 +33,7 @@ export const ART_LABEL: Record<VerweisArt, string> = {
   nachricht: 'Channel-Nachricht',
   chat: 'Chat-Nachricht',
   asset: 'Bild',
+  artefakt: 'Artefakt',
 };
 
 export function kandidatSchluessel(k: VerweisKandidat): string {
@@ -50,10 +52,38 @@ export function bekannteTreffer(project: string, k: VerweisKandidat): VerweisTre
   return aufgeloest.get(cacheSchluessel(project, k));
 }
 
-/** Fragt nur unbekannte Kandidaten in EINEM Aufruf ab; Fehler lassen den Cache leer (kein falscher Link). */
+const laufend = new Map<string, Promise<void>>();
+
+/**
+ * Fragt nur unbekannte Kandidaten in EINEM Aufruf ab; Fehler lassen den Cache leer (kein falscher Link).
+ * P22-T150: Was gerade schon abgefragt wird (Pfad-Link und Bildleiste derselben Nachricht), wird abgewartet statt doppelt gefragt.
+ * true = es kam etwas in den Cache.
+ */
 export async function loeseVerweiseAuf(project: string, kandidaten: VerweisKandidat[]): Promise<boolean> {
-  const neu = kandidaten.filter((k) => !aufgeloest.has(cacheSchluessel(project, k)));
-  if (!neu.length) return false;
+  const neu: VerweisKandidat[] = [];
+  const schluessel = new Set<string>();
+  const warten = new Set<Promise<void>>();
+  for (const k of kandidaten) {
+    const s = cacheSchluessel(project, k);
+    if (aufgeloest.has(s) || schluessel.has(s)) continue;
+    const l = laufend.get(s);
+    if (l) { warten.add(l); continue; }
+    schluessel.add(s);
+    neu.push(k);
+  }
+  if (!neu.length && !warten.size) return false;
+  let anfrage: Promise<boolean> = Promise.resolve(false);
+  if (neu.length) {
+    anfrage = frageVerweise(project, neu);
+    const fertig = anfrage.then(() => undefined, () => undefined);
+    for (const s of schluessel) laufend.set(s, fertig);
+    void fertig.then(() => { for (const s of schluessel) if (laufend.get(s) === fertig) laufend.delete(s); });
+  }
+  const [geaendert] = await Promise.all([anfrage, ...warten]);
+  return geaendert || warten.size > 0;
+}
+
+async function frageVerweise(project: string, neu: VerweisKandidat[]): Promise<boolean> {
   const response = await apiFetch('/api/projects/' + encodeURIComponent(project) + '/verweise/aufloesen', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -70,6 +100,8 @@ export async function loeseVerweiseAuf(project: string, kandidaten: VerweisKandi
 }
 
 export async function ladeVerweis(project: string, art: VerweisArt, id: string): Promise<VerweisInhalt> {
+  // P22-T195: Artefakt-Lesefenster verwendet den authentifizierten User-Weg mit den bestehenden Artefakt-Rechten.
+  if (art === 'artefakt') { const r = await leseAnmerkungQuelle(project, 'artefakt', id); return {art,id:r.quelle.id,titel:r.quelle.titel,meta:[],text:r.quelle.text}; }
   const schluessel = project + '|' + art + '|' + id;
   const bekannt = inhalte.get(schluessel);
   if (bekannt) return bekannt;

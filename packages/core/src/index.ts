@@ -1,6 +1,87 @@
-export { NETZWERK_FUNKTION, NETZWERK_EINSTELLUNGEN, NETZWERK_ADMIN_PARAMETER, leseNetzwerkKonfiguration, fuehreNetzwerkAdminAus, netzwerkEreignis, netzwerkArgumente, netzwerkText } from './services/agentennetzwerk.js';
+// P22-T264: Web-Editor speichert in EINEN normalen offenen files-Plan des Users (ersetzt Prüfplan-Verwaltung und MCP-Tool editor_pruefplan).
+export { speichereEditorUserPlan, leseEditorUserPlan, leseEditorUserPlanDatei, sendeEditorPruefauftrag } from './services/editor-user-plan.js';
+export { editorDiffOps } from './services/editor-plan-diff.js';
+
+export { erstelleEditorAbbild, leseEditorAbbild, leseEditorAbbildDatei } from './services/editor-abbild.js';
+// P22-T263: Editor-Plan-Strom aus PG (Schalter editor_plan_strom, Einstellung editor_plan_offen_sekunden).
+export { EDITOR_PLAN_STROM_FUNKTION, EDITOR_PLAN_STROM_GRENZEN, editorPlanZustand, editorStromPlan, leseEditorPlanOffen, leseEditorPlanStrom, leseEditorPlanVerlauf, leseEditorPlanErgebnis, EDITOR_PLAN_LEINWAND_FUNKTION, leseEditorPlanAenderungen } from './services/editor-plan-strom.js';
+
+export * from './services/api-agent-auswahl.js';
+export { userChannelUngelesen, userChannelGelesen } from './services/channel-unread.js';
+export { leseUiProduktSchalter } from './services/agent-profil-admin.js';
+
+// P22-T172: aktuelle Task je Agent (Schalter agent_aktuelle_task, Einstellwert fenster_stunden in agent_aktuelle_task_einstellungen).
+// P22-T194 Stufe2: Cache-Telemetrie ohne automatische Laufsteuerung.
+export * from './services/cache-waechter.js';
+export {CACHE_WAECHTER_SCHEMA_SQL} from './db/cache-waechter-schema.js';
+// P22-T191: gemeinsame Artefakt-Datei-/Katalogvertraege.
+export * from './services/artefakt-katalog.js';
+export * from './services/shell-log-strom.js';
+// P22-T243 (+P22-T208): volle Shell-Ausgabe in Teilen, gedeckelte Abrufe (Schalter shell_ausgabe_voll).
+export * from './services/shell-ausgabe.js';
+// P27-T7: letzter Stand des Parser-Workers fuer den Stau-Waechter (statt eigener PG-Abfragen je Takt).
+export * from './services/parser-tick-stand.js';
+export {ShellAusgabePuffer} from './services/shell-ausgabe-puffer.js';
+export * from './services/artefakt-dateien.js';
+export * from './services/artefakt-ueberlauf.js';
+export { ARTEFAKT_DEFINITION } from './services/artefakt-definition.js';
+export { ARTEFAKT_DATEIEN_SCHEMA_SQL } from './db/artefakt-dateien-schema.js';
+export { QUELLENANMERKUNGEN_SCHEMA_SQL } from './db/quellenanmerkungen-schema.js';
+export * from './services/quellenanmerkungen.js';
+export { ANMERKUNGEN_DEFINITION } from './services/anmerkungen-definition.js';
+// P22-T192: User-Inbox (kein Agenten-Postfach, keine neue Ablage).
+export * from './services/user-inbox.js';
+
+export {
+  AGENT_AKTUELLE_TASK_FUNKTION, AKTUELLE_TASK_REIHENFOLGE, AKTUELLE_TASK_CACHE_MS, AKTUELLE_TASK_EINSTELLUNGEN, leseAktuelleTaskEinstellungen,
+  setzeAktuelleTaskEinstellungen, leseAktuelleTaskSchalter, ermittleAktuelleTasks, letzteAktiveProjektTasks, aktuelleTaskFuer, leereAktuelleTaskCache,
+} from './services/agent-aktuelle-task.js';
+export type { AktuelleTask, AktuelleTasksStand, AktuelleTaskSchalter, AktuelleTaskQuelle, AktuelleTaskEinstellungenStand } from './services/agent-aktuelle-task.js';
+export { AGENT_AKTUELLE_TASK_SCHEMA_SQL } from './db/agent-aktuelle-task-schema.js';
+// P10-T88 N2: Aehnlichkeitspruefung beim Speichern (Schalter speicher_aehnlichkeit/_pruefen, Einstellwerte in speicher_aehnlichkeit_einstellungen).
+export {
+  SPEICHER_AEHNLICHKEIT_FUNKTION, SPEICHER_AEHNLICHKEIT_PRUEFEN_FUNKTION, USER_IDEE_TAGS, SPEICHER_AEHNLICHKEIT_EINSTELLUNGEN,
+  leseSpeicherAehnlichkeitEinstellungen, setzeSpeicherAehnlichkeitEinstellungen, leseSpeicherAehnlichkeitSchalter,
+  speicherAehnlichkeitSchwelle, leseSpeicherAehnlichkeitStand, speicherZiel, mitSpeicherAehnlichkeit,
+} from './services/speicher-aehnlichkeit.js';
+export type { AehnlicherEintrag, SpeicherAehnlichkeitSchalter, SpeicherAehnlichkeitEinstellungenStand } from './services/speicher-aehnlichkeit.js';
+export { SPEICHER_AEHNLICHKEIT_SCHEMA_SQL } from './db/speicher-aehnlichkeit-schema.js';
+// P22-T341: Einstellwerte des Embedding-Auftragswegs (PG, Schema 183).
+export {
+  EMBEDDING_AUFTRAG_EINSTELLUNGEN, embeddingAuftragStandardWerte, leseEmbeddingAuftragEinstellungen, embeddingAuftragWerte,
+  setzeEmbeddingAuftragEinstellungen, EMBEDDING_AUFTRAG_ADMIN_ACTIONS, EMBEDDING_AUFTRAG_ADMIN_PARAMETER, fuehreEmbeddingAuftragAdminAus,
+} from './services/embedding-auftrag-einstellungen.js';
+export type { EmbeddingAuftragEinstellungenStand, EmbeddingAuftragWerte } from './services/embedding-auftrag-einstellungen.js';
+export { EMBEDDING_AUFTRAG_EINSTELLUNGEN_SCHEMA_SQL } from './db/embedding-auftrag-einstellungen-schema.js';
+// P22-T199: Co-Edit ohne Gate, Schema 168 (file_batch_plans.op_zustaende/aus_plan_id).
+export { COEDIT_OHNE_GATE_SCHEMA_SQL } from './db/coedit-ohne-gate-schema.js';
+export { COEDIT_OHNE_GATE_FUNKTION, leseCoeditMethode, coeditOhneGate } from './services/coedit-methode.js';
+// P22-T217: Anker-Umrechnung veralteter Zeilen-Ops im Plan (Schalter anker_umrechnung, Standard AUS).
+export { ANKER_UMRECHNUNG_FUNKTION, leseAnkerUmrechnung, ankerUmrechnungAn, rechneAnkerUm } from './services/anker-umrechnung.js';
+export type { AnkerUmrechnung, AnkerUmrechnungStand, AnkerFundstellen } from './services/anker-umrechnung.js';
+export type { CoeditMethode, CoeditMethodeStand } from './services/coedit-methode.js';
+// P22-T199: Werte der kleinen Plan-Pruefung als Einstellung (Env nur Rueckfall).
+export { PLAN_PRUEF_BEREICH, PLAN_PRUEF_ZAHLEN, planPruefBereich, lesePlanPruefEinstellungen, leerePlanPruefCache } from './services/plan-pruef-einstellungen.js';
+export type { PlanPruefStand, PlanPruefWert, PlanPruefQuelle } from './services/plan-pruef-einstellungen.js';
+// P10-T88 N1: Pins in plan(get, task_id) und gebundenen Tasks (Schalter task_pins).
+export { TASK_PINS_FUNKTION, leseTaskPinsSchalter, ergaenzeTaskPins } from './services/task-pins.js';
+export type { TaskPinsSchalter } from './services/task-pins.js';
+export { pinsFuerTasks } from './services/plan-suche.js';
+export { NETZWERK_FUNKTION, NETZWERK_EINSTELLUNGEN, NETZWERK_ADMIN_PARAMETER, leseNetzwerkKonfiguration, fuehreNetzwerkAdminAus, netzwerkEreignis, netzwerkArgumente, netzwerkText, netzwerkEinheit } from './services/agentennetzwerk.js';
 export type { NetzwerkEinstellung, NetzwerkWerte, NetzwerkEreignis } from './services/agentennetzwerk.js';
+// P22-T156: Ergebnisart je Aufruf (nur normalisierte Codes).
+export { netzwerkErfolg } from './services/agentennetzwerk.js';
+export { netzwerkErgebnis, netzFehlerCode, NETZ_ERGEBNIS_ARTEN, NETZ_FEHLERCODE_ART } from './services/agentennetzwerk-ergebnis.js';
+export type { NetzErgebnisArt, NetzErgebnisRoh } from './services/agentennetzwerk-ergebnis.js';
 export {leseReversePeRessourcenSchalter} from './services/reverse-pe-schalter.js';
+export {leiteReverseIntelUm,istReverseIntelZiel,pruefeReverseIntelZiel,bezeugeReverseIntelZiel,reverseIntelVerlauf,REVERSE_INTEL_ZEUGE} from './services/intel-reverse-weiche.js';
+export {reverseGlobalSichtbar,reverseEintragSichtbar,leseReverseStand} from './services/reverse-sichtbarkeit.js';
+export {leseReverseFehlerlog,loggeReverseFehler,loggeReverseMassnahme,reverseFehlerlogAktiv,reverseFehlerKomponente} from './services/reverse-fehlerlog.js';
+export {REVERSE_FEHLERLOG_SCHEMA_SQL} from './db/reverse-fehlerlog-schema.js';
+export {leseReverseDateienBelegt,gleicheReverseBelegungAb,reverseBelegungVerlauf,reverseBelegungModus} from './services/reverse-belegung.js';
+export type {ReverseBelegungBefund,ReverseBelegungModus} from './services/reverse-belegung.js';
+export {REVERSE_BELEGUNG_SCHEMA_SQL} from './db/reverse-belegung-schema.js';
+export {REVERSE_AUFTRAEGE_VORGABEN_SCHEMA_SQL} from './db/reverse-auftraege-vorgaben-schema.js';
 export {leseReverseEinstellwerte,leseReverseBlockSchalter,leseReverseProduktSchalter,reverseZahl,reverseWert,reverseBigInt,reverseBudget} from './services/reverse-einstellwerte.js';
 export type {ReverseEinstellSnapshot} from './services/reverse-einstellwerte.js';
 export {uebernehmeEInBloecken} from './services/reverse-e-bloecke.js';
@@ -96,6 +177,8 @@ export { reverseBisSchichtGrenze, begrenzeReverseSchicht } from './services/reve
 export { REVERSE_EXECUTOR_UNTERSTUETZT, meldeReverseAusfuehrer, reverseAusfuehrer, reverseKindAusfuehrbar, zerlegeReverseFehlercode, reverseFehlerDeterministisch } from './services/reverse-ausfuehrer.js';
 export type { ReverseAusfuehrerInfo } from './services/reverse-ausfuehrer.js';
 export { diagnoseReverse, entstoereReverse, starteReverseEntstoerer, REVERSE_URSACHEN, REVERSE_ENTSTOERBAR } from './services/reverse-entstoerer.js';
+// P22-T245 Nacharbeit: gemeinsame Drossel/Betriebsvorrang fuer E- und Leser-Executor (rest-api).
+export { reverseDrosselTor, reverseDrosselBuche, reverseDrosselStand, type ReverseDrosselKanal } from './services/reverse-einmalig.js';
 
 // P18-T12/RV2: feste interne Bereiche für Projekt- und Reverse-Abfragen.
 export { PROJEKT_BEREICH, REVERSE_BEREICH, ASSET_BEREICH, REVERSE_ASSET_BEREICH } from './services/intel-bereich.js';
@@ -105,14 +188,19 @@ export { mitUserHerkunft, aktuelleUserHerkunft, userHerkunftAusMetadata } from '
 
 // P6-T27: optionale Ghost-Schatten, Standardabfragen unveraendert.
 export { mitCodeIntelSchatten, schattenCacheStatistik } from './services/code-intel-schatten.js';
+// P22-T314: Grenzen und Abbruch fuer code_intel-Abfragen.
+export { mitAnfrageAbbruch, setzeAnfrageAbbruch, begrenzterPool, leseCodeIntelGrenzen, leereCodeIntelGrenzenCache, pgFehlerAntwort, CODE_INTEL_GRENZEN_STANDARD, CODE_INTEL_GRENZEN_ZAEHLER } from './services/code-intel-grenzen.js';
 // P16-T15: gemeinsame Typprüfung; API registriert nur den Projekt-Workspace als Abhängigkeitsort.
-export { registriereTypWorkspacePruefer } from './services/typen-pruefung.js';
+export { registriereTypContainerPruefer } from './services/typen-pruefung.js';
 export type { TypAuftrag, TypPruefung } from './services/typen-pruefung.js';
 // P16-T16 E1: projektweite Build-Pruefung; die rest-api meldet den Pruefcontainer an (registriereBuildPruefer).
 export { registriereBuildPruefer, synchronisiereBuildBudget, buildPruefungZustand, wirksamesBuildBudget, BUILD_ACTIONS } from './services/build-pruefung.js';
 export type { BuildAuftrag, BuildDatei, BuildDiagnose, BuildLaufErgebnis, BuildProjektLauf, BuildPrueferAnbindung, BuildStand } from './services/build-pruefung.js';
 export { BUILD_PRUEFUNG_SCHEMA_SQL } from './db/build-pruefung-schema.js';
 export type { RegelVerzeichnis } from './services/agent-rollen.js';
+// P22-T315: Anlass + bei:-Verknuepfung beim Anlegen von Regeln; Regel-Kurzfassungen bei Anmeldung.
+export { bereiteRegelVor, pruefeRegelAnlass, normalisiereAnlass, REGEL_ANLASS_FUNKTION, TEXT_REGEL_ANLASS_FEHLT } from './services/regel-anlass.js';
+export { regelKurzfassungen, REGELN_MIT_INHALT_FUNKTION } from './services/regel-kurzinhalt.js';
 // P18-T11/RV1: gemeinsame Geheimnis-Maskierung für neue API-Verbraucher.
 export { MASKEN_KATALOG, maskiereMitKatalog, zaehleMaskenTreffer } from './services/masken-katalog.js';
 export type { MaskenBereich, MaskenEintrag, MaskenErsetzer } from './services/masken-katalog.js';
@@ -166,13 +254,37 @@ export {
   loeseAssetProjektoptionen,
   getAssetKonfiguration,
   resetAssetKonfiguration,
+  // P22-T238: Transferformat unabhaengig vom Inspector-Katalog.
+  gueltigerAssetFormatName,
+  generischesTransferFormat,
+  assetFormatFreigegeben,
+  ermittleTransferFormat,
+  GENERISCHES_ASSET_FORMAT,
 } from './config/asset-konfig.js';
 export type {
   AssetSyncRichtung,
   AssetKonfiguration,
   AssetProjektOptionen,
   WirksameAssetProjektoptionen,
+  TransferFormatErgebnis,
 } from './config/asset-konfig.js';
+export { leseAssetTransferGenerisch, ASSET_TRANSFER_GENERISCH } from './services/asset-transfer-generisch.js';
+export type { AssetTransferGenerischStand, AssetSchalterStand } from './services/asset-transfer-generisch.js';
+// P22-T236: Projekt-Assets 'Index = Wirklichkeit' (lokal entfernte Assets melden, Altbestand).
+export { meldeAssetQuellenFehlen, pruefeAssetAltbestand, ausgeblendeteAssetPfade } from './services/asset-altbestand.js';
+export { projektAssetSql, projektAssetLeser } from './services/intel-bereich.js';
+// P22-T237: Zustellung Share -> Projektordner (Schalter asset_pc_zustellung, Standard AUS), Schema 170.
+export { ASSET_PC_ZUSTELLUNG, leseAssetPcZustellungSchalter, bewertePcZustellung, meldeAssetPcStand, meldeAssetSyncImHeartbeat, assetPcZustellung, pcZustellungFuerAsset } from './services/asset-pc-zustellung.js';
+export type { AssetPcZustellungSchalter, PcZustellStatus, PcHostStand, PcHeartbeat, PcZustellungBewertung, PcZustellungEingabe, AssetPcZustellungOptionen } from './services/asset-pc-zustellung.js';
+export { ASSET_PC_ZUSTELLUNG_SCHEMA_SQL } from './db/asset-pc-zustellung-schema.js';
+// P22-T206: verwaiste staged-Publikationssperre (Schalter asset_publish_recovery, Standard AUS).
+export { ASSET_PUBLISH_RECOVERY, leseAssetPublishRecoverySchalter, publishOperationVerwaist, pruefePublishSperre, letztePublishSperrenPruefungen, starteAssetSperrenRecovery } from './services/asset-sperren-recovery.js';
+export type { AssetPublishRecoverySchalter, PublishSperrePruefung } from './services/asset-sperren-recovery.js';
+export { ASSET_SPEICHER_PROZESS } from './services/asset-speicher.js';
+export type { AssetPublishSperreStand, AssetPublishBesitzer } from './services/asset-speicher.js';
+// P22-T241: Inventar des Projekt-.intern und Reverse-Altbestand (Schalter asset_intern_aufraeumen, Standard AUS).
+export { ASSET_INTERN_AUFRAEUMEN, herkunftVonHost, inventarProjektIntern, raeumeReverseAltbestandAuf, leseAssetInternAufraeumenSchalter } from './services/asset-intern-inventar.js';
+export type { InternHerkunft, InternInventar, AltbestandBericht } from './services/asset-intern-inventar.js';
 
 // P13-T22/A4: nullable, revisionsgefuehrte Projekt-Assetoptionen.
 export { ladeAssetProjektoptionen, setzeAssetProjektoptionen } from './services/asset-projekt-optionen.js';
@@ -372,6 +484,10 @@ export { ANSICHT_MODI, ANSICHT_PARAMETER, ANSICHT_SCHEMA_PROPERTIES, setzeMcpBil
 export type { AnsichtModus, McpBild, AnsichtParameterFehler, AnsichtAusgabeDienste, AnsichtKontext } from './services/asset-ansicht-ausgabe.js';
 // P20-T14/R2.1: generische PG-Job-Leases, default ohne Ausführungsfreigabe.
 export { createWorkJobService, configureWorkJobHooks, WorkJobError, validateWorkReference, validateWorkResources } from './services/work-jobs.js';
+// P24-T17: allgemeine Nutzlast der work_jobs (Pruefknoten, spaeter Embedding-Auftraege) und Schalter der Knoten-Auftraege.
+export { speichereNutzlast, verknuepfeNutzlast, leseNutzlast, nutzlastPasst, nutzlastLeaseGueltig, raeumeNutzlastAuf, nutzlastMaxBytes, knotenAuftragSchalter, serverAusSchalter, NutzlastFehler, NUTZLAST_SCOPE } from './services/work-job-nutzlast.js';
+// Haengende work_jobs: intern work_jobs_beenden + Lease-Sweeper (User 26.11.2026)
+export { workJobsBeenden, hatWorkJobsFreigabe, workJobsBestaetigung } from './services/intern-work-jobs.js';
 export type { WorkJobService, WorkJob, WorkJobInput, WorkIdentity, WorkJobGrant, WorkJobConfig, WorkJobHooks, WorkJobDependencies, WorkResourceNeed, WorkPriority, WorkJobPool, WorkJobClient, WorkNodeAuthority } from './services/work-jobs.js';
 // Intern-Tool (P14): Schalter fuer interne Ablaeufe + Tool-Definition/Dispatcher (nur bei SYNAPSE_INTERN_TOOL=1)
 export {
@@ -425,6 +541,24 @@ export {
   warteschlangenNamen,
   vergissAlleWarteschlangen,
   seiteAusListe,
+  // P27-T1: Zustandsvertrag (Stau-Hinweise)
+  WARTESCHLANGEN_ORTE,
+  WARTESCHLANGEN_BETRIEBSARTEN,
+  WARTESCHLANGEN_AKTIVIERUNGEN,
+  WARTESCHLANGEN_BEWERTUNGEN,
+  WARTESCHLANGEN_TELEMETRIE_VERSION,
+  WARTESCHLANGEN_TELEMETRIE_MAX,
+  setzeWarteschlangenProzess,
+  warteschlangenProzess,
+  lokaleInstanz,
+  instanzSchluessel,
+  lokaleZustandsQuellen,
+  normalisiereZustand,
+  erhebeZustand,
+  pruefeWarteschlangenTelemetrie,
+  meldeWarteschlangenTelemetrie,
+  warteschlangenTelemetrie,
+  baueWarteschlangenTelemetrie,
 } from './services/warteschlangen-register.js';
 export type {
   WarteschlangenDefinition,
@@ -433,6 +567,17 @@ export type {
   WarteschlangenListe,
   VerschiebeAuftrag,
   VerschiebeZiel,
+  WarteschlangenOrt,
+  WarteschlangenBetriebsart,
+  WarteschlangenAktivierung,
+  WarteschlangenBewertung,
+  WarteschlangenInstanz,
+  WarteschlangenZustand,
+  WarteschlangenBeobachtung,
+  WarteschlangenTelemetrie,
+  EmpfangeneTelemetrie,
+  ZustandsFunktion,
+  ZustandsQuelle,
 } from './services/warteschlangen-register.js';
 export {
   WARTESCHLANGEN_ACTIONS,
@@ -440,7 +585,62 @@ export {
   fuehreWarteschlangeAus,
   fuehreWarteschlangeLokal,
   istWarteschlangenAction,
+  meldeKernWarteschlangenAn,
+  pgZustandsQuellen,
+  registrierePgWarteschlange,
+  setzePgZustand,
 } from './services/intern-warteschlangen.js';
+export type { PgWarteschlange } from './services/intern-warteschlangen.js';
+// P27-T4/T5/T6: Stau-Adapter (Prozess, PG, Daemon-Erreichbarkeit)
+export {
+  meldeStauAdapterAn,
+  kohortenZustand,
+  kohortenWarteschlange,
+  dbPoolZustand,
+  workerTaktZustand,
+  daemonTelemetrieZustand,
+  STAU_KOHORTEN,
+  STAU_ABFRAGE_MS,
+} from './services/warteschlangen-adapter.js';
+export type { KohortenDef } from './services/warteschlangen-adapter.js';
+export { vergissWarteschlangenTelemetrie, TEILINSTANZEN_MAX } from './services/warteschlangen-register.js';
+export { embeddingFortschritt } from './embeddings/index.js';
+export { dbPoolZustaende } from './db/client.js';
+export { getParserFortschritt } from './parser/worker-pool.js';
+export { workerLebenszeichen } from './services/worker-steuerung.js';
+export { buildNachlaufZustand } from './services/build-pruefung.js';
+export { chunkEmbeddingFortschritt } from './services/embedding-claims.js';
+export { nachzugFortschritt } from './services/embed-backlog.js';
+// P27-T2: Stau-Waechter (Schalter warteschlangen_stau) + Schnappschuss (Blattmodul fuer den Hinweis T3)
+export {
+  WARTESCHLANGEN_STAU_FUNKTION,
+  STAU_WORKER_NAME,
+  STAU_EINSTELLUNG_NAMEN,
+  STAU_SCHWELLEN_STANDARD_S,
+  stauStandardEinstellungen,
+  leseStauEinstellungen,
+  leseWarteschlangenStauSchalter,
+  bewerteBeobachtung,
+  stauSchwelle,
+  markiereFolgestufen,
+  starteStauWaechter,
+} from './services/warteschlangen-waechter.js';
+export type {
+  StauEinstellungName,
+  StauWerte,
+  StauEinstellungen,
+  StauSchalter,
+  StauVerlauf,
+  StauKontext,
+  StauErgebnis,
+  StauWaechterOptionen,
+  StauWaechter,
+} from './services/warteschlangen-waechter.js';
+export { setzeStauSchnappschuss, stauSchnappschuss, stauSchnappschussAlterS, stauVerwaltungsStatus } from './services/warteschlangen-stau-stand.js';
+// P27-T3: Antworthinweis warteschlangen_stau (nur Schnappschuss)
+export { holeStauHinweise, vergissStauHinweise, stauHinweisStand, STAU_HINWEIS_AGENT_TTL_MS, STAU_HINWEIS_EPISODE_TTL_MS } from './services/warteschlangen-stau-hinweis.js';
+export type { StauHinweis } from './services/warteschlangen-stau-hinweis.js';
+export type { StauEintrag, StauSchnappschuss, StauBewertung } from './services/warteschlangen-stau-stand.js';
 export {
   WAITS_ACTIONS,
   fuehreWaitsAus,
@@ -549,6 +749,10 @@ export {
   OpenAICompatibleProvider,
   GoogleEmbeddingProvider,
   CohereEmbeddingProvider,
+  // P22-T341: Auftragsweg der API fuer Embeddings (rest-api embedding-vermittler.ts)
+  registriereEmbeddingAuftragWeg,
+  knotenDirektDiagnose,
+  type EmbeddingAuftragWeg,
 } from './embeddings/index.js';
 // P15-T1: Modellwerte aus Ollama (Digest, Groesse, VRAM, Dimension, Kontext) statt fest verdrahtet
 export { ollamaModellInfo, vergissOllamaModellInfo } from './embeddings/ollama-modell-info.js';
@@ -616,14 +820,19 @@ export type { RespawnDecision } from './services/specialist-respawn.js';
 // Agent-ID Resolver (zentrale Fallback-Logik fuer audit-relevante Schreib-Ops)
 export { resolveAgentId } from './services/agent-id-resolver.js';
 
-export { mitAgentToolAufruf, bereiteAgentToolAufrufVor, ergaenzeAgentTokenParameter, beworbeneAgentTools, AGENT_TOKEN_PARAMETER } from './services/agent-token-tools.js';
+export { mitAgentToolAufruf, bereiteAgentToolAufrufVor, ergaenzeAgentTokenParameter, beworbeneAgentTools, AGENT_TOKEN_PARAMETER, absenderFuerAbweisung } from './services/agent-token-tools.js';
 export type { AgentToolKontext, AgentToolAufrufOptionen, BestaetigterAufrufKontext } from './services/agent-token-tools.js';
 // P22-T13 Phase V: W1b-Vertrag, Gate-Kern, Selbstfelder, Schalter, Tokentresor, Schema 113.
 export { gateToolListe, bestaetigterAufrufKontext } from './services/agent-token-tools.js';
+// P22-T131: Ausweis-Parameter agent_kennung (token als Alias), Schalter agent_kennung_werbung, Debug-Zaehler.
+export { normalisiereAgentKennung, agentKennungDiagnose, AGENT_KENNUNG_FELD, AGENT_KENNUNG_FUNKTION, AGENT_KENNUNG_PARAMETER } from './services/agent-token-tools.js';
+export { leseAgentKennungWerbung, textMitAgentKennung, kennungsText, guideFuerKennung, kennungTexteDiagnose } from './services/agent-kennung-texte.js';
 export * from './services/agent-profil-vertrag.js';
 export * from './services/tool-gate.js';
 export * from './services/agent-selbstfelder.js';
 export * from './services/agent-profil-schalter.js';
+// P22-T312: Persona-Generator nach der agent-hub-Vorlage (Generator, System-Prompt, Praxis-Skill, Startkontext).
+export * from './services/persona-generator.js';
 // P23-T5: Fall-Skills (kurze Tool-Beschreibungen, Fall-Skill-Hinweis bei Fehlbedienung je Weg).
 export * from './services/fall-skills.js';
 // P23-T3: schlanke Tool-Antworten (Produkt-Schalter tool_antworten_schlank, Standard AUS).
@@ -664,16 +873,75 @@ export type { VerbrauchSchalterStand, VerbrauchBuchung, VerbrauchBuchungsErgebni
 export { AGENT_VERBRAUCH_SCHEMA_SQL } from './db/agent-verbrauch-schema.js';
 // P22-T8: kostenpflichtiger API-Agent (Schalter hauptagent Funktion api, globales Budget, Reservierung, Kosten), Schema 120.
 export {
-  HAUPTAGENT_API_FUNKTION, API_ANBIETER, API_ZEITRAEUME, API_EINSTELLUNG_NAMEN, API_EINSTELLUNG_STANDARD, API_AGENT_ADMIN_ACTIONS, API_AGENT_ADMIN_PARAMETER,
+  HAUPTAGENT_API_FUNKTION, API_ANBIETER, API_ANBIETER_OPENROUTER, API_ANBIETER_DEEPSEEK, API_ANBIETER_ALLE, API_ZEITRAEUME, API_EINSTELLUNG_NAMEN, API_EINSTELLUNG_STANDARD, API_AGENT_ADMIN_ACTIONS, API_AGENT_ADMIN_PARAMETER,
   leseApiFunktion, leseApiSchalter, setzeApiSchalter, leseApiEinstellungen, setzeApiEinstellungen, leseApiModelle, leseApiBudget, setzeApiBudget,
   entferneApiBudget, apiZeitraumBeginn, reserviereApiAufruf, schliesseApiAufrufAb, apiKostenAusUsage, apiKostenUebersicht, apiRahmenFuerAgent,
   apiAgentStatus, istApiAgentAdminAction, fuehreApiAgentAdminAus,
 } from './services/api-agent-dienst.js';
 export type {
   ApiZeitraum, ApiFunktionStand, ApiSchalterStand, ApiEinstellungName, ApiEinstellungen, ApiModellPreis, ApiBudgetStand, ApiReservierungEingabe,
-  ApiReservierung, ApiUsage, ApiAbschlussEingabe, ApiAbschluss, ApiAgentAdminAction,
+  ApiReservierung, ApiUsage, ApiAbschlussEingabe, ApiAbschluss, ApiAgentAdminAction, ApiAnbieter,
 } from './services/api-agent-dienst.js';
+// P22-T278: DeepSeek-API direkt (Schalter api_deepseek_direkt, Standard AUS; Tarif Spitze/Nebenzeit).
+export { API_RUECKFALL_STANDARD_MODELLE, API_RUECKFALL_STANDARD_EFFORT, API_RUECKFALL_EFFORTS, leseApiRueckfall, setzeApiRueckfall, pruefeRueckfallModell, RUECKFALL_LIMIT_NAMEN, rueckfallLimitName } from './services/api-rueckfall.js';
+export type { ApiRueckfall } from './services/api-rueckfall.js';
+export { API_DEEPSEEK_FUNKTION, DEEPSEEK_SPITZE_UTC, DEEPSEEK_NEBENZEIT_FAKTOR, deepseekSpitzenzeit, deepseekTarif, leseDeepseekSchalter } from './services/api-deepseek.js';
+// P22-T183 B2: OpenRouter-Preise aus dem Free-Pool-Katalog (Entscheid O2), Stand in api_modell_preisstand.
+export { aktualisiereOpenRouterPreise, leseOpenRouterPreisstand, ladeOpenRouterKatalog, OPENROUTER_KATALOG_URL } from './services/api-anbieter-preise.js';
+export type { PreisAbgleich, PreisAbgleichZeile, PreisKatalogEintrag } from './services/api-anbieter-preise.js';
 export { AGENT_API_BUDGET_SCHEMA_SQL } from './db/agent-api-budget-schema.js';
+// P22-T183 B6: Lauf-Verwaltung der API-Agenten im API-Prozess (Schalter api_agenten_lauf_intern, Einstellwerte, Eingang, Stand, Steuerung).
+export {
+  API_AGENTEN_LAUF_FUNKTION, API_LAUF_EINSTELLUNG_NAMEN, API_LAUF_EINSTELLUNG_STANDARD, API_EINGANG_QUELLEN, API_LAUF_STEUERUNG,
+  leseApiLaufSchalter, leseApiLaufEinstellungen, setzeApiLaufEinstellungen, legeApiLaufAn, legeApiEingangAn, apiLaeufeStand, steuereApiLauf,
+} from './services/api-agent-lauf-dienst.js';
+// P22-T183 B7: Einstiege (spawn mit API-Modell, Zustellung inbox/chat, stop) in den API-Lauf.
+export { apiProviderFuerModell, spawneAlsApiLauf, stoppeAlsApiLauf, stelleApiLaufZu, apiLaufZustellungStand } from './services/api-agent-einstieg.js';
+export type { ApiSpawnEingabe } from './services/api-agent-einstieg.js';
+export type {
+  ApiLaufSchalter, ApiLaufEinstellungName, ApiLaufEinstellungen, ApiLaufAnlage, ApiEingangQuelle, ApiLaufSteuerung,
+} from './services/api-agent-lauf-dienst.js';
+// P22-T183 B1: Toolschleife + Formathelfer (Anthropic, OpenAI/OpenRouter) der API-Agenten; Namen mit Api-Praefix gegen Kollisionen.
+export {
+  fuehreNachrichtAus as fuehreApiNachrichtAus, AnbieterFehler as ApiAnbieterFehler,
+  nachAnthropic, vonAnthropic, stopAusAnthropic, nachOpenAi, vonOpenAi, stopAusOpenAi, werkzeugeNachOpenAi, nutzungAusOpenAi, antwortAusOpenAi,
+} from './services/api-agent-schleife.js';
+export type {
+  TextBlock as ApiTextBlock, BildBlock as ApiBildBlock, WerkzeugAufruf as ApiWerkzeugAufruf, WerkzeugErgebnis as ApiWerkzeugErgebnis,
+  RohBlock as ApiRohBlock, Block as ApiBlock, Nachricht as ApiNachricht, WerkzeugDef as ApiWerkzeugDef, StopGrund as ApiStopGrund,
+  Nutzung as ApiNutzung, AnbieterAntwort as ApiAnbieterAntwort, AnbieterAnfrage as ApiAnbieterAnfrage, AnbieterAdapter as ApiAnbieterAdapter,
+  WerkzeugAusfuehrer as ApiWerkzeugAusfuehrer, VerlaufSpeicher as ApiVerlaufSpeicher, Grenzen as ApiGrenzen, NachrichtEnde as ApiNachrichtEnde,
+  NachrichtErgebnis as ApiNachrichtErgebnis, SchleifenOptionen as ApiSchleifenOptionen, AnthropicBlock, OpenAiTeil, OpenAiWerkzeugAufruf, OpenAiNachricht,
+} from './services/api-agent-schleife.js';
+// P22-T288 W6: Nachzug api_agent_verlauf -> hauptagent_verlauf (admin verlauf_nachzug_api); eintraegeAusNachricht = eine Stelle fuer live und Nachzug.
+export { eintraegeAusNachricht, nachzugEintraegeAusNachricht, ermittleApiVerlaufNachzug, schreibeApiVerlaufNachzug, API_VERLAUF_NACHZUG_ADMIN_ACTIONS,
+  API_VERLAUF_NACHZUG_ADMIN_PARAMETER, istApiVerlaufNachzugAdminAction, fuehreApiVerlaufNachzugAdminAus } from './services/api-verlauf-nachzug.js';
+export type { ApiNachzugSitzung, ApiNachzugErmittlung } from './services/api-verlauf-nachzug.js';
+// P22-T178: Lauf-Herkunft je Agent (api/cli/codex + Modell) aus dem Wrapper-Status, Schalter agent_lauf_herkunft.
+export { AGENT_LAUF_HERKUNFT_FUNKTION, LAUF_ARTEN, kurzModell, laufHerkunftAus, ermittleLaufHerkunft } from './services/agent-lauf-herkunft.js';
+export type { LaufArt, LaufHerkunft, LaufHerkunftEintrag, LaufHerkunftStand } from './services/agent-lauf-herkunft.js';
+// P3-T16: wiederkehrende Plaene (Schalter wiederkehr_plaene) und die fuenf Standardplaene.
+export { WIEDERKEHR_FUNKTION, leseWiederkehrSchalter, wiederkehrDebug, pruefeDurchlaufEnde, setzeDurchlaufZurueck, pruefeMarke, taskMarken, istEinmalig, istAbschluss } from './services/plan-wiederkehr.js';
+export type { WiederkehrSchalter, WiederkehrDebug } from './services/plan-wiederkehr.js';
+export { STANDARD_PLAENE, planNamensStamm, legeStandardPlaeneAn, standardPlaeneBeiInit } from './services/standard-plaene.js';
+export type { StandardPlanVorlage, StandardTaskVorlage, StandardPlanErgebnis, StandardPlaeneErgebnis } from './services/standard-plaene.js';
+// P22-T179: API-Agent als Arbeitsagent/Koordinator - Freigabe je Identitaet, Schalter api_agenten, Schema 161.
+export {
+  API_AGENTEN_FUNKTION, API_AGENT_ROLLEN, leseApiFreigabe, leseApiAgentenSchalter, pruefeApiAgentenSchalter, setzeApiFreigabe, entferneApiFreigabe,
+  pruefeApiFreigabeLeser, pruefeAgentFreigabeTx, apiFreigabeHeartbeat, apiAgentenStand, apiRahmenFuerIdentitaet,
+} from './services/api-agent-freigabe.js';
+export type { ApiFreigabe } from './services/api-agent-freigabe.js';
+export { API_AGENT_FREIGABEN_SCHEMA_SQL } from './db/api-agent-freigaben-schema.js';
+// P22-T183: API-Agenten-Lauf im API-Prozess (Laeufe, PG-Verlauf, Eingang, Turns, Lauf-Einstellwerte, Preisstand), Schema 164.
+export { API_AGENT_LAUF_SCHEMA_SQL } from './db/api-agent-lauf-schema.js';
+// P22-T176: Anthropic-API-Key aus der Web-UI (verschluesselt im Server-Tresor, Schalter hauptagent_api_key_webui), Schema 160.
+export {
+  API_KEY_WEBUI_FUNKTION, API_KEY_ENV, API_KEY_FORM,
+  // P22-T179 Nachtrag: optionale Workspace-ID als Header anthropic-workspace-id.
+  API_WORKSPACE_ENV, API_WORKSPACE_HEADER, API_WORKSPACE_HINWEIS, anthropicWorkspaceId, anthropicKopfzeilen, istWorkspaceFehlt, leseApiKeySchalter, setzeApiKeySchalter, aktuellerApiKey, leseApiKeyStand, setzeApiKey, entferneApiKey,
+} from './services/api-schluessel-dienst.js';
+export type { ApiKeySchalterStand, ApiKeyAufloesung, ApiKeyStand } from './services/api-schluessel-dienst.js';
+export { API_AGENT_SCHLUESSEL_SCHEMA_SQL } from './db/api-agent-schluessel-schema.js';
 // P22-T58 (W2e): Ueberwachung/Neustart der Runtime-Container durch die API (Schalter runtime_ueberwachung), Schema 122.
 export {
   RUNTIME_UEBERWACHUNG_FUNKTION, UEBERWACHTE_RUNTIMES, RUNTIME_UEBERWACHUNG_EINSTELLUNGEN, RUNTIME_UEBERWACHUNG_EINSTELLUNG_NAMEN,
@@ -686,10 +954,22 @@ export {
 } from './services/runtime-ueberwachung.js';
 export type {
   UeberwachteRuntime, RuntimeUeberwachungSchalter, RuntimeUeberwachungEinstellungName, RuntimeUeberwachungWerte, RuntimeUeberwachungEinstellungen,
-  UeberwachungZustand, Massnahme as UeberwachungMassnahme, UeberwachungStand, UeberwachungEreignis, ContainerBeobachtung, RuntimeBeobachtung,
+  UeberwachungZustand, Massnahme as UeberwachungMassnahme, UeberwachungStand, UeberwachungEreignis, ContainerBeobachtung, RuntimeBeobachtung, ProbeDiagnose, ProbeFehlerKlasse,
   Entscheidung as UeberwachungEntscheidung, UeberwachungsDienste, TaktBericht as UeberwachungTaktBericht, FreeAusfuehrer, KettenRuntime, KettenSchritt,
 } from './services/runtime-ueberwachung.js';
+export { leseRuntimeSynapseMods, runtimeModsUmgebung, RUNTIME_SYNAPSE_MODS_FUNKTION } from './services/runtime-synapse-mods.js';
+export type { RuntimeModStand } from './services/runtime-synapse-mods.js';
+export { baueRuntimeModPolicy, runtimeModStartStand, RUNTIME_MOD_PLUGIN } from './services/runtime-mod-policy.js';
+export { leseRuntimeToolAusgabe, RUNTIME_TOOL_AUSGABE_FUNKTION } from './services/runtime-tool-ausgabe.js';
+export { toolAusgabeUmgebung, claudeToolAusgabe, codexToolAusgabe, toolAusgabeTokens, toolResultsGuardQuelle, TOOL_RESULTS_READ_REGEL, pruefeToolAusgabeClaudeVersion } from './services/runtime-tool-ausgabe-regeln.js';
+export type { ToolAusgabeStand, ToolAusgabeWerte } from './services/runtime-tool-ausgabe-regeln.js';
+// P22-T287 Paket 0: Werkzeugergebnisse im API-Lauf kuerzen (Schalter api_tool_ausgabe, Regel codexToolAusgabe, Wert je Identitaet).
+export { API_TOOL_AUSGABE_FUNKTION, API_TOOL_AUSGABE_HINWEIS, API_TOOL_AUSGABE_ZEICHEN_JE_TOKEN, leseApiToolAusgabeGrenze, kuerzeApiWerkzeugInhalt,
+  ueberlaufApiWerkzeugErgebnis, apiUeberlaufBudget, meldeWerkzeugGekuerzt, API_TOOL_AUSGABE_EREIGNIS, API_TOOL_AUSGABE_ABLAGE_FEHLER,
+  TOOL_AUSGABE_SEITEN_FUNKTION, leseToolAusgabeSeitenGrenze, kontextFensterFuerIdentitaet, begrenzeAntwortFuerAgent } from './services/api-tool-ausgabe.js';
+export type { ApiToolAusgabeGrenze, ApiMcpErgebnis, ApiUeberlaufArt, ToolAusgabeSeitenGrenze } from './services/api-tool-ausgabe.js';
 export { RUNTIME_UEBERWACHUNG_SCHEMA_SQL } from './db/runtime-ueberwachung-schema.js';
+export { RUNTIME_KNOTEN_SCHEMA_SQL } from './db/runtime-knoten-schema.js';
 export { AGENT_RUNTIME_AUFTRAEGE_SCHEMA_SQL } from './db/agent-runtime-auftraege-schema.js';
 // P22-T5 (W2b): Runtime-Daemon-Zugang (Service-Token je Runtime, Hostbindung wie Tray), Projekte des Container-Hosts.
 export {
@@ -724,6 +1004,13 @@ export type {
   VerlaufGemessen, VerlaufKontext, VerlaufZug,
 } from './services/hauptagent-verlauf.js';
 export { HAUPTAGENT_VERLAUF_SCHEMA_SQL } from './db/hauptagent-verlauf-schema.js';
+// P22-T123: Tool-Karten im Chat aus tool_calls je Identitaet (Schalter verlauf_tool_karten, Standard AUS).
+export {
+  VERLAUF_TOOL_KARTEN_FUNKTION, leseToolKartenSchalter, ergaenzeToolKarten, ladeToolKarte, toolKarteAusZeile, toolKartenFenster, ordneToolKartenZu,
+  TOOL_KARTEN_EINSTELLUNGEN, leseToolKartenEinstellungen, setzeToolKartenEinstellungen, ausgabenOhneAusloeser, ankerAusPg, toolKarteFuerStrom,
+  type ToolKarte, type ToolKartenDebug, type ToolKartenZeile, type ToolKartenFenster, type ToolKartenWerte, type ToolKartenEinstellung,
+  type ToolKartenEinstellungenStand,
+} from './services/verlauf-tool-karten.js';
 export { rendereToolBild, type ToolBildEingabe, type ToolBildErgebnis, type ToolBildDienste } from './services/hauptagent-bilder.js';
 export { werkzeugBilder, ohneBilddaten, bildVerweisAusAufruf } from './services/werkzeug-bilder.js';
 export type { VerlaufBild } from './services/hauptagent-verlauf.js';
@@ -731,15 +1018,121 @@ export type { VerlaufZugKontext } from './services/hauptagent-verlauf.js';
 export {
   schreibeZustellVerlauf, aktuellerMainLauf, aktuellesMainModell, importiereSitzungsEintraege, pruefeMainKorridor, erzeugeVerlaufUebergabe,
   zugewieseneMainRuntime, MAIN_HANDOFF_TEXT, mainStartkontext, leseVerlaufFuer, AGENT_VERLAUF_ALLE_FUNKTION,
+  schreibeWechselZeile, setzeGemesseneTokens, API_VERLAUF_HAUPTVERLAUF_FUNKTION, leseApiVerlaufHauptverlaufSchalter,
 } from './services/hauptagent-verlauf.js';
 // P22-T82: Spezialisten im Runtime-Container (ort container, Kontingent je Projekt, Schema 127).
 export {
   SPEZIALISTEN_CONTAINER_FUNKTION, SPAWN_ORTE, leseSpawnOrt, runtimeFuerModell, leseContainerKontingent, belegteContainerAgenten,
-  spawneImContainer, spawneBatchImContainer, containerStatus, CONTAINER_ADMIN_ACTIONS, CONTAINER_ADMIN_PARAMETER, istContainerAdminAction,
+  spawneImContainer, spawneRueckfallImContainer, spawneBatchImContainer, containerStatus, CONTAINER_ADMIN_ACTIONS, CONTAINER_ADMIN_PARAMETER, istContainerAdminAction,
   fuehreContainerAdminAus,
 } from './services/agent-container.js';
 export type { SpawnOrt, ContainerKontingent, ContainerSpawnEingabe } from './services/agent-container.js';
 export { AGENT_CONTAINER_SCHEMA_SQL } from './db/agent-container-schema.js';
+// P22-T334: Hilfen beim Anlegen/Starten von Agenten (K4 Spawn-Ort, K6 Stand Agentenverwaltung, K10 Aufruf-Hilfen; je Schalter, Std AUS).
+export {
+  SPAWN_ORT_ABLEITEN_FUNKTION, AGENTENVERWALTUNG_STAND_FUNKTION, AUFRUF_HILFEN_FUNKTION, AGENTENVERWALTUNG_PAKET, AUFRUF_BEISPIELE,
+  waehleSpawnOrt, pcDaemonAbweisung, mitSpawnOrt, agentenverwaltungStand, ergaenzeFehlerHilfen, loeseProjektnameAuf,
+  KONTINGENT_UNBEGRENZT_FUNKTION, KONTINGENT_UNBEGRENZT_WERT, API_RUNTIME_KOORDINATOREN_FUNKTION, API_LAUFWAHL_ROUTE, apiKoordinatorWeg,
+} from './services/agenten-anlage-hilfen.js';
+export type { SpawnOrtWahl, SpawnOrtQuelle, ProjektnameAufloesung } from './services/agenten-anlage-hilfen.js';
+// P22-T113: Startort jedes Agenten (Schalter agent_start_ort, Schema 149).
+export { AGENT_START_ORT_SCHEMA_SQL } from './db/agent-start-ort-schema.js';
+// P22-T118: Wrapper-Ende belegbar (Schema 150, rein additive Diagnose).
+export { WRAPPER_ENDE_SCHEMA_SQL } from './db/wrapper-ende-schema.js';
+// P22-T141: Artefakt-Bewertung (Schema 151, Design-Gedaechtnis global).
+export { ARTEFAKT_BEWERTUNG_SCHEMA_SQL, ARTEFAKT_BEWERTUNG_NOTIFY_SCHEMA_SQL } from './db/artefakt-bewertung-schema.js';
+export {
+  ARTEFAKT_BEWERTUNG_FUNKTION, ARTEFAKT_BEWERTUNG_MELDEN_FUNKTION, BEWERTUNGS_QUELLEN, VORLIEBEN_STANDARD, VORBILD_HTML_MAX, BewertungsFehler,
+  zustandAus, designMerkmale, merkmalText, zerlegeQuellenListe, artefaktBewertungSchalter, bewerteArtefakt, leseBewertungen,
+  leseDesignVorlieben, ladeBewertungHtml, verknuepfeVersuch, designVorliebenZahlen, designVorliebenZeile,
+  // P22-T147: Bewertung am genutzten Artefakt
+  bewertungFuerArtefakt, bewertungsHinweisText,
+  // P22-T161: Top-Artefakte je Projekt (Schema 156: NOTIFY synapse_artefakt_bewertung)
+  ARTEFAKT_BEWERTUNG_KANAL, TOP_ARTEFAKTE_STANDARD, TOP_ZUSTAND_RANG, TOP_SORTIERUNG, topWeg, kommentarVorschau, vergleicheTop, leseTopArtefakte,
+  leseBewertungsSchnappschuss,
+} from './services/artefakt-bewertung.js';
+export type { BewertungsQuelle, Urteil, BewertungsZustand, DesignMerkmale, BewertungsStand, BewertungsEingabe, BewertungsHinweis, TopArtefakt, TopWeg } from './services/artefakt-bewertung.js';
+// P22-T154: Artefakte als Datenvorlagen (Schema 152, Vorlagensprache, Quellen, Rendern je Projekt).
+export { ARTEFAKT_VORLAGEN_SCHEMA_SQL } from './db/artefakt-vorlagen-schema.js';
+// P22-T157: Sitzungsverlaeufe semantisch durchsuchbar (Schema 153, Collection agent_verlauf, Worker verlauf_nachzug, search action verlauf).
+export { VERLAUF_STUECKE_SCHEMA_SQL } from './db/verlauf-stuecke-schema.js';
+// P22-T168: Zitat-Anhaenge im Chat (Schalter chat_zitate, Grenzen chat_zitate_einstellungen, Textblock fuer jede Agentenart).
+export { CHAT_ZITATE_SCHEMA_SQL } from './db/chat-zitate-schema.js';
+export {
+  CHAT_ZITATE_FUNKTION, ZITAT_ARTEN, ZITAT_ART_LABEL, ZITAT_BLOCK_HINWEIS, CHAT_ZITATE_EINSTELLUNGEN, leseChatZitateEinstellungen,
+  setzeChatZitateEinstellungen, leseChatZitateSchalter, pruefeZitate, pruefeChatZitateAnfrage, entschaerfeZitatZeilen, baueZitatBlock,
+  textMitZitaten, zitatAlsVerlaufAnhang, verlaufZitatAnhang, zitateAusVerlaufAnhaengen, mainTurnText,
+} from './services/chat-zitate.js';
+export type {
+  ZitatArt, ChatZitateEinstellung, ChatZitateWerte, ChatZitateEinstellungenStand, ChatZitateSchalter, GeprueftesZitat, ZitatPruefung,
+  ZitatDebug, ZitatAnfrage, VerlaufZitatAnhang,
+} from './services/chat-zitate.js';
+// P22-T168 Punkte 8/9: User-Entscheidung anpinnen (thought als User mit task_id bzw. Plan-Tag, Hinweis an den Bearbeiter).
+export {
+  USER_ENTSCHEIDUNG_TAG, pinneUserEntscheidung, listeUserEntscheidungen, userEntscheidungEmpfaenger, userEntscheidungHinweis,
+} from './services/user-entscheidung.js';
+export type {
+  UserEntscheidungArt, UserEntscheidungZiel, UserEntscheidungSende, UserEntscheidungBezug, UserEntscheidungEintrag, UserEntscheidungFehler,
+} from './services/user-entscheidung.js';
+// P22-T170: Zitat aus einem Lesefenster ohne Chat-/Channel-Herkunft an gewaehlte Agenten (Checkbox-Auswahl, je Empfaenger eine Inbox-Zeile).
+export { ZITAT_EMPFAENGER_MAX, listeZitatEmpfaenger, sendeZitatAnEmpfaenger } from './services/zitat-empfaenger.js';
+export type { ZitatEmpfaenger, ZitatEmpfaengerFehler, ZitatEmpfaengerSende } from './services/zitat-empfaenger.js';
+export {
+  VERLAUF_EINBETTEN_FUNKTION, VERLAUF_SUCHE_FUNKTION, VERLAUF_COLLECTION, VERLAUF_ZERLEGER_VERSION, VERLAUF_SUCHE_PROPERTIES,
+  verlaufZeileText, istGruppenStart, zerlegeVerlauf, teileVerlaufText, schwaerzeVerlaufText, verlaufStueckeAus, verlaufStueckId,
+  verlaufStueckNachzug, leseVerlaufEinbettSchalter, zerlegeVerlaufVon, verlaufVorrangGrund, verlaufNachzugSchritt, verlaufEinbettStatus,
+  sucheVerlauf, sucheVerlaufTool, setzeVerlaufAbhaengigkeitenFuerTests, verlaufEinbettenAlterMs,
+} from './services/verlauf-einbetten.js';
+export type { VerlaufZeileRoh, VerlaufGruppe, VerlaufNachzugErgebnis, VerlaufSucher, VerlaufAbhaengigkeiten } from './services/verlauf-einbetten.js';
+export { renderVorlage, pruefeVorlage, escapeHtml, VORLAGE_GRENZEN, VORLAGE_FILTER } from './services/artefakt-vorlage.js';
+export type { VorlageOptionen, VorlageErgebnis } from './services/artefakt-vorlage.js';
+export {
+  ARTEFAKT_VORLAGEN_FUNKTION, ARTEFAKT_VORLAGEN_LIVE_FUNKTION, ARTEFAKT_AUSWEIS_ZEIGEN_FUNKTION, ARTEFAKT_MODI, ARTEFAKT_VORLAGEN_EINSTELLUNGEN,
+  ArtefaktVorlagenFehler, artefaktVorlagenSchalter, leseArtefaktVorlagenEinstellungen, setzeArtefaktVorlagenEinstellungen,
+  registriereArtefaktQuelle, artefaktQuellenKatalog, pruefeQuellen, kanaeleFuerQuellen, ladeQuellen, darfProjekt, ladeVorlagenZeile,
+  speichereVorlagenArtefakt, renderArtefakt, stelleArtefaktInVerlauf, aktualisiereVerlaufArtefakt, renderungsProjekte,
+  // P22-T169: Zeile 'aktualisiert'/'fehler' im Chat beim Ersetzen.
+  meldeArtefaktImVerlauf,
+  // P22-T165: plan.alle + Schalter artefakt_verweise.
+  ARTEFAKT_VERWEISE_FUNKTION, ladePlanAlle, wegfallReihenfolge,
+} from './services/artefakt-vorlagen.js';
+// P22-T166: Artefakte mit Skript (nur Top-Artefakte) - nur lesende Daten-Bruecke + Schalter artefakt_skripte.
+export {
+  ARTEFAKT_SKRIPTE_FUNKTION, SKRIPT_BRUECKE_OPS, SKRIPT_LESE_ARTEN, SKRIPT_ANFRAGE_MAX_BYTES, ArtefaktSkriptFehler, artefaktSkripteSchalter,
+  enthaeltSkript, skriptUrheber, urheberDarfProjekt, skriptBrueckeStatus, setzeSkriptBrueckeStatusZurueck, artefaktSkriptBruecke,
+} from './services/artefakt-skript-bruecke.js';
+export type { SkriptBrueckeOp, SkriptLeseArt, SkriptUrheber, SkriptBrueckeKontext, SkriptBrueckeErgebnis } from './services/artefakt-skript-bruecke.js';
+export type {
+  ArtefaktModus, ArtefaktQuellDefinition, ArtefaktQuelle, QuellStand, ArtefaktBetrachter, VorlagenZeile, VorlagenEingabe, RenderAnlass,
+  ArtefaktRenderErgebnis, VerlaufArtefakt, ArtefaktVorlagenEinstellungenStand, ArtefaktVorlagenWerte,
+} from './services/artefakt-vorlagen.js';
+export { CONTAINER_ENDE_ARTEN, CONTAINER_HINWEIS_ARTEN, WRAPPER_ENDE_STANDARD, WRAPPER_ENDE_FENSTER_MS, leseWrapperEndeGrenzen, zielBetroffen, bewerteWrapperEnde, vermerkeWrapperEnde, betroffeneWrapper } from './services/wrapper-ende.js';
+export type { WrapperEndeBefund, UeberwachungsEreignisKurz, BetroffenerWrapper, WrapperEndeZiel } from './services/wrapper-ende.js';
+export { AGENT_START_ORT_FUNKTION, START_ORTE, START_ORT_ARTEN, merkeStartOrt, merkeStartOrtAusJob, leseStartOrt, zustellWegFuer, startOrtSchalterAktiv, startOrtAnzeige } from './services/agent-start-ort.js';
+export type { StartOrt, StartOrtArt, StartOrtAnzeige, StartOrtEingabe, StartOrtStand, StartOrtZustellweg } from './services/agent-start-ort.js';
+// P22-T116: Runtime-Agenten-Uebersicht (Schalter runtime_agenten_uebersicht, Std AUS).
+export { RUNTIME_UEBERSICHT_FUNKTION, runtimeVeraltetMs, ortFuer, warnungenFuer, baueRuntimeUebersicht, runtimeUebersichtAktiv, leseRuntimeUebersicht, findeWrapperStatusPerName, WRAPPER_STATUS_URSACHE_FUNKTION, wrapperEndeAnzeige, wrapperStatusUrsacheAktiv } from './services/runtime-agenten-uebersicht.js';
+export type { RuntimeAgentEintrag, RuntimeUebersicht, RuntimeWarnung } from './services/runtime-agenten-uebersicht.js';
+export { RUNTIME_STEUERUNG_FUNKTION, STEUER_AKTIONEN, PROZESS_SIGNALE, STEUER_GRENZEN, steuerAkteurAusAufruf, pruefeSteuerRecht, ladeSteuerZiel, steuereRuntimeAgent, leseRuntimeAgentLog, gleicheProzesseAb, leseRuntimeProzesse, frageProzessAenderungAn, bestaetigeProzessAenderung, jobErfolgreich, jobInhalt, lageVon, lageAbweichung, wartenBisGestoppt, fuehreRuntimeAgentenAktion, RUNTIME_TOOL_AKTIONEN, RUNTIME_TOOL_PROPERTIES } from './services/runtime-agenten-steuerung.js';
+export { RUNTIME_AGENTEN_GRENZEN_STANDARD, grenzenAusWerten, leseRuntimeAgentenGrenzen, runtimeAgentenGrenzenJetzt } from './services/runtime-agenten-grenzen.js';
+export type { SteuerAkteur, SteuerAktion, SteuerZiel, ProzessSignal, RuntimeProzess, ProzessWarnung } from './services/runtime-agenten-steuerung.js';
+// P22-T117: Modell-/CLI-Wechsel fuer Plattform-Agenten (Schalter plattform_agent_modellwechsel, Std AUS).
+export { PLATTFORM_MODELLWECHSEL_FUNKTION, ABO_RUNTIMES, PLATTFORM_LAUF_HEADER, PLATTFORM_LAUF_ENV, modellSichtbarFuerLauf, plattformModellwechselAktiv, kostenArt, kostenEntscheidung, plattformLaufHash, istIdentitaetsLaufSocket, merkeModellAbsicht, bestaetigteStarts, merkeAusweisModellNachStart, spawnSperreNachStop, ausweisModellFuerAnmeldung, wechslePlattformAgentModell } from './services/plattform-agent-modellwechsel.js';
+export type { AusweisModell, ModellwechselEingabe } from './services/plattform-agent-modellwechsel.js';
+export { fuehreStartOrtZustellungenAus, letzterStartOrtZustellStand, leseStartOrtZustellWerte } from './services/agent-startort-zustellung.js';
+export type { StartOrtZustellStand, StartOrtZustellAgent } from './services/agent-startort-zustellung.js';
+export { fuehreIdentitaetsZustellungAus } from './services/hauptagent-zustellung.js';
+// P22-T134: Mod-Inbox (interaktive Sitzungen ohne Wrapper ueber eine Claude-Code-Mod am lokalen Daemon).
+export { MOD_INBOX_VORPRUEFUNG_FUNKTION, MOD_INBOX_PRUEF_MAX, leseModInboxVorpruefung, pruefeModInboxErledigt, type ModInboxVorpruefung } from './services/mod-inbox.js';
+export { MOD_INBOX_FUNKTION, MOD_TURN_WARTE_MS, modInboxSchalterAktiv, meldeModSitzung, fuehreModInboxZustellungenAus, modInboxStand, vergesseModInboxStand } from './services/mod-inbox.js';
+// P22-T144: Quittung zugestellter Nachrichten (Schalter inbox_quittung) und Freigabe verwaister Zustell-Jobs.
+export {
+  INBOX_QUITTUNG_FUNKTION, inboxQuittungAktiv, inboxQuittungIrgendwoAktiv, quittungsId, leseQuittungsIds, quittiereZustellungen,
+  leseZustellungPerQuittung, quittungsAntwort, offeneQuittungen, baueErinnerungsText, stelleErinnerungZu,
+} from './services/inbox-quittung.js';
+export type { QuittierErgebnis, OffeneQuittung, OffeneQuittungen, ErinnerungErgebnis } from './services/inbox-quittung.js';
+export { gibVerwaisteZustellJobsFrei } from './services/specialist-queue.js';
+export type { ModInboxAgent, ModInboxTakt } from './services/mod-inbox.js';
 // P22-T79: Sonderstellung des Main (Lesezugriff auf alle User-Projekte, Lenkhinweise, Schalter Standard EIN).
 export {
   leseMainSchalter, mainIdentitaetDesAusweises, istMainPrincipal, sichtbareUserProjekte, mainHinweisText, mainNurLesenAblehnung,
@@ -762,6 +1155,14 @@ export {
 } from './services/verlauf-tokens.js';
 export type { ModellFamilie, ZaehlVerfahren, TokenZaehlung, TokenZaehlSchalter, Kalibrierung } from './services/verlauf-tokens.js';
 export type { MainLaufOptionen, MainLaufStand, MainStartEingabe, MainTurnErgebnis, RuntimeWechselDienste, MainStopErgebnis } from './services/hauptagent-lauf.js';
+// P22-T114: Wake-Frist des Main-Turns (Schalter main_turn_wake_frist).
+export { MAIN_TURN_WAKE_FRIST_FUNKTION, MAIN_WAKE_PUFFER_MS, mainWakeFrist } from './services/hauptagent-lauf.js';
+// P22-T119: Zielmodell, Laufbindung modell_bestaetigt, echter wake-Absender.
+export { modellNachBezeugung } from './services/agent-selbstfelder.js';
+export { MODELL_LAUF_BINDUNG_FUNKTION, modellLaufBindungAktiv } from './services/plattform-agent-modellwechsel.js';
+export { WAKE_ECHTER_ABSENDER_FUNKTION, WAKE_ALT_ABSENDER, waehleWakeAbsender, wakeAbsenderFuer } from './services/wake-absender.js';
+// P22-T120: Antwort geweckter Agenten identitaetsadressiert an den Wecker.
+export { WAKE_ANTWORT_IDENTITAET_FUNKTION, wakeAntwortIdentitaetAktiv, rueckadresseAusPrincipal, merkeWakeRueckadresse, rueckadresseFuer, wakeRueckadresseVorab, projektfreiesLesenErlaubt, wakeReihenfolge } from './services/wake-rueckadresse.js';
 // P22-T73: Warteschlange des Main-Chats (Schalter main_warteschlange, Verlauf-Status 'wartet').
 export {
   MAIN_WARTESCHLANGE_FUNKTION, NICHT_ERREICHT_CODES, leseWarteschlangeSchalter, setzeWarteschlangeSchalter, warteschlangeAktiv,
@@ -796,6 +1197,10 @@ export { AGENT_AUSWEIS_PROJEKTE_SCHEMA_SQL } from './db/agent-ausweis-projekte-s
 export type { ProfilTokenAbruf, WebUiKoordinatorToken } from './services/agent-token-abruf.js';
 export { W1B_ADMIN_ACTIONS, W1B_ADMIN_PARAMETER, istW1bAdminAction, fuehreW1bAdminAus, w1bFehlerStatus } from './services/agent-profil-admin.js';
 export type { W1bAdminAction } from './services/agent-profil-admin.js';
+// P23-T10: admin schlank - Katalogsuche, Setzen nur Diff, freie Namen statt grosser enums.
+export { ADMIN_SUCHE_PARAMETER, KATALOG_SKILL, sucheKatalog, aehnlicheNamen, katalogAntwort, ohneGrosseEnums, katalogSucheDiagnose, leseKatalogSuchWerte } from './services/admin-katalog-suche.js';
+export type { KatalogEintrag, KatalogSuchWerte, KatalogSuchErgebnis } from './services/admin-katalog-suche.js';
+export { fuehreAdminSchlankAus, adminUnbekannteAktion, ADMIN_KATALOG_AKTIONEN, PROFIL_SCHALTER_ZWECK, katalogBereich } from './services/admin-schlank.js';
 export { AGENT_PROFIL_SCHEMA_SQL } from './db/agent-profil-schema.js';
 // Paket B: Anmeldung/Koordinatorliste/Fortsetzung; registerChatAgent = Legacy-Register + additives Schattenprofil (nur bei EIN).
 export {
@@ -809,8 +1214,8 @@ export type { ErsterKoordinatorAusgabe, LegacyAnmeldung } from './services/agent
 // PA-1: unbekannte Tool-Parameter melden statt still verwerfen.
 // Liegt in core, weil BEIDE Strecken (stdio-MCP und REST) dieselbe Pruefung brauchen —
 // zwei Kopien waeren genau die Doppelpflege, gegen die der Fix gebaut wurde.
-export { pruefeUnbekannteParameter, baueErlaubteParameter } from './services/unbekannte-parameter.js';
-export type { ParameterBefund } from './services/unbekannte-parameter.js';
+export { pruefeUnbekannteParameter, baueErlaubteParameter, baueJsonParameterTypen, koerziereJsonParameter } from './services/unbekannte-parameter.js';
+export type { ParameterBefund, JsonParameterTyp } from './services/unbekannte-parameter.js';
 
 // Tool-Call Activity-Log (zentraler Audit-Store fuer shell(action:"activity"))
 export { logToolCall, isMutationAction, queryToolCalls, expireOldToolCalls } from './services/tool-call-log.js';
@@ -852,11 +1257,33 @@ export {
 } from './services/agent-entfernung.js';
 export type { EntfernungKandidat, EntfernungAusnahme, EntfernungErmittlung, EntfernungSchalter, EntfernungSchwelle, ArchivVerweis } from './services/agent-entfernung.js';
 export { AGENT_ENTFERNUNG_SCHEMA_SQL, AGENT_UMBENENNUNG_SCHEMA_SQL } from './db/agent-entfernung-schema.js';
+// P27-T11: Altbestand in Warteschlangen ausblenden (admin warteschlangen_aufraeumen).
+export { WARTESCHLANGEN_ALTBESTAND_SCHEMA_SQL, WARTESCHLANGEN_ALTBESTAND_COEDIT_SCHEMA_SQL } from './db/warteschlangen-altbestand-schema.js';
+export { WS_ALTBESTAND_FUNKTION, WS_ALTBESTAND_ADMIN_ACTIONS, WS_ALTBESTAND_ADMIN_PARAMETER, istWsAltbestandAdminAction, fuehreWsAltbestandAdminAus, ermittleWsAltbestand, leseWsAltbestandStatus, inboxNichtAusgeblendet } from './services/warteschlangen-altbestand.js';
+// P22-T173: Identitaet umbenennen (Ausweis bleibt), fruehere Namen als Aliase.
+export { AGENT_UMBENENNUNG_FUNKTION, AGENT_NAME_MUSTER, pruefeNeuenAgentNamen, benenneIdentitaetUm } from './services/agent-umbenennung.js';
+export type { UmbenennungErgebnis } from './services/agent-umbenennung.js';
+export { aliaseFuerNamen, aliaseDerIdentitaet, aliasAufloesung, aliasReserviertFuer, leereAliasCache } from './services/agent-namens-alias.js';
+export type { NamensAlias } from './services/agent-namens-alias.js';
+export { AGENT_NAMENS_ALIAS_SCHEMA_SQL } from './db/agent-namens-alias-schema.js';
 // P22-T87 S1: Anmelde-Uebersicht je Agent (admin anmeldungen, Schalter agent_anmeldungen).
 export {
   AGENT_ANMELDUNGEN_FUNKTION, AGENT_ANMELDUNGEN_ADMIN_ACTIONS, AGENT_ANMELDUNGEN_ADMIN_PARAMETER, ANMELDUNG_WEGE,
   istAgentAnmeldungenAdminAction, fuehreAgentAnmeldungenAdminAus, leseAnmeldungen, leseAnmeldungenSchalter,
 } from './services/agent-anmeldungen.js';
+// P10-T90: Zwangs-Pin (Pflicht-Memory an Stamm, Schreibsperre bis memory read; Schalter zwangs_pin, admin zwangs_pins, Schema 181).
+export {
+  ZWANGS_PIN_FUNKTION, ZWANGS_PIN_FEHLER, ZWANGS_PIN_HINWEIS_FELD, ZWANGS_PIN_ADMIN_ACTIONS, ZWANGS_PIN_ADMIN_PARAMETER, ZWANGS_PIN_MODI,
+  istZwangsPinAdminAction, fuehreZwangsPinAdminAus, pruefeZwangsPin, quittiereZwangsPinLesen, zwangsPinAntwortErfolgreich, zwangsPinGeltung,
+  zwangsPinArt, sammleZwangsPinPfade, ladeZwangsPins, treffendeZwangsPins, stammRegex, stammPasst, stammSpezifitaet, normalisierePinPfad,
+  leereZwangsPinCache, initialisiereZwangsPinHinweise, zwangsPinHinweise, ermittleZwangsPinMerkmale, pinKurzfassung, PFLICHT_TAG, PFLICHT_KURZ_TAG,
+  ZWANGS_PIN_HINWEIS_QUELLE, pruefePflichtTagSchutz, PFLICHT_TAG_FEHLER,
+} from './services/zwangs-pin.js';
+export type { ZwangsPin, ZwangsPinAufrufer, ZwangsPinErgebnis, ZwangsPinGeltung, ZwangsPinGeltungsArt, ZwangsPinArt, ZwangsPinMerkmale } from './services/zwangs-pin.js';
+export { ZWANGS_PIN_SCHEMA_SQL } from './db/zwangs-pin-schema.js';
+// P22-T287: Produkt-Schalter je Agent (Ebenen identitaet/agent/typ).
+export { AGENT_PROFIL_SCHALTER_ZIEL_SCHEMA_SQL } from './db/agent-profil-schalter-ziel-schema.js';
+export * from './services/agent-profil-schalter-ziel.js';
 export type { AnmeldungWeg, AnmeldungKontext, AnmeldungenAbfrage, AnmeldungenSchalter } from './services/agent-anmeldungen.js';
 export type { KorridorPruefung } from './services/specialist-respawn.js';
 
@@ -1035,6 +1462,7 @@ export {
   planRefVon,
   hinweisPlaene,
   planIndex,
+  schliesseDurchlaufAb,
 
   addTask,
   updateTask,
@@ -1196,6 +1624,8 @@ export {
   NAVIGATIONSSCHWELLE,
   // Inbox
   postToInbox,
+  // P22-T210: Empfaengerpruefung am Tool-Eingang (Schalter inbox_empfaenger_pruefen).
+  InboxEmpfaengerFehler, INBOX_EMPFAENGER_FUNKTION, inboxEmpfaengerBekannt,
   checkInbox,
   getNewInboxMessages,
   getInboxHistory,
@@ -1292,6 +1722,8 @@ export {
   removeWrapperStatus,
 } from './services/wrapper-status.js';
 export { setzeHeartbeatKonfiguration, setzeHeartbeatBeimSpawn, steuereHeartbeat } from './services/wrapper-status.js';
+// P22-T188: Heartbeat im Chatfenster (Koordinator ueber koordinator_heartbeat, Unteragent ueber den laufenden Wrapper; nur User).
+export { leseAgentHeartbeatFenster, setzeAgentHeartbeatFenster, UNTERAGENT_HEARTBEAT_FUNKTION } from './services/agent-heartbeat-fenster.js';
 // Thought-Kurz-IDs + PG als Quelle der Wahrheit (P10-T28)
 export { holeThoughtsMitProblemen, aendereThoughtPerId, loescheThoughtsPerId } from './services/thoughts.js';
 export type { ThoughtIdProblem, LoeschErgebnis } from './services/thoughts.js';
@@ -1638,6 +2070,7 @@ export {
   updateFileReservations,
   listFileReservations,
   normalizeReservationFilePaths,
+  waehleReservierungsDateiliste,
   findForeignActiveReservationPrimaries,
   getDirectWriteReservationHint,
   getReservationTtlConfig,

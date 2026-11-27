@@ -260,8 +260,7 @@ export async function startServer(): Promise<void> {
     if (process.env.WORKSPACE_MAX_CONCURRENT) wsCfg.maxConcurrent = parseInt(process.env.WORKSPACE_MAX_CONCURRENT, 10);
     if (process.env.WORKSPACE_IDLE_MINUTES) wsCfg.idleStopMinutes = parseInt(process.env.WORKSPACE_IDLE_MINUTES, 10);
     await initWorkspaceOrchestrator(wsCfg);
-    const { installTypWorkspacePruefer } = await import('./services/typen-pruefung-workspace.js');
-    installTypWorkspacePruefer();
+    // P16-T24: die Plan-Typpruefung laeuft im Pruef-Container (pruef-container.ts), nie mehr im Projekt-Workspace.
   } else {
     console.log('[Synapse API] Workspace-Orchestrator per WORKSPACE_DISABLED=1 ausgeschaltet');
   }
@@ -300,9 +299,11 @@ export async function startServer(): Promise<void> {
   }
 
   // P16-T5: Pruef-Container (Stufe S3) fuer Sprachen ausserhalb des Node-Prozesses (E1: Rust). Die API verwaltet
-  // ihn selbst ueber docker.sock (Start bei Bedarf, Idle-Stop, Neustart nach Absturz), siehe services/pruef-container.ts.
+  // ihn selbst ueber docker.sock (laeuft dauerhaft: Start beim API-Start bzw. ersten Auftrag, kein Idle-Stop - P16-T24
+  // PRUEFCONTAINER_IDLE_MIN Standard 0 -, Neustart nach Absturz; innen schalten sich nur die Pruefer an/aus). EIN Container
+  // fuer alle Pruefarten inkl. Plan-Typpruefung (P16-T24), siehe services/pruef-container.ts.
   // Ohne Docker oder ohne Image (docker build -t synapse-pruefcontainer:latest docker/synapse-pruefcontainer) bleibt
-  // es bei Stufe 1. Notaus: PRUEFCONTAINER=0. Limits: PRUEFCONTAINER_MEM_MB (256), PRUEFCONTAINER_CPUS (1).
+  // es bei Stufe 1. Notaus: PRUEFCONTAINER=0. Limits: PRUEFCONTAINER_MEM_MB (Standard 0 = keine Speichergrenze, P16-T26), PRUEFCONTAINER_CPUS (1).
   try {
     const { registriereContainerSyntaxPruefer } = await import('./services/pruef-container.js');
     const namen = await registriereContainerSyntaxPruefer();
@@ -315,6 +316,14 @@ export async function startServer(): Promise<void> {
   // wenn KEIN lokaler FileWatcher-Daemon laeuft — Files die via files-Tool / Web-KI
   // in code_files landen, werden hier nachgezogen + code_intel sieht sie.
   // ENV: PARSER_LOOP_DISABLED=1 (default an); PARSER_LOOP_INTERVAL_MS (default 30000).
+  // P27-T1: Kern-Warteschlangen (embedding_queue) beim Start anmelden, nicht erst beim ersten intern-Aufruf (Stau-Waechter).
+  {
+    const { setzeWarteschlangenProzess, meldeKernWarteschlangenAn, meldeStauAdapterAn } = await import('@synapse/core');
+    setzeWarteschlangenProzess('api');
+    meldeKernWarteschlangenAn();
+    // P27-T4/T5/T6: zustand()-Adapter (Prozess-Warteschlangen, PG-Warteschlangen, Daemon-Erreichbarkeit); nur lesend.
+    meldeStauAdapterAn('api');
+  }
   if (process.env.PARSER_LOOP_DISABLED !== '1') {
     const { initParserWorker } = await import('./services/parser-worker.js');
     const pwCfg: Record<string, unknown> = {};
@@ -597,7 +606,10 @@ export async function startServer(): Promise<void> {
     const shareLoop=starteShareScanner();
     const {starteAssetRetention}=await import('@synapse/core');
     const retentionLoop=shareCfg.aktiv?starteAssetRetention():null;
-    server.addHook('onClose',async()=>{await shareLoop.beende();await retentionLoop?.beende();stopProjektScanner();});
+    // P22-T206: verwaiste staged-Publikationssperren (nur mit Besitzernachweis, nur Projekte mit Schalter asset_publish_recovery).
+    const {starteAssetSperrenRecovery}=await import('@synapse/core');
+    const sperrenLoop=shareCfg.aktiv?starteAssetSperrenRecovery():null;
+    server.addHook('onClose',async()=>{await shareLoop.beende();await retentionLoop?.beende();await sperrenLoop?.beende();stopProjektScanner();});
   }
   // A12: leichte dauerhafte PG-Aufträge; ausschließlich bestätigte Share-Revisionen.
   const {starteAssetInspektion}=await import('@synapse/core');
@@ -614,6 +626,27 @@ export async function startServer(): Promise<void> {
   const {initToolLifecycle,closeToolLifecycle} = await import('./services/tool-lifecycle-runtime.js');
   initToolLifecycle();
   server.addHook('onClose',async()=>{closeToolLifecycle();});
+  // P27-T2: Stau-Waechter der Warteschlangen (Schalter warteschlangen_stau, Standard AUS = nur Schalter lesen, Altverhalten).
+  //   SYNAPSE_WARTESCHLANGEN_STAU_DISABLED=1 - Notbremse: Waechter startet nicht (zusaetzlich pausierbar ueber intern(worker_*)).
+  if (process.env.SYNAPSE_WARTESCHLANGEN_STAU_DISABLED !== '1') {
+    const { starteStauWaechter } = await import('@synapse/core');
+    const stauWaechter = starteStauWaechter();
+    server.addHook('onClose', async () => { await stauWaechter.beende(); });
+  }
+  // P22-T183 B6: API-Agenten laufen IM API-Prozess (Lauf-Verwaltung, Schalter api_agenten_lauf_intern je Projekt, Standard AUS).
+  //   SYNAPSE_API_AGENTEN_LAUF_DISABLED=1 - Notbremse: Worker startet nicht (zusaetzlich pausierbar ueber intern(worker_*)).
+  if (process.env.SYNAPSE_API_AGENTEN_LAUF_DISABLED !== '1') {
+    const { starteApiAgentLauf } = await import('./services/api-agent-lauf.js');
+    const { registriereWorker, workerPausiert, registriereInternQuelle, aktualisiereOpenRouterPreise } = await import('@synapse/core');
+    const apiLauf = starteApiAgentLauf({ pausiert: () => workerPausiert('api_agenten_lauf') !== null });
+    registriereWorker({ name: 'api_agenten_lauf', beschreibung: 'P22-T183 API-Agenten-Turns im API-Prozess (Takt 2 s, nur Schalter api_agenten_lauf_intern EIN)', durchlauf: () => apiLauf.takt() });
+    registriereInternQuelle('api_agenten_lauf', () => apiLauf.zustand());
+    // OpenRouter-Preise aus dem Katalog (Entscheid O2); ein Fehler aendert nichts, Ergebnis im Debug.
+    void aktualisiereOpenRouterPreise()
+      .then((p) => apiLauf.merkePreisabgleich({ zeitpunkt: p.zeitpunkt, zeilen: p.zeilen.map((z) => ({ alias: z.alias, status: z.status, fehler: z.fehler ?? null })) }))
+      .catch((err: unknown) => apiLauf.merkePreisabgleich({ fehler: err instanceof Error ? err.message : String(err) }));
+    server.addHook('onClose', async () => { await apiLauf.beende(); });
+  }
 
   try {
     await server.listen({

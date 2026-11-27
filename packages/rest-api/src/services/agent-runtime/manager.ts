@@ -1,11 +1,14 @@
+import { leseApiLaufWahl, mitApiWahlSperre, type ApiLaufWahl } from '@synapse/core';
 import { AgentRuntimeRepository } from './repository.js';
 import { CodexRuntimeDriver } from './codex-driver.js';
 import { ClaudeRuntimeDriver } from './claude-driver.js';
 import { FreeModelPoolDriver } from './free-pool-driver.js';
 import { TerminalSessionRegistry } from './terminal-sessions.js';
+import { starteRuntimeKnotenVermittler } from '../runtime-knoten-vermittler.js';
 import type { AgentRuntimeDriver, MainAgentSession, RuntimeName, RuntimeStatus } from './types.js';
 import { leseHauptagentSchalter, stelleMainIdentitaetSicher, fuehreRuntimeWechselAus, fuehreZustellungAus, hauptagentIdentitaetsId, istMainLaufRuntime } from '@synapse/core';
 import { fuehreMainWarteschlangeAus, warteschlangeAktiv } from '@synapse/core';
+import { fuehreStartOrtZustellungenAus, fuehreModInboxZustellungenAus } from '@synapse/core';
 import { registriereCliModellKatalog, standardModellFuerRuntime, type CliModellRuntime, type StandardModellWahl } from '@synapse/core';
 import {
   fuehreUeberwachungsTaktAus, leseRuntimeUeberwachungWerte, registriereUeberwachungsDienste, fuehreCliUpdatesAus, type UeberwachungsDienste, type UeberwachungTaktBericht,
@@ -51,6 +54,8 @@ export class AgentRuntimeManager {
     this.warteschlangeTimer.unref();
     // P22-T58: Ueberwachung der Runtime-Container (Container nur Prozesshalter, Entscheidungen hier in der API).
     registriereUeberwachungsDienste(this.ueberwachungsDienste);
+    // P24-T23: Hooks der Knoten-Runtime-Auftraege (work_jobs runtime_auftrag) in diesem Prozess anmelden.
+    void starteRuntimeKnotenVermittler().catch((e) => console.error('[agent-runtime] runtime-knoten-vermittler:', (e as Error).message));
     // P22-T62: core prueft/waehlt Main-Modelle an den ausgelesenen CLI-Listen (Schalter hauptagent_cli_modelle).
     registriereCliModellKatalog(async (runtime) => {
       const l = await this.driver(runtime).modelle!();
@@ -74,10 +79,11 @@ export class AgentRuntimeManager {
       if (!d.beobachte) throw new Error('Runtime ohne Container: ' + runtime);
       return d.beobachte(o);
     },
-    starteContainer: async (runtime) => { await this.driver(runtime).start(); },
+    starteContainer: async (runtime) => { await this.nurAusdruecklichAufKnoten(runtime, 'container_start'); await this.driver(runtime).start(); },
     neustartContainer: async (runtime) => {
       const d = this.driver(runtime);
       if (!d.neustart) throw new Error('Runtime ohne Container: ' + runtime);
+      await this.nurAusdruecklichAufKnoten(runtime, 'container_restart');
       await d.neustart();
     },
     mainRuntime: async () => (await this.repository.getAssignedMain())?.runtime ?? null,
@@ -89,6 +95,12 @@ export class AgentRuntimeManager {
       return d.cliUpdate(o);
     },
   };
+
+  /** P24-T23: Runtimes auf einem Tray-Knoten startet/restartet nur ein ausdruecklicher Auftrag (User), nie die Ueberwachung. */
+  private async nurAusdruecklichAufKnoten(runtime: string, massnahme: string): Promise<void> {
+    const ort = await (this.driver(runtime) as { ort?: () => Promise<string> }).ort?.().catch(() => 'lokal');
+    if (ort === 'knoten') throw new Error(`runtime_knoten_nur_ausdruecklich: ${massnahme} fuer '${runtime}' auf einem Tray-Knoten nur auf ausdruecklichen Auftrag`);
+  }
 
   private planeUeberwachung(ms: number): void {
     if (this.beendet) return;
@@ -135,6 +147,11 @@ export class AgentRuntimeManager {
 
   /** P22-T6: Nachrichten an den Main (inbox/chat/channel/event) ueber den Container-Daemon zustellen. */
   private async zustellTakt(): Promise<void> {
+    // P22-T113 Stufe 2: alle uebrigen Agenten ueber den Daemon ihres Startorts (Schalter agent_start_ort, eigene Drossel,
+    // je Identitaet nie parallel). Ohne await: lange Modell-Zuege halten die Main-Zustellung nicht auf. Wirft nie.
+    void fuehreStartOrtZustellungenAus();
+    // P22-T134: interaktive Sitzungen ohne Wrapper ueber die Mod-Inbox ihres PC-Daemons (Schalter mod_inbox). Wirft nie.
+    void fuehreModInboxZustellungenAus();
     if (this.zustellLaeuft) return;
     this.zustellLaeuft = true;
     try {
@@ -219,13 +236,32 @@ export class AgentRuntimeManager {
     return this.mainAssignment();
   }
 
-  async mainAssignment(): Promise<{ runtime: RuntimeName | null; status: RuntimeStatus | null }> {
+  async mainApiWahl(): Promise<{ identity_id: string; wahl: ApiLaufWahl } | null> {
+    const id = await hauptagentIdentitaetsId();
+    const wahl = id ? await leseApiLaufWahl(id) : null;
+    return id && wahl ? {identity_id:id,wahl} : null;
+  }
+
+  async mainAssignment(): Promise<{ runtime: RuntimeName | null; status: RuntimeStatus | null; api_lauf?: { identity_id: string; wahl: ApiLaufWahl } }> {
+    const api = await this.mainApiWahl();
+    if (api) return {runtime:null,status:null,api_lauf:api};
     const config = await this.repository.getAssignedMain();
     if (!config) return { runtime: null, status: null };
     return { runtime: config.runtime, status: await this.driver(config.runtime).status() };
   }
 
   async createMainSession(runtime?: RuntimeName): Promise<MainAgentSession> {
+    const api = await this.mainApiWahl();
+    if (api) {
+      if (api.wahl.phase!=='aktiv') throw new Error('api_wechsel_nicht_bereit');
+      // Bestehende Session-Tabelle hat CLI-Runtime als Transport-Schluessel. Keine CLI-Readiness, kein Containerstart:
+      // context.laufart/api-Modell + Identitaetswahl steuern den separaten API-Ausfuehrungsweg.
+      const carrier = (await this.repository.getAssignedMain())?.runtime ?? 'claude';
+      if (!(await this.repository.get(carrier))) await this.repository.ensureClaude();
+      const session = await this.repository.createSession(carrier,api.identity_id);
+      await this.repository.updateSession(session.id,{runtimeSessionId:null,context:{laufart:'api',modell:api.wahl.modell}});
+      return {...session,runtimeSessionId:null,context:{laufart:'api',modell:api.wahl.modell}};
+    }
     const assigned = (await this.repository.getAssignedMain())?.runtime;
     if (!assigned) throw new Error('Dem Main-Agenten ist noch keine Runtime zugewiesen');
     if (runtime && runtime !== assigned) throw new Error('Nur die aktuell zugewiesene Main-Agent-Runtime darf Sessions starten');
@@ -279,9 +315,14 @@ export class AgentRuntimeManager {
   }
 
   async markSessionRunning(id: string): Promise<void> {
-    if (!await this.repository.claimSession(id)) {
-      throw new Error('Main-Agent-Sitzung verarbeitet bereits eine Nachricht');
-    }
+    const session = await this.getMainSession(id);
+    const claim = async () => {
+      const w = session.identityId ? await leseApiLaufWahl(session.identityId) : null;
+      if(w && w.phase!=='aktiv') throw new Error('api_wechsel_nicht_bereit');
+      if (!await this.repository.claimSession(id)) throw new Error('Main-Agent-Sitzung verarbeitet bereits eine Nachricht');
+    };
+    if(session.identityId) await mitApiWahlSperre([session.identityId],claim);
+    else await claim();
   }
 
   async completeSession(id: string, runtimeSessionId: string | null, context: Record<string, unknown> | null): Promise<void> {

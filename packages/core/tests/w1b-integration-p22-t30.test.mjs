@@ -171,7 +171,7 @@ try{
   check(!/sai_[a-z0-9]{1,64}/.test(txt(reg)),'Anmeldung liefert KEINEN Ausweis');
   const th=await rest('thought',{action:'add',project:P,content:'T30 Legacy-Thought von L',source:L,agent_id:L});
   check(th.success===true,'L arbeitet normal: thought add ('+txt(th).slice(0,300)+')');
-  check(!txt(th).includes('Agenten-Ausweis ist bereit'),'vor Bestaetigung kein Ausweis-Hinweis');
+  check(!txt(th).includes('Agenten-Kennung ist bereit'),'vor Bestaetigung kein Ausweis-Hinweis');
   const pl=await rest('plan',{action:'list',project:P,agent_id:L});
   check(pl.success!==false&&!pl._isError,'L arbeitet normal: plan list');
   await rest('channel',{action:'create',project:P,name:'t30-ch',created_by:K,agent_id:K});
@@ -202,12 +202,12 @@ try{
   check(AUS.test(tokL??'')&&t.gueltig_bis===null&&t.zuletzt_benutzt===null&&t.ausweis_weg==='schatten_bestaetigt','Bestaetigung: Ausweis sofort aktiv, noch unbenutzt');
   const h1=await rest('thought',{action:'search',project:P,query:'T30',agent_id:L});
   check(h1.success!==false&&!h1._isError,'naechster Legacy-Aufruf von L laeuft normal');
-  check(txt(h1).includes('Agenten-Ausweis ist bereit')&&txt(h1).includes(tokL),'... und traegt den Hinweis mit Ausweis');
+  check(txt(h1).includes('Agenten-Kennung ist bereit')&&txt(h1).includes(tokL),'... und traegt den Hinweis mit Ausweis');
   const h1b=await rest('thought',{action:'search',project:P,query:'T30',agent_id:L});
   check(!txt(h1b).includes(tokL),'entprellt: kein Wiederholungshinweis im selben Kontext');
   await pool.query('UPDATE agent_sessions SET sitzung_seit=clock_timestamp() WHERE id=$1 AND project=$2',[L,P]);
   const h2=await rest('thought',{action:'search',project:P,query:'T30',agent_id:L});
-  check(txt(h2).includes('Agenten-Ausweis ist bereit')&&txt(h2).includes(tokL),'nach Kontextverlust (neue Legacy-Sitzung) erneut mit Ausweis');
+  check(txt(h2).includes('Agenten-Kennung ist bereit')&&txt(h2).includes(tokL),'nach Kontextverlust (neue Legacy-Sitzung) erneut mit Ausweis');
   const ob=await rest('admin',{action:'index_stats',project:P,agent_id:L,role:'subagent',sitzung:'fortsetzung',onboarding:true});
   check(!!ob.agentOnboarding&&ob.agentOnboarding.rules?.some(r=>r.name==='regel-pflicht-t30'),'Legacy-Onboarding der neuen Sitzung (index_stats fortsetzung, onboarding:true)');
   // Uebernahme: erster Aufruf mit token
@@ -225,7 +225,7 @@ try{
   check((await pool.query('SELECT 1 FROM agent_identitaet_channel_mitglieder WHERE identity_id=$1 AND channel_id=$2',[iidL,ch])).rowCount===1,'Channel-Mitgliedschaft uebernommen');
   await pool.query('UPDATE agent_sessions SET sitzung_seit=clock_timestamp() WHERE id=$1 AND project=$2',[L,P]);
   const nie=await rest('thought',{action:'search',project:P,query:'T30',agent_id:L});
-  check(!txt(nie).includes(tokL)&&!txt(nie).includes('Agenten-Ausweis ist bereit'),'danach nie wieder Ausweis-Hinweis (auch neue Legacy-Sitzung)');
+  check(!txt(nie).includes(tokL)&&!txt(nie).includes('Agenten-Kennung ist bereit'),'danach nie wieder Ausweis-Hinweis (auch neue Legacy-Sitzung)');
  });
 
  // =====================================================================================================
@@ -255,7 +255,7 @@ try{
   const pend=await ui('GET','/schattenprofile?zustand=pending');
   check(pend.status===200&&!txt(pend.body).includes(s2.id),'S2 nicht mehr in der Liste pending');
   const hl=await rest('thought',{action:'search',project:P,query:'x',agent_id:L2});
-  check(!txt(hl).includes('Agenten-Ausweis ist bereit'),'kein Ausweis-Hinweis fuer erloschenen Schatten');
+  check(!txt(hl).includes('Agenten-Kennung ist bereit'),'kein Ausweis-Hinweis fuer erloschenen Schatten');
  });
 
  // =====================================================================================================

@@ -4,7 +4,7 @@ Kleine Skill-Datenbank im Repo (P23-T5). Wer das Repo uebernimmt, laedt sie in d
 
 - `fall-skills/*.json`: Fall-Skills `fall-<bereich>-<fall>` - je typischem Fall beim Tool-Aufruf ein Skill (Fehlbedienung, Sonderfall, Parameter-Detail). Je Tool eine Uebersicht `fall-<bereich>`.
 - Format: `{ bereich, skills: [{ skill_name, weg: beide|ausweis|legacy, sections: [{ section, content, tags? }] }] }`. Jede Datei braucht eine Section `uebersicht` (Zweck + Ausloeser).
-- `weg`: Inhalte, die sich zwischen Agenten mit Ausweis (token) und ohne Ausweis (agent_id/project/role) unterscheiden, stehen in getrennten Skills. Der Hinweis bei Fehlbedienung waehlt automatisch nach dem Aufrufer.
+- `weg`: Inhalte, die sich zwischen Agenten mit Ausweis (agent_kennung, alter Name token) und ohne Ausweis (agent_id/project/role) unterscheiden, stehen in getrennten Skills. Der Hinweis bei Fehlbedienung waehlt automatisch nach dem Aufrufer.
 
 ## Laden
 

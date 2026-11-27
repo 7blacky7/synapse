@@ -8,6 +8,7 @@ import json
 import os
 import re
 import resource
+import selectors
 import shutil
 import signal
 import socket
@@ -94,6 +95,94 @@ DISC_PY = Path(__file__).with_name("disc.py")
 ALTER_WEG = frozenset({"cue"})
 ROH_ENDUNGEN = (".bin", ".img", ".iso")
 _DISC: Any = None
+
+
+# P18-T103: process-wide latch, deliberately separate from the per-request _STOPP.
+_SIGTERM = 0
+_SIGNAL_BEGINN: float | None = None
+_SIGNAL_WAIT_S = 0.0
+_SIGNAL_POLL_S = GUARD_INTERVAL_S
+_SIGNAL_DEADLINE: float | None = None
+
+
+class SignalStopp(Exception):
+    """Raised only by cooperative checks, never by the signal handler."""
+
+
+def signal_angefordert() -> bool:
+    return _SIGTERM != 0
+
+
+def signal_pruefen() -> None:
+    if signal_angefordert():
+        raise SignalStopp()
+
+
+def signal_handler(signum: int, _frame: Any) -> None:
+    global _SIGTERM, _SIGNAL_BEGINN
+    if not _SIGTERM:
+        # Clock + scalar latches only: no I/O, locks, exceptions or cleanup here.
+        _SIGNAL_BEGINN = time.monotonic()
+        _SIGTERM = signum
+
+
+def signal_frist() -> float | None:
+    """ONE absolute deadline from signal receipt, shared by every cleanup owner."""
+    global _SIGNAL_DEADLINE
+    if not signal_angefordert():
+        return None
+    if _SIGNAL_DEADLINE is None:
+        _SIGNAL_DEADLINE = (_SIGNAL_BEGINN if _SIGNAL_BEGINN is not None else time.monotonic()) + _SIGNAL_WAIT_S
+    return _SIGNAL_DEADLINE
+
+
+def signal_budget(req: dict[str, Any]) -> None:
+    """Only the existing pinned PG projection supplies cleanup time."""
+    global _SIGNAL_WAIT_S, _SIGNAL_POLL_S, _SIGNAL_DEADLINE
+    _SIGNAL_DEADLINE = None
+    snapshot = req.get("einstellungen")
+    values = snapshot.get("werte") if isinstance(snapshot, dict) else {}
+    values = values if isinstance(values, dict) else {}
+    grenzen = req.get("leser_grenzen")
+    grenzen = grenzen if isinstance(grenzen, dict) else {}
+    values = {k: v for k, v in values.items() if isinstance(v, dict)}
+    wait = grenzen.get("wait_ms") if req.get("kommando") == "leser_ausfuehren" else (values.get("prozess_wait_ms") or {}).get("wert")
+    poll = grenzen.get("poll_ms") if req.get("kommando") == "leser_ausfuehren" else (values.get("guard_intervall_ms") or {}).get("wert")
+    _SIGNAL_WAIT_S = int(wait) / 1000 if isinstance(wait, str) and wait.isdecimal() else 0.0
+    _SIGNAL_POLL_S = int(poll) / 1000 if isinstance(poll, str) and poll.isdecimal() and int(poll) > 0 else GUARD_INTERVAL_S
+
+
+def signal_kind_beenden(proc: subprocess.Popen[Any]) -> None:
+    """TERM then bounded KILL/reap, one shared cleanup deadline per request."""
+    global _SIGNAL_DEADLINE
+    deadline = signal_frist()
+    if deadline is None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    try:
+        proc.wait(timeout=max(0, deadline - time.monotonic()) / 2)
+    except subprocess.TimeoutExpired:
+        pass
+    finally:
+        kill_group(proc.pid)
+    # After kill no extra wait budget; a non-reaped child is an explicit failure.
+    proc.wait(timeout=max(0, deadline - time.monotonic()))
+
+
+def signal_abbruch(req: dict[str, Any], antwort: dict[str, Any] | None = None) -> dict[str, Any]:
+    if req.get("kommando") == "leser_ausfuehren":
+        from leser import signal_antwort as leser_signal
+        return leser_signal(antwort)
+    return signal_antwort()
+
+
+def signal_antwort() -> dict[str, Any]:
+    return {"status": "teilweise", "fehlercode": "signal_sigterm", "manifest": [],
+            "retention": {"erhalten": True, "fortsetzbar": False,
+                          "cursor_unbestaetigt": True, "grund": "signal_sigterm"}}
 
 
 def disc_modul() -> Any:
@@ -273,14 +362,17 @@ def sweep_processes() -> int:
     def others() -> list[int]:
         return [int(p.name) for p in Path("/proc").iterdir() if p.name.isdigit() and int(p.name) not in keep and alive(int(p.name))]
     rest = others()
-    deadline = time.monotonic() + 2
+    # Legacy cleanup retains its budget; TERM cleanup shares the pinned deadline.
+    deadline = signal_frist() if signal_angefordert() else time.monotonic() + 2
+    if deadline is None:
+        deadline = time.monotonic()
     while rest and time.monotonic() < deadline:
         for victim in rest:
             try:
                 os.kill(victim, signal.SIGKILL)
             except (ProcessLookupError, PermissionError):
                 pass
-        time.sleep(0.05)
+        time.sleep(min(_SIGNAL_POLL_S, max(0, deadline - time.monotonic())) if signal_angefordert() else 0.05)
         try:  # als PID 1 erben wir verwaiste Kinder und muessen sie einsammeln
             while os.waitpid(-1, os.WNOHANG)[0] > 0:
                 pass
@@ -406,6 +498,7 @@ def scan_output(root: Path, cap: dict[str, int], input_size: int, basis: tuple[i
     neueste_ns = -1
     stack: list[tuple[str, int]] = [(str(root), tiefe0)]
     while stack:
+        signal_pruefen()
         here, depth = stack.pop()
         if depth > cap["max_tiefe"]:
             return "bombe_verdacht", f"max_tiefe ueberschritten: tiefer als {cap['max_tiefe']} Ebenen"
@@ -422,6 +515,7 @@ def scan_output(root: Path, cap: dict[str, int], input_size: int, basis: tuple[i
         except OSError:
             continue
         for entry in entries:
+            signal_pruefen()
             try:
                 if entry.is_dir(follow_symlinks=False):
                     dirs += 1
@@ -508,6 +602,7 @@ def run_isolated(command: list[str], timeout: int, env: dict[str, str], cwd: Pat
     P18-T62: mit guard wird die Ausgabe alle GUARD_INTERVAL_S geprueft. Bei einer Grenzverletzung stirbt die ganze
     Prozessgruppe sofort und GrenzeUeberschritten wird geworfen; die Teilausgabe raeumt run_request.
     """
+    signal_pruefen()
     violation: tuple[str, str] | None = None
     code = -1
     with (job_tmp / ".stdout").open("w+b") as out_stream, (job_tmp / ".stderr").open("w+b") as err_stream:
@@ -516,17 +611,20 @@ def run_isolated(command: list[str], timeout: int, env: dict[str, str], cwd: Pat
         deadline = time.monotonic() + timeout
         try:
             while True:
+                signal_pruefen()
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise subprocess.TimeoutExpired(command, timeout)
                 try:
-                    code = proc.wait(timeout=min(GUARD_INTERVAL_S, remaining) if guard else remaining)
+                    code = proc.wait(timeout=min(_SIGNAL_POLL_S, remaining))
                     break
                 except subprocess.TimeoutExpired:
                     violation = guard() if guard else None
                     if violation:
                         break
         finally:
+            if signal_angefordert():
+                signal_kind_beenden(proc)
             kill_group(proc.pid)
             try:
                 proc.wait(timeout=5)
@@ -754,6 +852,7 @@ def manifest_fuellen(root: Path, cap: dict[str, int], input_size: int, frist: fl
     if _FORTSCHRITT is not None:
         _FORTSCHRITT.gesamt = _FORTSCHRITT.dateien or None
     for current, dirs, files in os.walk(root, followlinks=False):
+        signal_pruefen()
         here = Path(current)
         symlink_dirs = [d for d in dirs if (here / d).is_symlink()]
         if symlink_dirs:
@@ -762,6 +861,7 @@ def manifest_fuellen(root: Path, cap: dict[str, int], input_size: int, frist: fl
         if len(here.relative_to(root).parts) > cap["max_tiefe"]:
             raise GrenzeUeberschritten("bombe_verdacht", "max_tiefe ueberschritten")
         for name in sorted(files):
+            signal_pruefen()
             if cap.get("blockuebernahme") and here == root and name.startswith(".e-"):
                 continue
             path = here / name
@@ -781,6 +881,7 @@ def manifest_fuellen(root: Path, cap: dict[str, int], input_size: int, frist: fl
             digest = hashlib.sha256()
             with path.open("rb") as stream:
                 for chunk in iter(lambda: stream.read(cap.get("lese_block_bytes", 1024 * 1024)), b""):
+                    signal_pruefen()
                     digest.update(chunk)
             entries.append({"pfad": path.relative_to(root).as_posix(),
                             "groesse": size, "sha256": digest.hexdigest()})
@@ -948,9 +1049,8 @@ PE_OVERLAY_MIN = 64 * 1024
 # Spieleigene Daten-Container: erkannt und als Folgeschritt (Parser/Inspektor) vorgemerkt, nicht entpackt.
 SPIEL_CONTAINER = (
     (b"MPQ\x1a", "mpq"), (b"IWAD", "wad"), (b"PWAD", "wad"), (b"PACK", "quake-pak"), (b"BIGF", "ea-big"),
-    (b"\x04\x13\x04\x00\x0c\x00\x00\x00", "siedler3-dat"),
 )
-SPIEL_FORMATE = frozenset(name for _, name in SPIEL_CONTAINER) | {"siedler3-snd", "siedler3-map"}
+SPIEL_FORMATE = frozenset(name for _, name in SPIEL_CONTAINER)
 SATZ_RE = re.compile(r"^(.*?)(\d+)$")
 
 
@@ -1070,9 +1170,6 @@ def container_art(path: Path) -> tuple[str, str | None, str] | None:
             head = stream.read(HEAD_BYTES)
     except OSError:
         return None
-    siedler = siedler3_modul().identify(head, path.suffix)
-    if siedler:
-        return siedler, "siedler3", ""
     if head.startswith(ISC_MAGIC):
         satz = installshield_satz(path)
         if satz:
@@ -1107,6 +1204,7 @@ def dateien_unter(root: Path) -> list[str]:
     """Regulaere Dateien relativ zu root (posix), ohne Symlinks zu folgen."""
     result = []
     for current, dirs, files in os.walk(root, followlinks=False):
+        signal_pruefen()
         here = Path(current)
         dirs[:] = sorted(d for d in dirs if not (here / d).is_symlink())
         for name in sorted(files):
@@ -1190,11 +1288,13 @@ def e_schritt(req: dict[str, Any], job: str, source: Path, cap: dict[str, int]) 
 
     def prozess(argv: list[str], ziel: Path, ende: float, maximum: int) -> None:
         # stdout enthält nur diesen Member bzw. das Inventar. Fristen/Fehler löschen keinen Teilstand.
+        signal_pruefen()
         with ziel.open("xb") as sink:
             proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=sink, stderr=subprocess.DEVNULL,
                                     env=env, cwd=out, start_new_session=True, preexec_fn=file_size_limit(maximum))
             try:
                 while proc.poll() is None:
+                    signal_pruefen()
                     if time.monotonic() >= ende:
                         raise TimeoutError("e_member_deadline")
                     if ziel.stat().st_size > maximum:
@@ -1205,6 +1305,8 @@ def e_schritt(req: dict[str, Any], job: str, source: Path, cap: dict[str, int]) 
                 sink.flush()
                 os.fsync(sink.fileno())
             finally:
+                if signal_angefordert():
+                    signal_kind_beenden(proc)
                 if proc.poll() is None:
                     try:
                         os.killpg(proc.pid, signal.SIGKILL)
@@ -1257,9 +1359,11 @@ def e_schritt(req: dict[str, Any], job: str, source: Path, cap: dict[str, int]) 
 
     try:
         result = journal.ausfuehren(out, source, bindung, cap, auflisten, extrahieren, erkennen,
-                                   importiert_sha=raw.get("importiert_sha"))
+                                   importiert_sha=raw.get("importiert_sha"), stopp=signal_angefordert)
         result["werkzeug_version"] = bindung["werkzeug"]
         return [result]
+    except (SignalStopp, journal.SignalStopp):
+        return [signal_antwort()]
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         return [{"status": "teilweise", "fehlercode": "werkzeug_fehler", "manifest": [],
                  "retention": {"erhalten": True, "fortsetzbar": False, "grund": str(exc),
@@ -1323,42 +1427,6 @@ def entpacke_container(out: Path, rel: str, fmt: str, tool: str, cap: dict[str, 
 
 
 
-# P18-T72: builtin static decoder, same E budgets and manifest as other containers.
-_SIEDLER3: Any = None
-
-
-def siedler3_modul() -> Any:
-    global _SIEDLER3
-    if _SIEDLER3 is None:
-        spec = importlib.util.spec_from_file_location("reverse_siedler3", Path(__file__).with_name("siedler3.py"))
-        if spec is None or spec.loader is None:
-            raise ValueError("siedler3.py fehlt")
-        _SIEDLER3 = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(_SIEDLER3)
-    return _SIEDLER3
-
-
-def siedler3_entpacken(source: Path, out: Path, rel: str, cap: dict[str, int], input_size: int,
-                       deadline: float, meta: dict[str, dict[str, Any]], stand: Bestand | None = None) -> dict[str, Any]:
-    stand = stand or Bestand(out)
-    result = siedler3_modul().extract(source, out, rel, cap, input_size, deadline, limit_violation, stand.zahlen())
-    # P18-T87: Bestand nur um die neuen Dateien (und ihren einen Ordner) ergaenzen statt die Ausgabe neu zu zaehlen.
-    if result["metadaten"]:
-        stand.plus(len(result["metadaten"]), 1, sum((out / p).stat().st_size for p in result["metadaten"]))
-    depth = int(meta.get(rel, {}).get("herkunft", {}).get("tiefe", 0)) + 1
-    for item in result["metadaten"].values():
-        item["herkunft"]["tiefe"] = depth
-    meta.update(result["metadaten"])
-    return {k: v for k, v in result.items() if k != "metadaten"}
-
-
-def siedler3_status(meta: dict[str, dict[str, Any]]) -> dict[str, Any]:
-    results = {p: m["verschachtelt"] for p, m in meta.items()
-               if m.get("verschachtelt", {}).get("werkzeug") == "siedler3"}
-    errors = [v.get("grund") for v in results.values() if v.get("status") != "entpackt"]
-    return {"ergebnisse": results, "fehlercode": errors[0] if errors else None}
-
-
 # P18-T76: same E budgets and manifest/import path; no PE loader or subprocess.
 _PE_RES: Any = None
 
@@ -1397,7 +1465,7 @@ def pe_ressourcen_status(meta: dict[str, dict[str, Any]]) -> dict[str, Any]:
 
 def entpacke_verschachtelt(out: Path, cap: dict[str, int], input_size: int, env: dict[str, str], job_tmp: Path,
                            started: float, ueberspringen: frozenset[str] = frozenset(),
-                           pe_aktiv: bool = False, siedler_aktiv: bool = False) -> tuple[dict[str, dict[str, Any]], bool]:
+                           pe_aktiv: bool = False) -> tuple[dict[str, dict[str, Any]], bool]:
     """Rekursiv bis keine neuen Container auftauchen. Rueckgabe: Zusatzmetadaten je Pfad, vorzeitig beendet.
 
     P18-T87: Die Ausgabe wird einmal gezaehlt (Bestand) und nur um neu Entpacktes ergaenzt; Dateien aus einem entpackten
@@ -1441,8 +1509,6 @@ def entpacke_verschachtelt(out: Path, cap: dict[str, int], input_size: int, env:
             continue
         fmt, tool, grund = art
         eintrag: dict[str, Any] = {"format": fmt}
-        if tool == "siedler3" and not siedler_aktiv:
-            tool, grund = None, "Produktschalter reverse_siedler3 ist AUS"
         if tool is None and grund.startswith("teil_eines_satzes:"):
             eintrag.update(status="teil", grund=grund)
         elif tool is None:
@@ -1450,9 +1516,6 @@ def entpacke_verschachtelt(out: Path, cap: dict[str, int], input_size: int, env:
                            grund="nicht_unterstuetzt:" + fmt, hinweis=grund)
         elif tiefe.get(rel, 0) >= cap["max_verschachtelung"]:
             eintrag.update(status="fehler", grund="tiefenlimit")
-        elif tool == "siedler3":
-            fortschritt_phase("siedler3", rel)
-            eintrag.update(siedler3_entpacken(out / rel, out, rel, cap, input_size, deadline, meta, stand))
         else:
             fortschritt_phase("verschachtelt", rel)
             eintrag.update(entpacke_container(out, rel, fmt, tool, cap, input_size, env, job_tmp, deadline, stand))
@@ -1487,9 +1550,6 @@ def merge_verschachtelt(files: Any, meta: dict[str, dict[str, Any]]) -> None:
             datei["metadaten"] = {**(datei.get("metadaten") or {}), **zusatz}
             if "verschachtelt" in zusatz:
                 datei["art"] = "archiv"
-            elif "siedler3" in zusatz:
-                mime = zusatz.get("mime_type", "")
-                datei["art"] = "asset" if mime.startswith(("image/", "audio/")) else "text" if mime == "application/json" else "binaer"
             elif "pe_ressource" in zusatz:
                 mime = zusatz.get("mime_type", "")
                 datei["art"] = "asset" if mime.startswith("image/") else "text" if mime.startswith("text/") else "binaer"
@@ -1503,11 +1563,11 @@ def merge_verschachtelt(files: Any, meta: dict[str, dict[str, Any]]) -> None:
 
 
 def verschachtelt_isoliert(out: Path, cap: dict[str, int], input_size: int, env: dict[str, str], job_tmp: Path,
-                           started: float, pe_aktiv: bool = False, siedler_aktiv: bool = False) -> tuple[dict[str, dict[str, Any]], bool]:
+                           started: float, pe_aktiv: bool = False) -> tuple[dict[str, dict[str, Any]], bool]:
     """Wie entpacke_verschachtelt, mit eigenem TMPDIR und Prozess-Sweep danach (nach dem Hauptwerkzeug)."""
     job_tmp.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
-        return entpacke_verschachtelt(out, cap, input_size, env, job_tmp, started, pe_aktiv=pe_aktiv, siedler_aktiv=siedler_aktiv)
+        return entpacke_verschachtelt(out, cap, input_size, env, job_tmp, started, pe_aktiv=pe_aktiv)
     finally:
         rest = sweep_processes()
         clean_tmp(job_tmp)
@@ -1598,7 +1658,7 @@ def run_disc(req: dict[str, Any], job: str, cap: dict[str, int], input_size: int
                         teilweise = not entpacke_iso(out, eintrag, cap, input_size, env, job_tmp, hinweise,
                                                      arbeitsende(started, cap)) or teilweise
                 iso = frozenset(p for p, e in meta.items() if (e.get("metadaten") or {}).get("rolle") == "iso")
-                verschachtelt, abgebrochen = entpacke_verschachtelt(out, cap, input_size, env, job_tmp, started, iso, optionen.get("pe_ressourcen") is True, optionen.get("siedler3") is True)
+                verschachtelt, abgebrochen = entpacke_verschachtelt(out, cap, input_size, env, job_tmp, started, iso, optionen.get("pe_ressourcen") is True)
         finally:
             rest = sweep_processes()
             clean_tmp(job_tmp)
@@ -1633,16 +1693,14 @@ def run_disc(req: dict[str, Any], job: str, cap: dict[str, int], input_size: int
             disc_meta(datei)
     merge_verschachtelt(files, verschachtelt)
     pe_status = pe_ressourcen_status(verschachtelt)
-    siedler_status = siedler3_status(verschachtelt)
-    teilweise = teilweise or bool(pe_status["fehlercode"] or siedler_status["fehlercode"])
+    teilweise = teilweise or bool(pe_status["fehlercode"])
     abgebrochen = abgebrochen or _STOPP is not None
     return [
         {"status": "fortschritt", "funktionen_fertig": len(files), "gesamt": len(files)},
         {"status": "teilweise" if teilweise or abgebrochen else "fertig",
-         "fehlercode": pe_status["fehlercode"] or siedler_status["fehlercode"] or ("werkzeug_fehler" if teilweise else abbruch_code(abgebrochen)),
+         "fehlercode": pe_status["fehlercode"] or ("werkzeug_fehler" if teilweise else abbruch_code(abgebrochen)),
          **({"abbruch": _STOPP} if _STOPP else {}),
          "pe_ressourcen": {"aktiv": optionen.get("pe_ressourcen") is True, "stand": optionen.get("pe_ressourcen_stand"), **pe_status},
-         "siedler3": {"aktiv": optionen.get("siedler3") is True, "stand": optionen.get("siedler3_stand"), **siedler_status},
          "werkzeug_version": version, "format": erkennung.format, "spurtabelle": tabelle, "hinweise": hinweise,
          "verschachtelt": verschachtelt_zusammenfassung(verschachtelt),
          "dauer_s": round(time.monotonic() - started, 3), **manifest_wire(files), "ausgabe_bytes": str(size) if cap.get("blockuebernahme") else size},
@@ -1698,10 +1756,19 @@ def normalisierer_rohausgaben(source: Path, out: Path, cap: dict[str, int], env:
 
 
 def run_request(req: dict[str, Any]) -> list[dict[str, Any]]:
+    signal_pruefen()
+    signal_budget(req)
     # P18-T40: separater Vertragsadapter vor jedem E-/S3-/BIB-Pfad.
     if req.get("kommando") == "leser_ausfuehren":
         from leser import ausfuehren
-        return [ausfuehren(req)]
+        return [ausfuehren(req, stopp=signal_angefordert, stopp_frist=signal_frist)]
+    # P18-T97: alte explizite Legacy-Aufträge sichtbar ablehnen, bevor irgendein Ausgabepfad entsteht.
+    legacy_options = req.get("optionen")
+    if req.get("werkzeug") == "siedler3" or (isinstance(legacy_options, dict) and
+            legacy_options.get("siedler3") is True):
+        return [{"status": "fehler", "fehlercode": "format_nicht_unterstuetzt",
+                 "format_detail": "reverse_siedler3_stillgelegt", "manifest": [],
+                 "meldung": "Eingebauter Leser stillgelegt; registrierten externen Leser verwenden."}]
     global _STOPP
     _STOPP = None
     job = job_id(req)
@@ -1713,7 +1780,6 @@ def run_request(req: dict[str, Any]) -> list[dict[str, Any]]:
     raw_options = req.get("optionen")
     optionen: dict[str, Any] = raw_options if isinstance(raw_options, dict) else {}
     pe_aktiv = optionen.get("pe_ressourcen") is True
-    siedler_aktiv = optionen.get("siedler3") is True
     input_size = source.stat().st_size
     if req.get("kommando") == "spurtabelle" and not req.get("werkzeug"):
         # P18-T49: nur die Spurtabelle (kein Schreiben in /arbeit); mit 'werkzeug' bleibt der bisherige Weg.
@@ -1743,11 +1809,7 @@ def run_request(req: dict[str, Any]) -> list[dict[str, Any]]:
             return [{"status": "fehler", "fehlercode": "format_nicht_unterstuetzt", "format_detail": unsupported,
                      "meldung": "Format " + unsupported + " wird noch nicht unterstuetzt", "manifest": []}]
     fmt = detect_format(source) if extract else ""
-    siedler_fmt = siedler3_modul().identify(head_bytes(source, 96), Path(str(req.get("eingabe_name") or source.name)).suffix) if extract else None
-    siedler_only = bool(siedler_fmt and siedler_aktiv)
-    tool = "siedler3" if siedler_only else selected_tool(req, fmt)
-    if siedler_only:
-        fmt = str(siedler_fmt)
+    tool = selected_tool(req, fmt)
     if not tool:
         if extract:
             return [{"status": "fehler", "fehlercode": "nicht_unterstuetzt",
@@ -1759,7 +1821,7 @@ def run_request(req: dict[str, Any]) -> list[dict[str, Any]]:
     if any(out.iterdir()):
         raise ValueError("Ausgabeordner muss leer sein")
     pe_only = extract and fmt == "pe" and pe_aktiv and pe_container(source) is None
-    command = [] if pe_only or siedler_only else command_for(tool, source, out, req, fmt)
+    command = [] if pe_only else command_for(tool, source, out, req, fmt)
     started = time.monotonic()
     job_tmp = TMP_ROOT / job
     shutil.rmtree(job_tmp, ignore_errors=True)
@@ -1776,7 +1838,7 @@ def run_request(req: dict[str, Any]) -> list[dict[str, Any]]:
     preexec = file_size_limit(per_file_limit(cap, input_size)) if extract else None
     try:
         try:
-            if pe_only or siedler_only:
+            if pe_only:
                 code, meldung = 0, ""  # ordinary PE: resources are not an archive for 7zz
             else:
                 fortschritt_phase("iso_entpacken" if fmt in SEVENZIP_TYPES else "werkzeug")
@@ -1803,17 +1865,12 @@ def run_request(req: dict[str, Any]) -> list[dict[str, Any]]:
                 raise GrenzeUeberschritten(*file_limit_violation(cap, input_size))
         if code:
             return [{"status": "fehler", "fehlercode": "werkzeug_fehler", "meldung": meldung}]
-        verschachtelt, abgebrochen = (verschachtelt_isoliert(out, cap, input_size, env, job_tmp, started, pe_aktiv, siedler_aktiv)
+        verschachtelt, abgebrochen = (verschachtelt_isoliert(out, cap, input_size, env, job_tmp, started, pe_aktiv)
                                       if extract else ({}, False))
         if extract and fmt == "pe" and pe_aktiv:
             rel = Path(str(req.get("eingabe_name") or source.name)).name
             fortschritt_phase("pe_ressourcen", rel)
             pe_ressourcen(source, out, rel, cap, input_size, arbeitsende(started, cap), verschachtelt)
-        if siedler_only:
-            rel = Path(str(req.get("eingabe_name") or source.name)).name
-            fortschritt_phase("siedler3", rel)
-            result = siedler3_entpacken(source, out, rel, cap, input_size, arbeitsende(started, cap), verschachtelt)
-            verschachtelt.setdefault(rel, {})["verschachtelt"] = {"format": siedler_fmt, **result}
         if _STOPP is not None:
             return [{"status": "teilweise", "fehlercode": abbruch_code(True), "manifest": [],
                      "retention": {"erhalten": True, "fortsetzbar": False, "grund": _STOPP.get("grund"),
@@ -1826,7 +1883,7 @@ def run_request(req: dict[str, Any]) -> list[dict[str, Any]]:
                  **({"retention": {"erhalten": True, "fortsetzbar": False, "grund": str(exc)}} if extract else {}),
                  "fehlercode": exc.code, "meldung": str(exc), "manifest": [],
                  "dauer_s": round(time.monotonic() - started, 3)}]
-    version = "siedler3 P18-T72" if siedler_only else "pe-ressourcen P18-T76" if pe_only else tool_version(tool)
+    version = "pe-ressourcen P18-T76" if pe_only else tool_version(tool)
     merge_verschachtelt(files, verschachtelt)
     abgebrochen = abgebrochen or _STOPP is not None
     ende: dict[str, Any] = {"status": "teilweise" if abgebrochen else "fertig", "fehlercode": abbruch_code(abgebrochen),
@@ -1839,44 +1896,103 @@ def run_request(req: dict[str, Any]) -> list[dict[str, Any]]:
         if pe_status["fehlercode"]:
             ende.update(status="teilweise", fehlercode=pe_status["fehlercode"])
         ende["pe_ressourcen"] = {"aktiv": pe_aktiv, "stand": optionen.get("pe_ressourcen_stand"), **pe_status}
-        siedler_status = siedler3_status(verschachtelt)
-        if siedler_status["fehlercode"]:
-            ende.update(status="teilweise", fehlercode=siedler_status["fehlercode"])
-        ende["siedler3"] = {"aktiv": siedler_aktiv, "stand": optionen.get("siedler3_stand"), **siedler_status}
         ende["verschachtelt"] = verschachtelt_zusammenfassung(verschachtelt)
     return [{"status": "fortschritt", "funktionen_fertig": len(files), "gesamt": len(files)}, ende]
 
 
 def main() -> int:
-    global _FORTSCHRITT
-    if sys.argv[1:] == ["--self-probe"]:
-        result = self_probe()
-        print(json.dumps(result, ensure_ascii=False, separators=(",", ":")), flush=True)
-        return 0 if result["status"] == "ok" else 1
-    for line in sys.stdin:
-        try:
-            if len(line.encode("utf-8")) > 65536:
-                raise ValueError("Auftrag zu gross")
-            request = json.loads(line)
-            if not isinstance(request, dict):
-                raise ValueError("JSON-Zeile muss ein Objekt sein")
-            # P18-T85: Live-Fortschritt nur fuer die Dauer dieses Auftrags; gestoppt vor jeder Endmeldung.
-            _FORTSCHRITT = Fortschritt.aus_auftrag(request)
-            if _FORTSCHRITT is not None:
-                _FORTSCHRITT.starten()
+    global _FORTSCHRITT, _SIGTERM, _SIGNAL_BEGINN, _SIGNAL_DEADLINE
+    _SIGNAL_BEGINN = _SIGNAL_DEADLINE = None
+    # No installation on import; in particular tests must not acquire the caller's signals.
+    _SIGTERM = 0
+    read_fd, write_fd = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+    old_handler = signal.getsignal(signal.SIGTERM)
+    old_wakeup = signal.set_wakeup_fd(write_fd)
+    signal.signal(signal.SIGTERM, signal_handler)
+    try:
+        if sys.argv[1:] == ["--self-probe"]:
+            result = self_probe()
+            ausgabe(result)
+            return 143 if signal_angefordert() else (0 if result["status"] == "ok" else 1)
+        with selectors.DefaultSelector() as selector:
+            selector.register(read_fd, selectors.EVENT_READ, "signal")
+            selector.register(sys.stdin.fileno(), selectors.EVENT_READ, "stdin")
+            buffer = b""
+            eof = False
+            while not signal_angefordert():
+                if b"\n" not in buffer and not eof:
+                    for key, _ in selector.select():
+                        if key.data == "signal":
+                            os.read(read_fd, 4096)
+                        elif not signal_angefordert():
+                            block = os.read(sys.stdin.fileno(), 65537)
+                            if block:
+                                buffer += block
+                            else:
+                                eof = True
+                    if signal_angefordert():
+                        break
+                if not buffer:
+                    if eof:
+                        break
+                    continue
+                if b"\n" not in buffer and not eof:
+                    if len(buffer) > 65536:
+                        ausgabe({"status": "fehler", "fehlercode": "ungueltiger_auftrag",
+                                 "meldung": "Auftrag zu gross"})
+                        return 1
+                    continue
+                line, separator, buffer = buffer.partition(b"\n")
+                if not separator:
+                    buffer = b""
+                request: dict[str, Any] = {}
+                try:
+                    if len(line) > 65536:
+                        raise ValueError("Auftrag zu gross")
+                    request = json.loads(line)
+                    if not isinstance(request, dict):
+                        raise ValueError("JSON-Zeile muss ein Objekt sein")
+                    _FORTSCHRITT = Fortschritt.aus_auftrag(request)
+                    if _FORTSCHRITT is not None:
+                        _FORTSCHRITT.starten()
+                    try:
+                        events = run_request(request)
+                    except SignalStopp:
+                        events = [signal_abbruch(request)]
+                    finally:
+                        if _FORTSCHRITT is not None:
+                            _FORTSCHRITT.stoppen()
+                        _FORTSCHRITT = None
+                    # Linearisation: only the short terminal write is signal-masked.
+                    mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+                    try:
+                        if signal_angefordert() and events[-1].get("status") == "fertig":
+                            events = [signal_abbruch(request, events[-1])]
+                        for event in events:
+                            ausgabe(event)
+                    finally:
+                        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+                except subprocess.TimeoutExpired:
+                    ausgabe(signal_abbruch(request) if signal_angefordert() else
+                            {"status": "teilweise", "fehlercode": "deadline", "manifest": []})
+                except (ValueError, OSError, json.JSONDecodeError, TypeError) as exc:
+                    ausgabe({"status": "fehler", "fehlercode": "ungueltiger_auftrag", "meldung": str(exc)})
+            return 143 if signal_angefordert() else 0
+    finally:
+        if signal_angefordert() and CONTAINER_MODUS:
+            # All Popen owners have finished before reaping adopted PID1 children.
+            rest = sweep_processes()
             try:
-                events = run_request(request)
-            finally:
-                if _FORTSCHRITT is not None:
-                    _FORTSCHRITT.stoppen()
-                _FORTSCHRITT = None
-            for event in events:
-                ausgabe(event)
-        except subprocess.TimeoutExpired:
-            ausgabe({"status": "teilweise", "fehlercode": "deadline", "manifest": []})
-        except (ValueError, OSError, json.JSONDecodeError, TypeError) as exc:
-            ausgabe({"status": "fehler", "fehlercode": "ungueltiger_auftrag", "meldung": str(exc)})
-    return 0
+                while os.waitpid(-1, os.WNOHANG)[0] > 0:
+                    pass
+            except ChildProcessError:
+                pass
+            if rest:
+                raise SystemExit(3)
+        signal.set_wakeup_fd(old_wakeup)
+        signal.signal(signal.SIGTERM, old_handler)
+        os.close(read_fd)
+        os.close(write_fd)
 
 
 if __name__ == "__main__":

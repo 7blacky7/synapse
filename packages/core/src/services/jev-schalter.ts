@@ -31,10 +31,11 @@ import { aktuelleAgentAkteurIdentityId } from './agent-bezug.js';
 import { getPool } from '../db/client.js';
 import { jevBudgetPause } from './jev-kosten.js';
 
-export const JEV_FUNKTIONEN = ['empfehlung', 'entscheidung', 'plan_einordnen', 'erklaerungstopf', 'entscheidungstopf', 'tool', 'skill_rerank', 'skill_rerank_probe'] as const;
+export const JEV_FUNKTIONEN = ['empfehlung', 'entscheidung', 'plan_einordnen', 'erklaerungstopf', 'entscheidungstopf', 'tool', 'skill_rerank', 'skill_rerank_probe', 'katalog_rerank'] as const;
 export type JevFunktion = (typeof JEV_FUNKTIONEN)[number];
 /** Neue Funktionen: ohne ausdrueckliches "an" (bzw. intern-Freigabe) aus. */
-export const JEV_FUNKTIONEN_STANDARD_AUS: readonly JevFunktion[] = ['skill_rerank'];
+// P22-T345: katalog_rerank = Sinnpruefung der admin-Katalogsuche (admin-katalog-suche.ts), Standard AUS wie skill_rerank.
+export const JEV_FUNKTIONEN_STANDARD_AUS: readonly JevFunktion[] = ['skill_rerank', 'katalog_rerank'];
 /** Platzhalter fuer "global" (project) bzw. "alle Funktionen" (funktion) */
 export const JEV_ALLE = '*';
 

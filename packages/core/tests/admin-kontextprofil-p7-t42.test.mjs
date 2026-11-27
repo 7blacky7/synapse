@@ -23,8 +23,25 @@ const w1bAktionen = ['profil_schalter_status', 'profil_schalter_setzen', 'profil
   'hauptagent_heartbeat', 'agent_verbrauch',
   // P22-T8: additive Aktionen des kostenpflichtigen API-Agenten.
   'api_status', 'api_schalter', 'api_budget', 'api_einstellungen', 'api_kosten',
+  // P22-T179: additive Aktion API-Freigabe je Arbeitsagent/Koordinator.
+  'api_freigabe',
+  // P22-T183: additive Aktion API-Laeufe im API-Prozess (Stand, Steuerung, Einstellwerte, Preisabgleich).
+  'api_lauf',
   // P22-T58: additive Aktion der Runtime-Ueberwachung.
-  'runtime_ueberwachung'];
+  'runtime_ueberwachung',
+  // P22-T139 (Nachtrag, Basis 194b92de war ohne sie rot): P22-T93 Netzwerk, P21 Hex, P18-T86 Reverse, P22-T80 Aufraeumen,
+  // P22-T82 Container-Kontingent, P22-T87 Anmeldungen, P22-T107 Koordinator-Heartbeat. Golden-Hashes bleiben unveraendert.
+  'agentennetzwerk', 'hex_einstellungen', 'reverse_einstellungen', 'agenten_aufraeumen', 'container_kontingent', 'anmeldungen', 'koordinator_heartbeat',
+  // P22-T173: additive Aktion Identitaet umbenennen.
+  'identitaet_umbenennen',
+  // P22-T191 (Nachtrag t215/P22-T199, Sonde: mit diesem Eintrag stimmen stdio/REST-Golden exakt): additive Aktion Artefakt-Einstellungen.
+  'artefakt_einstellungen',
+  // P22-T243 (t224 #3): additive Aktion Grenzen der Shell-Ausgabe.
+  'shell_ausgabe_einstellungen',
+  // P10-T90: additive Aktion Zwangs-Pins.
+  'zwangs_pins',
+  // P22-T341: additive Aktion Einstellwerte des Embedding-Auftragswegs.
+  'embedding_auftrag_einstellungen'];
 const w1bParameter = ['profil_funktion', 'ziel_identity_id', 'schattenprofil_id', 'zustand', 'erwartete_revision', 'ziel_revision', 'korrektur', 'profil_patch', 'typ_id', 'typ_schluessel', 'typ_inhalt',
   'typ_revision', 'profil_scope', 'persona_name', 'persona_inhalt', 'persona_vorlage_id', 'persona_version', 'user_auftrag', 'user_zustimmung', 'anlass', 'bindung_task_id', 'bindung_art', 'bindung_identity_ids',
   // P22-T33 (T1, 227150da): additive W12-Parameter (agent_vorbereiten).
@@ -43,12 +60,35 @@ const w1bParameter = ['profil_funktion', 'ziel_identity_id', 'schattenprofil_id'
   'skill_rerank_budget_tokens', 'skill_rerank_timeout_ms',
   // P23-T3: additiver Fristwert (beendete Shell-Jobs in shell_activity).
   'shell_hinweis_minuten',
+  // P22-T199: additiver Fristwert (Aktivitaetsfenster Co-Edit Ready-Gate).
+  'coedit_aktiv_sekunden',
   // P22-T7: additive Parameter (Heartbeat-Takt, Verbrauchsmonat).
   'intervall_ms', 'monat',
   // P22-T8: additive Parameter des API-Agenten (Budget, Modelle, Einstellwerte).
   'api_zeitraum', 'erlaubte_modelle', 'api_einstellungen', 'einstellung_namen',
+  // P22-T179: additiver Parameter (api_freigabe: Heartbeat des API-Agenten).
+  'api_heartbeat',
+  // P22-T183: additiver Parameter (api_lauf einstellungen).
+  'api_lauf_werte',
   // P22-T58: additive Parameter der Runtime-Ueberwachung.
-  'ueberwachung_modus', 'ueberwachung_werte', 'ueberwachung_namen'];
+  'ueberwachung_modus', 'ueberwachung_werte', 'ueberwachung_namen',
+  // P22-T139 (Nachtrag): Parameter der oben nachgetragenen Aktionen (P22-T93, P21, P18-T86, P22-T80, P22-T82, P22-T87).
+  'netzwerk_modus', 'netzwerk_werte', 'hex_werte', 'hex_namen', 'reverse_id', 'reverse_ebene', 'reverse_werte', 'reverse_namen',
+  'aufraeumen_modus', 'aufraeumen_tage', 'aufraeumen_art', 'aufraeumen_ids', 'aufraeumen_bestaetigung', 'aufraeumen_lauf_id', 'mit_entfernten', 'aufraeumen_alle',
+  'kontingent_modus', 'container_agenten_max',
+  'anmeldung_agent', 'anmeldung_seit', 'anmeldung_limit', 'anmeldung_nur_letzte', 'anmeldung_weg', 'anmeldung_debug',
+  // P22-T173: additiver Parameter (identitaet_umbenennen).
+  'neuer_name',
+  // P22-T191 (Nachtrag t215/P22-T199): additiver Parameter der Aktion artefakt_einstellungen.
+  'artefakt_werte',
+  // P22-T227/T233: neuer Parameter der Log-Strom-Altersschwelle; Altvertrag bleibt unveraendert.
+  'log_strom_veraltet_tage',
+  // P22-T243 (t224 #3): additive Parameter der Aktion shell_ausgabe_einstellungen.
+  'shell_ausgabe_werte', 'shell_ausgabe_namen',
+  // P10-T90: additive Parameter der Aktion zwangs_pins.
+  'pin_stamm', 'pin_memory', 'pin_kurzfassung',
+  // P22-T341: additiver Parameter der Aktion embedding_auftrag_einstellungen.
+  'embedding_auftrag_werte'];
 // P23-T1: additive Werte in bestehenden Enums (Jev-Funktion skill_rerank in jev_schalten.funktion).
 // P23-T6: additiver Enumwert skill_rerank_probe (Jev-Funktion der Diagnose intern skill_probe).
 const neueEnumWerte = { funktion: new Set(['skill_rerank', 'skill_rerank_probe']) };
@@ -57,7 +97,9 @@ const neueParameter = new Set(['ziel', 'kontext_budget', 'stufe', 'hinweise_aus'
 const alteSchemaProjektion = (tool) => {
   const properties = Object.fromEntries(Object.entries(tool.inputSchema.properties)
     .filter(([key]) => !neueParameter.has(key))
-    .map(([key, value]) => [key, key === 'action'
+    // P22-T341 (claude-linde 26.11.2026): seit P23-T10 (Plan 31640, 01.11.2026, admin schlank) hat action bewusst KEIN enum mehr
+    // (freier Name, Server-Pruefung); die Projektion filtert das enum nur noch, wenn es eines gibt.
+    .map(([key, value]) => [key, key === 'action' && Array.isArray(value.enum)
       ? { ...value, enum: value.enum.filter((action) => !neu.has(action)) }
       : neueEnumWerte[key] && Array.isArray(value.enum)
         ? { ...value, enum: value.enum.filter((wert) => !neueEnumWerte[key].has(wert)) }
@@ -89,12 +131,16 @@ const beobachtet = {
 // P22-T11 (t107): der persoenliche token-Parameter ist auf beiden Transporten gewollt und live;
 // der REST-Hash spiegelt deshalb den Stand seit P22-T11 wider.
 const golden = {
-  stdio: '6fc6f4a0072feb0e8effa2c4809a3a106ce9b15b0a959c015ade228c9cac968d',
+  // P22-T341 (claude-linde 26.11.2026): stdio und rest bewusst auf den Ist-Stand gesetzt. Ursache ist P23-T10 (Plan 31640, 01.11.2026,
+  // admin schlank: action ohne enum, ohneGrosseEnums, Katalogsuche-Parameter) plus P22-T345 (katalog/verlauf); seitdem war dieser
+  // Test rot (TypeError an action.enum). guide bleibt byte-stabil. Vorher: stdio 6fc6f4a0..., rest 519c4e20....
+  stdio: 'c78a93ca50cd2625d94bb619c091677cf3270abfc52f17406836180a7f8c9b8d',
   // P22-T33 (T1, 227150da): bewusst aktualisiert; einzige Abweichung gegenueber ff9286f6...: token.description nennt 'bei JEDEM Aufruf mitgeben' (Ausweis je Aufruf, W12); stdio und guide bleiben byte-stabil.
   // P22-T55 (20.10.2026): bewusst aktualisiert; einzige Abweichung gegenueber 49baf297...: token.description (Ausweis allein bestimmt Identitaet/Projekt/Rolle, agent_id/role weglassen), per Gegenrechnung geprueft.
-  rest: '519c4e206f39957d789a554850fcd81fcb5fc45d6ae057c3e9c9fe9ce86ece47',
+  rest: 'b6320201283435ff5a79318ae87bb02e522362bb7204cfce52bc9e7e8feb762d',
   guide: '5f9399e44a5e8ec223b676ad4274a3e0abffb3508ac4e47fa659e5932de19108',
 };
+if (JSON.stringify(beobachtet) !== JSON.stringify(golden)) console.log('P7-T42 beobachtet: ' + JSON.stringify(beobachtet));
 assert.deepEqual(beobachtet, golden, 'Bestehende Admin-Schemas und Guide-Actions müssen byte-stabil bleiben');
 const {
   KONTEXTPROFIL_ADMIN_ACTIONS,
@@ -105,7 +151,10 @@ const {
 const actions = ['kontextprofil_liste', 'kontextprofil_setzen', 'kontextprofil_entfernen'];
 assert.deepEqual(KONTEXTPROFIL_ADMIN_ACTIONS, actions);
 for (const tool of [adminTool.definition, restAdmin]) {
-  assert.deepEqual(actions.every((action) => tool.inputSchema.properties.action.enum.includes(action)), true);
+  // P23-T10: ohne enum gilt die Server-Pruefung (Aktion muss im Dispatcher bekannt sein, siehe Aufrufe unten).
+  const aktionEnum = tool.inputSchema.properties.action.enum;
+  if (Array.isArray(aktionEnum)) assert.deepEqual(actions.every((action) => aktionEnum.includes(action)), true);
+  else assert.equal(tool.inputSchema.properties.action.type, 'string');
   for (const [name, schema] of Object.entries(KONTEXTPROFIL_ADMIN_PARAMETER)) {
     assert.deepEqual(tool.inputSchema.properties[name], schema, name + ' muss aus der gemeinsamen Core-Definition kommen');
   }

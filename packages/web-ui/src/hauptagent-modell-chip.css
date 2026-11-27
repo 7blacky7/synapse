@@ -5,6 +5,9 @@
 .hauptagent-modell-chip .chip-status{cursor:pointer;user-select:none;white-space:nowrap;max-width:320px;overflow:hidden;text-overflow:ellipsis}
 .hauptagent-modell-chip .chip-status.offen,.hauptagent-modell-chip .chip-status:hover,.hauptagent-modell-chip .chip-status:focus-visible{outline:1px solid var(--accent);outline-offset:1px}
 .hauptagent-modell-chip .chip-status.wechselt{outline:1px dashed var(--accent)}
+/* P22-T289: .chip-status ist ein Flex-Container (agent-live); die Auslassung „…“ greift nur am Textelement, der Pfeil bleibt stehen. */
+.hauptagent-modell-chip .chip-status>.chip-text{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hauptagent-modell-chip .chip-status>i,.hauptagent-modell-chip .chip-status>.chip-pfeil{flex:none}
 .hauptagent-modell-chip .chip-meldung{max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted)}
 .hauptagent-modell-chip .chip-meldung.fehler,.hauptagent-modell-chip .fehler{color:#ef7777}
 .hauptagent-modell-chip .chip-menue{position:absolute;top:calc(100% + 4px);right:0;z-index:40;display:grid;gap:8px;width:min(340px,80vw);max-height:60vh;overflow:auto;padding:8px;border:1px solid var(--border);background:var(--panel);box-shadow:0 8px 24px rgb(0 0 0 / .35);color:var(--muted)}
@@ -26,3 +29,8 @@
 .hauptagent-modell-chip .effort-leiste .efforts button.effort.std{border-style:dashed}
 .hauptagent-modell-chip .effort-leiste .efforts button.effort.an,.hauptagent-modell-chip .effort-leiste .efforts button.effort:hover:not(:disabled){border-color:var(--accent);color:var(--accent)}
 .hauptagent-modell-chip .effort-leiste .effort-hinweise{padding:0 6px;color:var(--muted);font-size:8px}
+/* P22-T281: Menü als Portal in .synapse-control (Koordinator- und Ausweis-Fenster schneiden mit overflow:hidden ab); API-Gruppen in derselben Zeilenform. */
+.hauptagent-modell-chip.chip-portal{position:fixed;z-index:1399;display:block;width:0;height:0}
+.hauptagent-modell-chip .gruppe button:disabled:not(.aktiv){opacity:.45;cursor:default}
+.hauptagent-modell-chip .gruppe.api button code{color:var(--accent)}
+.hauptagent-modell-chip .chip-link{border:0;background:none;color:var(--accent);font:inherit;padding:0;cursor:pointer;text-decoration:underline}

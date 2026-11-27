@@ -1,0 +1,1 @@
+{"name":"shell-e1-fixture","version":"1.0.0","scripts":{"build":"node -e \"console.log('BUILD_OK')\"","test":"node -e \"console.log('TEST_OK')\""}}

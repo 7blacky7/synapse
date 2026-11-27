@@ -16,14 +16,22 @@ const FEHLERTEXT: Record<string, string> = {
   identitaet_recht_fehlt: 'Dazu fehlt das Recht.',
   eigenprofil_nicht_aenderbar: 'Das eigene Profil darf diese Rolle nicht aendern.',
   main_rahmen_nur_user: 'Der Rahmen des Hauptagenten darf nur der User aendern.',
-  funktion_aus: 'Die Funktion ist ausgeschaltet. Den Schalter findest du unten in der Kachel Agenten-Ausweis.',
+  funktion_aus: 'Die Funktion ist ausgeschaltet. Den Schalter findest du unten in der Kachel Agenten-Kennung.',
   profil_revision_veraltet: 'Das Profil wurde zwischenzeitlich geaendert. Bitte neu laden und die Aenderung erneut eintragen.',
   grund_fehlt: 'Ein Grund ist Pflicht.',
   identitaet_unbekannt: 'Die Identitaet gibt es in diesem Projekt nicht.',
   ausweis_fehlt: 'Es gibt keinen Ausweis zum Abrufen oder Loeschen.',
   identitaet_nicht_aktiv: 'Die Identitaet ist deaktiviert. Erst reaktivieren.',
   ausweis_kern_aus: 'Der Ausweis-Kern ist ausgeschaltet.',
-  nur_user_oder_koordinator: 'Dazu braucht es eine Web-UI-Sitzung des Users oder den Ausweis eines Koordinators.',
+  // P22-T173: Umbenennen
+  name_belegt: 'Der Name ist schon vergeben (Agent, Sitzung, Archiv oder frueherer Name eines anderen Agenten).',
+  name_ungueltig: 'Ungueltiger Name: 2 bis 64 Zeichen aus Buchstaben, Ziffern, Punkt, Minus, Unterstrich; nicht archiv-..., user, koordinator, main.',
+  neuer_name_fehlt: 'Bitte einen neuen Namen eintragen.',
+  name_unveraendert: 'Der Name ist unveraendert.',
+  main_nicht_umbenennbar: 'Der Hauptagent kann nicht umbenannt werden.',
+  identitaet_archiviert: 'Die Identitaet ist archiviert. Erst wiederherstellen.',
+  name_ist_alias: 'Der Name ist der fruehere Name eines umbenannten Agenten und bleibt ihm vorbehalten.',
+  nur_user_oder_koordinator: 'Dazu braucht es eine Web-UI-Sitzung des Users oder die Kennung eines Koordinators.',
   unauthorized: 'Nicht angemeldet.',
 };
 
@@ -46,6 +54,11 @@ const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v)
 const obj = (v: unknown): Roh => (v && typeof v === 'object' && !Array.isArray(v) ? v as Roh : {});
 const liste = (v: unknown): Roh[] => (Array.isArray(v) ? v.filter((x): x is Roh => !!x && typeof x === 'object') : []);
 const textListe = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []);
+// P22-T257: nur User-Teamansicht; keine persistente Speicherung.
+export async function ladeTeamAusweis(project: string, identityId: string): Promise<{ aktiv: boolean; ausweis: string; quelle: string; fehler: string }> {
+  const r = await anfrage(project, '/identitaeten/' + encodeURIComponent(identityId) + '/team-ausweis');
+  return { aktiv: r.aktiv === true, ausweis: str(r.ausweis), quelle: str(r.quelle), fehler: str(r.letzter_fehler) };
+}
 
 export function zeit(v: unknown): string {
   const roh = str(v);
@@ -140,6 +153,8 @@ export interface IdentitaetDetail {
   /** Eigene Hinweis-Einstellungen des Profils (Override) und der Hinweiskatalog. */
   hinweise: Record<string, boolean>;
   hinweisKatalog: HinweisKatalogZeile[];
+  /** P22-T173: fruehere Namen (Aliase), neueste zuerst. */
+  aliase: Array<{ alterName: string; neuerName: string; umbenanntAm: string; von: string; grund: string }>;
 }
 
 export interface HinweisKatalogZeile { schluessel: string; klasse: string; zweck: string; standard: boolean }
@@ -166,7 +181,9 @@ export async function ladeDetail(project: string, identityId: string): Promise<I
     zuletztAktiv: zeit(i.zuletzt_aktiv),
     kontextVorhanden: i.kontext_vorhanden === true,
     werte: {
-      modell: str(roh.modell),
+      // P22-T270: profil_aendern legt modell in agent_identitaeten.modell_bestaetigt ab (spaltenAusInhalt), nicht in profil; der Resolver
+      // leseWirksamesProfil liest nur Typ und profil. Das Profil-Modell hat Vorrang, sonst gilt das geerbte (Panel und Ausweis-Fenster gleich).
+      modell: str(i.modell_bestaetigt) || str(roh.modell),
       effort: str(roh.effort),
       kontextStufe: str(roh.kontext_stufe),
       briefing: str(roh.briefing),
@@ -178,7 +195,7 @@ export async function ladeDetail(project: string, identityId: string): Promise<I
       erlaubteRuntimes: textListe(startrezept.erlaubte_runtimes),
     },
     startrezept,
-    herkunft: Object.fromEntries(Object.entries(wirksam ? obj(wirksam.herkunft) : {}).map(([k, v]) => [k, str(v)])),
+    herkunft: { ...Object.fromEntries(Object.entries(wirksam ? obj(wirksam.herkunft) : {}).map(([k, v]) => [k, str(v)])), ...(str(i.modell_bestaetigt) ? { modell: 'profil' } : {}) },
     // Eigener Zuschnitt des Profils (Override), nicht der vom Typ geerbte: der Editor ersetzt den Zuschnitt als Ganzes.
     zuschnitt: obj(obj(i.profil).zuschnitt),
     lauf: lauf ? { id: str(lauf.id), epoche: num(lauf.context_epoch), seit: zeit(lauf.erstellt_am) } : null,
@@ -191,6 +208,7 @@ export async function ladeDetail(project: string, identityId: string): Promise<I
     tasks: liste(d.gebundene_tasks).map((t) => ({ taskId: str(t.task_id), art: str(t.art) })),
     hinweise: Object.fromEntries(Object.entries(obj(obj(i.profil).hinweise)).filter(([, v]) => typeof v === 'boolean')) as Record<string, boolean>,
     hinweisKatalog: liste(d.hinweis_katalog).map((h) => ({ schluessel: str(h.schluessel), klasse: str(h.klasse), zweck: str(h.zweck), standard: h.standard === true })),
+    aliase: liste(d.aliase).map((a) => ({ alterName: str(a.alter_name), neuerName: str(a.neuer_name), umbenanntAm: zeit(a.umbenannt_am), von: str(a.umbenannt_von), grund: str(a.grund) })),
   };
 }
 
@@ -321,6 +339,12 @@ export async function loescheAusweis(project: string, identityId: string, grund:
 
 export async function setzeIdentitaetStatus(project: string, identityId: string, aktiv: boolean, grund: string): Promise<void> {
   await anfrage(project, '/identitaeten/' + encodeURIComponent(identityId) + (aktiv ? '/reaktivieren' : '/deaktivieren'), 'POST', { grund });
+}
+
+/** P22-T173: Identitaet umbenennen (Ausweis bleibt, alter Name wird Alias). Gibt den neuen Namen zurueck. */
+export async function benenneIdentitaetUm(project: string, identityId: string, neuerName: string, grund: string): Promise<string> {
+  const d = await anfrage(project, '/identitaeten/' + encodeURIComponent(identityId) + '/umbenennen', 'POST', { neuer_name: neuerName, grund });
+  return str(obj(d.neu).agent_id);
 }
 
 export interface SchalterZeile { funktion: string; aktiv: boolean }

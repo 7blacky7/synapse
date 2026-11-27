@@ -32,6 +32,7 @@ import {
   createComputeAdmission,
   parseUnparsedFiles,
   projekteMitBacklog,
+  meldeParserTick,
   context7AutomatikTick,
   initContext7Automatik,
   imHintergrund,
@@ -41,6 +42,7 @@ import {
   workerPausiert,
   meldeWorkerArbeit,
   stosseContext7An,
+  verlaufEinbettStatus,
 } from '@synapse/core';
 import { listEmbeddingNodes } from './embedding-nodes.js';
 import {ServerExecutor} from './server-executor.js';
@@ -152,7 +154,12 @@ export class ParserWorker {
       name: 'wissen_nachzug',
       beschreibung: `Wissens-Embeddings nachholen (memories, thoughts, ...), je Parser-Tick bis ${BACKLOG_JE_TICK}`,
       durchlauf: () => this.wissenSchritt(),
+      // P27-T4: Takt fuer den Stau-Waechter (Adapter worker): laeuft je Parser-Tick.
+      betriebsart: 'periodisch',
+      takt_s: Math.max(1, Math.round(this.cfg.intervalMs / 1000)),
     });
+    // P22-T193: Verlauf ist eine Klasse des gemeinsamen Backlogs.
+    registriereInternQuelle('verlauf_einbetten', () => verlaufEinbettStatus());
     registriereWorker({
       name: 'context7',
       beschreibung: 'Context7-Automatik (Tech-Doku), je Parser-Tick, eigener Takt',
@@ -162,6 +169,9 @@ export class ParserWorker {
       name: 'parser',
       beschreibung: `Parser-Backlog je Projekt (Tick ${this.cfg.intervalMs} ms, bis ${this.cfg.maxPerTick} Projekte)`,
       durchlauf: () => this.parserSchritt(),
+      // P27-T4: Takt fuer den Stau-Waechter (Adapter worker).
+      betriebsart: 'periodisch',
+      takt_s: Math.max(1, Math.round(this.cfg.intervalMs / 1000)),
     });
   }
 
@@ -307,7 +317,7 @@ export class ParserWorker {
 
   private async tick(): Promise<void> {
     this.ticksDone++;
-    await this.wissenSchritt();
+    await this.wissenSchritt(); // P22-T193: gemeinsamer Backlog mit Verlauf, kein Sonderworker.
     this.context7Schritt();
     await this.parserSchritt();
   }
@@ -362,14 +372,16 @@ export class ParserWorker {
     // laeuft frueher oder spaeter wieder auseinander; deshalb genau eine.
     // Der Registry- und enabled-Guard steckt ebenfalls in projekteMitBacklog().
     // P14-T2: Schalter parser -> das Parsen ruht. Backlog-Embedding und Context7 oben haben eigene Schalter.
-    if (await schalterHaeltAn('parser', 'parser-worker')) return { schalter_parser: true };
+    // P27-T7: jeder Tick meldet seinen Stand an den Stau-Waechter (parser-tick-stand.ts), statt dass dieser selbst misst.
+    if (await schalterHaeltAn('parser', 'parser-worker')) { meldeParserTick({ ruht: 'schalter' }); return { schalter_parser: true }; }
     // P15-T12: Prozess-Pause des Parsers (intern worker_pausieren)
     const pause = workerPausiert('parser');
-    if (pause) return { pausiert: pause };
+    if (pause) { meldeParserTick({ ruht: 'pausiert' }); return { pausiert: pause }; }
 
     const projekte = await projekteMitBacklog(this.cfg.maxPerTick);
 
     if (projekte.length === 0) {
+      meldeParserTick({ projekte, dateien: 0 });
       // Stale init-jobs aufraeumen (15 Min-Cutoff) — kostet nichts wenn nichts da.
       await expirePendingProjectInitJobs(900).catch(() => 0);
       return { projekte: 0, dateien: 0 };
@@ -389,6 +401,7 @@ export class ParserWorker {
       }
     }
     if (dateien > 0) meldeWorkerArbeit('parser');
+    meldeParserTick({ projekte, dateien });
     return { projekte: projekte.length, dateien };
   }
 }

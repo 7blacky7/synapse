@@ -14,12 +14,12 @@
  */
 import Docker from 'dockerode';
 import { createHash } from 'node:crypto';
-import { PassThrough } from 'node:stream';
 import {
   getPool, leseHauptagentSchalter, runtimeDaemonScope, bindeRuntimeDaemonZugang, widerrufeRuntimeDaemonZugang, runtimeDaemonZugangStatus,
   verwerfeRuntimeDaemonToken, ProfilVerwaltungFehler, type RuntimeDaemonZugangStatus,
 } from '@synapse/core';
 import { issueServiceToken, SERVICE_TOKEN_TTL_MS } from '../auth.js';
+import { LokalDockerZugriff, runtimeZugriff, KNOTEN_API_PLATZHALTER, type RuntimeContainerZugriff } from './container-zugriff.js';
 
 /** Datei im Container, die der Daemon (config.ts loadConfig/leseApiZugang) liest. */
 export const RUNTIME_DAEMON_CONFIG_PFAD = '/root/.synapse/file-watcher/config.json';
@@ -46,34 +46,33 @@ export const CONFIG_SCHREIB_SKRIPT = [
 export type ContainerSchreiber = (containerName: string, felder: Record<string, string | null>) => Promise<void>;
 export type ContainerPruefer = (containerName: string) => Promise<boolean>;
 
-let dockerClient: Docker | null = null;
-function getDocker(): Docker {
-  if (!dockerClient) dockerClient = new Docker({ socketPath: process.env.DOCKER_SOCKET || '/var/run/docker.sock' });
-  return dockerClient;
+// P24-T23 (2a): Container-Zugriff ueber RuntimeContainerZugriff (lokal = bisheriger Docker der API, Verhalten gleich).
+let zugriffLokal: RuntimeContainerZugriff | null = null;
+function lokalerZugriff(): RuntimeContainerZugriff {
+  if (!zugriffLokal) zugriffLokal = new LokalDockerZugriff(new Docker({ socketPath: process.env.DOCKER_SOCKET || '/var/run/docker.sock' }));
+  return zugriffLokal;
 }
 
-async function containerLaeuftDocker(containerName: string): Promise<boolean> {
-  try { return (await getDocker().getContainer(containerName).inspect()).State?.Running === true; } catch { return false; }
+/** P24-T23: Zugriff der Runtime (Driver-Registry; lokal = Bestand, Knoten = work_jobs). Ohne Anmeldung lokal. */
+function zugriffFuer(runtime: string): RuntimeContainerZugriff { return runtimeZugriff(runtime) ?? lokalerZugriff(); }
+async function artVon(z: RuntimeContainerZugriff): Promise<string> { return (await z.aufloesen?.()) ?? z.art; }
+
+async function containerLaeuftDocker(containerName: string, runtime?: string): Promise<boolean> {
+  try { return (await (runtime ? zugriffFuer(runtime) : lokalerZugriff()).inspiziere(containerName)).State?.Running === true; } catch { return false; }
 }
 
 /** Muster artefakt-tool schreibeContainerDatei: direktes Cmd, Inhalt nur ueber stdin. */
-async function schreibeConfigDocker(containerName: string, felder: Record<string, string | null>): Promise<void> {
-  const docker = getDocker();
-  const exec = await docker.getContainer(containerName).exec({
-    Cmd: ['node', '-e', CONFIG_SCHREIB_SKRIPT, RUNTIME_DAEMON_CONFIG_PFAD],
-    AttachStdin: true, AttachStdout: true, AttachStderr: true, Tty: false,
+async function schreibeConfigDocker(containerName: string, felder: Record<string, string | null>, runtime?: string): Promise<void> {
+  const z = runtime ? zugriffFuer(runtime) : lokalerZugriff();
+  const info = await z.execMitEingabe(containerName, {
+    cmd: ['node', '-e', CONFIG_SCHREIB_SKRIPT, RUNTIME_DAEMON_CONFIG_PFAD],
+    eingabe: Buffer.from(JSON.stringify(felder), 'utf8'),
+    demux: true,
+    // P24-T23: der Knoten setzt seine eigene API-Adresse (LAN/Tunnel laut Tray) fuer den Platzhalter ein.
+    apiBasisErsetzen: (await artVon(z)) === 'knoten',
   });
-  const stream = await exec.start({ hijack: true, stdin: true }) as unknown as NodeJS.ReadWriteStream;
-  const stdout = new PassThrough();
-  const stderr = new PassThrough();
-  docker.modem.demuxStream(stream, stdout, stderr);
-  stdout.resume();
-  stderr.resume();
-  stream.end(Buffer.from(JSON.stringify(felder), 'utf8'));
-  await new Promise<void>((resolve, reject) => { stream.once('end', resolve); stream.once('error', reject); });
-  const info = await exec.inspect();
   // Kein stderr-Text in den Fehler: er koennte Teile der Eingabe enthalten.
-  if (info.ExitCode !== 0) throw new ProfilVerwaltungFehler(info.ExitCode === 3 ? 'container_config_unlesbar' : 'container_config_nicht_geschrieben', { exit: info.ExitCode });
+  if (info.exitCode !== 0) throw new ProfilVerwaltungFehler(info.exitCode === 3 ? 'container_config_unlesbar' : 'container_config_nicht_geschrieben', { exit: info.exitCode });
 }
 
 export interface DaemonZugangDeps {
@@ -100,11 +99,13 @@ export async function stelleRuntimeDaemonZugangAus(runtime: string, grund: unkno
   const scope = runtimeDaemonScope(runtime);
   if (typeof grund !== 'string' || grund.trim().length < 5) throw new ProfilVerwaltungFehler('grund_fehlt');
   const name = await containerName(runtime);
-  if (!(await (deps.laeuft ?? containerLaeuftDocker)(name))) throw new ProfilVerwaltungFehler('container_nicht_bereit', { container: name });
+  if (!(await (deps.laeuft ?? ((n: string) => containerLaeuftDocker(n, runtime)))(name))) throw new ProfilVerwaltungFehler('container_nicht_bereit', { container: name });
   const neu = await (deps.ausstellen ?? ((s, l) => issueServiceToken(s, l, SERVICE_TOKEN_TTL_MS)))(scope, 'runtime-daemon ' + runtime);
   const hash = createHash('sha256').update(neu.token).digest('hex');
   try {
-    await (deps.schreibe ?? schreibeConfigDocker)(name, { synapse_api_url: runtimeDaemonApiUrl(), synapse_api_token: neu.token });
+    // P24-T23: Knoten-Runtime -> Platzhalter, den der Knoten durch seine API-Adresse ersetzt (der Container erreicht synapse-api:3456 nicht).
+    const url = !deps.schreibe && (await artVon(zugriffFuer(runtime))) === 'knoten' ? KNOTEN_API_PLATZHALTER : runtimeDaemonApiUrl();
+    await (deps.schreibe ?? ((n: string, f: Record<string, string | null>) => schreibeConfigDocker(n, f, runtime)))(name, { synapse_api_url: url, synapse_api_token: neu.token });
     return await bindeRuntimeDaemonZugang(USER, { runtime, token_hash: hash, grund });
   } catch (err) {
     await verwerfeRuntimeDaemonToken(runtime, hash).catch(() => undefined);
@@ -118,8 +119,8 @@ export async function widerrufeRuntimeDaemonZugangKomplett(runtime: string, grun
   let bereinigt = false;
   try {
     const name = await containerName(runtime);
-    if (await (deps.laeuft ?? containerLaeuftDocker)(name)) {
-      await (deps.schreibe ?? schreibeConfigDocker)(name, { synapse_api_token: null });
+    if (await (deps.laeuft ?? ((n: string) => containerLaeuftDocker(n, runtime)))(name)) {
+      await (deps.schreibe ?? ((n: string, f: Record<string, string | null>) => schreibeConfigDocker(n, f, runtime)))(name, { synapse_api_token: null });
       bereinigt = true;
     }
   } catch { /* Token ist in PG bereits ungueltig */ }

@@ -1083,7 +1083,28 @@ export async function holeSkillVorschlaegeFuerAufruf(
   searchBatch: ChannelSkillBatchSearch = searchSkillsForAgents,
 ): Promise<SkillHookErgebnis> {
   if (!agentId) return { suggestions: [], metrics: null, skipped_due_to_load: false };
-  await verarbeiteSkillHinweisgeber(tool, action, args, result, agentId, pool, searchBatch);
+  // P22-T340 (Befund 14.11.2026: thought add mit Ausweis ~60 s, weil die Vorbereitung hier auf Such-Embedding und
+  // Jev-Sinnpruefung hinter dem Hintergrund-Rueckstand wartete): mit Schalter antwort_zusatz_frist wartet die Antwort
+  // hoechstens SYNAPSE_ANTWORT_ZUSATZ_FRIST_MS (Standard 3000) auf die Vorbereitung. Laeuft sie laenger, rechnet sie im
+  // Hintergrund weiter (Vorrat), die Antwort traegt skipped_due_to_load:true und die Vorschlaege folgen mit dem naechsten
+  // Aufruf. Der Datensatz selbst ist da laengst geschrieben. AUS = Bestand (await ohne Frist).
+  const arbeit = verarbeiteSkillHinweisgeber(tool, action, args, result, agentId, pool, searchBatch);
+  const frist = await antwortZusatzFrist(args);
+  let uebersprungen = false;
+  if (frist > 0) {
+    let zeitGeber: ReturnType<typeof setTimeout> | undefined;
+    const fertig = await Promise.race([
+      arbeit.then(() => true, () => true),
+      new Promise<boolean>((r) => { zeitGeber = setTimeout(() => r(false), frist); }),
+    ]).finally(() => { if (zeitGeber) clearTimeout(zeitGeber); });
+    if (!fertig) {
+      uebersprungen = true;
+      antwortZusatzZaehler.uebersprungen++;
+      console.error(`[SkillHook] P22-T340: Vorschlaege fuer ${tool}.${action ?? '?'} nach ${frist} ms uebersprungen (Embedding ausgelastet), laeuft im Hintergrund weiter`);
+    } else antwortZusatzZaehler.rechtzeitig++;
+  } else {
+    await arbeit;
+  }
   const sourceType = TOOL_QUELLE[tool];
   let quellen: Array<{ source_type: string; source_id: string }> = [];
   try {
@@ -1093,7 +1114,27 @@ export async function holeSkillVorschlaegeFuerAufruf(
   } catch {
     quellen = [];
   }
-  return holeOffeneSkillVorschlaege(agentId, pool, CHANNEL_SKILL_VORSCHLAEGE, { quellen });
+  const erg = await holeOffeneSkillVorschlaege(agentId, pool, CHANNEL_SKILL_VORSCHLAEGE, { quellen });
+  return uebersprungen ? { ...erg, skipped_due_to_load: true } : erg;
+}
+
+/** P22-T340: Zaehler der Antwort-Frist (Debug: antwortZusatzDiagnose). */
+const antwortZusatzZaehler = { rechtzeitig: 0, uebersprungen: 0, schalter_aus: 0 };
+export function antwortZusatzDiagnose(): Record<string, unknown> {
+  return { ...antwortZusatzZaehler, frist_ms: Number(process.env.SYNAPSE_ANTWORT_ZUSATZ_FRIST_MS) || 3000 };
+}
+
+/** P22-T340: wirksame Frist in ms (0 = Schalter AUS/Lesefehler -> Bestand). Produkt-Schalter antwort_zusatz_frist je Projekt/global. */
+async function antwortZusatzFrist(args: Record<string, unknown>): Promise<number> {
+  try {
+    const { leseProfilProduktSchalterGepuffert } = await import('./agent-profil-schalter.js');
+    const project = typeof args.project === 'string' ? args.project : null;
+    if (!(await leseProfilProduktSchalterGepuffert('antwort_zusatz_frist', project)).aktiv) { antwortZusatzZaehler.schalter_aus++; return 0; }
+    const n = Number(process.env.SYNAPSE_ANTWORT_ZUSATZ_FRIST_MS);
+    return Number.isFinite(n) && n > 0 ? n : 3000;
+  } catch {
+    return 0;
+  }
 }
 
 export async function aktiveProjektAgenten(

@@ -18,15 +18,18 @@
  */
 
 import { getPool, imHintergrund } from '../db/client.js';
-import { embeddingWarteschlangeEintraege, getEmbeddingQueueStats } from '../embeddings/index.js';
+import { embeddingFortschritt, embeddingWarteschlangeEintraege, getEmbeddingQueueStats } from '../embeddings/index.js';
 import { BACKLOG_TABELLEN_INFO, embeddeEintraegeJetzt, embeddeOffeneEintraege, zaehleOffeneEmbeddings } from './embed-backlog.js';
 import { listeFaelligeDateien, projekteMitBacklog } from './code.js';
 import { DaemonBrueckeFehler, daemonUebersicht, sendeAnDaemon } from './daemon-bruecke.js';
 import {
   holeWarteschlange,
+  lokaleInstanz,
   registriereWarteschlange,
   seiteAusListe,
   warteschlangenNamen,
+  type ZustandsQuelle,
+  type WarteschlangenZustand,
   type VerschiebeAuftrag,
   type VerschiebeZiel,
   type WarteschlangenEintrag,
@@ -52,7 +55,7 @@ export const WARTESCHLANGEN_BESCHREIBUNG =
   'WARTESCHLANGEN: warteschlange_liste (warteschlange, project, eintrag_status, eintrag_typ, limit, offset, prozess): ' +
   'ohne warteschlange Uebersicht aller Warteschlangen mit Anzahlen (API, PG, verbundene Daemons); mit Name Eintraege ' +
   '(id, projekt, typ, status, prioritaet, rang, alter_s) paginiert. Namen: code_chunks, parser, wissen_nachzug, shell_jobs, ' +
-  'specialist_jobs, project_init_jobs, embedding_queue; im Daemon (prozess "daemon") index, asset, embedding_queue. ' +
+  'specialist_jobs, project_init_jobs, verlauf, embedding_queue; im Daemon (prozess "daemon") index, asset, embedding_queue. ' +
   'warteschlange_verschieben (warteschlange, nach: vorne | hinten | zurueckstellen | einreihen, project ODER eintrag_id(s) ' +
   'bzw. project + file_path, dauer_min oder bis bei zurueckstellen): code_chunks/parser je Projekt ueber embed_prioritaet ' +
   '(vorne = Stufe 1, hinten = 4, zurueckstellen = ruht bis, einreihen = Eintrag weg), einzelne Chunks/Dateien vorne = vor allen, ' +
@@ -127,7 +130,7 @@ interface PgVerschiebeAuftrag extends VerschiebeAuftrag {
   limit?: number;
 }
 
-interface PgWarteschlange {
+export interface PgWarteschlange {
   name: string;
   beschreibung: string;
   reihenfolge: string;
@@ -135,6 +138,8 @@ interface PgWarteschlange {
   uebersicht: (project?: string) => Promise<Record<string, unknown>>;
   liste: (f: WarteschlangenFilter) => Promise<WarteschlangenListe>;
   verschieben?: (auftrag: PgVerschiebeAuftrag) => Promise<Record<string, unknown>>;
+  /** P27-T1: Zustandsvertrag (warteschlangen-register.ts WarteschlangenZustand); nur lesend, begrenzt, Indizes nutzen. */
+  zustand?: () => Promise<WarteschlangenZustand>;
 }
 
 /** Hoechstdauer einer Zurueckstellung (SYNAPSE_WARTESCHLANGE_ZURUECK_MAX_MIN, Standard 1440 = 24 h). */
@@ -531,7 +536,34 @@ function jobWarteschlange(d: JobDef): PgWarteschlange {
   };
 }
 
+/** P22-T193: dauerhafte Verlaufsklasse derselben Embedding-Warteschlange. */
+const VERLAUF: PgWarteschlange = {
+  name: 'verlauf',
+  beschreibung: 'Fertige Verlaufsstuecke ohne Vektor; sofort eingereiht, Rueckstand im gemeinsamen Backlog.',
+  reihenfolge: 'Code > Wissen > Verlauf; je Datensatz, laufende Arbeit wird nicht abgebrochen.',
+  verschiebbar: 'Nein: Vorrang regelt die bestehende Embedding-Queue.',
+  async uebersicht(project) {
+    const r = await getPool().query<{ n: number }>(
+      'SELECT count(*)::int AS n FROM verlauf_stuecke WHERE embedded_at IS NULL AND ($1::text IS NULL OR project=$1)', [project ?? null]);
+    return { anzahl: r.rows[0]?.n ?? 0, einheit: 'Stuecke' };
+  },
+  async liste(f) {
+    const where = 'embedded_at IS NULL AND ($1::text IS NULL OR project=$1)';
+    const [count, page] = await Promise.all([
+      getPool().query<{ n: number }>('SELECT count(*)::int AS n FROM verlauf_stuecke WHERE ' + where, [f.project ?? null]),
+      getPool().query<{ id: string; project: string | null; identity_id: string; zeit_von: Date }>(
+        'SELECT id::text AS id, project, identity_id, zeit_von FROM verlauf_stuecke WHERE ' + where + ' ORDER BY zeit_von,id LIMIT $2 OFFSET $3',
+        [f.project ?? null, f.limit, f.offset]),
+    ]);
+    return { gesamt: count.rows[0]?.n ?? 0, eintraege: page.rows.map((z, i) => ({
+      id: z.id, projekt: z.project, typ: 'verlauf', status: 'offen', prioritaet: 'verlauf', rang: f.offset + i + 1,
+      alter_s: alterS(z.zeit_von), details: { identity_id: z.identity_id },
+    })) };
+  },
+};
+
 const PG_WARTESCHLANGEN: PgWarteschlange[] = [
+  VERLAUF,
   CODE_CHUNKS,
   PARSER,
   WISSEN_NACHZUG,
@@ -553,18 +585,47 @@ function pgWarteschlange(name: string): PgWarteschlange | undefined {
   return PG_WARTESCHLANGEN.find((w) => w.name === name);
 }
 
+/** P27-T5: weitere PG-Warteschlange anmelden (warteschlange_liste + Stau-Waechter); gleicher Name ersetzt. */
+export function registrierePgWarteschlange(w: PgWarteschlange): void {
+  const i = PG_WARTESCHLANGEN.findIndex((x) => x.name === w.name);
+  if (i >= 0) PG_WARTESCHLANGEN[i] = w;
+  else PG_WARTESCHLANGEN.push(w);
+}
+
+/** P27-T5: zustand() an eine vorhandene PG-Warteschlange haengen (uebersicht/liste bleiben). false = unbekannt. */
+export function setzePgZustand(name: string, zustand: () => Promise<WarteschlangenZustand>): boolean {
+  const w = pgWarteschlange(name);
+  if (!w) return false;
+  w.zustand = zustand;
+  return true;
+}
+
+/**
+ * P27-T1: PG-Warteschlangen mit zustand() als Quellen fuer den Stau-Waechter (Ort pg, Instanz = dieser API-Prozess).
+ * Jede Abfrage laeuft im Hintergrund-Pool (imHintergrund), nie im Antwortweg eines Tools.
+ */
+export function pgZustandsQuellen(): ZustandsQuelle[] {
+  return PG_WARTESCHLANGEN.flatMap((w) => {
+    const f = w.zustand;
+    return f ? [{ instanz: lokaleInstanz(w.name, 'pg'), zustand: () => imHintergrund(() => f()) }] : [];
+  });
+}
+
 // ───── Speicher-Warteschlangen jedes Prozesses ─────────────────────────
 
 let kernAngemeldet = false;
 
-/** embedding_queue gibt es in jedem Prozess (API und Daemon). Idempotent. */
-function meldeKernWarteschlangenAn(): void {
+/**
+ * embedding_queue gibt es in jedem Prozess (API und Daemon). Idempotent. P27-T1: beim Prozessstart aufrufen (server.ts,
+ * startprofile/pc.ts), nicht erst beim ersten intern-Aufruf - sonst fehlt der Kernadapter dem Stau-Waechter.
+ */
+export function meldeKernWarteschlangenAn(): void {
   if (kernAngemeldet) return;
   kernAngemeldet = true;
   registriereWarteschlange({
     name: 'embedding_queue',
     beschreibung: 'Wartende Embedding-Auftraege dieses Prozesses (Slots EMBED_MAX_CONCURRENT).',
-    reihenfolge: 'interaktiv vor Hintergrund, je Prioritaet FIFO; Hintergrund startet erst, wenn nichts Interaktives laeuft.',
+    reihenfolge: 'Suchanfragen interaktiv; Dokumente Code > Wissen > Verlauf, je Klasse FIFO und Wechsel nach Datensatz.',
     verschiebbar: 'Nein: Auftraege leben Sekunden; interaktive verdraengen Hintergrund ohnehin.',
     uebersicht: () => {
       const s = getEmbeddingQueueStats();
@@ -572,8 +633,24 @@ function meldeKernWarteschlangenAn(): void {
     },
     liste: (f) => seiteAusListe(embeddingWarteschlangeEintraege().map((e) => ({
       id: String(e.position), projekt: null, typ: e.prioritaet, status: 'wartend', prioritaet: e.prioritaet,
-      rang: e.position, alter_s: Math.round(e.wartet_ms / 1000), details: { wartet_ms: e.wartet_ms },
+      rang: e.position, alter_s: Math.round(e.wartet_ms / 1000), details: { wartet_ms: e.wartet_ms, klasse: e.klasse },
     })), f),
+    // P27-T4: je fachlicher Klasse eine Instanz (Sucherfolge verdecken keinen haengenden Hintergrund). Fortschritt = Ergebnis
+    // geliefert, nicht Slot-Freigabe; laufend zaehlt auch Auftraege in der Compute-Zulassung; 'alle Slots haengen, niemand
+    // wartet' = laufend > 0 ohne Erfolg.
+    teilinstanzen: () => (['interaktiv', 'code', 'wissen', 'verlauf'] as const).map((k) => ({
+      klasse: k,
+      zustand: (): WarteschlangenZustand => {
+        const f = embeddingFortschritt().je_klasse[k];
+        const s = (ms: number | null): number | null => (ms === null ? null : Math.round(ms / 1000));
+        return {
+          wartend: f.wartend, aeltester_wartend_s: s(f.aeltester_wartend_ms), laufend: f.laufend, aeltester_laufend_s: s(f.aeltester_laufend_ms),
+          fortschritt_zuletzt: f.letzter_erfolg_ms ? new Date(f.letzter_erfolg_ms).toISOString() : null, fortschritt_zaehler: f.erfolg,
+          fehler_zaehler: f.fehler, wiederholung_zaehler: f.verdraengt, betriebsart: 'ereignisgetrieben',
+          pipeline: k === 'interaktiv' ? null : { name: 'embedding', stufe: 1 }, details: { phasen: f.phasen },
+        };
+      },
+    })),
   });
 }
 

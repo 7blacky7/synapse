@@ -1,0 +1,21 @@
+{
+  "mcpServers": {
+    "synapse": {
+      "command": "node",
+      "args": [
+        "/home/blacky/dev/synapse/packages/mcp-server/dist/index.js"
+      ],
+      "env": {
+        "QDRANT_URL": "http://192.168.50.65:6333",
+        "OLLAMA_URL": "http://192.168.50.65:11434",
+        "EMBEDDING_PROVIDER": "ollama",
+        "GOOGLE_API_KEY": "AIzaSyD4JDFq4fyCl9OiMUJVquFvG8F1RjQNxZ8",
+        "OLLAMA_MODEL": "qwen3-embedding:8b",
+        "CONTEXT7_API_KEY": "ctx7sk-cc5d2132-40d0-4a81-b223-3f88c39a978f",
+        "DATABASE_URL": "postgresql://synapse:synapse2026@192.168.50.65:5432/synapse",
+        "EMBEDDING_TARGET_DIM": "3072",
+        "FREEPOOL_ENV_FILE": "/home/blacky/dev/synapse/providatest.env"
+      }
+    }
+  }
+}

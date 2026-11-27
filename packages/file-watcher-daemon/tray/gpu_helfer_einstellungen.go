@@ -40,6 +40,10 @@ import (
 type gpuHelferEinstellungen struct {
 	LanBevorzugen bool `json:"lan_bevorzugen"`
 	EmbedPauseMs  *int `json:"embed_pause_ms,omitempty"`
+	// P24-T17: Pruefknoten - der Knoten-Agent fuehrt Pruefauftraege der API im lokalen Pruefcontainer aus. Standard AUS.
+	Pruefknoten bool `json:"pruefknoten,omitempty"`
+	// P24-T23: Agenten-Runtime - der Knoten-Agent betreibt auf Auftrag der API einen Runtime-Container. Standard AUS.
+	AgentenRuntime bool `json:"agenten_runtime,omitempty"`
 }
 
 // gpuHelferStart sind die Werte, mit denen ein Helfer gestartet wird bzw. wurde.
@@ -48,6 +52,10 @@ type gpuHelferStart struct {
 	Rueckfall    string `json:"rueckfall"`
 	ApiArt       string `json:"api_art"`
 	EmbedPauseMs string `json:"embed_pause_ms"`
+	// P24-T17: "1" = Pruefknoten an (Aenderung startet den Helfer neu wie die Adresswahl).
+	Pruefknoten string `json:"pruefknoten,omitempty"`
+	// P24-T23: "1" = Agenten-Runtime an (Aenderung startet den Helfer neu; AUS stoppt dort einen laufenden Runtime-Container).
+	AgentenRuntime string `json:"agenten_runtime,omitempty"`
 }
 
 func gpuHelferDatei(name string) string {
@@ -120,6 +128,12 @@ func gpuHelferStartwerte(issuer, konfigURL string, e gpuHelferEinstellungen) gpu
 	if e.EmbedPauseMs != nil {
 		s.EmbedPauseMs = strconv.Itoa(*e.EmbedPauseMs)
 	}
+	if e.Pruefknoten {
+		s.Pruefknoten = "1"
+	}
+	if e.AgentenRuntime {
+		s.AgentenRuntime = "1"
+	}
 	return s
 }
 
@@ -134,6 +148,18 @@ func (s gpuHelferStart) env() []string {
 	}
 	if s.EmbedPauseMs != "" {
 		out = append(out, "EMBED_MIN_GAP_MS="+s.EmbedPauseMs)
+	}
+	// P24-T17: Pruefknoten nur ausdruecklich; leer ueberschreibt einen geerbten Wert.
+	if s.Pruefknoten == "1" {
+		out = append(out, "SYNAPSE_PRUEFKNOTEN=1")
+	} else {
+		out = append(out, "SYNAPSE_PRUEFKNOTEN=")
+	}
+	// P24-T23: Agenten-Runtime nur ausdruecklich; leer ueberschreibt einen geerbten Wert.
+	if s.AgentenRuntime == "1" {
+		out = append(out, "SYNAPSE_RUNTIME_KNOTEN=1")
+	} else {
+		out = append(out, "SYNAPSE_RUNTIME_KNOTEN=")
 	}
 	return out
 }

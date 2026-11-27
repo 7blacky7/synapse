@@ -6,9 +6,9 @@
  *         (Ausnahme tech_docs: projektuebergreifend). Nie rohes JSON: strukturierte Werte werden zu Feldzeilen.
  */
 
-import { getPool, getPlan, findeTaskInPlan } from '@synapse/core';
+import { getPool, getPlan, findeTaskInPlan, getProjectRegistryRows, ladeAnmerkungQuelle, projektAssetSql } from '@synapse/core';
 
-export type VerweisArt = 'thought' | 'memory' | 'task' | 'plan' | 'doc' | 'event' | 'nachricht' | 'chat' | 'asset';
+export type VerweisArt = 'thought' | 'memory' | 'task' | 'plan' | 'doc' | 'event' | 'nachricht' | 'chat' | 'asset' | 'artefakt';
 
 export interface VerweisTreffer {
   art: VerweisArt;
@@ -36,7 +36,7 @@ export interface VerweisInhalt {
 }
 
 export const KANDIDATEN_MAX = 60;
-const ARTEN: VerweisArt[] = ['thought', 'memory', 'task', 'plan', 'doc', 'event', 'nachricht', 'chat', 'asset'];
+const ARTEN: VerweisArt[] = ['thought', 'memory', 'task', 'plan', 'doc', 'event', 'nachricht', 'chat', 'asset', 'artefakt'];
 
 const TASK_RE = /^P\d+-T\d+$/i;
 const PLAN_RE = /^P\d+$/i;
@@ -64,6 +64,56 @@ async function frage(sql: string, params: unknown[]): Promise<Array<Record<strin
   return res.rows as Array<Record<string, unknown>>;
 }
 
+/**
+ * P22-T150: Asset-Pfad zu einem Bildverweis aus einem Chat. Relativ wie bisher ('./' faellt weg); absolut nur unterhalb einer
+ * registrierten Projektwurzel (der Rest ist der Asset-Pfad), sonst null; '..' nie.
+ */
+export function assetPfadAusVerweis(text: string, wurzeln: readonly string[]): string | null {
+  const t = text.trim();
+  if (!t || t.split(/[\\/]/).includes('..')) return null;
+  if (!t.startsWith('/')) return t.replace(/^(?:\.\/)+/, '') || null;
+  for (const w of [...wurzeln].sort((a, b) => b.length - a.length)) {
+    const wurzel = w.replace(/\/+$/, '') + '/';
+    if (wurzel !== '/' && t.startsWith(wurzel) && t.length > wurzel.length) return t.slice(wurzel.length);
+  }
+  return null;
+}
+
+/** Projektwurzeln aller Rechner (PC, Container) aus der Registry, ohne den virtuellen REST-Eintrag. */
+async function projektWurzeln(project: string): Promise<string[]> {
+  return (await getProjectRegistryRows(project)).map((r) => String(r.path ?? '')).filter((p) => p.startsWith('/') && !p.startsWith('/virtual/'));
+}
+
+export interface AssetVerweisDienste {
+  frage: (sql: string, params: unknown[]) => Promise<Array<Record<string, unknown>>>;
+  wurzeln: (project: string) => Promise<string[]>;
+}
+
+// Nur nicht geloeschte Bilder (MIME, Format oder Endung).
+const BILD_BEDINGUNG = "deleted_at IS NULL AND (mime_type LIKE 'image/%' OR lower(format) IN ('png','jpg','jpeg','gif','webp','avif')"
+  + " OR lower(file_path) ~ '\\.(png|jpe?g|gif|webp|avif)$')";
+
+/**
+ * P8-T31 Nachtrag: nur indexierte Assets des Projekts (kein Pfad ausserhalb, keine Vermutung).
+ * P22-T150: zusaetzlich absolute Pfade unter der Projektwurzel und asset_id (reine Zahl); nur Bilder, nicht geloescht.
+ * Kein Schalter: gleiche Route, gleiche Antwortform, es werden nur mehr Schreibweisen aufgeloest (reine Anzeige).
+ */
+export async function loeseAssetVerweis(project: string, text: string, dienste: Partial<AssetVerweisDienste> = {}): Promise<VerweisTreffer[]> {
+  const d: AssetVerweisDienste = { frage, wurzeln: projektWurzeln, ...dienste };
+  const t = text.trim();
+  let zeilen: Array<Record<string, unknown>>;
+  // P22-T236/T271: nur vorhandene Assets (Sicht aus intel-bereich.ts), immer.
+  if (/^\d{1,12}$/.test(t)) {
+    zeilen = await d.frage(projektAssetSql('SELECT file_path, file_name FROM asset_files WHERE project = $1 AND id = $2::bigint AND ' + BILD_BEDINGUNG), [project, t]);
+  } else {
+    const pfad = assetPfadAusVerweis(t, t.startsWith('/') ? await d.wurzeln(project) : []);
+    if (!pfad) return [];
+    zeilen = await d.frage(projektAssetSql('SELECT file_path, file_name FROM asset_files WHERE project = $1 AND file_path = $2 AND ' + BILD_BEDINGUNG), [project, pfad]);
+  }
+  const a = zeilen[0];
+  return a ? [{ art: 'asset', id: String(a.file_path), titel: String(a.file_name) }] : [];
+}
+
 async function planOderNull(project: string, ref: string) {
   try {
     return await getPlan(project, ref);
@@ -74,17 +124,11 @@ async function planOderNull(project: string, ref: string) {
 
 async function loeseEin(project: string, k: VerweisKandidat): Promise<VerweisTreffer[]> {
   const text = String(k.text ?? '').trim();
-  if (!text || text.length > 128) return [];
+  // P22-T150: absolute Bildpfade sind laenger als IDs/Namen.
+  if (!text || text.length > (k.hinweis === 'asset' ? 1024 : 128)) return [];
   const treffer: VerweisTreffer[] = [];
 
-  if (k.hinweis === 'asset') {
-    // P8-T31 Nachtrag: nur indexierte Assets des Projekts (kein Pfad ausserhalb, keine Vermutung).
-    const pfad = text.replace(/^\.\//, '');
-    if (pfad.includes('..')) return [];
-    const a = await frage('SELECT file_path, file_name FROM asset_files WHERE project = $1 AND file_path = $2', [project, pfad]);
-    if (a[0]) treffer.push({ art: 'asset', id: String(a[0].file_path), titel: String(a[0].file_name) });
-    return treffer;
-  }
+  if (k.hinweis === 'asset') return loeseAssetVerweis(project, text);
   if (TASK_RE.test(text)) {
     const plan = await planOderNull(project, text.split('-')[0].toUpperCase());
     if (plan) {
@@ -196,6 +240,10 @@ const STATUS_TEXT: Record<string, string> = { todo: 'offen', in_progress: 'in Ar
 /** Liest einen Verweis; null, wenn es ihn im Projekt nicht gibt. */
 export async function leseVerweis(project: string, art: VerweisArt, id: string): Promise<VerweisInhalt | null> {
   switch (art) {
+    case 'artefakt': {
+      const q = await ladeAnmerkungQuelle(project, art, id);
+      return {art,id:q.id,titel:q.titel,meta:[],text:q.text};
+    }
     case 'thought': {
       const r = await frage('SELECT id, source, content, tags, timestamp, task_id FROM thoughts WHERE project = $1 AND id = $2', [project, id]);
       if (!r[0]) return null;
@@ -282,7 +330,8 @@ export async function leseVerweis(project: string, art: VerweisArt, id: string):
       };
     }
     case 'asset': {
-      const r = await frage('SELECT file_path, file_name, asset_type, format, file_size, mime_type, metadata, mtime FROM asset_files WHERE project = $1 AND file_path = $2', [project, id]);
+      // P22-T236/T271: Inhalt nur fuer vorhandene Assets (immer).
+      const r = await frage(projektAssetSql('SELECT file_path, file_name, asset_type, format, file_size, mime_type, metadata, mtime FROM asset_files WHERE project = $1 AND file_path = $2'), [project, id]);
       if (!r[0]) return null;
       const x = r[0];
       const md = (x.metadata ?? {}) as Record<string, unknown>;

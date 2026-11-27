@@ -207,6 +207,12 @@ export async function dispatchSpecialistAction(
   // ID-Aufträge überschreiben nur ihren eigenen Datenweg, nie parallele Legacy-Jobs.
   return mitDaemonAuftrag(job, async () => {
     if (!job.target_identity_id) return dispatchSpecialistActionGebunden(job, optionen);
+    // P22-T134: Zustellung an eine interaktive Sitzung mit Mod-Inbox braucht keine Wrapper-Startumgebung (die Pruefung
+    // unten gilt gestarteten Agenten; fuer Koordinator-CLI liefert sie eine andere Identitaet).
+    if (job.action === 'zustellen') {
+      const { hatModSitzung } = await import('./mod-inbox.js');
+      if (hatModSitzung(job.target_identity_id)) return dispatchSpecialistActionGebunden(job, optionen);
+    }
     const agents = await import('@synapse/agents');
     const env = await holeAgentStartApi(String(job.args.name), job.project);
     if (env.SYNAPSE_AGENT_IDENTITY_ID !== job.target_identity_id) throw new Error('daemon_auftrag_startidentitaet_falsch');
@@ -328,7 +334,10 @@ async function dispatchSpecialistActionGebunden(
       if (names.length === 1) {
         // P22-T73: Absender fuer den Inbox-Rueckfall (Main-Chat: 'user').
         const absender = typeof args.absender === 'string' && args.absender ? args.absender : undefined
-        return (await tools.wakeSpecialistTool(names[0], message, job.project, absender)) as Record<string, unknown>
+        // P22-T114: Wake-Frist des Aufrufers (Main-Turn bei Schalter main_turn_wake_frist, immer < API-Turnfrist); ungueltig -> 30 s wie bisher.
+        const frist = Number(args.wake_frist_ms)
+        const wakeFrist = Number.isSafeInteger(frist) && frist >= 1_000 ? Math.min(frist, 60 * 60_000) : undefined
+        return (await tools.wakeSpecialistTool(names[0], message, job.project, absender, wakeFrist)) as Record<string, unknown>
       }
       const results: Array<Record<string, unknown>> = []
       const errors: string[] = []
@@ -378,10 +387,17 @@ async function dispatchSpecialistActionGebunden(
     case 'zustellen': {
       // P22-T6: Nachricht direkt ueber den Wrapper ans Modell (auch bei Heartbeat AUS). Kein Inbox-Rueckfall wie bei wake:
       // die API stellt beschaeftigt/nicht verbunden spaeter erneut zu (Ledger agent_zustellungen).
-      const { baueZustellText } = await import('./zustell-text.js')
+      const { baueZustellText, zustellSchluessel } = await import('./zustell-text.js')
       const { heartbeatController } = await import('@synapse/agents')
       const name = String(args.name)
-      if (!heartbeatController.isConnected(name)) return { success: true, zugestellt: false, grund: 'nicht_verbunden' }
+      if (!heartbeatController.isConnected(name)) {
+        // P22-T134: interaktive Sitzung ohne Wrapper (Koordinator-CLI, Subagent mit Ausweis) ueber die Mod-Inbox, sonst wie bisher.
+        const { zustelleAnMod } = await import('./mod-inbox.js')
+        const z = args.zustellung as Parameters<typeof baueZustellText>[0]
+        // P22-T144: Erinnerungen der API tragen einen eigenen Schluessel (keine Message-ID).
+        const r = await zustelleAnMod(String(args.identity_id ?? ''), zustellSchluessel(z), baueZustellText(z))
+        return r ?? { success: true, zugestellt: false, grund: 'nicht_verbunden' }
+      }
       try {
         const r = await heartbeatController.sendWake(name, baueZustellText(args.zustellung as Parameters<typeof baueZustellText>[0]))
         // P22-T63: Antwort des Main mitgeben, damit der Verlauf auch Zustell-Zuege vollstaendig fuehrt.
@@ -391,6 +407,21 @@ async function dispatchSpecialistActionGebunden(
         if (m.includes('Agent is busy')) return { success: true, zugestellt: false, grund: 'beschaeftigt' }
         return { success: false, zugestellt: false, grund: 'fehler', message: m.slice(0, 300) }
       }
+    }
+
+    // P22-T116: Debug/Steuerung der Runtime-Agenten (core runtime-agenten-steuerung.ts). Lesend begrenzt, Signal nur nach Bestaetigung.
+    case 'log_lesen': {
+      const { leseLaufLogs } = await import('./runtime-agenten-debug.js')
+      return await leseLaufLogs(String(args.lauf_identity ?? ''), Number(args.max_bytes))
+    }
+    case 'prozesse': {
+      const { leseProzessliste } = await import('./runtime-agenten-debug.js')
+      return await leseProzessliste(Number(args.ab_pid ?? 0), Number(args.max ?? 0))
+    }
+    case 'prozess_signal': {
+      const { sendeProzessSignal } = await import('./runtime-agenten-debug.js')
+      return await sendeProzessSignal(Number(args.pid), String(args.signal ?? 'SIGTERM'),
+        args.erwartet_start_ticks !== undefined ? { start_ticks: args.erwartet_start_ticks, kommando: args.erwartet_kommando } : undefined)
     }
 
     default:

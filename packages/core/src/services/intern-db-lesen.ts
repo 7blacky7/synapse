@@ -419,7 +419,7 @@ function bestaetigungAusArgs(a: Record<string, unknown>): { id: string; grund: s
 /** Merkt den gepruefen Auftrag und wirft IMMER die Rueckfrage (nichts wird ausgefuehrt). */
 function legeDemaskierAnfrageAn(project: string, auftrag: LeseAuftrag, agentId?: string): never {
   const besitzer = aufruferSchluessel(agentId);
-  if (!besitzer) throw new DbLesenFehler('aufrufer_unbekannt', 'Demaskieren braucht einen erkennbaren Aufrufer (Ausweis oder agent_id).');
+  if (!besitzer) throw new DbLesenFehler('aufrufer_unbekannt', 'Demaskieren braucht einen erkennbaren Aufrufer (Kennung oder agent_id).');
   const jetzt = Date.now();
   // Abgelaufene noch eine Frist lang behalten, damit eine spaete Bestaetigung "abgelaufen" statt "unbekannt" hoert.
   for (const [id, z] of DEMASKIER_ANFRAGEN) if (z.bis + DB_LESEN_GRENZEN.demaskier_frist_ms <= jetzt) DEMASKIER_ANFRAGEN.delete(id);

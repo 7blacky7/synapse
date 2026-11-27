@@ -1,6 +1,7 @@
 export type Area =
   | 'overview'
   | 'main-agent'
+  | 'editor'
   | 'channels'
   | 'agents'
   | 'workspaces'
@@ -104,6 +105,8 @@ export interface ProjectTeamAgentViewModel {
   /** Schalter agent_anmeldungen ist AUS: keine Anmeldedaten. */
   anmeldungAus?: boolean;
   herkunft?: AgentHerkunftViewModel;
+  /** P22-T113: woher der Agent gestartet wurde (Plattform, Daemon/Tray, Desktop-CLI, Web-KI, Extern); Vorgabe = noch kein Start. */
+  startOrt?: { bezeichnung: string; vorgabe: boolean; quelle: string };
   source: 'api';
 }
 
@@ -142,6 +145,10 @@ export interface PersonalArtifactViewModel {
   createdBy: string;
   sessionId: string;
   updatedAt: string;
+  /** P22-T154: fest | stand | live; Vorlage; Standardprojekt der Renderung. */
+  modus?: string;
+  hatVorlage?: boolean;
+  standardProject?: string | null;
   source: 'api';
 }
 

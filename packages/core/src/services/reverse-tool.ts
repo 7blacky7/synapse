@@ -3,10 +3,14 @@
  * Originalbytes und Code/Assets werden hier niemals vom PC gelesen. RV10/RV8 ergänzen
  * diese Grenze später. Alle SQL-Werte sind gebunden; Projektinhalt bleibt getrennt.
  */
+import {fordereReverseAdmission,reverseAdmissionDiagnose} from './reverse-pipeline-halt.js';
+import {sperreReversePolicy} from './reverse-analyse-policy.js';
 import { aktuelleAgentAkteurIdentityId, aktuellerAgentAufruf } from './agent-bezug.js';
 import { createHash, randomBytes } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
 import { getPool } from '../db/client.js';
+// P22-T314 SOLL 3: Zeit-/Sperrgrenze fuer die schwere Lese-Abfrage liste (dieselben Einstellwerte wie code_intel).
+import { leseCodeIntelGrenzen } from './code-intel-grenzen.js';
 import { pruefeUnbekannteParameter } from './unbekannte-parameter.js';
 import { darfKoordinatorOderUser } from './rollen-pruefung.js';
 import { maskiereMitKatalog } from './masken-katalog.js';
@@ -25,6 +29,8 @@ import {leseReverseEinstellungen,leseReverseSpeicherVerbrauch} from './reverse-e
 import {leseReverseEinstellwerte,reverseZahl,reverseWert,type ReverseEinstellSnapshot} from './reverse-einstellwerte.js';
 import {REVERSE_EINSTELLKATALOG} from './reverse-einstellkatalog.js';
 import { vorhandeneZielfelder, zielinhaltHerkunft } from './zielinhalt.js';
+import {reverseEintragSichtbar,reverseGlobalSichtbar,leseReverseStand} from './reverse-sichtbarkeit.js';
+import {leseReverseFehlerlog,loggeReverseFehler,reverseFehlerlogAktiv} from './reverse-fehlerlog.js';
 
 import {ERKENNTNIS_ACTIONS,ERKENNTNIS_PARAMETER,ERKENNTNIS_FELDER,fuehreErkenntnisAus,ErkenntnisFehler} from './reverse-erkenntnisse.js';
 
@@ -33,8 +39,10 @@ import {ReverseLeserFehler} from './reverse-leser-vertrag.js';
 import {LESER_RUNTIME_ACTIONS,LESER_RUNTIME_PARAMETER,LESER_RUNTIME_FELDER,fuehreLeserRuntimeAus} from './reverse-leser-runtime-tool.js';
 import type {LeserRuntimeImage} from './reverse-leser-runtime-vertrag.js';
 import {ergaenzeReverseLeserHinweisKontext} from './reverse-leser-hinweis.js';
+import {NEU_PARSEN_ACTIONS,NEU_PARSEN_PARAMETER,NEU_PARSEN_FELDER,fuehreNeuParsenAus} from './reverse-neu-parsen.js';
+import {pruefeReverseLeserVerwalter} from './reverse-leser-tool.js';
 
-export const REVERSE_ACTIONS = ['liste','eintrag','vorschlaege','bestaetigen','archivieren','binden','loesen','bindungen','status','analysieren','abbrechen','dateien','diagnose','entstoeren',...ERKENNTNIS_ACTIONS,...LESER_ACTIONS,...LESER_RUNTIME_ACTIONS,...REVERSE_CODE_ACTIONS,...REVERSE_ASSET_ACTIONS,'ansicht','uebernehmen','struktur','verknuepfungen'] as const;
+export const REVERSE_ACTIONS = ['liste','eintrag','vorschlaege','bestaetigen','archivieren','binden','loesen','bindungen','status','analysieren','abbrechen','dateien','diagnose','entstoeren',...NEU_PARSEN_ACTIONS,...ERKENNTNIS_ACTIONS,...LESER_ACTIONS,...LESER_RUNTIME_ACTIONS,...REVERSE_CODE_ACTIONS,...REVERSE_ASSET_ACTIONS,'ansicht','uebernehmen','struktur','verknuepfungen'] as const;
 export type ReverseAction = typeof REVERSE_ACTIONS[number];
 export const REVERSE_FEHLERCODES = ['nicht_gefunden','nicht_gebunden','nicht_unterstuetzt','gepackt','verschluesselt','beschaedigt','zu_gross','bombe_verdacht','pfad_gefahr','zeitlimit','speicherlimit','werkzeug_fehler','container_ruht','container_gesperrt','warteschlange_voll','schicht_nicht_fertig','ziel_belegt','keine_berechtigung','ansicht_nicht_darstellbar','semantik_nicht_verfuegbar','kein_ausfuehrer','format_nicht_unterstuetzt','policy_pin_fehlt','policy_geaendert','policy_grenze','policy_nicht_lesbar'] as const;
 export type ReverseFehlercode = typeof REVERSE_FEHLERCODES[number];
@@ -54,7 +62,7 @@ const TEXTE: Record<ReverseFehlercode,string> = {
 };
 const mediumSchema = {type:'object',properties:{id:{type:'string'},bezeichnung:{type:'string'},art:{type:'string',enum:['image','ordner','archiv']}},required:['id'],additionalProperties:false};
 export const REVERSE_DEFINITION = {
-  name:'reverse',description:'Globale Reverse-Bibliothek: Grunddaten für alle, Inhalte erst nach Projektbindung. liste/eintrag/vorschlaege; bestaetigen/archivieren nur Koordinator/User; binden/loesen/bindungen; status (optional Long-Poll bis 50s), analysieren, abbrechen (eigener Auftrag/Koordinator); dateien = seitenweise Dateiliste eines gebundenen Eintrags (Originale und entpackte Dateien, optional path als Ordnerpräfix). status nennt alle offenen auftrag_ids (auftraege). diagnose (jeder, lesend): offene/hängende Aufträge mit Ursache, Container-Zustand und automatischen Maßnahmen, optional reverse_id. entstoeren (nur Koordinator/User, vorschau Standard true): ausführerlose Aufträge stornieren, abgelaufene Leases freigeben, hängenden Reverse-Container neu starten; Filter ursache/reverse_id/auftrag_id; läuft auch automatisch. Analyse asynchron, keine lokale Byteausführung. Code: verknuepfungen(datei|gruppe|funktion) ordnet Stringreferenzen an Dateien zu, nennt Funktionen und rückwärtige Aufrufer (Produkt reverse_verknuepfungen, Standard AUS); gruppe z.B. GFX oder .dat; struktur ergänzt geladen_von. vergleichen(datei_a,datei_b) vergleicht S3-Funktionen mit Unsicherheitskennzeichnung und Paging; funktion = Symbol-ID für Diff. tree/functions/symbols/references/search/file/calls über gebundene Reverse-Schichten; virtuelle Pfade, Paging, Volltext und begrenzte Textfenster. Assets: assets_tree (path/depth/recursive/limit/format/asset_type) und inspect (datei oder file_path, objects_offset/objects_limit/object_type/references_limit) über denselben Asset-Leser, nur gebundene Einträge. ansicht (datei/file_path, ansicht inline|link|beides, offen_sekunden, einmalig) über den gemeinsamen Vorschau-Dienst; Revision und Link an sha256 gebunden, Bild als MCP-image-Block. Leser: leser_liste/get lesen registrierte Versionen; leser_registrieren pinnt files-Versionen, leser_testen führt isolierte Tests ohne Publikation aus (reverse_leser EIN); leser_aktivieren/deaktivieren nur Verwaltung; leser_nachziehen bereitet ausschließlich vor. Leser-Runtime: leser_runtime_liste/get zeigen PG-Pins; leser_runtime_bereitstellen (vorschau Standard true) erzeugt RO-Snapshots aus files-Versionen; leser_runtime_aktivieren/deaktivieren setzen den globalen Standard je serverseitigem Image mit CAS/Audit, nur Verwaltung. Feste Dateifelder und Fehlercodes; unbekannte Parameter werden gemeldet.',
+  name:'reverse',description:'Globale Reverse-Bibliothek: Grunddaten für alle, Inhalte erst nach Projektbindung. liste/eintrag/vorschlaege; bestaetigen/archivieren nur Koordinator/User; binden/loesen/bindungen; status (optional Long-Poll bis 50s), analysieren, abbrechen (eigener Auftrag/Koordinator); neu_parsen = S1 der gespeicherten Dateien neu parsen (Standard Vorschau; vorschau:false nur Koordinator/User/Main-Agent, Prioritaet nachzug); dateien = seitenweise Dateiliste eines gebundenen Eintrags (Originale und entpackte Dateien, optional path als Ordnerpräfix). status nennt alle offenen auftrag_ids (auftraege). diagnose (jeder, lesend): offene/hängende Aufträge mit Ursache, Container-Zustand und automatischen Maßnahmen, optional reverse_id. entstoeren (nur Koordinator/User, vorschau Standard true): ausführerlose Aufträge stornieren, abgelaufene Leases freigeben, hängenden Reverse-Container neu starten; Filter ursache/reverse_id/auftrag_id; läuft auch automatisch. Analyse asynchron, keine lokale Byteausführung. Code: verknuepfungen(datei|gruppe|funktion) ordnet Stringreferenzen an Dateien zu, nennt Funktionen und rückwärtige Aufrufer (Produkt reverse_verknuepfungen, Standard AUS); gruppe z.B. GFX oder .dat; struktur ergänzt geladen_von. vergleichen(datei_a,datei_b) vergleicht S3-Funktionen mit Unsicherheitskennzeichnung und Paging; funktion = Symbol-ID für Diff. tree/functions/symbols/references/search/file/calls über gebundene Reverse-Schichten; virtuelle Pfade, Paging, Volltext und begrenzte Textfenster. Assets: assets_tree (path/depth/recursive/limit/format/asset_type) und inspect (datei oder file_path, objects_offset/objects_limit/object_type/references_limit) über denselben Asset-Leser, nur gebundene Einträge. ansicht (datei/file_path, ansicht inline|link|beides, offen_sekunden, einmalig) über den gemeinsamen Vorschau-Dienst; Revision und Link an sha256 gebunden, Bild als MCP-image-Block. Leser: leser_liste/get lesen registrierte Versionen; leser_registrieren pinnt files-Versionen, leser_testen führt isolierte Tests ohne Publikation aus (reverse_leser EIN); leser_aktivieren/deaktivieren nur Verwaltung; leser_nachziehen bereitet ausschließlich vor. Leser-Runtime: leser_runtime_liste/get zeigen PG-Pins; leser_runtime_bereitstellen (vorschau Standard true) erzeugt RO-Snapshots aus files-Versionen; leser_runtime_aktivieren/deaktivieren setzen den globalen Standard je serverseitigem Image mit CAS/Audit, nur Verwaltung. Feste Dateifelder und Fehlercodes; unbekannte Parameter werden gemeldet.',
   inputSchema:{type:'object',properties:{
     action:{type:'string',enum:[...REVERSE_ACTIONS]},agent_id:{type:'string',description:'Agent-ID, Pflicht'},
     project:{type:'string',description:'Projekt für Bindung, Dateistatus und Analyse'},
@@ -70,7 +78,7 @@ export const REVERSE_DEFINITION = {
     funktion:{type:'string',description:'verknuepfungen: exakter Funktionsname oder Symbol-ID (auch rückwärtige Aufrufer); vergleichen: Symbol-ID aus unterschiede für Rohtext-Diff; from_line/to_line paginieren Diff-Zeilen'},
     warten_sekunden:{type:'number',minimum:0,maximum:50},
     ursache:{type:'array',items:{type:'string',enum:[...REVERSE_ENTSTOERBAR]},description:'entstoeren: nur diese Ursachen (Standard alle entstörbaren)'},
-    vorschau:{type:'boolean',description:'entstoeren: Standard true = nur zeigen; false = ausführen'},bis_schicht:{type:'string',enum:['E','S0','S1','S2','S3']},
+    vorschau:{type:'boolean',description:'entstoeren/neu_parsen: Standard true = nur zeigen; false = ausführen'},bis_schicht:{type:'string',enum:['E','S0','S1','S2','S3']},
     prioritaet:{type:'string',enum:['interaktiv','hintergrund','nachzug']},auftrag_id:{type:'string'},
     path:{type:'string'},name:{type:'string'},symbol_type:{type:'string'},file_type:{type:'string'},callee:{type:'string'},
     from_line:{type:'number'},to_line:{type:'number'},truncate_long_lines:{type:'number'},
@@ -83,6 +91,7 @@ export const REVERSE_DEFINITION = {
     ...ERKENNTNIS_PARAMETER,
     ...LESER_PARAMETER,
     ...LESER_RUNTIME_PARAMETER,
+    ...NEU_PARSEN_PARAMETER,
   },required:['action','agent_id']},
   outputSchema:{type:'object',properties:{
     success:{type:'boolean'},reverse_id:{type:['string','null']},datei:{type:['string','null']},
@@ -97,6 +106,7 @@ const JE_ACTION: Record<ReverseAction,readonly string[]> = {
   ...ERKENNTNIS_FELDER,
   ...LESER_FELDER,
   ...LESER_RUNTIME_FELDER,
+  ...NEU_PARSEN_FELDER,
   liste:['status','tag','query','limit','offset'],vorschlaege:['tag','query','limit','offset'],
   eintrag:['reverse_id'],bestaetigen:['reverse_id','titel','medien','zusammenfuehren_mit','aufteilen'],
   archivieren:['reverse_id'],binden:['reverse_id','notiz'],loesen:['reverse_id'],bindungen:['limit','offset'],
@@ -115,7 +125,7 @@ const JE_ACTION: Record<ReverseAction,readonly string[]> = {
   assets_tree:['reverse_id','path','depth','recursive','limit','format','asset_type'],
   inspect:['reverse_id','datei','file_path','objects_offset','objects_limit','object_type','references_limit'],
   ansicht:['reverse_id','datei','file_path','ansicht','offen_sekunden','einmalig'],
-  uebernehmen:['reverse_id','file_path','ziel_pfad','ueberschreiben'],
+  uebernehmen:['reverse_id','datei','file_path','ziel_pfad','ueberschreiben'],
 };
 export const REVERSE_NULL_FELDER = ['reverse_id','datei','format','arch','bits','schicht','schicht_angefragt','fehlercode','werkzeug','kaltstart_s','naechster_offset','eta'] as const;
 /** P21-T16: Aktionen, deren Antwort Inhalt aus dem Analyseziel traegt, mit Kandidatenfeldern. */
@@ -147,10 +157,16 @@ export function begrenzeReverseSchicht(wunsch:unknown,ein?:ReverseEinstellSnapsh
   return stages.indexOf(wunsch as typeof stages[number])>stages.indexOf(grenze)?grenze:wunsch as typeof stages[number];
 }
 export interface ReverseContainerInfo {zustand:'laeuft'|'startet'|'ruht';kaltstart_s:number|null;container_id?:string}
-export interface ReverseAnalyseAnfrage {reverseId:string;project:string;agentId:string;dateiId:string|null;mediumId:string|null;bisSchicht:string;prioritaet:'interaktiv'|'hintergrund'|'nachzug';policyManuell?:boolean;policyElternId?:string}
+export interface ReverseAnalyseAnfrage {reverseId:string;project:string;agentId:string;dateiId:string|null;mediumId:string|null;bisSchicht:string;prioritaet:'interaktiv'|'hintergrund'|'nachzug';policyManuell?:boolean;policyElternId?:string;
+  /** P18-T98: Nachzug-Auftraege uebergehen abgeschlossene Altauftraege ohne Policy-Pin (reverse-analyse-policy vorgaben). */
+  ohneLegacyAbgeschlossen?:boolean;
+  /** P18-T111: eigene Policy-Grenze eines automatischen Nachzugs (S3 fuer PE). */
+  autoGrenze?:'S3'}
 export interface ReverseRuntime {
   /** PG-only, derselbe Client wie Fachauftrag und Aktivität. Kein Wake/FS/Docker unter Lock. */
   analysieren?: (anfrage:ReverseAnalyseAnfrage,db:PoolClient)=>Promise<Row>;
+  /** P18-T98: automatischer queue-Weg in eigener Transaktion (Pin-Ursprung automatisch), fuer neu_parsen und Nachzug. */
+  nachziehen?: (anfrage:ReverseAnalyseAnfrage)=>Promise<Row>;
   /** P18-T87: darf Zusatzfelder liefern (z. B. storno:'angefordert' bei laufender Containerarbeit). */
   abbrechen?: (auftrag:Row,agentId:string,db:PoolClient)=>Promise<Row|void>;
   /** Nur lesen; nach der PG-Transaktion, keine Lebenszyklusänderung. */
@@ -202,8 +218,9 @@ export function baueReverseAntwort(a:Row,daten:Row={},fehler?:ReverseFehlercode,
     ...(fehler?{fehlercode:fehler,message:TEXTE[fehler]}:{}),...(detail?{fehler:detail}:{}),felder:{...base,fehlercode:fehler??base.fehlercode}};
   return antwort;
 }
+/** P18-T109: mit reverse_global_sichtbar EIN genügt der vorhandene Eintrag (reverse-sichtbarkeit.ts); AUS = Bindung wie bisher. */
 export async function pruefeReverseBindung(db:Db,project:string,reverseId:string):Promise<boolean> {
-  return ((await db.query('SELECT 1 FROM reverse_bindungen WHERE project=$1 AND eintrag_id=$2 AND geloest_at IS NULL',[project,reverseId])).rowCount??0)>0;
+  return reverseEintragSichtbar(db,project,reverseId);
 }
 
 export function createReverseToolService(deps:ReverseToolDependencies={}) {
@@ -233,15 +250,32 @@ export function createReverseToolService(deps:ReverseToolDependencies={}) {
   async function medien(db:Db,rid:string):Promise<Row[]> {
     return (await db.query('SELECT id::text AS id,position,bezeichnung,art,status,fehlercode,groesse,satz_sha256,vorschlag FROM reverse_medien WHERE eintrag_id=$1 ORDER BY position,id',[rid])).rows;
   }
-  async function entryDto(db:Db,e:Row):Promise<Row> {
+  /** P22-T274 R2: Schicht-Summen aller Einträge einer Seite in EINER Abfrage. Die alte Form COALESCE(d.eintrag_id,m.eintrag_id)=$1
+   * lief je Eintrag als Parallel Hash Join über alle reverse_schichten (kein Index) und scheiterte an 64 MB /dev/shm (SQLSTATE 53100).
+   * Jetzt zwei Zweige über die Teilindizes uq_reverse_schicht_aktuell (datei_id,schicht) bzw. uq_reverse_schicht_medium_aktuell
+   * (medium_id,schicht, nur datei_id IS NULL); gleiche Semantik, da datei_id per FK immer eine Datei trifft. Parallele Worker sind
+   * nur für diese Transaktion aus (set_config lokal), so braucht auch der große Eintrag kein DSM-Segment. */
+  async function schichtSummen(db:Db,ids:string[]):Promise<Map<string,Row[]>> {
+    const summen=new Map<string,Row[]>(ids.map(i=>[i,[]]));
+    if(!ids.length)return summen;
+    await db.query("SELECT set_config('max_parallel_workers_per_gather','0',true)");
+    const r=await db.query(`SELECT x.eintrag_id,x.schicht,count(*)::int AS gesamt,count(*) FILTER(WHERE x.status='fertig')::int AS fertig FROM (
+      SELECT d.eintrag_id,s.schicht,s.status FROM reverse_dateien d JOIN reverse_schichten s ON s.datei_id=d.id AND s.aktuell WHERE d.eintrag_id=ANY($1::text[])
+      UNION ALL
+      SELECT m.eintrag_id,s.schicht,s.status FROM reverse_medien m JOIN reverse_schichten s ON s.medium_id=m.id AND s.aktuell AND s.datei_id IS NULL WHERE m.eintrag_id=ANY($1::text[])
+    ) x GROUP BY x.eintrag_id,x.schicht ORDER BY x.eintrag_id,x.schicht`,[ids]);
+    for(const row of r.rows)summen.get(str(row.eintrag_id))?.push({schicht:row.schicht,gesamt:row.gesamt,fertig:row.fertig});
+    return summen;
+  }
+  async function entryDto(db:Db,e:Row,summen?:Map<string,Row[]>):Promise<Row> {
     const ms=await medien(db,str(e.id));
-    const layers=(await db.query(`SELECT s.schicht,count(*)::int AS gesamt,count(*) FILTER(WHERE s.status='fertig')::int AS fertig FROM reverse_schichten s
-      LEFT JOIN reverse_dateien d ON d.id=s.datei_id LEFT JOIN reverse_medien m ON m.id=s.medium_id
-      WHERE s.aktuell AND COALESCE(d.eintrag_id,m.eintrag_id)=$1 GROUP BY s.schicht ORDER BY s.schicht`,[e.id])).rows;
+    const layers=(summen??await schichtSummen(db,[str(e.id)])).get(str(e.id))??[];
     return {reverse_id:e.id,titel:maskiereMitKatalog(str(e.titel),'reverse').text,beschreibung:maskiereMitKatalog(str(e.beschreibung),'reverse').text,status:e.status,tags:e.tags,
       medien:ms.map(m=>({...m,bezeichnung:maskiereMitKatalog(str(m.bezeichnung),'reverse').text})),schicht_summen:layers,
       dateizahl:Number((await db.query('SELECT count(*)::int AS n FROM reverse_dateien WHERE eintrag_id=$1',[e.id])).rows[0].n),
-      bindungen:Number((await db.query('SELECT count(*)::int AS n FROM reverse_bindungen WHERE eintrag_id=$1 AND geloest_at IS NULL',[e.id])).rows[0].n)};
+      bindungen:Number((await db.query('SELECT count(*)::int AS n FROM reverse_bindungen WHERE eintrag_id=$1 AND geloest_at IS NULL',[e.id])).rows[0].n),
+      // P18-T109: Stand/Erkenntniszahl nur mit reverse_global_sichtbar EIN (AUS bleibt die Antwort unverändert).
+      ...(await reverseGlobalSichtbar(db)?{...await leseReverseStand(db,str(e.id)),sichtbar:'global'}:{})};
   }
   async function activity(db:Db,a:Row,accepted=true):Promise<void> {
     const project=str(a.project);if(!project)return;
@@ -263,7 +297,8 @@ export function createReverseToolService(deps:ReverseToolDependencies={}) {
     const total=Number((await db.query('SELECT count(*)::int AS n FROM reverse_eintraege'+where,vals)).rows[0].n);
     const rows=(await db.query('SELECT id,titel,beschreibung,status,tags FROM reverse_eintraege'+where+' ORDER BY id LIMIT $4 OFFSET $5',[...vals,limit,offset])).rows;
     const items:Row[]=[];const max=reverseZahl(ein,'antwort_bytes');
-    for(const e of rows){const r=await entryDto(db,e);if(Buffer.byteLength(JSON.stringify(items))+Buffer.byteLength(JSON.stringify(r))>max)break;items.push(r);}
+    const summen=await schichtSummen(db,rows.map(e=>str(e.id)));
+    for(const e of rows){const r=await entryDto(db,e,summen);if(Buffer.byteLength(JSON.stringify(items))+Buffer.byteLength(JSON.stringify(r))>max)break;items.push(r);}
     if(rows.length&&!items.length)fail('zu_gross');
     return {eintraege:items,total,gekappt:offset+items.length<total,naechster_offset:offset+items.length<total?offset+items.length:null};
   }
@@ -404,11 +439,12 @@ export function createReverseToolService(deps:ReverseToolDependencies={}) {
         budget_art:'Maskierter C/ASM-Text und Referenzdaten; ohne PostgreSQL-Index-/Zeilenoverhead.'};
     }
     const features=Array.isArray(meta.merkmale)?meta.merkmale.filter(x=>typeof x==='string').map(x=>maskiereMitKatalog(x as string,'reverse').text):[];
+    const admission=a.project&&await pruefeReverseBindung(pool,str(a.project),rid)?await reverseAdmissionDiagnose(pool,rid,integer(a.limit,reverseZahl(ein,'seiten_limit'),reverseZahl(ein,'max_limit')),integer(a.offset,0,2147483647)):undefined;
     const container=hooks().containerStatus?await hooks().containerStatus!(rid):{zustand:'ruht',kaltstart_s:null};
     if(!['ruht','startet','laeuft'].includes(container.zustand))fail('werkzeug_fehler');
     const zerlegt=zerlegeReverseFehlercode(active?.fehlercode??letzterFehler?.fehlercode);
     const error=zerlegt.code&&REVERSE_FEHLERCODES.includes(zerlegt.code as ReverseFehlercode)?zerlegt.code:null;
-    return {reverse_id:rid,datei:path,...(s3Speicher?{s3_speicher:s3Speicher}:{}),format:f?.format??'unbekannt',arch:f?.arch??'unbekannt',bits:f?.bits??null,schicht:finished?.schicht??null,
+    return {reverse_id:rid,datei:path,...(admission?{zulauf:admission}:{}),...(s3Speicher?{s3_speicher:s3Speicher}:{}),format:f?.format??'unbekannt',arch:f?.arch??'unbekannt',bits:f?.bits??null,schicht:finished?.schicht??null,
       schicht_angefragt:jobs[0]?.schicht??active?.schicht??null,status:jobs[0]?.status??(letzterFehler&&active?.status!=='fertig'&&active?.status!=='teilweise'?'fehler':undefined)??active?.status??f?.status??'offen',fehlercode:error,
       werkzeug:active?.werkzeug??null,merkmale:features,fortschritt:{gesamt:Number(active?.funktionen_gesamt??ls.length),fertig:Number(active?.funktionen_fertig??ls.filter(l=>l.status==='fertig').length)},
       container:{zustand:container.zustand,kaltstart_s:container.kaltstart_s},...(jobs[0]?{auftrag_id:jobs[0].id,eta:null,...liveVon(jobs[0].p20_auftrag_id)}:{}),
@@ -456,6 +492,18 @@ export function createReverseToolService(deps:ReverseToolDependencies={}) {
       await projektRecht(pool,a);
       const data=await fuehreErkenntnisAus(pool,a);await tx(db=>activity(db,a));return data;
     }
+    if((NEU_PARSEN_ACTIONS as readonly string[]).includes(action)){
+      const project=await projektRecht(pool,a),rid=id(a.reverse_id),vorschau=a.vorschau!==false;
+      await entry(pool,rid);
+      // User-Entscheidung 24.10.: ausfuehren duerfen Koordinator, User und Main-Agent (dieselbe Rollenpruefung wie Leser-Verwaltung).
+      if(!vorschau)await pruefeReverseLeserVerwalter(pool,project);
+      else if(!darfKoordinatorOderUser(a.agent_id)&&!await pruefeReverseBindung(pool,project,rid))fail('nicht_gebunden');
+      const nachziehen=hooks().nachziehen;
+      if(!vorschau&&!nachziehen)fail('kein_ausfuehrer','policy_runtime_fehlt');
+      const schritt=reverseZahl(ein,'s1_neu_parsen_schritt'),limit=Math.max(1,Math.min(Number(a.limit)||schritt,reverseZahl(ein,'max_limit')));
+      return fuehreNeuParsenAus(pool,{reverseId:rid,datei:str(a.datei??a.file_path)||null,pfadPraefix:str(a.pfad_praefix)||null,profil:str(a.profil_version)||null,vorschau,limit,
+        einreihen:nachziehen?(dateiId,mediumId)=>nachziehen({reverseId:rid,project,agentId:str(a.agent_id),dateiId,mediumId,bisSchicht:'S1',prioritaet:'nachzug',ohneLegacyAbgeschlossen:true}):undefined});
+    }
     if(action==='uebernehmen'){
       const project=await projektRecht(pool,a),rid=id(a.reverse_id);
       await entry(pool,rid);
@@ -485,6 +533,7 @@ export function createReverseToolService(deps:ReverseToolDependencies={}) {
       await entry(pool,rid);
       if(!await pruefeReverseBindung(pool,project,rid))fail('nicht_gebunden');
       const data=await fuehreReverseCodeAus(a,{db:pool,anfordern:(datei,schicht)=>tx(async db=>{
+        await fordereReverseAdmission(db);await sperreReversePolicy(db,rid,true);
         const e=await entry(db,rid,true);
         const input={...a,action:'analysieren',datei,file_path:undefined,bis_schicht:schicht,prioritaet:'interaktiv'};
         const job=await analyse(db,input,e,ein);await activity(db,input);return job;
@@ -575,7 +624,9 @@ export function createReverseToolService(deps:ReverseToolDependencies={}) {
       // P18-T64: lesend für jeden Agenten; nur Auftrags-/Containerzustände, keine Inhalte.
       const rid=gesetzt(a.reverse_id)?id(a.reverse_id):null;if(rid)await entry(pool,rid);
       const limit=integer(a.limit,reverseZahl(ein,'diagnose_seiten_limit'),reverseZahl(ein,'diagnose_max_limit'));if(!limit)fail('werkzeug_fehler','parameter_ungueltig');
-      return {reverse_id:rid,status:'diagnose',...await diagnoseReverse({reverseId:rid,limit,pool})};
+      // P18-T109: zentrales Fehlerlog nur mit Schalter reverse_fehlerlog EIN (AUS: Antwort unverändert).
+      const fehlerlog=await reverseFehlerlogAktiv(pool)?{fehlerlog:await leseReverseFehlerlog({reverseId:rid,limit,pool})}:{};
+      return {reverse_id:rid,status:'diagnose',...await diagnoseReverse({reverseId:rid,limit,pool,einmalig:true}),...fehlerlog};
     }
     if(action==='entstoeren'){
       if(!darfKoordinatorOderUser(a.agent_id))fail('keine_berechtigung');
@@ -605,7 +656,13 @@ export function createReverseToolService(deps:ReverseToolDependencies={}) {
       if(a.project)await tx(db=>activity(db,a));return result;
     }
     return tx(async db=>{
-      if(action==='liste'||action==='vorschlaege'){const r=await list(db,a,ein);if(a.project){await projektRecht(db,a);await activity(db,a);}return r;}
+      if(action==='liste'||action==='vorschlaege'){
+        // P22-T314 SOLL 3: liste rechnet Schicht-Summen ueber reverse_schichten (Befund f9489e1d; R2/R3 schon P22-T274: eine
+        // Abfrage je Seite, max_parallel_workers_per_gather=0, 53100/53200 -> speicherlimit). Dazu jetzt statement_timeout und
+        // lock_timeout lokal in dieser Lese-Transaktion: PG bricht selbst ab, 57014 -> zeitlimit (unten im catch).
+        const g=await leseCodeIntelGrenzen();
+        await db.query("SELECT set_config('statement_timeout',$1,true),set_config('lock_timeout',$2,true)",[String(g.statement_timeout_ms),String(g.lock_timeout_ms)]);
+        const r=await list(db,a,ein);if(a.project){await projektRecht(db,a);await activity(db,a);}return r;}
       if(action==='bindungen'){
         const project=await projektRecht(db,a),limit=integer(a.limit,reverseZahl(ein,'seiten_limit'),reverseZahl(ein,'max_limit')),offset=integer(a.offset,0,2147483647);
         if(!limit)fail('werkzeug_fehler','parameter_ungueltig');
@@ -627,7 +684,10 @@ export function createReverseToolService(deps:ReverseToolDependencies={}) {
         await activity(db,{...a,reverse_id:job.eintrag_id});return {reverse_id:job.eintrag_id,auftrag_id:jid,status:'abgebrochen',...(zusatz??{})};
       }
       if(action==='bestaetigen')await db.query("SELECT pg_advisory_xact_lock(hashtext('reverse-gruppierung'))");
-      const rid=id(a.reverse_id),e=await entry(db,rid,['bestaetigen','archivieren','analysieren'].includes(action));
+      const rid=id(a.reverse_id);
+       // Frühester manueller Admission-Punkt: Halt -> Policy -> Eintrag, vor Hooks/Queue.
+       if(action==='analysieren'){await fordereReverseAdmission(db);await sperreReversePolicy(db,rid,true);}
+       const e=await entry(db,rid,['bestaetigen','archivieren','analysieren'].includes(action));
       let r:Row;
       if(action==='eintrag')r={status:e.status,eintrag:await entryDto(db,e)};
       else if(action==='bestaetigen')r=await confirm(db,a,e,ein);
@@ -687,8 +747,18 @@ export function createReverseToolService(deps:ReverseToolDependencies={}) {
       const code=(e as {code?:string})?.code;
       if(code==='23505')return baueReverseAntwort(a,{},'ziel_belegt');
       if(code==='57014')return baueReverseAntwort(a,{},'zeitlimit');
+      // P22-T274 R3: 53100 (z. B. /dev/shm voll, DSM-Segment paralleler Abfragen) bzw. 53200 (out of memory) ist eine
+      // Ressourcengrenze der Datenbank, kein interner Fehler: speicherlimit + wiederholbar, Ursache weiter im Log/Fehlerlog.
+      if(code==='53100'||code==='53200'){
+        const m=String((e as Error)?.message??''),grund=code==='53100'?'pg_shared_memory':'pg_out_of_memory';
+        void loggeReverseFehler({eintrag_id:typeof a.reverse_id==='string'?a.reverse_id:null,komponente:'tool',name:String(a.action),grund,detail:m.slice(0,200),quelle:'reverse-tool'},pool);
+        console.error('[reverse-tool] Speichergrenze der Datenbank bei',String(a.action),':',code,m.slice(0,200));
+        return baueReverseAntwort(a,{wiederholbar:true,sqlstate:code},'speicherlimit',grund);
+      }
       // P18-T66/F3: unerwartete Ausnahme sichtbar machen (z. B. idempotency_conflict); als Detail nur kurze Kennungen.
       const m=String((e as Error)?.message??'');
+      void loggeReverseFehler({eintrag_id:typeof a.reverse_id==='string'?a.reverse_id:null,komponente:'tool',name:String(a.action),
+        grund:/^[a-z][a-z0-9_]{2,63}$/.test(m)?m:'interner_fehler',detail:m.slice(0,200),quelle:'reverse-tool'},pool);
       console.error('[reverse-tool] Unerwarteter Fehler bei',String(a.action),':',m.slice(0,ein?reverseZahl(ein,'diagnose_log_zeichen'):Number(REVERSE_EINSTELLKATALOG.diagnose_log_zeichen.standard)));
       return baueReverseAntwort(a,{},'werkzeug_fehler',/^[a-z][a-z0-9_]{2,63}$/.test(m)?m:'interner_fehler');
     }

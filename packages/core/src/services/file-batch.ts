@@ -18,7 +18,12 @@
  */
 
 import type { PoolClient } from 'pg';
-import {pruefeFsDrift,FsDriftFehler,fsDriftAntwort,fsPruefungNachCommit,type FsPruefung} from './file-fs-drift.js';
+import { CoeditRegionSpur } from './file-coedit-regionen.js';
+import {pruefeFsDrift,FsDriftFehler,fsDriftAntwort,fsPruefungNachCommit,fsPruefungFuerAntwort,type FsPruefung} from './file-fs-drift.js';
+// P6-T53: ausgelagerte Ops (Co-Edit-Waits des Plans) in plan_status und commit, aus PG.
+import { ausgelagertFeld } from './file-plan-ausgelagert.js';
+// P6-T55: Doppel-Waits (Retry nach Timeout) erkennen, coedit_ready nie daran haengen lassen.
+import { doppelWaitTokens } from './file-coedit-doppel.js';
 import { EventEmitter } from 'node:events';
 import { getPool } from '../db/client.js';
 import { daemonUebersicht, sendeAnDaemon } from './daemon-bruecke.js';
@@ -28,6 +33,7 @@ import { resolveAgentId as resolveActorName } from './agent-id-resolver.js';
 function resolveAgentId(name?:string|null):string|null { return dateiAgentName() ?? resolveActorName(name); }
 import { resolveProjectTaskId } from './task-id-resolver.js';
 import { darfKoordinatorOderUser } from './rollen-pruefung.js';
+import { aktuelleUserHerkunft } from './user-herkunft.js';
 import { merkeFileTaskVersion } from './file-task-zuordnung.js';
 import { pruefeUpdateAnker } from './update-anker.js';
 import { emitEventOnce } from './events.js';
@@ -35,6 +41,7 @@ import {
   contentHash,
   searchReplace,
   searchReplaceBatch,
+  searchReplaceEindeutig,
   findeTreffer,
   trefferFehlerMeldung,
   replaceLines,
@@ -55,6 +62,7 @@ import {
   speicherePlanBefunde,
   ladePlanBefunde,
   commitSperre,
+  opGateBefunde,
   quittiereBefunde,
   befundUebersicht,
   type PlanBefund,
@@ -72,6 +80,15 @@ import {
   type ForeignActiveReservationPrimary,
 } from './file-reservations.js';
 import { lesePlanloseReservierungen, type PlanloseReservierung } from './file-reservation-intents.js';
+// P22-T199: Co-Edit ohne Gate (Schalter, Op-Zustaende), Gate-Frist und Pruefwerte als PG-Einstellung.
+import { coeditOhneGate } from './coedit-methode.js';
+import { bewerteOps, kommitKandidaten, leseOpZustaende, type CoeditZustandWerkzeuge, type OpZustand, type OpZustandArt } from './file-coedit-zustand.js';
+import { coeditAktivFrist } from './agent-ausweis-fristen.js';
+import { lesePlanPruefEinstellungen } from './plan-pruef-einstellungen.js';
+// P22-T201: Schattenstand-Puffer je Plan und Datei (Co-Edit ohne Gate).
+import { holePuffer, legePufferAb, verwerfeSchattenPuffer, zaehleSchattenPuffer, schattenPufferStatus, type SchattenPufferArt } from './coedit-schatten-puffer.js';
+// P22-T217: veraltete Zeilen-Ops mit eindeutigem Anker umrechnen (Schalter anker_umrechnung, Standard AUS).
+import { ankerUmrechnungVorbereiten, ankerUmrechnungImPlan, ankerFundstellenText, ergaenzeAnkerVorschau, type AnkerUmrechnung } from './anker-umrechnung.js';
 
 /**
  * Keine Beschraenkung beim Aendern (User-Vorgabe 29.09.2026): so viele Ops je plan/coedit_add,
@@ -180,6 +197,11 @@ export interface FileBatchOp {
   search?: string;
   replace?: string;
   replace_all?: boolean;
+  /** P6-T54: search ist ein regulaerer Ausdruck (regex-ersetzung.ts), Ersatz mit $1 usw.; flags i/m/s/u/y. */
+  regex?: boolean;
+  flags?: string;
+  /** P6-T54: Glob-Op ueber der Treffer-Obergrenze trotzdem planen (regex-glob.ts). */
+  bestaetigt?: boolean;
   /** search_replace_batch */
   edits?: BatchEdit[];
   /** replace_lines, delete_lines */
@@ -219,6 +241,12 @@ export interface FileBatchOp {
    */
   anchor_text?: string;
   anchor_contains?: string;
+  /**
+   * P22-T199 (SOLL 5, nur Schalter coedit_ohne_gate EIN): optionale Gruppe zusammengehoeriger Ops desselben Autors.
+   * Eine Gruppe wird nur vollstaendig und gueltig committet und haelt nur sich selbst zurueck; ohne gruppe ist jede
+   * Op eigenstaendig. Bei Schalter AUS gespeichert, aber ohne Wirkung.
+   */
+  gruppe?: string;
   /**
    * Nur fuer action='create': wenn true und die Datei existiert bereits,
    * wird die Op als 'update' (Komplett-Ersetzung) behandelt statt zu failen.
@@ -365,10 +393,14 @@ export interface OpPreview {
   /** Erste 200 Zeichen des Diff-Kontexts (best effort) */
   context?: string;
   error?: string;
+  /** P22-T198: Vorschau nennt die Op, die einen Ganzdateibereich erzeugt. */
+  coedit_ganzdatei?: { op_index: number; file_path: string; grund: string };
   /** Nur im Rueckzugsprotokoll: der Plan, aus dem diese Op zurueckgezogen wurde. */
   withdrawn_from?: string;
   /** Nur an committeten Plaenen (V2 ohne Grenze): was diese Op auf ihrer Datei ersetzt hat. */
   zeilen?: ZeilenSplice;
+  /** P22-T217 (Schalter anker_umrechnung): Op wurde per eindeutigem Anker von line_start von nach verschoben. */
+  umgerechnet?: AnkerUmrechnung;
 }
 
 /**
@@ -421,6 +453,15 @@ export interface FileBatchPlanRow {
   created_at: string;
   committed_at: string | null;
   reason: string | null;
+  /** P22-T199 (Schema 168): Zustand je Op bei Schalter coedit_ohne_gate EIN (file-coedit-zustand.ts); sonst NULL. */
+  op_zustaende?: unknown;
+  /** P22-T199: Teilcommit-Zeile - der offen gebliebene Plan, aus dem sie abgespalten wurde (id = batch_id). */
+  aus_plan_id?: string | null;
+  /** Nur von getBatchPlan gefuellt (P22-T199, Schalter coedit_ohne_gate EIN): Methode und Zustand je Op. */
+  coedit_methode?: 'ohne_gate';
+  offen?: OffeneOp[];
+  /** Nur von getBatchPlan gefuellt (P22-T199): Teilcommits dieses Plans, je mit eigener batch_id. */
+  teilcommits?: Array<{ batch_id: string; committed_at: string; ops: number; committed_by: string | null }>;
   /** Nur von getBatchPlan gefuellt: zurueckgezogene Ops (Rueckzugsprotokolle). */
   withdrawn?: WithdrawalRecord[];
   /** Nur von getBatchPlan gefuellt: Wait-/Ready-Status je Beitragendem (Befund 693bbf48 a). */
@@ -448,6 +489,8 @@ export interface FileBatchPlanRow {
     contributed_files: string[];
     no_change_files: string[];
     coedit_source_op_indexes: number[];
+    ausserhalb_zielplan?: string[];
+    deferred_op_zuordnung?: Array<{ deferred_op_index: number; task_id: string | null; file_path: string; action: string }>;
   }>;
 }
 
@@ -462,6 +505,8 @@ export interface CoeditWaitGroup {
   handlungsanweisung?: string;
   /** Gesetzt, wenn der Wait in einen schon offenen gemeinsamen Plan fuehrt: Ziel fuer coedit_add. */
   target_plan_id?: string;
+  /** P6-T55: inhaltsgleicher offener Wait desselben Wartenden auf dasselbe Ziel wurde wiederverwendet (kein zweiter angelegt). */
+  vorhandener_wait?: { wait_token: string; source_plan_id: string; hinweis: string };
 }
 
 export interface PlanBatchResult {
@@ -668,6 +713,8 @@ export interface CoeditConflictDetail {
   right_identity_id?:string;
   reason: 'same_anchor' | 'overlapping_range' | 'file_level_overlap' | 'composite_reapply_failed';
   message: string;
+  /** P22-T198: konkrete Ganzdatei-Verursacher; auch bei konservativem Fallback sichtbar. */
+  ganzdatei_ops?: Array<{ op_index: number; agent_id: string; file_path: string; grund: string }>;
   /** Plan, in dem die beiden Ops liegen (gesetzt, wo der Plan bekannt ist). */
   plan_id?: string;
   /** Fertige Aufrufe, die beide Ops VOLLSTAENDIG liefern (op_index-Abruf von plan_status). */
@@ -690,7 +737,36 @@ function mitVerweis<T extends { left_op_index: number; right_op_index: number }>
   }));
 }
 
-export type CommitBatchResult = {fs_pruefung?:FsPruefung; /** P16-T23: Plan zur grossen Pruefung vorgemerkt, fertiger Aufruf build_pruefen (Nachlauf). */ build_pruefen?: Record<string, unknown>} & (
+/** P22-T199: eine im offenen Plan verbliebene Op mit ihrem Zustand (Antwort des commits ohne Gate). */
+export interface OffeneOp {
+  op_index: number;
+  /** Index vor dem Teilcommit (die verbleibenden Ops werden neu durchnummeriert). */
+  alter_op_index?: number;
+  agent_id: string | null;
+  file_path: string;
+  action: FileBatchOpAction;
+  zustand: OpZustandArt | 'unbewertet';
+  grund?: string;
+  befund_ids?: string[];
+  mit?: OpZustand['mit'];
+  gruppe?: string;
+}
+
+/** P22-T199: Zusatzfelder des commits ohne Gate (Schalter coedit_ohne_gate EIN); bei AUS nie gesetzt. */
+export type CommitOhneGateFelder = {
+  coedit_methode?: 'ohne_gate';
+  /** true: der Plan bleibt mit derselben plan_id offen (es gibt noch Ops). */
+  plan_offen?: boolean;
+  /** Op-Indizes (vor dem Teilcommit), die geschrieben wurden. */
+  geschriebene_op_indices?: number[];
+  offen?: OffeneOp[];
+  zurueckgehalten?: Array<{ op_index: number; grund: string }>;
+  /** SOLL 7: ein gleichzeitiger commit hat schon geschrieben; dieser Aufruf hat nichts erneut geschrieben. */
+  bereits_committet?: { batch_id: string; committed_at: string; grund: string | null };
+  message?: string;
+};
+
+export type CommitBatchResult = {fs_pruefung?:FsPruefung; /** P16-T23: Plan zur grossen Pruefung vorgemerkt, fertiger Aufruf build_pruefen (Nachlauf). */ build_pruefen?: Record<string, unknown>} & CommitOhneGateFelder & (
   | {
       success: true;
       plan_id: string;
@@ -1015,6 +1091,15 @@ function applyOpInMemoryKern(
       if (op.search === undefined) throw new Error('search_replace: search fehlt');
       if (op.replace === undefined) throw new Error('search_replace: replace fehlt');
       if (src.deleted) throw new Error('search_replace: Datei wurde in dieser Batch geloescht');
+      // P6-T54: Regex-Op (Zeitlimit, Gruppen im Ersatz, Eindeutigkeit wie P15-T10); Vorschau nennt Trefferzahl und Zeilen.
+      if (op.regex === true) {
+        const rx = searchReplaceEindeutig(src.finalContent, op.search, op.replace, op.replace_all === true, { regex: true, flags: op.flags });
+        if (!rx.ok) throw new Error(`search_replace (regex): ${rx.error}`);
+        src.finalContent = rx.content;
+        src.finalHash = contentHash(rx.content);
+        return { context: `search_replace (regex): ${rx.count} ersetzt in Zeilen ${rx.lines.slice(0, 30).join(', ')}${rx.lines.length > 30 ? ', ...' : ''}`,
+          sizeBefore, sizeAfter: utf8Bytes(rx.content) };
+      }
       // P15-T10: Trefferzahl UND Zeilen nennen, damit der Agent weiss, wo der Suchtext steht.
       const treffer = findeTreffer(src.finalContent, op.search, op.replace);
       if (treffer.count === 0) throw new Error(`search_replace: 0 matches — ${trefferFehlerMeldung(0, [], op.search)}`);
@@ -1243,6 +1328,8 @@ function wendeOpsAn(
     /** Spleiss auch in previews[].zeilen (gemeinsamer commit). */
     zeilenInPreview?: boolean;
     weiterBeiFehler: boolean;
+    /** P22-T198: Metadaten-Beobachter nur fuer die Co-Edit-Bereichsprojektion. */
+    beobachte?: (op: FileBatchOp, index: number, vorher: string, nachher: string) => void;
   },
   applyPlan: Array<{ op: FileBatchOp; originalIndex: number }> = prepareOpsForApply(ops),
 ): Angewendet {
@@ -1264,9 +1351,14 @@ function wendeOpsAn(
     try {
       const vorherText = istAutoZeilenOp(op) ? textSpleisse.get(op.file_path) : undefined;
       const wirkOp = vorherText && vorherText.length > 0 ? zeilenOpUmrechnen(op, vorherText) : op;
+      const vorherInhalt = opts.beobachte ? buffers.get(op.file_path)?.finalContent ?? '' : '';
       const r: { context: string; sizeBefore: number; sizeAfter: number; zeilen?: ZeilenSplice; bereiche?: Bereich[] } = mitZeilen || spleissMerken
         ? applyOpMitZeilen(buffers, wirkOp, first, seq++, mitZeilen && opts.fein === true)
         : applyOpInMemory(buffers, wirkOp, first);
+      if (opts.beobachte) {
+        const datei = buffers.get(op.file_path);
+        opts.beobachte(wirkOp, originalIndex, vorherInhalt, datei?.deleted ? '' : datei?.finalContent ?? '');
+      }
       if (spleissMerken && r.zeilen) {
         const liste = textSpleisse.get(op.file_path) ?? [];
         liste.push({ splice: r.zeilen, index: originalIndex, action: op.action });
@@ -1282,6 +1374,9 @@ function wendeOpsAn(
         size_after: r.sizeAfter,
         context: r.context.slice(0, 200),
         ...(r.zeilen && opts.zeilenInPreview ? { zeilen: r.zeilen } : {}),
+        ...(['create', 'update', 'delete', 'move', 'copy'].includes(op.action) ? {
+          coedit_ganzdatei: { op_index: originalIndex, file_path: op.file_path, grund: op.action + ': ganze Datei/Quell- oder Zielpfad' },
+        } : {}),
       };
       if (r.zeilen) zeilen.set(originalIndex, r.zeilen);
       if (r.bereiche) bereiche.set(originalIndex, r.bereiche);
@@ -1539,10 +1634,44 @@ function regionsForCoeditOp(
   return [fullFileRegion(filePath, `${op.action}:unresolvable`)];
 }
 
+
+/** P22-T198: nur Batch/absolute brauchen die zusaetzliche Herkunftsspur.
+ * Reihenfolge und tatsaechlicher Zwischenstand kommen aus wendeOpsAn, nicht aus
+ * einer zweiten Anwende-Implementierung. Alte Baseline-Spans bleiben fuer die
+ * uebrigen Op-Arten und die bestehenden Einfuegungs-Hinweise unveraendert. */
+function projizierteCoeditRegionen(ops: FileBatchOp[], baselines: Map<string, string>): CoeditRegion[][] {
+  const lineCache: LineIndexCache = new Map();
+  const regions = ops.map(op => regionsForCoeditOp(op, baselines, lineCache));
+  if (!ops.some(op => op.action === 'search_replace_batch' || op.shift_mode === 'absolute')) return regions;
+  const buffers = new Map<string, PreparedFile>();
+  for (const pfad of uniqueStrings(ops.flatMap(touchedPaths))) {
+    const text = baselines.get(pfad) ?? '';
+    buffers.set(pfad, new PreparedFile(text));
+  }
+  const spur = new CoeditRegionSpur(baselines);
+  try {
+    wendeOpsAn(buffers, ops, { zeilen: false, weiterBeiFehler: true,
+      beobachte: (op, index, vorher, nachher) => spur.observe(op, index, vorher, nachher) });
+    ops.forEach((op, index) => {
+      if (op.action === 'search_replace_batch' || op.shift_mode === 'absolute')
+        regions[index] = spur.regionen.get(index) ?? [fullFileRegion(op.file_path, op.action + ':Anwendepruefung_gescheitert')];
+    });
+  } catch {
+    // Der normale Trockenlauf meldet den Anwende-/Reihenfolgefehler. Kein Bereich wird geraten.
+  }
+  return regions;
+}
+
 function coeditRegionsOverlap(left: CoeditRegion, right: CoeditRegion): boolean {
   if (left.kind === 'file' || right.kind === 'file') return true;
   const leftPoint = left.start === left.end;
   const rightPoint = right.start === right.end;
+  // P22-T198: erzeugter Text erbt den kanonischen Einfuegepunkt. Bei einer
+  // Ersetzung (ohne insertAt) muss er auch die dortige Einfuegung treffen,
+  // deren alter Suchanker vor dem Punkt enden kann. Zwei reine Einfuegungen
+  // werden bereits vorher als gleicherPunkt freigestellt.
+  if (rightPoint && left.insertAt === right.start) return true;
+  if (leftPoint && right.insertAt === left.start) return true;
   if (leftPoint && rightPoint) return left.start === right.start;
   if (leftPoint) return left.start >= right.start && left.start <= right.end;
   if (rightPoint) return right.start >= left.start && right.start <= left.end;
@@ -1555,8 +1684,7 @@ function detectCrossAgentConflicts(
   /** Runde 3: sammelt Einfuege-Hinweise (gleiche Einfuegestelle / setzt auf fremden Text auf) — kein Konflikt. */
   hinweise?: CoeditInsertNote[],
 ): CoeditConflictDetail[] {
-  const lineCache: LineIndexCache = new Map();
-  const regions = ops.map((op) => regionsForCoeditOp(op, baselines, lineCache));
+  const regions = projizierteCoeditRegionen(ops, baselines);
   // Runde 3 (Nachtrag dc2d7eac b): eine reine Einfuegung, deren Anker es in der Basis noch nicht gibt,
   // weil erst eine andere Op ihn einfuegt, liegt an deren Einfuegestelle — statt als Datei-Konflikt mit
   // allen Ops der Datei zu gelten. Wer auf fremden Text aufsetzt, laesst ihn unveraendert (reine Einfuegung).
@@ -1634,7 +1762,13 @@ function detectCrossAgentConflicts(
                 : left.kind === 'file' || right.kind === 'file'
                   ? 'file_level_overlap'
                   : 'overlapping_range',
-            message: `Cross-Agent-Konflikt auf ${left.file_path}: Op ${leftIndex} (${leftAgent}) und Op ${rightIndex} (${rightAgent}).`,
+            ...((left.kind === 'file' || right.kind === 'file') ? { ganzdatei_ops: [
+              ...(left.kind === 'file' ? [{ op_index: leftIndex, agent_id: leftAgent, file_path: left.file_path, grund: left.anchor }] : []),
+              ...(right.kind === 'file' ? [{ op_index: rightIndex, agent_id: rightAgent, file_path: right.file_path, grund: right.anchor }] : []),
+            ] } : {}),
+            message: `Cross-Agent-Konflikt auf ${left.file_path}: Op ${leftIndex} (${leftAgent}) und Op ${rightIndex} (${rightAgent}).`
+              + (left.kind === 'file' ? ` Ganzdatei-Region von Op ${leftIndex}: ${left.anchor}.` : '')
+              + (right.kind === 'file' ? ` Ganzdatei-Region von Op ${rightIndex}: ${right.anchor}.` : ''),
           });
         }
       }
@@ -1714,13 +1848,14 @@ function buildCombinedCoeditPreview(
 }
 
 /**
- * E1 READY-GATE (Entscheidung 29.09.2026, Variante b): wie viele Minuten echte Tool-Aktivitaet
- * (tool_calls) einen noch nicht bereiten Beitragenden/Wartenden "aktiv" halten. Env
- * SYNAPSE_COEDIT_AKTIV_MIN, Default 5, je Aufruf gelesen.
+ * E1 READY-GATE (Entscheidung 29.09.2026, Variante b): wie viele Sekunden echte Tool-Aktivitaet
+ * (tool_calls) einen noch nicht bereiten Beitragenden/Wartenden "aktiv" halten. P22-T199 (Freigabe bf31526a E5):
+ * Einstellung coedit_aktiv_sekunden (admin ausweis_fristen, projekt > global); ohne PG-Wert wie live die Env
+ * SYNAPSE_COEDIT_AKTIV_MIN (Minuten, je Aufruf) bzw. 300 s (t223-Nachbesserung: kein stiller Wechsel, der E5-Wert 60 s
+ * wird ausdruecklich gesetzt). Nur bei Schalter coedit_ohne_gate AUS wirksam (bei EIN gibt es kein Gate).
  */
-function coeditAktivMinuten(): number {
-  const wert = Number(process.env.SYNAPSE_COEDIT_AKTIV_MIN);
-  return Number.isFinite(wert) && wert > 0 ? wert : 5;
+async function coeditAktivSekunden(project: string | null): Promise<number> {
+  return (await coeditAktivFrist(project)).sekunden;
 }
 
 /**
@@ -1745,7 +1880,7 @@ function gesamtWaitStatus(stati: string[]): string {
  */
 async function readyGateBlockers(
   queryable: { query: PoolClient['query'] },
-  plan: { id: string; project: string; owner_agent_id: string | null; owner_identity_id?: string | null },
+  plan: { id: string; project: string; owner_agent_id: string | null; owner_identity_id?: string | null; expected_hashes: Record<string, string> },
   caller: string | null,
 ): Promise<CommitWaitingFor[]> {
   const offen = await queryable.query<{
@@ -1754,24 +1889,27 @@ async function readyGateBlockers(
     `SELECT waiting_agent, waiting_identity_id, status::text AS status, shared_files, contributed_files, no_change_files
        FROM file_batch_waits
       WHERE primary_plan_id = $1::bigint AND waiting_agent IS NOT NULL
-        AND status NOT IN ('ready', 'no_changes', 'closed')
+        AND status <> 'closed'
         AND NOT (${fileAgentSql('waiting_agent','waiting_identity_id','$2',plan.owner_identity_id)}) AND NOT (${caller ? fileCallerSql('waiting_agent','waiting_identity_id','$3') : '$3::text IS NOT NULL'})
       ORDER BY waiting_agent`,
     [plan.id, plan.owner_agent_id, caller],
   );
-  if (offen.rows.length === 0) return [];
-  const minuten = coeditAktivMinuten();
+  const relevant = offen.rows.map(wait => waitImZiel(wait, plan.expected_hashes)).filter(wait =>
+    wait.shared_files.length > 0 && (!['ready', 'no_changes'].includes(wait.status)
+      || wait.shared_files.some(pfad => !wait.contributed_files.includes(pfad) && !wait.no_change_files.includes(pfad))));
+  if (relevant.length === 0) return [];
+  const sekunden = await coeditAktivSekunden(plan.project);
   const aktiv = await queryable.query<{ agent_id: string; ts: Date | string }>(
     `SELECT CASE WHEN identity_id IS NOT NULL THEN 'identity:'||identity_id ELSE 'legacy:'||to_json(agent_id)::text END AS agent_id, MAX(ts) AS ts
        FROM tool_calls
       WHERE (CASE WHEN identity_id IS NOT NULL THEN 'identity:'||identity_id ELSE 'legacy:'||to_json(agent_id)::text END) = ANY($1::text[]) AND (project = $2 OR project IS NULL)
         AND ts > NOW() - make_interval(secs => $3::double precision)
       GROUP BY 1`,
-    [uniqueStrings(offen.rows.map(waitAgentKey)), plan.project, minuten * 60],
+    [uniqueStrings(relevant.map(waitAgentKey)), plan.project, sekunden],
   );
   const letzte = new Map(aktiv.rows.map((row) => [row.agent_id, new Date(row.ts)] as const));
   const proAgent = new Map<string, CommitWaitingFor>();
-  for (const wait of offen.rows) {
+  for (const wait of relevant) {
     const ts = letzte.get(waitAgentKey(wait));
     if (!ts) continue;
     const erledigt = new Set([...wait.contributed_files, ...wait.no_change_files]);
@@ -1781,7 +1919,7 @@ async function readyGateBlockers(
       ...(wait.waiting_identity_id ? {identity_id:wait.waiting_identity_id} : {}),
       wait_status: wait.status,
       letzte_aktivitaet: ts.toISOString(),
-      inaktiv_ab: new Date(ts.getTime() + minuten * 60000).toISOString(),
+      inaktiv_ab: new Date(ts.getTime() + sekunden * 1000).toISOString(),
       dateien: [],
     };
     eintrag.wait_status = gesamtWaitStatus([eintrag.wait_status, wait.status]);
@@ -1808,7 +1946,7 @@ function planIdentityIds(plan:{owner_identity_id?:string|null;ops:FileBatchOp[]}
   return uniqueStrings([plan.owner_identity_id??'',...plan.ops.map(op=>op.author_identity_id??''),
     ...waits.flatMap(w=>[w.waiting_identity_id??'',w.primary_identity_id??''])].filter(Boolean));
 }
-function waitingForContributorsResult(planId: string, blockers: CommitWaitingFor[]): CommitBatchResult {
+function waitingForContributorsResult(planId: string, blockers: CommitWaitingFor[], aktivSekunden: number): CommitBatchResult {
   const wer = blockers.map((b) => `${b.agent_id} (${b.wait_status}: ${b.dateien.join(', ')})`).join('; ');
   return {
     success: false,
@@ -1820,7 +1958,7 @@ function waitingForContributorsResult(planId: string, blockers: CommitWaitingFor
       `Kein Fehler, nichts geschrieben, Plan ${planId} bleibt offen: ${blockers.length} aktive(r) Beitragende(r) noch nicht ready — ${wer}. ` +
       'Laut Tool-Aktivitaet arbeiten sie noch daran; ihr Beitrag soll nicht verloren gehen. ' +
       `Warten ohne Schleife: files(action:"commit", plan_id:"${planId}", wait_seconds:50) schreibt, sobald alle ready/no_changes ` +
-      `melden oder ${coeditAktivMinuten()} Min ohne Tool-Aktivitaet sind (inaktiv_ab). Inzwischen an anderen Dateien weiterarbeiten.`,
+      `melden oder ${aktivSekunden} s ohne Tool-Aktivitaet sind (inaktiv_ab, Einstellung coedit_aktiv_sekunden). Inzwischen an anderen Dateien weiterarbeiten.`,
   };
 }
 
@@ -1901,6 +2039,8 @@ async function rebaseCommitAuthorReservations(
   client: PoolClient,
   plan: { id: string; project: string; owner_agent_id: string | null; owner_identity_id?: string | null; ops: FileBatchOp[]; expected_hashes: Record<string, string> },
   caller: string | null,
+  /** P22-T199: Teilcommit ohne Gate - Versionen stehen unter der eigenen batch_id, nicht unter plan.id. */
+  batchId: string = plan.id,
 ): Promise<Map<string, CommitAuthorReservationTransfer>> {
   const config = getReservationTtlConfig();
   const dateien = Object.keys(plan.expected_hashes ?? {});
@@ -1933,7 +2073,7 @@ async function rebaseCommitAuthorReservations(
       `SELECT id::text AS id FROM file_versions
         WHERE project = $1 AND batch_id = $2::bigint
         ORDER BY id`,
-      [plan.project, plan.id],
+      [plan.project, batchId],
     );
     const hashes = Object.fromEntries(rows.rows.map((row) => [row.file_path, row.hash]));
     transfers.set(agent, {
@@ -1957,7 +2097,7 @@ async function notifyPlanCommitted(
   const fehlt = new Map<string, string[]>(autoren.map((agent) => [agent, []] as const));
   for (const wait of waits) {
     const agent = eventAgent(wait.waiting_agent,wait.waiting_identity_id);
-    const offen = wait.status === 'ready' || wait.status === 'no_changes' ? [] : remainingWaitFiles(wait);
+    const offen = remainingWaitFiles(wait); // P22-T198: ausserhalb des fertigen Ziel-Scope bleibt der Beitrag offen.
     fehlt.set(agent, uniqueStrings([...(fehlt.get(agent) ?? []), ...offen]));
   }
   const dateien = Object.keys(plan.expected_hashes ?? {});
@@ -2064,7 +2204,7 @@ async function commitCoeditBatch(args: {
     );
     // E1 READY-GATE (Entscheidung 29.09.2026, Variante b — sichtbar, ohne tote Blocker): commit
     // wartet nur auf gebundene Wartende/Beitragende, die noch nicht ready/no_changes sind UND in
-    // den letzten SYNAPSE_COEDIT_AKTIV_MIN Minuten echte Tool-Aktivitaet hatten (readyGateBlockers).
+    // den letzten coedit_aktiv_sekunden (ohne PG-Wert Env SYNAPSE_COEDIT_AKTIV_MIN) echte Tool-Aktivitaet hatten (readyGateBlockers).
     // Inaktive blockieren nie, ihre schon beigetragenen Ops werden mitgeschrieben. Blockiert ist
     // kein Endzustand: Antwort waiting_for_contributors, Plan bleibt offen (commit mit wait_seconds
     // wartet serverseitig). Wer committet, ist mit seinem eigenen Beitrag fertig: seine Waits gelten
@@ -2085,13 +2225,15 @@ async function commitCoeditBatch(args: {
       eigeneFertig = true;
     }
     const blockers = await readyGateBlockers(client, plan, commitCaller);
+    const aktivSekunden = await coeditAktivSekunden(plan.project);
     if (blockers.length > 0) {
       await client.query('COMMIT');
       if (eigeneFertig) notifyPlanChange();
-      return waitingForContributorsResult(args.plan_id, blockers);
+      return waitingForContributorsResult(args.plan_id, blockers, aktivSekunden);
     }
     const unfinishedWaits = linkedWaits.rows.filter(
       (wait) => wait.status !== 'ready' && wait.status !== 'no_changes' && wait.status !== 'closed'
+        && waitImZiel(wait, plan.expected_hashes).shared_files.length > 0
         && waitAgentKey(wait) !== ownerAgentKey(plan),
     ).length;
 
@@ -2122,6 +2264,14 @@ async function commitCoeditBatch(args: {
       }
     }
     if (hashConflicts.length > 0) {
+      // P22-T264 (34569 b): Web-Editor-User-Plan bleibt bei Drift offen (kein stale); commitBatch meldet den Grund an den User.
+      if (await istEditorUserPlan(args.plan_id)) {
+        await client.query('ROLLBACK');
+        return {
+          success: false, plan_id: args.plan_id, status: 'open', error: 'editor_userplan_drift', conflicts: hashConflicts,
+          message: `${hashConflicts.length} Datei(en) wurden seit dem Abbild des Users geaendert. Der User-Plan bleibt offen, der Grund geht an den User (Inbox). Kein Rebase.`,
+        };
+      }
       await client.query(
         `UPDATE file_batch_plans SET status = 'stale' WHERE id = $1::bigint`,
         [args.plan_id],
@@ -2339,7 +2489,7 @@ async function commitCoeditBatch(args: {
       ...(releasedReservations.length > 0 ? { released_reservations: releasedReservations } : {}),
       ...(unfinishedWaits > 0
         ? {
-            coedit_note: `${unfinishedWaits} Wait(s) waren noch nicht ready, aber seit ueber ${coeditAktivMinuten()} Min ohne Tool-Aktivitaet — kein Blocker: ihre schon beigetragenen Ops sind mitgeschrieben, sie sind per PLAN_COMMITTED informiert. ` +
+            coedit_note: `${unfinishedWaits} Wait(s) waren noch nicht ready, aber seit ueber ${aktivSekunden} s ohne Tool-Aktivitaet — kein Blocker: ihre schon beigetragenen Ops sind mitgeschrieben, sie sind per PLAN_COMMITTED informiert. ` +
               'Spaetere Beitraege landen per coedit_add automatisch in einem Folgeplan.',
           }
         : {}),
@@ -2360,6 +2510,672 @@ async function commitCoeditBatch(args: {
   }
 }
 
+
+// ─── P22-T199: Co-Edit ohne Gate (Produkt-Schalter coedit_ohne_gate EIN, coedit-methode.ts) ──────────────────────────
+
+const ZEILEN_OPS_OHNE_GATE = new Set<FileBatchOpAction>(['replace_lines', 'insert_after', 'delete_lines']);
+
+/** Puffer fuer genau die Pfade der Ops aus den Basen (fehlende Datei = ''). */
+function basenPuffer(ops: FileBatchOp[], basen: Map<string, string>): Map<string, PreparedFile> {
+  return new Map(uniqueStrings(ops.flatMap(touchedPaths)).map((filePath) => [filePath, new PreparedFile(basen.get(filePath) ?? '')] as const));
+}
+
+/**
+ * P22-T199: Werkzeuge fuer file-coedit-zustand.ts aus DERSELBEN Logik wie Trockenlauf und commit (prepareOpsForApply,
+ * wendeOpsAn, detectCrossAgentConflicts) und der kleinen Pruefung - nur Syntax und Fehlermuster, ohne Typen/Build
+ * (Freigabe bf31526a E3; Einstellung plan_pruefung aktiv gilt). Wirft nie: ein Fehler der Anwende-Reihenfolge gilt fuer
+ * alle Ops der Teilmenge als nicht anwendbar, ein Pruefungsfehler sperrt nichts (Log).
+ */
+/** P22-T199: Schluessel einer Befund-Quittierung unabhaengig von Teilmengen-Index und Zeilen (Pruefer, Datei, Muster/Code, Autor). */
+function quittierSchluessel(b: Pick<PlanBefund, 'pruefer' | 'datei' | 'code' | 'pattern_id' | 'agent_id'>): string {
+  return [b.pruefer, b.datei, b.code ?? b.pattern_id ?? '', b.agent_id ?? ''].join('|');
+}
+
+/** P22-T199: quittierte Befunde eines Plans (am Plan gespeichert) als Schluesselmenge fuer das Op-Gate. Wirft nie. */
+async function quittierteSchluessel(planId: string): Promise<Set<string>> {
+  const gespeichert = await ladePlanBefunde(planId);
+  return new Set((gespeichert?.befunde ?? []).filter((b) => b.status === 'quittiert').map(quittierSchluessel));
+}
+
+// ─── P22-T201: Schattenstand-Puffer (Entwurf 07f41a1e A, Freigabe T1-T3) ───────────────────────────────────────────────
+
+/** P22-T201: nur diese Ops wirken je Datei streng nacheinander (keine Umordnung, keine Zeilen-Umrechnung, kein create/delete/move). */
+const PUFFER_OPS = new Set<FileBatchOpAction>(['search_replace', 'search_replace_batch']);
+
+/** P22-T201: Stand EINER Datei nach einer Kette (Indizes = Position in der Kette). Gehoert dem Puffer, wird nie veraendert. */
+interface PufferStand {
+  inhalt: string;
+  bereiche: Array<Bereich[] | undefined>;
+  fehler: Array<string | undefined>;
+}
+
+const opSchluesselCache = new WeakMap<FileBatchOp, string>();
+
+/** P22-T201: Schluessel einer Op in der Kette (ganzer Op-Inhalt; plan_update an derselben Stelle ergibt einen anderen). */
+function opSchluessel(op: FileBatchOp): string {
+  let s = opSchluesselCache.get(op);
+  if (s === undefined) { s = JSON.stringify(op); opSchluesselCache.set(op, s); }
+  return s;
+}
+
+/** Zeilenzahl von text, hoechstens bis (bricht frueh ab). */
+function zeilenBis(text: string, bis: number): number {
+  let n = 1;
+  for (let i = text.indexOf('\n'); i !== -1 && n < bis; i = text.indexOf('\n', i + 1)) n++;
+  return n;
+}
+
+/**
+ * P22-T201: Schatten der ops ueber den Puffer je Datei - DIESELBE Anwende-Schleife (wendeOpsAn) mit denselben Optionen wie die
+ * kleine Pruefung (Zeilen bis diffMaxZeichen, fein), nur ohne die schon gepufferten Ops erneut anzuwenden. Nur wenn jede Op eine
+ * Text-Op auf genau einer Datei ist (search_replace/_batch): dann wirken die Ops je Datei streng nacheinander
+ * (prepareOpsForApply ordnet nichts um, keine Zeilen-Umrechnung), und Fehler, Endstand und Bereiche je Op sind identisch zum
+ * Neuaufbau aus der Basis. Sonst, bei Puffer aus oder kleiner Datei: aus (der Aufrufer baut wie vorher neu auf).
+ */
+function schattenUeberPuffer(planId: string, ops: FileBatchOp[], basen: Map<string, string>, grenze: { bytes: number; minZeilen: number }):
+  { stand: SchattenStand; art: SchattenPufferArt; angewendet: number } | { aus: string } {
+  if (!(grenze.bytes > 0)) return { aus: 'schatten_puffer_mb = 0' };
+  const jeDatei = new Map<string, number[]>();
+  for (let i = 0; i < ops.length; i++) {
+    const op = ops[i];
+    if (!PUFFER_OPS.has(op.action) || touchedPaths(op).length !== 1) return { aus: `Op ${op.action} (Puffer nur fuer search_replace/_batch)` };
+    jeDatei.set(op.file_path, [...(jeDatei.get(op.file_path) ?? []), i]);
+  }
+  const zeilenAn = (filePath: string) => (basen.get(filePath)?.length ?? 0) <= diffMaxZeichen();
+  const buffers = new Map<string, PreparedFile>();
+  const bereiche = new Map<number, Bereich[]>();
+  const folge: number[] = [];
+  const fehler: Array<{ index: number; message: string }> = [];
+  let angewendet = 0;
+  let neuaufbau = false;
+  let verlaengert = false;
+  for (const [datei, idx] of jeDatei) {
+    const basis = basen.get(datei) ?? '';
+    const kette = idx.map((i) => opSchluessel(ops[i]));
+    const gefunden = holePuffer<PufferStand>(planId, datei, basis, kette);
+    if (!gefunden && zeilenBis(basis, grenze.minZeilen) < grenze.minZeilen) return { aus: `${datei}: unter ${grenze.minZeilen} Zeilen` };
+    let stand: PufferStand = gefunden?.stand ?? { inhalt: basis, bereiche: [], fehler: [] };
+    const fehlend = idx.slice(gefunden?.laenge ?? 0);
+    if (fehlend.length > 0) {
+      const buf = new PreparedFile(stand.inhalt);
+      const a = wendeOpsAn(new Map([[datei, buf]]), fehlend.map((i) => ops[i]), { zeilen: zeilenAn, fein: true, weiterBeiFehler: true });
+      stand = {
+        inhalt: buf.finalContent,
+        bereiche: [...stand.bereiche, ...fehlend.map((_, k) => a.bereiche.get(k))],
+        fehler: [...stand.fehler, ...fehlend.map((_, k) => a.fehler.find((f) => f.index === k)?.message)],
+      };
+      angewendet += fehlend.length;
+      if (gefunden) verlaengert = true; else neuaufbau = true;
+      legePufferAb(planId, datei, basis, kette, stand, stand.inhalt.length + basis.length + 64 * kette.length, grenze.bytes);
+    }
+    idx.forEach((i, k) => {
+      const meldung = stand.fehler[k];
+      if (meldung !== undefined) { fehler.push({ index: i, message: meldung }); return; }
+      folge.push(i);
+      const b = stand.bereiche[k];
+      if (b) bereiche.set(i, b);
+    });
+    buffers.set(datei, new PreparedFile(stand.inhalt));
+  }
+  folge.sort((a, b) => a - b);
+  fehler.sort((a, b) => a.index - b.index);
+  return {
+    stand: {
+      basen: new Map([...jeDatei.keys()].map((filePath) => [filePath, basen.get(filePath) ?? ''] as const)), buffers,
+      angewendet: { previews: [], zeilen: new Map(), bereiche, folge, fehler }, drift: new Map(),
+    },
+    art: neuaufbau ? 'neuaufbau' : verlaengert ? 'verlaengert' : 'treffer',
+    angewendet,
+  };
+}
+
+function coeditWerkzeuge(plan: { id?: string; project: string; owner_agent_id: string | null; owner_identity_id?: string | null }, quittiert: Set<string> = new Set()): CoeditZustandWerkzeuge<FileBatchOp> {
+  const alleNicht = (ops: FileBatchOp[], error: unknown) => ops.map((_, index) => ({ index, message: (error as Error).message }));
+  // P22-T201: Schatten ueber den Puffer je Plan und Datei; Grenze einmal je Werkzeug gelesen. null = wie vorher neu aufbauen.
+  let grenze: Promise<{ bytes: number; minZeilen: number }> | null = null;
+  const pufferSchatten = async (ops: FileBatchOp[], basen: Map<string, string>): Promise<SchattenStand | null> => {
+    const planId = plan.id;
+    if (!planId) return null;
+    try {
+      grenze ??= schattenPufferGrenze(plan.project);
+      const g = await grenze;
+      const t0 = performance.now();
+      const r = schattenUeberPuffer(planId, ops, basen, g);
+      const ms = performance.now() - t0;
+      if ('aus' in r) { zaehleSchattenPuffer(planId, 'aus', { ops: ops.length, angewendet: 0, ms, grund: r.aus }); return null; }
+      zaehleSchattenPuffer(planId, r.art, { ops: ops.length, angewendet: r.angewendet, ms });
+      return r.stand;
+    } catch (error) {
+      console.error('[file-batch] P22-T201: Schattenstand-Puffer fehlgeschlagen, Neuaufbau (non-blocking):', (error as Error).message);
+      return null;
+    }
+  };
+  return {
+    pfade: touchedPaths,
+    autor: (op) => opAgentKey(op, plan),
+    wendeAn: async (ops, basen) => {
+      const gepuffert = await pufferSchatten(ops, basen);
+      if (gepuffert) return gepuffert.angewendet.fehler;
+      let applyPlan: Array<{ op: FileBatchOp; originalIndex: number }>;
+      try { applyPlan = prepareOpsForApply(ops); } catch (error) { return alleNicht(ops, error); }
+      try { return wendeOpsAn(basenPuffer(ops, basen), ops, { zeilen: false, weiterBeiFehler: true }, applyPlan).fehler; } catch (error) { return alleNicht(ops, error); }
+    },
+    konflikte: (ops, basen) => {
+      try {
+        return detectCrossAgentConflicts(ops, basen).map((k) => ({ left_op_index: k.left_op_index, right_op_index: k.right_op_index, reason: k.reason, message: k.message }));
+      } catch { return []; }
+    },
+    pruefe: async (ops, basen) => {
+      const ergebnis = new Map<number, string[]>();
+      if (!(await planPruefungAn(plan.project))) return ergebnis;
+      try {
+        // P22-T201: derselbe Schatten aus dem Puffer (identisch zum Neuaufbau, siehe schattenUeberPuffer), sonst wie vorher.
+        let stand = await pufferSchatten(ops, basen);
+        if (!stand) {
+          const buffers = basenPuffer(ops, basen);
+          const angewendet = wendeOpsAn(buffers, ops, { zeilen: (filePath) => (basen.get(filePath)?.length ?? 0) <= diffMaxZeichen(), fein: true, weiterBeiFehler: true });
+          stand = { basen: new Map([...buffers.keys()].map((filePath) => [filePath, basen.get(filePath) ?? ''] as const)), buffers, angewendet, drift: new Map() };
+        }
+        const pruefung = await pruefePlanDateien(plan.project, pruefDateienAus(stand, ops, plan.owner_agent_id, plan.owner_identity_id ?? null), [], { ohneTypen: true });
+        // Quittierte Befunde (absichtlich fehlerhafter Inhalt) sperren auch im Op-Gate nicht (Luecke 1).
+        for (const [index, befunde] of opGateBefunde(pruefung.befunde)) {
+          const offen = befunde.filter((befund) => !quittiert.has(quittierSchluessel(befund)));
+          for (const befund of offen) merkeOpGateBefund(befund);
+          if (offen.length > 0) ergebnis.set(index, offen.map((befund) => befund.id));
+        }
+      } catch (error) {
+        console.error('[file-batch] P22-T199: kleine Pruefung je Op fehlgeschlagen (non-blocking):', (error as Error).message);
+      }
+      return ergebnis;
+    },
+  };
+}
+
+/** P22-T199: Zeilen-Op ueber die exakten Spleisse eines Teilcommits umrechnen (gleiche Regel wie spaeteZeilenOpsUmrechnen). */
+function zeilenOpUeberZuordnung(op: FileBatchOp, map: Zuordnung): { op: FileBatchOp } | { grund: string } {
+  if (op.action === 'insert_after') {
+    const nach = op.after_line ?? 0;
+    if (nach <= 0 || nach > map.basisZeilen) return { op };
+    const ziel = map.zeile(nach);
+    return ziel ? { op: { ...op, after_line: ziel } } : { grund: `Zeile ${nach} (nach der eingefuegt werden soll) wurde vom Teilcommit geaendert oder entfernt` };
+  }
+  const start = op.line_start ?? 0;
+  const ende = op.line_end ?? 0;
+  if (start < 1 || ende < start || ende > map.basisZeilen) return { op };
+  const zielStart = map.zeile(start);
+  for (let i = start; i <= ende; i++) {
+    const y = i === start ? zielStart : map.zeile(i);
+    if (!y || y - zielStart !== i - start) return { grund: `Zeile ${i} wurde vom Teilcommit geaendert oder entfernt` };
+  }
+  return { op: { ...op, line_start: zielStart, line_end: zielStart + (ende - start) } };
+}
+
+/** P22-T199: offene Ops eines Plans mit Zustand (Antwortfeld offen). */
+function offeneOpsAus(plan: { owner_agent_id: string | null; ops: FileBatchOp[]; op_zustaende?: unknown }, alt?: number[]): OffeneOp[] {
+  const ops = Array.isArray(plan.ops) ? plan.ops : [];
+  const zustaende = leseOpZustaende(plan.op_zustaende, ops.length);
+  return ops.map((op, i) => {
+    const z = zustaende[i];
+    return {
+      op_index: i, ...(alt ? { alter_op_index: alt[i] } : {}), agent_id: op.agent_id ?? plan.owner_agent_id, file_path: op.file_path, action: op.action,
+      zustand: z?.zustand ?? 'unbewertet', ...(z?.grund ? { grund: z.grund } : {}), ...(z?.befund_ids ? { befund_ids: z.befund_ids } : {}),
+      ...(z?.mit ? { mit: z.mit } : {}), ...(op.gruppe ? { gruppe: op.gruppe } : {}),
+    };
+  });
+}
+
+/** P22-T199: Vorschau-Eintraege der verbliebenen Ops (fehlerhaft/drift -> ok:false wie ein gescheiterter Trockenlauf). */
+function restVorschau(ops: FileBatchOp[], zustaende: Array<OpZustand | null>, anlass: string): OpPreview[] {
+  return ops.map((op, index) => {
+    const z = zustaende[index];
+    // t215: ein fester Konflikt (mit einer schon geschriebenen Op) ist wie fehlerhaft nicht anwendbar - sonst schriebe ihn ein
+    // Altweg (Schalter wieder AUS) still ueber die fremde Aenderung.
+    const kaputt = z?.zustand === 'fehlerhaft' || z?.zustand === 'drift' || (z?.zustand === 'konflikt' && z.fest === true);
+    return { index, file_path: op.file_path, action: op.action, ok: !kaputt,
+      ...(kaputt ? { error: z?.grund ?? z?.zustand } : { context: `P22-T199: ${anlass} (${z?.zustand ?? 'unbewertet'})` }) };
+  });
+}
+
+/** P22-T201: Grenze des Schattenstand-Puffers (Einstellung plan_pruefung schatten_puffer_mb/_min_zeilen; 0 MB = aus). Wirft nie. */
+async function schattenPufferGrenze(project: string): Promise<{ bytes: number; minZeilen: number }> {
+  const e = await lesePlanPruefEinstellungen(project);
+  return { bytes: e.schatten_puffer_mb.wert * 1024 * 1024, minZeilen: e.schatten_puffer_min_zeilen.wert };
+}
+
+/** P22-T201 (Freigabe T1): Details der Op-Gate-Befunde je Befund-ID fuer die coedit_add-Antwort (prozesslokal, begrenzt). */
+const opGateBefundDetails = new Map<string, PlanBefund>();
+function merkeOpGateBefund(befund: PlanBefund): void {
+  opGateBefundDetails.delete(befund.id);
+  opGateBefundDetails.set(befund.id, befund);
+  if (opGateBefundDetails.size > 2000) opGateBefundDetails.delete(opGateBefundDetails.keys().next().value as string);
+}
+
+/**
+ * P22-T201 (Freigabe T1): Antwortfelder pruefung/eigene_befunde einer coedit_add-Antwort bei EIN aus den Op-Zustaenden
+ * (befund_ids) statt aus einer Gesamtplan-Pruefung. sperre ist bei EIN immer false: eine fehlerhafte Op blockiert niemanden.
+ */
+function opGatePruefungAntwort(alle: OffeneOp[], eigene: OffeneOp[]): Record<string, unknown> {
+  const details = (op: OffeneOp) => (op.befund_ids ?? []).map((id) => {
+    const b = opGateBefundDetails.get(id);
+    return { id, op_index: op.op_index, severity: b?.severity ?? 'error', datei: b?.datei ?? op.file_path, zeilen: b?.zeilen ?? null, was: b?.was ?? op.grund ?? null };
+  });
+  const befunde = alle.flatMap(details);
+  const eigeneBefunde = eigene.flatMap(details);
+  return {
+    pruefung: {
+      status: 'fertig', quelle: 'op_gate', sperre: false, anzahl: befunde.length,
+      op_indices_mit_befund: alle.filter((op) => (op.befund_ids ?? []).length > 0).map((op) => op.op_index),
+      befunde: befunde.slice(0, 10), ...(befunde.length > 10 ? { weitere: befunde.length - 10 } : {}),
+      hinweis: 'Schalter coedit_ohne_gate EIN: jede Op wird beim Bewerten auf dem Stand ihrer Datei geprueft (Syntax/Fehlermuster); '
+        + 'eine fehlerhafte Op bleibt beim Autor und blockiert niemanden. Zustand je Op: eigene_op_zustaende bzw. plan_status offen[].',
+    },
+    ...(eigeneBefunde.length > 0 ? { eigene_befunde: eigeneBefunde } : {}),
+  };
+}
+
+/**
+ * P22-T201 (Entwurf C/V3): Bewertungsergebnis je Index speichern statt CAS ueber die ganze Op-Liste. Bedingung: die bewerteten
+ * Ops (Praefix in der gelesenen Laenge) sind unveraendert. Inzwischen angehaengte Ops behalten ihren Zustand - eine angehaengte
+ * Op aendert keinen frueheren Zustand (bewerteOps schaut nur auf fruehere Ops). false = Praefix geaendert (plan_update,
+ * Teilcommit, Rueckzug) oder Plan nicht mehr offen; dann liest der Aufrufer neu.
+ */
+async function speichereBewertungJeIndex(planId: string, ops: FileBatchOp[], zustaende: OpZustand[]): Promise<boolean> {
+  const client = await getPool().connect();
+  try {
+    await client.query('BEGIN');
+    const jetzt = (await client.query<{ status: string; ops: FileBatchOp[]; op_zustaende: unknown; previews: OpPreview[] | null }>(
+      `SELECT status::text AS status, ops, op_zustaende, previews FROM file_batch_plans WHERE id = $1::bigint FOR UPDATE`, [planId])).rows[0];
+    const alleOps = jetzt && Array.isArray(jetzt.ops) ? jetzt.ops : [];
+    if (!jetzt || jetzt.status !== 'open' || alleOps.length < ops.length || JSON.stringify(alleOps.slice(0, ops.length)) !== JSON.stringify(ops)) {
+      await client.query('ROLLBACK');
+      return false;
+    }
+    const gemischt = [...zustaende, ...leseOpZustaende(jetzt.op_zustaende, alleOps.length).slice(ops.length)];
+    const previews = [...restVorschau(ops, zustaende, 'bewertet'), ...(Array.isArray(jetzt.previews) ? jetzt.previews.slice(ops.length) : [])];
+    await client.query('UPDATE file_batch_plans SET op_zustaende = $2::jsonb, previews = $3::jsonb WHERE id = $1::bigint',
+      [planId, JSON.stringify(gemischt), JSON.stringify(previews)]);
+    await client.query('COMMIT');
+    return true;
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+/**
+ * P22-T199: noch unbewertete Ops eines offenen Plans bewerten und speichern (best effort, ausserhalb jeder Sperre;
+ * CAS ueber die Op-Liste - hat sich der Plan inzwischen geaendert, bleibt es beim naechsten Anlass). Wirft nie.
+ */
+export async function bewerteOffenePlanOps(planId: string, neuIdx: number[] = [], opt: { nurUnbewertet?: boolean } = {}): Promise<void> {
+  // P22-T201 (Entwurf C): je Plan in diesem Prozess nacheinander bewerten; parallele Beitraege haengen weiter sofort an.
+  const lauf = (bewertungsSchlange.get(planId) ?? Promise.resolve()).then(() => bewerteOffenePlanOpsKern(planId, neuIdx, opt));
+  bewertungsSchlange.set(planId, lauf);
+  try { await lauf; } finally { if (bewertungsSchlange.get(planId) === lauf) bewertungsSchlange.delete(planId); }
+}
+
+const bewertungsSchlange = new Map<string, Promise<void>>();
+
+async function bewerteOffenePlanOpsKern(planId: string, neuIdx: number[], opt: { nurUnbewertet?: boolean }): Promise<void> {
+  try {
+    const pool = getPool();
+    // t215: CAS-Fehlschlag (paralleler Beitrag hat Ops angehaengt) -> neu lesen und erneut bewerten, hoechstens 5 Versuche;
+    // vorher blieb der eigene Beitrag in der coedit_add-Antwort 'unbewertet' (T198-Last mit EIN).
+    for (let versuch = 0; versuch < 5; versuch++) {
+      const plan = (await pool.query<FileBatchPlanRow>(
+        `SELECT id::text AS id, project, owner_agent_id, owner_identity_id, ops, expected_hashes, status::text AS status, op_zustaende
+           FROM file_batch_plans WHERE id = $1::bigint`, [planId])).rows[0];
+      if (!plan || plan.status !== 'open' || !Array.isArray(plan.ops) || plan.ops.length === 0) return;
+      const zustaende = leseOpZustaende(plan.op_zustaende, plan.ops.length);
+      // P22-T201 (Entwurf C/V2, nur mit Puffer): Anlass coedit_add bewertet nur noch unbewertete neue Ops samt Kaskade - eine von
+      // einer parallelen Bewertung schon bewertete angehaengte Op haette dieselben Eingaben und dasselbe Ergebnis.
+      const puffer = (await schattenPufferGrenze(plan.project)).bytes > 0;
+      const neuJetzt = puffer && opt.nurUnbewertet ? neuIdx.filter((i) => zustaende[i] === null) : neuIdx;
+      if (neuJetzt.length === 0 && !zustaende.some((z) => z === null)) return;
+      const basen = new Map<string, string>();
+      for (const filePath of uniqueStrings(plan.ops.flatMap(touchedPaths))) basen.set(filePath, (await getFileContentFromPg(plan.project, filePath)) ?? '');
+      const neu = await bewerteOps({ ops: plan.ops, zustaende, neu: neuJetzt, basen, w: coeditWerkzeuge(plan, await quittierteSchluessel(planId)) });
+      // P22-T201 (Entwurf C/V3, nur mit Puffer): je Index speichern; nur eine echte Praefix-Aenderung verlangt einen Neuversuch.
+      if (puffer) {
+        if (await speichereBewertungJeIndex(planId, plan.ops, neu)) { notifyPlanChange(); return; }
+        neuIdx = neuIdx.filter((i) => i < plan.ops.length);
+        continue;
+      }
+      const r = await pool.query(
+        `UPDATE file_batch_plans SET op_zustaende = $3::jsonb, previews = $4::jsonb
+          WHERE id = $1::bigint AND status = 'open' AND ops = $2::jsonb`,
+        [planId, JSON.stringify(plan.ops), JSON.stringify(neu), JSON.stringify(restVorschau(plan.ops, neu, 'bewertet'))]);
+      if ((r.rowCount ?? 0) > 0) { notifyPlanChange(); return; }
+      // Nur angehaengte Ops verschieben keine Indizes; bei plan_update/Teilcommit bewertet der dortige Anlass selbst.
+      neuIdx = neuIdx.filter((i) => i < plan.ops.length);
+    }
+  } catch (error) {
+    console.error(`[file-batch] P22-T199: Bewertung offener Ops von Plan ${planId} fehlgeschlagen (best effort):`, (error as Error).message);
+  }
+}
+
+/**
+ * P22-T199 (t215): gilt fuer diesen offenen Plan die Methode ohne Gate? Schalter EIN und mehrere Autoren (E1) ODER schon ein
+ * Teilcommit aus diesem Plan - der Rest-Plan eines Teilcommits hat oft nur noch EINEN Autor und muss trotzdem im
+ * ohne-Gate-Weg bleiben (sonst schriebe der Altweg einen festen Konflikt still ueber die fremde Aenderung). Wirft nie.
+ */
+async function ohneGatePlan(plan: { id: string; project: string; owner_agent_id: string | null; owner_identity_id?: string | null; ops: FileBatchOp[] }): Promise<boolean> {
+  if (!(await coeditOhneGate(plan.project))) return false;
+  // P22-T264 (34569 b): ein Web-Editor-User-Plan laeuft nie ohne Gate - kein Umrechnen fremder Drift (kein stiller Rebase).
+  if (await istEditorUserPlan(plan.id)) return false;
+  const ops = Array.isArray(plan.ops) ? plan.ops : [];
+  if (new Set(ops.map((op) => opAgentKey(op, plan))).size > 1) return true;
+  try {
+    return ((await getPool().query('SELECT 1 FROM file_batch_plans WHERE aus_plan_id = $1::bigint LIMIT 1', [plan.id])).rowCount ?? 0) > 0;
+  } catch { return false; }
+}
+
+type CommitOhneGateArgs = { auto_commit?: boolean; plan_id: string; agent_id?: string; task_id?: string; agent_note?: string; befunde_quittieren?: Array<{ id: string; grund?: string }> };
+
+/**
+ * P22-T199 SOLL 3/4/6/7 (Schalter coedit_ohne_gate EIN, gemeinsamer Plan mit mehreren Autoren; Entwurf 7efece9b, Freigabe
+ * bf31526a): schreibt ALLE in diesem Moment gueltigen Ops atomar - ohne Ready-Gate, ohne Warten, ohne Inaktivitaetsfrist.
+ * Fehlerhafte, kollidierende oder gedriftete Ops werden nicht geschrieben und blockieren nichts; sie bleiben mit Zustand
+ * beim Autor im Plan.
+ *  - Phase 1 ohne Sperren: Plan und Dateien lesen, fremde Drift je Datei umrechnen (spaeteZeilenOpsUmrechnen, sonst drift),
+ *    Zustaende bewerten, Kandidaten im Fixpunkt waehlen (kommitKandidaten, inkl. Syntax/Fehlermuster der Teilmenge).
+ *  - Phase 2 unter Sperre (Plan FOR UPDATE, Dateisperren, code_files): hat seit Aufrufbeginn schon ein Teilcommit dieses
+ *    Plans geschrieben, antwortet der Aufruf bereits_committet + offen (SOLL 7). Haben sich Plan oder Dateien seit Phase 1
+ *    geaendert, beginnt er neu (hoechstens 3x).
+ *  - Teilcommit als EIGENE committete Zeile (aus_plan_id = dieser Plan, E4): ihre id ist die batch_id - restore_batch,
+ *    history, Diff-Nachlauf, Zeilenumrechnung spaeterer Beitraege und PLAN_COMMITTED (Dedupe je batch_id) arbeiten damit
+ *    unveraendert. Der Plan bleibt mit derselben plan_id offen: Rest-Ops werden neu durchnummeriert, Zeilen-Ops ueber die
+ *    Spleisse des Teilcommits umgerechnet (nicht abbildbar -> drift), betroffene Ops nach dem COMMIT neu bewertet
+ *    (bewerteOffenePlanOps). Ohne Rest-Ops wird der Plan committed.
+ *  - Reservierungen werden nur fuer Autoren ohne offene Ops im Plan freigegeben (Nachtrag 0f1ce666, angenommen).
+ */
+async function commitOhneGate(args: CommitOhneGateArgs, versuch = 0): Promise<CommitBatchResult> {
+  const pool = getPool();
+  const caller = resolveAgentId(args.agent_id);
+  const beginn = (await pool.query<{ t: string }>('SELECT clock_timestamp()::text AS t')).rows[0].t;
+  const plan = (await pool.query<FileBatchPlanRow>(
+    `SELECT id::text AS id, project, owner_agent_id, owner_identity_id, committed_by_identity_id, cancelled_by_identity_id, ops, expected_hashes, previews,
+            status, open_for_coedit, notify_channel, reason, expires_at::text AS expires_at, created_at::text AS created_at,
+            committed_at::text AS committed_at, op_zustaende
+       FROM file_batch_plans WHERE id = $1::bigint`, [args.plan_id])).rows[0];
+  if (!plan) return { success: false, plan_id: args.plan_id, status: 'cancelled', error: 'plan_not_found', message: `Plan ${args.plan_id} nicht gefunden.` };
+  pruefePlanBezug(plan);
+  if (plan.status !== 'open') {
+    return { success: false, plan_id: args.plan_id, status: plan.status, error: plan.status, coedit_methode: 'ohne_gate', message: `Plan ${args.plan_id} ist nicht offen (Status: ${plan.status}).` };
+  }
+  // Luecke 1: befunde_quittieren wie im bisherigen commit am Plan speichern (Grund Pflicht); quittierte sperren das Op-Gate nicht.
+  if (Array.isArray(args.befunde_quittieren) && args.befunde_quittieren.length > 0) await pruefeGespeichertenPlanSicher(plan.id, args.befunde_quittieren);
+  const snapshot = JSON.stringify([plan.ops, plan.expected_hashes]);
+  const jetzt = new Date().toISOString();
+  const w = coeditWerkzeuge(plan, await quittierteSchluessel(plan.id));
+  const ops: FileBatchOp[] = [...plan.ops];
+  const expected: Record<string, string> = { ...plan.expected_hashes };
+  const planPaths = uniqueStrings([...Object.keys(expected), ...ops.flatMap(touchedPaths)]);
+  const basen = new Map<string, string>();
+  const gelesen = new Map<string, string>();
+  for (const filePath of planPaths) {
+    const inhalt = (await getFileContentFromPg(plan.project, filePath)) ?? '';
+    basen.set(filePath, inhalt);
+    gelesen.set(filePath, contentHash(inhalt));
+  }
+  let zustaende: Array<OpZustand | null> = leseOpZustaende(plan.op_zustaende, ops.length);
+  const neu: number[] = [];
+  // Drift je Datei (fremdes Schreiben): nur die Ops dieser Datei umrechnen bzw. neu bewerten, nie den ganzen Plan stale setzen.
+  for (const filePath of Object.keys(expected)) {
+    if (gelesen.get(filePath) === expected[filePath]) continue;
+    for (let i = 0; i < ops.length; i++) {
+      if (!touchedPaths(ops[i]).includes(filePath) || neu.includes(i)) continue;
+      // t215: ein fester Konflikt (mit schon geschriebener Op) bleibt auch bei fremder Drift beim Autor - neu bewertet saehe er
+      // auf dem neuen Stand gueltig aus und ueberschriebe die fremde Aenderung still.
+      if (zustaende[i]?.fest) continue;
+      if (ZEILEN_OPS_OHNE_GATE.has(ops[i].action)) {
+        const umgerechnet = await spaeteZeilenOpsUmrechnen(plan.project, plan.id, [ops[i]]);
+        if (umgerechnet.ok) { ops[i] = umgerechnet.ops[0]; zustaende[i] = null; neu.push(i); }
+        else zustaende[i] = { zustand: 'drift', grund: umgerechnet.abgelehnt[0]?.grund ?? 'nach fremder Aenderung nicht umrechenbar', bewertet_am: jetzt };
+      } else { zustaende[i] = null; neu.push(i); }
+    }
+    expected[filePath] = gelesen.get(filePath) as string;
+  }
+  zustaende = await bewerteOps({ ops, zustaende, neu, basen, w, jetzt });
+  const auswahl = await kommitKandidaten({ ops, zustaende, basen, w });
+  const kandidaten = new Set(auswahl.kandidaten);
+
+  const client = await pool.connect();
+  let nochmal = false;
+  let nachCommit: (() => Promise<void>) | null = null;
+  try {
+    await client.query('BEGIN');
+    const gesperrt = (await client.query<{ status: string; ops: FileBatchOp[]; expected_hashes: Record<string, string>; op_zustaende: unknown; owner_agent_id: string | null }>(
+      `SELECT status::text AS status, ops, expected_hashes, op_zustaende, owner_agent_id FROM file_batch_plans WHERE id = $1::bigint FOR UPDATE`, [plan.id])).rows[0];
+    const frueher = (await client.query<{ batch_id: string; committed_at: string; reason: string | null }>(
+      `SELECT id::text AS batch_id, committed_at::text AS committed_at, reason FROM file_batch_plans
+        WHERE aus_plan_id = $1::bigint AND status = 'committed' AND committed_at > $2::timestamptz
+        ORDER BY committed_at DESC, id DESC LIMIT 1`, [plan.id, beginn])).rows[0];
+    if (frueher) {
+      await client.query('ROLLBACK');
+      const offen = gesperrt && gesperrt.status === 'open' ? offeneOpsAus(gesperrt) : [];
+      return {
+        success: true, plan_id: plan.id, batch_id: frueher.batch_id, committed: 0, files: [], committed_ops: 0,
+        coedit_methode: 'ohne_gate', plan_offen: gesperrt?.status === 'open', offen,
+        bereits_committet: { batch_id: frueher.batch_id, committed_at: asIso(frueher.committed_at), grund: frueher.reason },
+        message: `Bereits committet: waehrend dieses Aufrufs wurde Teilcommit ${frueher.batch_id} aus Plan ${plan.id} geschrieben (${frueher.reason ?? 'ohne Grund'}); `
+          + `nichts erneut geschrieben. Offen: ${offen.length} Op(s) (offen[]). Ein neuer commit schreibt, was inzwischen gueltig ist.`,
+      };
+    }
+    if (!gesperrt || gesperrt.status !== 'open' || JSON.stringify([gesperrt.ops, gesperrt.expected_hashes]) !== snapshot) {
+      await client.query('ROLLBACK');
+      if (gesperrt && gesperrt.status !== 'open') {
+        return { success: false, plan_id: plan.id, status: gesperrt.status as FileBatchStatus, error: gesperrt.status, coedit_methode: 'ohne_gate', message: `Plan ${plan.id} ist nicht offen (Status: ${gesperrt.status}).` };
+      }
+      nochmal = true;
+    } else {
+      await lockFilesForPlanning(client, plan.project, planPaths);
+      await client.query('LOCK TABLE code_files IN SHARE ROW EXCLUSIVE MODE');
+      const jetztStand = await client.query<{ file_path: string; content: string }>(
+        `SELECT file_path, content FROM code_files WHERE project = $1 AND file_path = ANY($2::text[]) AND deleted_at IS NULL FOR UPDATE`,
+        [plan.project, planPaths]);
+      const jetztHash = new Map(jetztStand.rows.map((row) => [row.file_path, contentHash(row.content ?? '')] as const));
+      if (planPaths.some((filePath) => (jetztHash.get(filePath) ?? EMPTY_CONTENT_HASH) !== gelesen.get(filePath))) {
+        await client.query('ROLLBACK');
+        nochmal = true;
+      } else if (kandidaten.size === 0) {
+        // Nichts gueltig: Zustaende (und umgerechnete Drift-Ops) speichern, nichts schreiben, niemanden blockieren.
+        await client.query(
+          `UPDATE file_batch_plans SET ops = $2::jsonb, expected_hashes = $3::jsonb, op_zustaende = $4::jsonb, previews = $5::jsonb WHERE id = $1::bigint`,
+          [plan.id, JSON.stringify(ops), JSON.stringify(expected), JSON.stringify(zustaende), JSON.stringify(restVorschau(ops, zustaende, 'offen'))]);
+        await client.query('COMMIT'); notifyPlanChange();
+        const offen = offeneOpsAus({ owner_agent_id: plan.owner_agent_id, ops, op_zustaende: zustaende });
+        return {
+          success: false, plan_id: plan.id, status: 'open', error: 'nichts_gueltig', committed: 0, nichts_geschrieben: true,
+          coedit_methode: 'ohne_gate', offen, ...(auswahl.zurueckgehalten.length > 0 ? { zurueckgehalten: auswahl.zurueckgehalten } : {}),
+          message: `Nichts geschrieben, kein Fehler fuer andere: Plan ${plan.id} hat gerade keine gueltige Op (${offen.length} offen, Zustand je Op in offen[]). `
+            + 'Fehlerhafte/kollidierende/gedriftete Ops korrigiert ihr Autor (plan_update bzw. coedit_add mit op_index); danach erneut committen.',
+        };
+      } else {
+        const kandidatenListe = [...kandidaten].sort((a, b) => a - b);
+        const teilOps = kandidatenListe.map((i) => ops[i]);
+        const teilPfade = uniqueStrings(teilOps.flatMap(touchedPaths));
+        const teilHashes = Object.fromEntries(teilPfade.map((filePath) => [filePath, expected[filePath] ?? gelesen.get(filePath) ?? EMPTY_CONTENT_HASH] as const));
+        const combined = buildCombinedCoeditPreview({ ...plan, ops: teilOps, expected_hashes: teilHashes }, basen, true);
+        if (!combined.ok) {
+          await client.query('ROLLBACK');
+          return { success: false, plan_id: plan.id, status: 'open', error: 'teilmenge_nicht_anwendbar', coedit_methode: 'ohne_gate',
+            message: `Nichts geschrieben: die gueltigen Ops von Plan ${plan.id} liessen sich zusammen nicht anwenden (${combined.conflict.message}). Erneut committen; bleibt es, Befund melden.` };
+        }
+        const abspaltung = await client.query<{ id: string }>(
+          `INSERT INTO file_batch_plans (project, owner_agent_id, ops, expected_hashes, previews, status, open_for_coedit, reason, owner_identity_id, aus_plan_id, committed_at, committed_by_identity_id)
+           VALUES ($1, $2, $3::jsonb, $4::jsonb, $5::jsonb, 'committed', false, $6, $7, $8::bigint, clock_timestamp(), ${fileIdentitySql(aktuelleAgentIdentityId(plan.project, args.agent_id))})
+           RETURNING id::text AS id`,
+          [plan.project, plan.owner_agent_id, JSON.stringify(teilOps), JSON.stringify(teilHashes), JSON.stringify(combined.previews),
+            `Teilcommit aus Plan ${plan.id} [committed von ${caller ?? 'unbekannt'}]`, plan.owner_identity_id ?? null, plan.id]);
+        const batchId = abspaltung.rows[0].id;
+
+        // Ein Vorher-Snapshot je (Datei, Autor, Task) wie im gemeinsamen commit, batch_id = Teilcommit.
+        const snapshots = new Map<string, { filePath: string; agentId: string | null; identityId: string | null; taskId: string | null; count: number; actions: Set<string>; reasons: Set<string> }>();
+        for (const op of teilOps) {
+          const agentId = op.agent_id ?? plan.owner_agent_id ?? caller ?? null;
+          const identityId = op.agent_id ? op.author_identity_id ?? null : plan.owner_identity_id ?? aktuelleAgentIdentityId(plan.project, args.agent_id);
+          for (const filePath of touchedPaths(op)) {
+            const taskId = op.task_id ?? args.task_id ?? null;
+            const key = `${filePath}\u0000${fileAgentKey({ agent_id: agentId, identity_id: identityId })}\u0000${taskId ?? ''}`;
+            const entry = snapshots.get(key) ?? { filePath, agentId, identityId, taskId, count: 0, actions: new Set<string>(), reasons: new Set<string>() };
+            entry.count++;
+            entry.actions.add(op.action);
+            if (op.reason) entry.reasons.add(op.reason);
+            snapshots.set(key, entry);
+          }
+        }
+        for (const entry of snapshots.values()) {
+          const before = basen.get(entry.filePath) ?? '';
+          const actions = [...entry.actions].join(',');
+          const marker = await client.query<{ id: string }>(
+            `INSERT INTO file_versions
+               (project, file_path, content, content_hash, edit_action, agent_id, batch_id,
+                size_bytes, reason, agent_note, task_id, author_identity_id)
+             VALUES ($1, $2, $3, $4, $5, $6, $7::bigint, $8, $9, $10, $11, $12) RETURNING id::text AS id`,
+            [plan.project, entry.filePath, before, contentHash(before),
+              entry.count === 1 ? `batch:${batchId}:${actions}` : `batch:${batchId}:coedit(${entry.count}x ${actions})`,
+              entry.agentId, batchId, Buffer.byteLength(before, 'utf8'),
+              entry.reasons.size > 0 ? [...entry.reasons].join(' | ') : plan.reason, args.agent_note ?? null, entry.taskId, entry.identityId]);
+          for (const row of marker.rows) merkeFileTaskVersion({ id: row.id, file_path: entry.filePath, task_id: entry.taskId });
+        }
+        const writtenFiles: Array<{ file_path: string; size: number; hash: string; created: boolean; deleted?: boolean }> = [];
+        for (const [filePath, buffer] of combined.buffers) {
+          const existedBefore = teilHashes[filePath] !== EMPTY_CONTENT_HASH;
+          if (buffer.deleted) {
+            if (!existedBefore) continue;
+            await client.query(`UPDATE code_files SET deleted_at = NOW(), updated_at = NOW() WHERE project = $1 AND file_path = $2`, [plan.project, filePath]);
+            writtenFiles.push({ file_path: filePath, size: 0, hash: EMPTY_CONTENT_HASH, created: false, deleted: true });
+          } else if (!existedBefore) {
+            const fileName = filePath.split('/').pop() ?? filePath;
+            const fileType = fileName.includes('.') ? fileName.split('.').pop() ?? '' : '';
+            await client.query(
+              `INSERT INTO code_files
+                 (id, project, file_path, file_name, file_type, content, content_hash,
+                  file_size, chunk_count, deleted_at, updated_at)
+               VALUES (gen_random_uuid()::text, $1, $2, $3, $4, $5, $6, $7, 0, NULL, NOW())
+               ON CONFLICT (project, file_path) DO UPDATE
+                 SET content = EXCLUDED.content, content_hash = EXCLUDED.content_hash,
+                     file_size = EXCLUDED.file_size, deleted_at = NULL, updated_at = NOW()`,
+              [plan.project, filePath, fileName, fileType, buffer.finalContent, buffer.finalHash, Buffer.byteLength(buffer.finalContent, 'utf8')]);
+            writtenFiles.push({ file_path: filePath, size: Buffer.byteLength(buffer.finalContent, 'utf8'), hash: buffer.finalHash, created: true });
+          } else if (buffer.finalHash !== teilHashes[filePath]) {
+            await client.query(
+              `UPDATE code_files SET content = $3, content_hash = $4, file_size = $5, deleted_at = NULL, updated_at = NOW()
+                WHERE project = $1 AND file_path = $2`,
+              [plan.project, filePath, buffer.finalContent, buffer.finalHash, Buffer.byteLength(buffer.finalContent, 'utf8')]);
+            writtenFiles.push({ file_path: filePath, size: Buffer.byteLength(buffer.finalContent, 'utf8'), hash: buffer.finalHash, created: false });
+          }
+        }
+
+        // SOLL 4: Rest-Ops auf den neuen Stand. Zeilen-Ops auf geschriebenen Dateien ueber die exakten Spleisse des
+        // Teilcommits; Ganzdatei-Ops, move/copy-Ziele und shift_mode absolute sind nicht sicher abbildbar -> drift.
+        const restIdx = ops.map((_, i) => i).filter((i) => !kandidaten.has(i));
+        const zuordnung = new Map<string, Zuordnung | null>();
+        for (const filePath of teilPfade) {
+          const splices = combined.previews.filter((preview) => preview && preview.file_path === filePath && preview.zeilen).map((preview) => preview.zeilen as ZeilenSplice);
+          const ganz = teilOps.some((op) => op.new_path === filePath || (op.file_path === filePath && ['create', 'update', 'delete', 'move'].includes(op.action)));
+          zuordnung.set(filePath, splices.length > 0 && !ganz ? spliceZuordnung(splices) : null);
+        }
+        const restOps: FileBatchOp[] = [];
+        const restZustaende: Array<OpZustand | null> = [];
+        for (const i of restIdx) {
+          let op = ops[i];
+          let z: OpZustand | null = zustaende[i] ?? null;
+          // Konflikt mit einer Op, die gerade geschrieben wurde: bleibt Konflikt beim Autor (fest), bis er die Op aendert -
+          // auf dem neuen Stand saehe sie sonst gueltig aus und ueberschriebe die fremde Aenderung still.
+          if (z?.zustand === 'konflikt' && z.mit && kandidaten.has(z.mit.op_index)) {
+            z = { ...z, fest: true, grund: `kollidiert mit Op ${z.mit.op_index} (${z.mit.agent_id ?? '?'}), geschrieben mit Teilcommit ${batchId} - Op aendern (plan_update) oder zurueckziehen (cancel)` };
+          }
+          if (!z?.fest && touchedPaths(op).some((filePath) => zuordnung.has(filePath))) {
+            if (ZEILEN_OPS_OHNE_GATE.has(op.action) && zuordnung.has(op.file_path)) {
+              const map = zuordnung.get(op.file_path);
+              const r = op.shift_mode === 'absolute' || !map
+                ? { grund: 'Zeilen-Op nach Teilcommit nicht sicher umrechenbar (Ganzdatei-Op, move/copy oder shift_mode absolute) - neu planen (search_replace oder Anker)' }
+                : zeilenOpUeberZuordnung(op, map);
+              if ('op' in r) { op = r.op; z = null; } else z = { zustand: 'drift', grund: r.grund, bewertet_am: jetzt };
+            } else z = z?.zustand === 'drift' ? z : null;
+          }
+          restOps.push(op);
+          restZustaende.push(z);
+        }
+        const geschriebenStand = new Map([...combined.buffers].map(([filePath, buffer]) => [filePath, buffer.deleted ? EMPTY_CONTENT_HASH : buffer.finalHash] as const));
+        const restHashes = Object.fromEntries(uniqueStrings(restOps.flatMap(touchedPaths)).map((filePath) => [
+          filePath, geschriebenStand.get(filePath) ?? expected[filePath] ?? gelesen.get(filePath) ?? EMPTY_CONTENT_HASH] as const));
+        if (restOps.length === 0) {
+          await client.query(
+            `UPDATE file_batch_plans SET status = 'committed', committed_at = clock_timestamp(),
+                    committed_by_identity_id = ${fileIdentitySql(aktuelleAgentIdentityId(plan.project, args.agent_id))},
+                    ops = '[]'::jsonb, expected_hashes = '{}'::jsonb, previews = '[]'::jsonb, op_zustaende = '[]'::jsonb, befunde = NULL,
+                    reason = CONCAT_WS(' ', reason, $2::text)
+              WHERE id = $1::bigint`,
+            [plan.id, `[alle Ops in Teilcommits geschrieben, letzter Teilcommit ${batchId} von ${caller ?? 'unbekannt'}]`]);
+        } else {
+          await client.query(
+            `UPDATE file_batch_plans SET ops = $2::jsonb, expected_hashes = $3::jsonb, previews = $4::jsonb, op_zustaende = $5::jsonb, befunde = NULL
+              WHERE id = $1::bigint`,
+            [plan.id, JSON.stringify(restOps), JSON.stringify(restHashes), JSON.stringify(restVorschau(restOps, restZustaende, `offen nach Teilcommit ${batchId}`)), JSON.stringify(restZustaende)]);
+        }
+
+        // Reservierungen nur fuer Autoren freigeben, die keine offene Op mehr im Plan haben.
+        const offeneAutoren = new Set(restOps.map((op) => opAgentKey(op, plan)));
+        const fertig = teilOps.filter((op) => !offeneAutoren.has(opAgentKey(op, plan)));
+        // Luecke 5: fertige Fremdautoren behalten ihre Reservierung auf dem neuen Stand (wie im gemeinsamen commit,
+        // rebaseCommitAuthorReservations; PLAN_COMMITTED nennt Versionen und Hashes). Der Aufrufer gibt seine frei, wenn er
+        // keine offene Op mehr hat. Autoren mit offenen Ops behalten ihre Reservierung unveraendert.
+        const fertigOps = fertig.map((op) => (op.agent_id ? op : { ...op, agent_id: plan.owner_agent_id ?? undefined, author_identity_id: plan.owner_identity_id ?? undefined }));
+        const transfers = await rebaseCommitAuthorReservations(client,
+          { id: plan.id, project: plan.project, owner_agent_id: null, owner_identity_id: null, ops: fertigOps, expected_hashes: teilHashes }, caller, batchId);
+        const released: Array<{ agent_id: string; file_path: string }> = [];
+        if (caller && !offeneAutoren.has(fileCallerKey(plan.project, caller))) {
+          const callerIdentity = aktuelleAgentIdentityId(plan.project, caller);
+          released.push(...(await client.query<{ agent_id: string; file_path: string }>(
+            callerIdentity
+              ? `UPDATE agent_identitaet_file_reservations SET released_at = NOW(), plan_id = COALESCE(plan_id, $4::bigint)
+                  WHERE project = $1 AND file_path = ANY($2::text[]) AND identity_id = $3 AND released_at IS NULL RETURNING agent_id, file_path`
+              : `UPDATE file_reservations SET released_at = NOW(), plan_id = COALESCE(plan_id, $4::bigint)
+                  WHERE project = $1 AND file_path = ANY($2::text[]) AND agent_id = $3 AND released_at IS NULL RETURNING agent_id, file_path`,
+            [plan.project, teilPfade, callerIdentity ?? caller, batchId])).rows);
+        }
+        await closeOrphanCarriers(client, plan.project, `Teilcommit ${batchId} von Plan ${plan.id}`);
+        // PLAN_COMMITTED an die Autoren der geschriebenen Ops, dedupliziert je batch_id (nicht je plan_id).
+        await notifyPlanCommitted(client, { ...plan, id: batchId, ops: teilOps, expected_hashes: teilHashes }, caller, transfers);
+        await client.query('COMMIT'); notifyPlanChange();
+        // P22-T201: neue Basis und neue Op-Nummern - der Schattenstand-Puffer dieses Plans gilt nicht mehr.
+        verwerfeSchattenPuffer(plan.id);
+        const offen = offeneOpsAus({ owner_agent_id: plan.owner_agent_id, ops: restOps, op_zustaende: restZustaende }, restIdx);
+        nachCommit = async () => {
+          if (released.length > 0) await replanUnblockedReservationWaits(plan.project, released.map((r) => r.file_path));
+          for (const file of writtenFiles) if (!file.deleted) enqueueParseAndEmbed(plan.project, file.file_path);
+          if (restOps.length > 0) void bewerteOffenePlanOps(plan.id);
+        };
+        const ergebnis: CommitBatchResult = {
+          success: true, plan_id: plan.id, batch_id: batchId, committed: writtenFiles.length, files: writtenFiles, committed_ops: teilOps.length,
+          coedit_methode: 'ohne_gate', plan_offen: restOps.length > 0, geschriebene_op_indices: kandidatenListe, offen,
+          ...(auswahl.zurueckgehalten.length > 0 ? { zurueckgehalten: auswahl.zurueckgehalten } : {}),
+          ...(released.length > 0 ? { released_reservations: released } : {}),
+          ...(writtenFiles.some((file) => !file.deleted) ? { embeddings_pending: true, embeddings_hint: 'Struktur/Symbole (code_intel) sind sofort nutzbar. Die semantische Suche (Embeddings) spiegelt diese Aenderung noch nicht — laeuft im Hintergrund nach.' } : {}),
+          message: `Teilcommit ${batchId} aus Plan ${plan.id}: ${teilOps.length} gueltige Op(s) in ${writtenFiles.length} Datei(en) geschrieben (batch_id ${batchId}; restore_batch rollt genau ihn zurueck). `
+            + (restOps.length > 0
+              ? `Plan ${plan.id} bleibt mit derselben plan_id offen: ${restOps.length} Op(s), neu durchnummeriert (offen[].alter_op_index). Gueltige gehen beim naechsten commit mit; `
+                + 'fehlerhafte, kollidierende oder gedriftete Ops korrigiert ihr Autor per plan_update bzw. coedit_add mit op_index - sie blockieren niemanden.'
+              : `Plan ${plan.id} ist damit vollstaendig geschrieben.`),
+        };
+        try { await nachCommit(); } catch (error) { console.error('[file-batch] P22-T199: Nacharbeit nach Teilcommit (best effort):', (error as Error).message); }
+        return ergebnis;
+      }
+    }
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw error;
+  } finally {
+    client.release();
+  }
+  if (nochmal && versuch < 3) return commitOhneGate(args, versuch + 1);
+  return { success: false, plan_id: plan.id, status: 'open', error: 'plan_geaendert', coedit_methode: 'ohne_gate',
+    message: `Plan ${plan.id} oder seine Dateien aenderten sich waehrend des commits mehrfach; nichts geschrieben. Erneut committen.` };
+}
 
 /**
  * Wie lange ein in einen gemeinsamen Plan gefuehrter Wait (ohne Reservierung des
@@ -2404,13 +3220,18 @@ async function findJoinableSharedPlans(
             f.file_path, p.id::text AS plan_id, p.owner_agent_id, p.owner_identity_id, p.created_at
        FROM unnest($3::text[]) AS f(file_path)
        JOIN file_batch_plans p
-         ON p.project = $1 AND p.status = 'open' AND p.owner_agent_id IS NOT NULL
+         ON p.project = $1 AND p.status = 'open' AND p.owner_agent_id IS NOT NULL AND NOT p.editor_userplan
         AND (${aktuellerAgentAufruf()?.bezug.modus !== 'alt' && !!aktuellerAgentAufruf() ? 'true' : "p.owner_identity_id IS NULL AND NOT EXISTS(SELECT 1 FROM jsonb_array_elements(p.ops) ao WHERE ao->>'author_identity_id' IS NOT NULL)"})
         AND ((p.open_for_coedit = true AND NOT (${fileCallerSql('p.owner_agent_id','p.owner_identity_id','$2')}))
           OR ($5::boolean AND ${fileCallerSql('p.owner_agent_id','p.owner_identity_id','$2')}))
         AND p.expected_hashes ? f.file_path
         AND jsonb_array_length(p.ops) > 0
-        AND NOT (p.previews @> '[{"ok": false}]'::jsonb)
+        -- P22-T199: bei Schalter coedit_ohne_gate EIN sperrt eine gescheiterte Op den Beitritt nicht ($6) - nur bei fremden
+        -- bzw. gemeinsamen Plaenen (mehrere Autoren). Ein eigener Ein-Autor-Plan mit gescheiterter Op bleibt wie bei AUS
+        -- kein Merge-Ziel (E1: Ein-Autor-Plaene atomar; t215 Fall 1 alte plan_id nach plan_update).
+        AND (NOT (p.previews @> '[{"ok": false}]'::jsonb)
+          OR ($6::boolean AND (NOT (${fileCallerSql('p.owner_agent_id','p.owner_identity_id','$2')})
+            OR (SELECT count(DISTINCT COALESCE(o->>'agent_id', p.owner_agent_id)) FROM jsonb_array_elements(p.ops) o) > 1)))
         AND NOT EXISTS (
           SELECT 1 FROM jsonb_each_text(p.expected_hashes) e
            WHERE e.value IS DISTINCT FROM COALESCE((
@@ -2420,9 +3241,41 @@ async function findJoinableSharedPlans(
            ), $4)
         )
       ORDER BY f.file_path, p.created_at, p.id`,
-    [project, callerAgentId ?? null, filePaths, EMPTY_CONTENT_HASH, mitEigenen],
+    [project, callerAgentId ?? null, filePaths, EMPTY_CONTENT_HASH, mitEigenen, await coeditOhneGate(project)],
   );
   return rows;
+}
+
+/**
+ * P6-T50 (P6-T48 Punkt 2, Fix acc82f49 T9/T12a): Fremdreservierungen, deren Reservierender im Projekt einen offenen,
+ * co-edit-offenen Plan ohne gescheiterte Op hat (dieselbe Bedingung wie emitPlanReadyForExactlyOneExistingPlan), bleiben
+ * Co-Edit: der Aufrufer bekommt einen Wait auf diesen Plan, coedit_add erweitert ihn um die reservierte Datei. Nur
+ * Reservierungen OHNE offenen Plan des Reservierenden sind seit P6-T48 reine Hinweise (Planung schreibt sofort).
+ * Zum Plan gehoert eine Reservierung nur, wenn sie schon bestand, als der Plan angelegt wurde ("reservieren, dann planen",
+ * acc82f49 T9/T11/T12a). Eine erst NACH dem Plan angelegte planlose Reservierung ist eine neue, eigene Absicht und bleibt
+ * Hinweis (P6-T48 Punkt 1, file-reservation-planless-p6-t48: Owner mit offenem Plan reserviert danach weitere Dateien).
+ * Regression seit P6-T48: dort wurden ALLE Reservierungen ohne Plan auf der Datei zum Hinweis (Befund P25-T15, cf2fd83f).
+ */
+async function reservierungenMitOffenemPlan(
+  client: PoolClient,
+  project: string,
+  rows: ForeignActiveReservationPrimary[],
+): Promise<ForeignActiveReservationPrimary[]> {
+  const ergebnis: ForeignActiveReservationPrimary[] = [];
+  for (const row of rows) {
+    const offen = await client.query(
+      `SELECT 1 FROM file_batch_plans
+        WHERE project = $1 AND ${fileAgentSql('owner_agent_id', 'owner_identity_id', '$2', row.reserved_identity_id)}
+          AND status = 'open' AND open_for_coedit = true AND NOT editor_userplan AND jsonb_array_length(ops) > 0
+          -- P22-T199 (Luecke 3): bei Schalter coedit_ohne_gate EIN zaehlt ein Plan mit gescheiterter Op weiter als Co-Edit-Ziel.
+          AND ($4::boolean OR NOT (previews @> '[{"ok": false}]'::jsonb))
+          AND created_at >= $3::timestamptz
+        LIMIT 1`,
+      [project, row.reserved_by, row.reserved_since, await coeditOhneGate(project)],
+    );
+    if ((offen.rowCount ?? 0) > 0) ergebnis.push(row);
+  }
+  return ergebnis;
 }
 
 function groupSharedPlans(rows: JoinableSharedPlanRow[]): SharedPlanRef[] {
@@ -2469,9 +3322,12 @@ async function lockFilesForPlanning(
  * offen, bis er committed oder per cancel verworfen wird.
  */
 export async function planBatch(args: Parameters<typeof planBatchKern>[0]):Promise<PlanBatchResult> {
-  const ops=await normalisiereOps(args.project,args.ops.map(withoutCoeditMetadata));
+  // P6-T54: Regex-Op mit Glob in file_path -> konkrete Ops je Datei mit Treffer (regex-glob.ts; Obergrenze nur mit bestaetigt).
+  const { expandiereMusterOps } = await import('./regex-glob.js');
+  const ops=await normalisiereOps(args.project,(await expandiereMusterOps(args.project,args.ops)).map(withoutCoeditMetadata));
   const fs_pruefung=await pruefeFsDrift(args.project,ops.flatMap(touchedPaths));
-  return {...await planBatchKern({...args,ops}),fs_pruefung};
+  // P6-T52: Hashes je Kennung ausblenden (Schalter fs_hashes_ausblenden).
+  return {...await planBatchKern({...args,ops}),fs_pruefung:await fsPruefungFuerAntwort(args.project,fs_pruefung)};
 }
 async function planBatchKern(args: {
   project: string;
@@ -2486,6 +3342,8 @@ async function planBatchKern(args: {
   _replan_attempt?: number;
   /** Intern (V4): Zaehler fuer das Neu-Planen, wenn der Ziel-Plan zum Anhaengen gerade gesperrt ist. */
   _merge_attempt?: number;
+  /** Intern (P22-T217): schon umgerechnete Ops, bleibt beim Neu-Planen erhalten (dann passt der Anker bereits). */
+  _anker_umgerechnet?: Record<number, AnkerUmrechnung>;
 }): Promise<PlanBatchResult> {
   if (!args.ops || args.ops.length === 0) {
     throw new Error('ops[] darf nicht leer sein');
@@ -2505,6 +3363,10 @@ async function planBatchKern(args: {
   // P15-T36: Pfade jeder Op normalisieren (projekt-pfad.ts, inkl. Pflicht "Op i: file_path fehlt") und F3:
   // Schreibziele auf gesperrten Pfaden ablehnen - BEVOR etwas geladen oder als Plan gespeichert wird.
   args = { ...args, ops: await normalisiereOps(args.project, opsMitTasks) };
+  // P22-T217: replace_lines/delete_lines mit veraltetem line_start und eindeutigem Anker vor Overlap-Check und
+  // Trockenlauf verschieben; gespeichert wird die verschobene Op (anker-umrechnung.ts, Schalter AUS = null).
+  const anker = await ankerUmrechnungVorbereiten(args.project, args.ops);
+  if (anker) args = { ...args, ops: anker.ops, _anker_umgerechnet: { ...args._anker_umgerechnet, ...anker.umgerechnet } };
   const applyPlan = prepareOpsForApply(args.ops);
 
   // 1. Group by file_path, lade aktuelle Dateien nur einmal.
@@ -2531,13 +3393,14 @@ async function planBatchKern(args: {
     weiterBeiFehler: true,
   }, applyPlan);
   trocken.previews.forEach((preview, index) => { previews[index] = preview; });
+  ergaenzeAnkerVorschau(previews, args._anker_umgerechnet, anker?.fundstellen);
   const schattenStand: SchattenStand = { basen: schattenBasen, buffers: fileBuffers, angewendet: trocken, drift: new Map() };
   const planDiffFuer = (nurDateien?: Set<string>, indexMap?: Map<number, number>): PlanDiff => planDiffAus({
     ops: args.ops, owner: resolveAgentId(args.agent_id) ?? null, stand: schattenStand, start: schattenStart, previews, nurDateien, indexMap,
   });
   // P15-T17 E3: Pruefbefunde (Syntax + Signatur-Muster) auf DEMSELBEN Trockenlauf-Schatten - kein Extra-
   // Lesezugriff; laeuft neben der Plan-TX und wird erst fuer die Antwort abgewartet. Wirft nie.
-  const pruefungLauf: Promise<PlanPruefung | null> = failedOpsOf(previews).length > 0 || !planPruefungAn()
+  const pruefungLauf: Promise<PlanPruefung | null> = failedOpsOf(previews).length > 0 || !(await planPruefungAn(args.project))
     ? Promise.resolve(null)
     : pruefePlanDateien(args.project, pruefDateienAus(schattenStand, args.ops, resolveAgentId(args.agent_id) ?? null, aktuelleAgentIdentityId(args.project,args.agent_id))).catch(() => null);
 
@@ -2749,12 +3612,16 @@ async function planBatchKern(args: {
     }));
     // P6-T48: nur ein existierender offener Plan erzeugt deferred Ops/Waits.
     // Reservierungen ohne Plan bleiben sichtbar, blockieren aber keine Planung.
-    const planloseHinweise = reservationRows.length
-      ? (await lesePlanloseReservierungen(args.project, reservationRows.map(row => row.file_path), client))
-          .filter(row => reservationRows.some(primary => primary.file_path === row.file_path && primary.reserved_by === row.reserviert_von && (primary.reserved_identity_id??null)===(row.reserviert_identity_id??null)))
+    // P6-T50 (P6-T48 Punkt 2): hat der Reservierende selbst einen offenen co-edit-Plan, bleibt es Co-Edit (Wait auf
+    // diesen Plan, wie vor P6-T48); nur Reservierungen ohne offenen Plan des Reservierenden sind reine Hinweise.
+    const coeditReservationRows = reservationRows.length ? await reservierungenMitOffenemPlan(client, args.project, reservationRows) : [];
+    const hinweisReservationRows = reservationRows.filter((row) => !coeditReservationRows.includes(row));
+    const planloseHinweise = hinweisReservationRows.length
+      ? (await lesePlanloseReservierungen(args.project, hinweisReservationRows.map(row => row.file_path), client))
+          .filter(row => hinweisReservationRows.some(primary => primary.file_path === row.file_path && primary.reserved_by === row.reserviert_von && (primary.reserved_identity_id??null)===(row.reserviert_identity_id??null)))
       : [];
     const primaryByPath = new Map(
-      planPrimaryRows.map((row) => [row.file_path, row] as const),
+      [...coeditReservationRows, ...planPrimaryRows].map((row) => [row.file_path, row] as const),
     );
     const sharedPaths = new Set(primaryByPath.keys());
     // Runde 3: eine nur gegen den Zielplan gepruefte Op muss auch wirklich dorthin gehen. Ist das Ziel
@@ -2812,7 +3679,7 @@ async function planBatchKern(args: {
     // die Plan-Zeile, dann die Dateien — hier ist es umgekehrt, also nicht warten, sondern nach
     // kurzer Pause neu planen (danach ist der Plan committed und kein Ziel mehr, oder wieder frei).
     const zusammengefuehrt: Array<{
-      plan_id: string; ops: number; files: string[]; total_ops: number; expected: Record<string, string>; previews: OpPreview[];
+      plan_id: string; ops: number; files: string[]; total_ops: number; expected: Record<string, string>; previews: OpPreview[]; ohne_gate?: boolean;
     }> = [];
     const mergeOverlaps: CoeditConflictDetail[] = [];
     const nachZiel = new Map<string, FileBatchOp[]>();
@@ -2841,10 +3708,11 @@ async function planBatchKern(args: {
         );
       } catch (error) {
         if ((error as { code?: string }).code !== '55P03') throw error;
-        return nochmalPlanen(zielId);
+        // P22-T198: finally darf den Client nicht vor dem asynchronen Retry-ROLLBACK freigeben.
+        return await nochmalPlanen(zielId);
       }
       const ziel = gesperrt.rows[0];
-      if (!ziel || ziel.status !== 'open') return nochmalPlanen(zielId);
+      if (!ziel || ziel.status !== 'open') return await nochmalPlanen(zielId);
       const neueOps = zielOps.map((op) => ({ ...withoutCoeditMetadata(op), ...(ownerAgentId ? { agent_id: ownerAgentId, ...(aktuelleAgentIdentityId(args.project,ownerAgentId) ? {author_identity_id:aktuelleAgentIdentityId(args.project,ownerAgentId)!} : {}) } : {}) }));
       const zielHashes = { ...ziel.expected_hashes };
       const pruefDateien = verbundeneDateien(neueOps.flatMap(touchedPaths), [...ziel.ops, ...neueOps]);
@@ -2863,7 +3731,10 @@ async function planBatchKern(args: {
         { ...ziel, ops: teilOps, expected_hashes: Object.fromEntries([...pruefDateien].map((filePath) => [filePath, zielHashes[filePath]])) },
         baselines,
       );
-      if (!probe.ok) {
+      // Luecke 2 (P22-T199): Schalter coedit_ohne_gate EIN und gemeinsamer Ziel-Plan -> nicht anwendbare Ops werden angehaengt
+      // und danach als fehlerhaft/konflikt markiert, statt das Anhaengen zu sperren.
+      const zielOhneGate = new Set([...ziel.ops, ...neueOps].map((op) => opAgentKey(op, ziel))).size > 1 && await coeditOhneGate(args.project);
+      if (!probe.ok && !zielOhneGate) {
         throw new Error(
           `Deine Ops liegen auf Dateien deines offenen Plans ${ziel.id} und werden dort angehaengt (ein Plan je Datei), ` +
           `sind aber zusammen mit ihm nicht anwendbar: ${probe.conflict.message} — nichts geplant, nichts geaendert. ` +
@@ -2889,7 +3760,7 @@ async function planBatchKern(args: {
       });
       zusammengefuehrt.push({
         plan_id: ziel.id, ops: neueOps.length, files: uniqueStrings(neueOps.flatMap(touchedPaths)),
-        total_ops: alleOps.length, expected: zielHashes, previews: vorschau,
+        total_ops: alleOps.length, expected: zielHashes, previews: vorschau, ohne_gate: zielOhneGate,
       });
     }
     const mergedInto = zusammengefuehrt.map(({ plan_id, ops, files }) => ({ plan_id, ops, files }));
@@ -2901,6 +3772,8 @@ async function planBatchKern(args: {
       // P15-T17 E3: die Zielplaene mit den angehaengten Ops neu pruefen (Befunde an deren Ops).
       const zielPruefung = await pruefeGespeichertenPlanSicher(erster.plan_id);
       for (const weiterer of zusammengefuehrt.slice(1)) await pruefeGespeichertenPlanSicher(weiterer.plan_id);
+      // P22-T199: angehaengte Ops eines gemeinsamen Plans bei Schalter EIN sofort bewerten (unbewertet -> Zustand).
+      for (const ziel of zusammengefuehrt) if (ziel.ohne_gate) await bewerteOffenePlanOps(ziel.plan_id);
       return {
         plan_id: erster.plan_id,
         ...(planloseHinweise.length ? { reservation_hint: {
@@ -2957,7 +3830,7 @@ async function planBatchKern(args: {
         )).rows[0]?.id ?? null
       : null;
     // P15-T17 E3: voller Plan -> Befunde gleich beim INSERT speichern (kein zweiter Roundtrip nach dem COMMIT).
-    const vorabPruefung = !traeger && !umgewidmet && !geteilt && planOps.length > 0 && planPruefungAn() ? await pruefungLauf : null;
+    const vorabPruefung = !traeger && !umgewidmet && !geteilt && planOps.length > 0 && await planPruefungAn(args.project) ? await pruefungLauf : null;
     const planRes = traeger || umgewidmet ? null : await client.query<{ id: string; expires_at: string }>(
       `INSERT INTO file_batch_plans (project, owner_agent_id, ops, expected_hashes, previews, open_for_coedit, reason, befunde, owner_identity_id)
        VALUES ($1, $2, $3::jsonb, $4::jsonb, $5::jsonb, $6, $7, $8::jsonb, ${fileIdentitySql(aktuelleAgentIdentityId(args.project,ownerAgentId))})
@@ -3053,7 +3926,18 @@ async function planBatchKern(args: {
                 erweiterIdx.map((index) => index + (traeger?.indexOffset ?? 0)), groupPaths],
             )
           : null;
-        const waitRes = erweitert && erweitert.rows.length > 0 ? erweitert : await client.query<{ wait_token: string; expires_at: string }>(
+        // P6-T55: gleicher Wartender + gleicher Primaeragent + gleiches Ziel + inhaltsgleiche Ops (z. B. plan()-Retry nach Timeout
+        // ueber einen neuen Traeger) -> vorhandenen offenen Wait wiederverwenden statt einen Doppel anzulegen (idempotent).
+        const doppel = (erweitert && erweitert.rows.length > 0) || !ownerAgentId ? null : (await client.query<{ wait_token: string; expires_at: string; source_plan_id: string }>(
+          `SELECT wait_token::text AS wait_token, expires_at::text AS expires_at, source_plan_id::text AS source_plan_id
+             FROM file_batch_waits
+            WHERE project = $1 AND ${fileCallerSql('waiting_agent','waiting_identity_id','$2')}
+              AND ${fileAgentSql('primary_agent','primary_identity_id','$3',primaryIdentityId)} AND status <> 'closed'
+              AND primary_plan_id IS NOT DISTINCT FROM $4::bigint AND deferred_ops @> $5::jsonb
+            ORDER BY created_at, wait_token LIMIT 1`,
+          [args.project, ownerAgentId, primaryAgent, zielVorab.length === 1 && zielVorab[0] ? zielVorab[0] : null, JSON.stringify(deferredOps)],
+        )).rows[0] ?? null;
+        const waitRes: { rows: Array<{ wait_token: string; expires_at: string }> } = erweitert && erweitert.rows.length > 0 ? erweitert : doppel ? { rows: [doppel] } : await client.query<{ wait_token: string; expires_at: string }>(
           `INSERT INTO file_batch_waits (
              source_plan_id, project, waiting_agent, primary_agent, shared_files,
              deferred_ops, deferred_op_indexes, expires_at, waiting_identity_id, primary_identity_id
@@ -3168,6 +4052,8 @@ async function planBatchKern(args: {
           expires_at: asIso(waitRow.expires_at),
           ...(handlungsanweisung ? { handlungsanweisung } : {}),
           ...(targetPlanId ? { target_plan_id: targetPlanId } : {}),
+          ...(doppel ? { vorhandener_wait: { wait_token: doppel.wait_token, source_plan_id: doppel.source_plan_id,
+            hinweis: `Inhaltsgleicher offener Wait aus Plan ${doppel.source_plan_id} wiederverwendet (z. B. Retry nach Timeout) - kein zweiter Wait angelegt. Beitragen/ready mit diesem wait_token.` } } : {}),
         });
       }
     }
@@ -3177,7 +4063,7 @@ async function planBatchKern(args: {
     // P15-T17 E3: Pruefbefunde an die Ops dieses Plans. Voller Plan: Ergebnis des Laufs auf dem Trockenlauf-
     // Schatten. Teilplan (Waits/Anhaengen): andere Op-Indizes -> am gespeicherten Plan neu pruefen.
     let planPruefung: PlanPruefung | null = null;
-    if (planOps.length > 0 && planPruefungAn()) {
+    if (planOps.length > 0 && await planPruefungAn(args.project)) {
       const roh = geteilt ? null : await pruefungLauf;
       if (roh) {
         planPruefung = roh;
@@ -3187,6 +4073,7 @@ async function planBatchKern(args: {
       }
     }
     for (const ziel of zusammengefuehrt) await pruefeGespeichertenPlanSicher(ziel.plan_id);
+    for (const ziel of zusammengefuehrt) if (ziel.ohne_gate) await bewerteOffenePlanOps(ziel.plan_id);
     const result: PlanBatchResult = {
       plan_id: planRow.id,
       ...(planloseHinweise.length ? { reservation_hint: {
@@ -3328,6 +4215,17 @@ function describeOpMismatch(wanted: FileBatchOp, open: FileBatchOp[]): string {
   }).sort((left, right) => left.fields.length - right.fields.length)[0];
   const show = (value: unknown) => JSON.stringify(value ?? null).slice(0, 60);
   return ` Naechster geplanter Op weicht ab in: ${ranked.fields.map((key) => `${key} (geplant ${show(ranked.c[key])}, gesendet ${show(w[key])})`).join('; ')}.`;
+}
+
+/** P22-T198 / Fall 26299: ein Wait darf mehrere Ziele beruehren. Nur der
+ * tatsaechliche Zielplan-Scope bestimmt dessen Ready/Gate/Rest; rohe deferred Ops
+ * und ausserhalb liegende Dateien bleiben fuer andere Ziele/Folgeplaene erhalten. */
+function waitImZiel<T extends Pick<CoeditWaitRow, 'shared_files' | 'contributed_files' | 'no_change_files'>>(
+  wait: T, expected: Record<string, string>,
+): T {
+  const imPlan = (pfad: string) => Object.hasOwn(expected, pfad);
+  return { ...wait, shared_files: wait.shared_files.filter(imPlan),
+    contributed_files: wait.contributed_files.filter(imPlan), no_change_files: wait.no_change_files.filter(imPlan) };
 }
 
 function completedWaitFiles(wait: CoeditWaitRow): string[] {
@@ -3705,7 +4603,7 @@ async function notifyFollowUp(project: string, committedPlanId: string, caller: 
     const waits = await client.query<CoeditWaitRow>(
       `${COEDIT_WAIT_SELECT}
         WHERE project = $1 AND primary_plan_id = $2::bigint AND waiting_agent IS NOT NULL
-          AND NOT (${caller ? fileCallerSql('waiting_agent','waiting_identity_id','$3') : '$3::text IS NOT NULL'}) AND status IN ('waiting', 'linked')
+          AND NOT (${caller ? fileCallerSql('waiting_agent','waiting_identity_id','$3') : '$3::text IS NOT NULL'}) AND status IN ('waiting', 'linked', 'ready', 'no_changes')
         ORDER BY waiting_agent, wait_token`,
       [project, committedPlanId, caller],
     );
@@ -3892,7 +4790,7 @@ async function addCoeditContributionKern(args: {
   if (!Array.isArray(args.ops) || args.ops.length === 0) throw new Error("ops[] darf nicht leer sein");
   if (args.ops.length > MAX_OPS_JE_AUFRUF) throw new Error(`ops[] maximal ${MAX_OPS_JE_AUFRUF} Eintraege`);
   // P15-T36: Co-Edit-Beitraege laufen nicht ueber den planBatch-Pre-Flight -> hier dieselbe Pfadpruefung.
-  args = { ...args, ops: await normalisiereOps(args.project, await Promise.all(args.ops.map(async (op) => op.task_id !== undefined ? { ...op, task_id: await resolveProjectTaskId(args.project, op.task_id) } : op))) };
+  args = { ...args, ops: await normalisiereOps(args.project, await Promise.all((await (await import('./regex-glob.js')).expandiereMusterOps(args.project, args.ops)).map(async (op) => op.task_id !== undefined ? { ...op, task_id: await resolveProjectTaskId(args.project, op.task_id) } : op))) };
 
   // Perf (User-Auftrag 29.09.2026): Die Dateien, die der Beitrag beruehrt, werden VOR der
   // Transaktion geladen und gehasht — ohne Plan-/Wait-Sperren. Unter der Sperre wird nur noch
@@ -3935,7 +4833,20 @@ async function addCoeditContributionKern(args: {
       return await followUpForLateContribution(args, caller, plan.owner_agent_id, plan.owner_identity_id);
     }
     if (plan.status !== "open") throw new Error(`Plan ${args.plan_id} ist nicht offen (Status: ${plan.status})`);
-    if (failedOpsOf(plan.previews).length > 0) {
+    // P22-T264 (34569 a): ausdruecklicher Beitritt zu einem belegten Web-Editor-User-Plan ohne vorherigen Wait - derselbe Weg wie
+    // plan_update-Anhaengen (updatePlanInPlace: Trockenlauf, Ueberlappung, Drift). Der Wait-Weg fuer Agentenplaene bleibt unveraendert.
+    if (await istEditorUserPlan(args.plan_id)) {
+      await client.query("ROLLBACK");
+      const angehaengt = await updatePlanInPlace({ project: args.project, plan_id: args.plan_id, ops: args.ops }, caller);
+      return {
+        success: true, plan_id: angehaengt.plan_id, appended_ops: args.ops.length, already_consumed_ops: 0, total_plan_ops: angehaengt.total_ops,
+        message: `${args.ops.length} Op(s) an den Web-Editor-User-Plan ${angehaengt.plan_id} angehaengt (Beitritt ohne Wait). Korrigieren: files(plan_update, op_index); committen: files(commit).`,
+      };
+    }
+    // P22-T199 (E2): bei Schalter coedit_ohne_gate EIN sperren gescheiterte Ops niemanden; ein Beitrag wird angenommen und
+    // danach bewertet (gueltig | fehlerhaft | konflikt), statt mit contribution_failed abgelehnt zu werden.
+    const ohneGate = await coeditOhneGate(args.project);
+    if (!ohneGate && failedOpsOf(plan.previews).length > 0) {
       throw new Error(`Plan ${args.plan_id} enthaelt gescheiterte Ops — erst plan_update durch den Owner`);
     }
     if (!plan.open_for_coedit) throw new Error(`Plan ${args.plan_id} ist nicht fuer Co-Edit geoeffnet`);
@@ -3962,7 +4873,9 @@ async function addCoeditContributionKern(args: {
       [args.project, caller, plan.owner_agent_id, args.plan_id, args.wait_token ?? null],
     );
     if (directWaits.rows.length === 0) {
-      throw new Error(`Kein aktiver Wait von ${caller} fuer Primaeragent ${plan.owner_agent_id}`);
+      throw new Error(fileCallerKey(plan.project, caller) === ownerAgentKey(plan)
+        ? `Du bist Owner von Plan ${args.plan_id}: eigene Ops per plan_update aendern, kein coedit_add/coedit_ready noetig. plan_update nutzt den Plan-Op-Index aus plan_status.`
+        : `Kein aktiver Wait von ${caller} fuer Primaeragent ${plan.owner_agent_id}. Erst files(plan) mit den Ops; dann coedit_waits[].target_plan_id und wait_token der Rueckgabe verwenden.`);
     }
 
     const sourcePlanIds = uniqueStrings(directWaits.rows.map((wait) => wait.source_plan_id));
@@ -4047,7 +4960,8 @@ async function addCoeditContributionKern(args: {
         }
         throw new Error(
           `coedit_add Op ${cleanOp.action} auf ${cleanOp.file_path} gehoert zu keinem offenen deferred source-op.`
-          + describeOpMismatch(cleanOp, allSources.filter((entry) => !entry.consumed && !selected.has(entry.key)).map((entry) => entry.op)),
+          + describeOpMismatch(cleanOp, allSources.filter((entry) => !entry.consumed && !selected.has(entry.key)).map((entry) => entry.op))
+          + ' task_id gehoert zur geplanten Op (normalisierte Task-UUID unveraendert mitgeben). Zum Korrigieren: coedit_add mit genau einer Op, wait_token und op_index = deferred_op_index/coedit_source_op_index aus dem Traeger; NICHT der Zielplan-Op-Index.',
         );
       }
       const elsewhere = source.waits.find((wait) => wait.primary_plan_id && wait.primary_plan_id !== args.plan_id);
@@ -4140,7 +5054,7 @@ async function addCoeditContributionKern(args: {
           { ...plan, ops: [...pruefPlanIdx.map((index) => plan.ops[index]), ...additions], expected_hashes: subsetHashes },
           baselines,
         );
-        if (!combined.ok && combined.conflict.left_op_index >= pruefPlanIdx.length) {
+        if (!ohneGate && !combined.ok && combined.conflict.left_op_index >= pruefPlanIdx.length) {
           await client.query("ROLLBACK");
           const index = combined.conflict.left_op_index - pruefPlanIdx.length;
           const bad = additions[index];
@@ -4255,7 +5169,8 @@ async function addCoeditContributionKern(args: {
               ...conflict,
               left_op_index: left,
               right_op_index: right,
-              message: `Cross-Agent-Konflikt auf ${conflict.file_path}: Op ${left} (${conflict.left_agent_id}) und Op ${right} (${conflict.right_agent_id}).`,
+              ...(conflict.ganzdatei_ops ? { ganzdatei_ops: conflict.ganzdatei_ops.map(op => ({ ...op, op_index: vollIndex(op.op_index) })) } : {}),
+              message: conflict.message.replace(/Op (\d+)/g, (_match, index: string) => 'Op ' + vollIndex(Number(index))),
             };
           });
         // Runde 3 (Nachtrag dc2d7eac a): gleiche Einfuegestelle -> INFO an den Beitragenden (der andere sieht
@@ -4280,7 +5195,7 @@ async function addCoeditContributionKern(args: {
       ...(overlapWarnings.length > 0 ? { overlap_warnings: mitVerweis(overlapWarnings, args.plan_id) } : {}),
       ...(insertNotes.length > 0 ? { insert_notes: mitVerweis(insertNotes, args.plan_id) } : {}),
       message: (overlapWarnings.length > 0
-        ? `${additions.length} Co-Edit-Op(s) an Plan ${args.plan_id} angehaengt. ACHTUNG: ${overlapWarnings.length} Ueberlappung(en) mit Ops eines anderen Agenten (overlap_warnings) — commit endet voraussichtlich in coedit_conflict. Jetzt abstimmen oder nach dem Konflikt cancel + replan.`
+        ? `${additions.length} Co-Edit-Op(s) an Plan ${args.plan_id} angehaengt. ACHTUNG: ${overlapWarnings.length} Ueberlappung(en) mit Ops eines anderen Agenten (overlap_warnings) — commit endet voraussichtlich in coedit_conflict. Schatten und betroffene Ops ansehen; den eigenen Beitrag mit plan_update im Zielplan gezielt korrigieren. Nicht pauschal cancel + replan; den gemeinsamen Plan und fremde Beitraege erhalten.`
         : `${additions.length} Co-Edit-Op(s) genau einmal an Plan ${args.plan_id} angehaengt.`)
         + (insertNotes.length > 0 ? ` INFO: ${insertNotes.length} Einfuegung(en) an derselben Stelle wie die eines anderen Agenten (insert_notes) — kein Konflikt, beide bleiben, Reihenfolge = Beitragsreihenfolge.` : ""),
     };
@@ -4297,6 +5212,8 @@ export async function markCoeditNoChanges(args: {
   plan_id: string;
   agent_id?: string;
   files: string[];
+  /** P22-T218: eigene Ops im Zielplan auf diesen Dateien zurueckziehen (wie cancel als Beitragender). */
+  zurueckziehen?: boolean;
 }): Promise<CoeditLifecycleResult> {
   const caller = resolveAgentId(args.agent_id);
   if (!caller) throw new Error("agent_id ist fuer coedit_no_changes erforderlich");
@@ -4338,6 +5255,45 @@ export async function markCoeditNoChanges(args: {
     if (invalid.length > 0) throw new Error(`Dateien ausserhalb des konkreten Shared-Plan-Scope: ${invalid.join(", ")}`);
 
     const requested = new Set(requestedFiles);
+    // P22-T218 (Stresstest B3, a0e03e58): hat der Aufrufer auf diesen Dateien schon eigene Ops im Zielplan, passt
+    // no_changes nicht (vorher still linked, der commit wartete weiter auf ihn). Klare Antwort ohne Aenderung;
+    // mit zurueckziehen:true derselbe Rueckzug wie cancel als Beitragender (nur eigene Ops, fremde bleiben).
+    const callerKey = fileCallerKey(plan.project, caller);
+    const eigeneOps = plan.ops
+      .map((op, index) => ({ op, index }))
+      .filter(({ op }) => opAgentKey(op, plan) === callerKey && touchedPaths(op).some((filePath) => requested.has(filePath)));
+    if (eigeneOps.length > 0) {
+      await client.query("ROLLBACK");
+      const fremdeOps = plan.ops.filter((op) => opAgentKey(op, plan) !== callerKey).length;
+      if (args.zurueckziehen === true && fremdeOps > 0) {
+        const rueckzug = await cancelBatch(args.plan_id, caller, "coedit_no_changes mit zurueckziehen");
+        const antwort = buildCancelResponse(args.plan_id, rueckzug);
+        return {
+          ...antwort,
+          success: rueckzug.ok && rueckzug.mode === "withdrawn", plan_id: args.plan_id, status: "closed",
+          completed_files: [], remaining_files: [], zurueckgezogen: true, message: String(antwort.message),
+        };
+      }
+      const zielWaits = waitsRes.rows.map(wait => waitImZiel(wait, plan.expected_hashes));
+      const dateien = uniqueStrings(eigeneOps.flatMap(({ op }) => touchedPaths(op).filter((filePath) => requested.has(filePath))));
+      const opIndexe = eigeneOps.map(({ index }) => index);
+      return {
+        success: false, plan_id: args.plan_id, status: "linked",
+        completed_files: uniqueStrings(zielWaits.flatMap(completedWaitFiles)),
+        remaining_files: uniqueStrings(zielWaits.flatMap(remainingWaitFiles)),
+        error: "eigene_ops_vorhanden", eigene_ops: eigeneOps.length, op_indexe: opIndexe, dateien,
+        fertig: `files({action:"coedit_ready", project:"${args.project}", plan_id:"${args.plan_id}"})`,
+        ...(fremdeOps > 0 ? {
+          rueckzug: `files({action:"cancel", project:"${args.project}", plan_id:"${args.plan_id}"})`,
+          rueckzug_alternativ: `files({action:"coedit_no_changes", project:"${args.project}", plan_id:"${args.plan_id}", files:${JSON.stringify(requestedFiles)}, zurueckziehen:true})`,
+        } : {}),
+        message: `Du hast in Plan ${args.plan_id} schon ${eigeneOps.length} eigene Op(s) auf ${dateien.join(", ")} (op_index ${opIndexe.join(", ")}) - no_changes passt nicht, nichts geaendert. `
+          + "Fertig mit deinem Beitrag: coedit_ready (Aufruf in fertig). "
+          + (fremdeOps > 0
+            ? "Beitrag zurueckziehen (nur deine Ops, fremde bleiben, dein Wait schliesst): cancel mit plan_id als Beitragender (rueckzug) oder coedit_no_changes mit zurueckziehen:true."
+            : "Der Plan enthaelt nur deine Ops: cancel wuerde ihn ganz verwerfen, zurueckziehen:true tut das bewusst nicht."),
+      };
+    }
     const seenSourceOps = new Set<string>();
     for (const wait of waitsRes.rows) {
       wait.deferred_op_indexes.forEach((sourceIndex, position) => {
@@ -4358,7 +5314,7 @@ export async function markCoeditNoChanges(args: {
       if (rowFiles.length === 0) continue;
       const nextNoChanges = uniqueStrings([...wait.no_change_files, ...rowFiles]);
       const completed = new Set([...wait.contributed_files, ...nextNoChanges]);
-      const allComplete = wait.shared_files.every((filePath) => completed.has(filePath));
+      const allComplete = waitImZiel(wait, plan.expected_hashes).shared_files.every((filePath) => completed.has(filePath));
       const nextStatus = allComplete && wait.contributed_files.length === 0 ? "no_changes" : "linked";
       await client.query(
         `UPDATE file_batch_waits
@@ -4373,12 +5329,18 @@ export async function markCoeditNoChanges(args: {
     }
 
     await client.query("COMMIT"); notifyPlanChange();
-    const completedFiles = uniqueStrings(waitsRes.rows.flatMap(completedWaitFiles));
-    const remainingFiles = uniqueStrings(waitsRes.rows.flatMap(remainingWaitFiles));
+    const zielWaits = waitsRes.rows.map(wait => waitImZiel(wait, plan.expected_hashes));
+    const completedFiles = uniqueStrings(zielWaits.flatMap(completedWaitFiles));
+    const remainingFiles = uniqueStrings(zielWaits.flatMap(remainingWaitFiles));
     return {
-      success: true, plan_id: args.plan_id, status: remainingFiles.length === 0 ? "no_changes" : "linked",
+      // P22-T199: bei Schalter coedit_ohne_gate EIN ist no_changes keine Commit-Bedingung mehr (Aufruf bleibt kompatibel).
+      ...(await coeditOhneGate(args.project) ? { coedit_methode: 'ohne_gate', hinweis: 'Schalter coedit_ohne_gate EIN: no_changes/ready sind keine Commit-Bedingung mehr; jeder Beteiligte kann jederzeit committen (alle gueltigen Ops werden geschrieben).' } : {}),
+      success: true, plan_id: args.plan_id, status: remainingFiles.length > 0 || zielWaits.some(wait => wait.shared_files.length > 0 && wait.status !== 'ready' && wait.status !== 'no_changes')
+        ? 'linked' : zielWaits.some(wait => wait.shared_files.length > 0 && wait.status === 'ready') ? 'ready' : 'no_changes',
       completed_files: completedFiles, remaining_files: remainingFiles, no_change_files: requestedFiles,
-      message: `${requestedFiles.length} Datei(en) ohne eigenen Beitrag abgeschlossen.`,
+      message: `${requestedFiles.length} Datei(en) ohne eigenen Beitrag abgeschlossen.`
+        + (remainingFiles.length === 0 && zielWaits.some(wait => wait.shared_files.length > 0 && wait.status === 'linked')
+          ? ' Alle Ziel-Dateien sind behandelt; gemischten eigenen Beitrag jetzt mit coedit_ready ausdruecklich abschliessen.' : ''),
     };
   } catch (error) {
     await client.query("ROLLBACK");
@@ -4399,6 +5361,12 @@ export async function markCoeditReady(args: {
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
+    // P22-T198: gleiche Sperrreihenfolge wie commit; Scope darf waehrend Ready nicht wachsen.
+    const ziel = (await client.query<{ expected_hashes: Record<string, string>; status: string }>(
+      'SELECT expected_hashes, status::text AS status FROM file_batch_plans WHERE id=$1::bigint AND project=$2 FOR UPDATE',
+      [args.plan_id, args.project],
+    )).rows[0];
+    if (!ziel || ziel.status !== 'open') throw new Error(`Plan ${args.plan_id} ist nicht offen`);
     const waitsRes = await client.query<CoeditWaitRow>(
       `${COEDIT_WAIT_SELECT}
         WHERE project = $1 AND ${fileCallerSql('waiting_agent','waiting_identity_id','$2')} AND primary_plan_id = $3::bigint
@@ -4410,19 +5378,28 @@ export async function markCoeditReady(args: {
       [args.project, caller, args.plan_id],
     );
     if (waitsRes.rows.length === 0) throw new Error(`Kein verbundener aktiver Wait von ${caller} fuer Plan ${args.plan_id}`);
-    const remainingFiles = uniqueStrings(waitsRes.rows.flatMap(remainingWaitFiles));
+    // P6-T55: inhaltsgleiche Doppel-Waits ohne eigenen Beitrag (plan()-Retry nach Timeout) schliessen statt ready daran
+    // scheitern zu lassen; der staerkere Wait bleibt (file-coedit-doppel.ts). Ihre Ops stecken vollstaendig im behaltenen Wait.
+    const doppelt = doppelWaitTokens(waitsRes.rows, coeditOpKey);
+    if (doppelt.length > 0) {
+      await client.query(`UPDATE file_batch_waits SET status = 'closed', updated_at = NOW() WHERE wait_token = ANY($1::uuid[])`, [doppelt]);
+      waitsRes.rows.splice(0, waitsRes.rows.length, ...waitsRes.rows.filter((wait) => !doppelt.includes(wait.wait_token)));
+    }
+    const zielWaits = waitsRes.rows.map(wait => waitImZiel(wait, ziel.expected_hashes));
+    const ausserhalb = uniqueStrings(waitsRes.rows.flatMap(wait => wait.shared_files.filter(pfad => !Object.hasOwn(ziel.expected_hashes, pfad))));
+    const remainingFiles = uniqueStrings(zielWaits.flatMap(remainingWaitFiles));
     if (remainingFiles.length > 0) {
       await client.query("ROLLBACK");
       return {
         success: false, plan_id: args.plan_id, status: "linked",
-        completed_files: uniqueStrings(waitsRes.rows.flatMap(completedWaitFiles)),
+        completed_files: uniqueStrings(zielWaits.flatMap(completedWaitFiles)),
         remaining_files: remainingFiles,
         error: "coedit_incomplete",
         message: `Noch nicht aufgeloeste Shared-Dateien: ${remainingFiles.join(", ")}`,
       };
     }
     for (const wait of waitsRes.rows) {
-      const status: CoeditWaitStatus = wait.contributed_files.length === 0 ? "no_changes" : "ready";
+      const status: CoeditWaitStatus = waitImZiel(wait, ziel.expected_hashes).contributed_files.length === 0 ? "no_changes" : "ready";
       await client.query(
         `UPDATE file_batch_waits SET status = $2, ready_at = NOW(), updated_at = NOW()
           WHERE wait_token = $1::uuid`,
@@ -4432,9 +5409,13 @@ export async function markCoeditReady(args: {
     }
     await client.query("COMMIT"); notifyPlanChange();
     return {
+      // P22-T199: bei Schalter coedit_ohne_gate EIN ist ready keine Commit-Bedingung mehr (Aufruf bleibt kompatibel).
+      ...(await coeditOhneGate(args.project) ? { coedit_methode: 'ohne_gate', hinweis: 'Schalter coedit_ohne_gate EIN: ready/no_changes sind keine Commit-Bedingung mehr; jeder Beteiligte kann jederzeit committen (alle gueltigen Ops werden geschrieben).' } : {}),
       success: true, plan_id: args.plan_id, status: "ready",
-      completed_files: uniqueStrings(waitsRes.rows.flatMap(completedWaitFiles)), remaining_files: [],
-      message: `Co-Edit-Beitrag von ${caller} fuer Plan ${args.plan_id} ist fertig.`,
+      completed_files: uniqueStrings(zielWaits.flatMap(completedWaitFiles)), remaining_files: [],
+      ausserhalb_zielplan: ausserhalb,
+      message: `Co-Edit-Beitrag von ${caller} fuer Zielplan ${args.plan_id} ist fertig.`
+        + (ausserhalb.length ? ` Andere Ziel-Dateien bleiben als deferred Ops erhalten: ${ausserhalb.join(', ')}.` : ''),
     };
   } catch (error) {
     await client.query("ROLLBACK");
@@ -4684,10 +5665,11 @@ export async function getSharedPlanStatus(args: {
  * Status, Ops, Owner oder Wait-/Ready-Stand aendern, sonst nach Ablauf der Frist.
  */
 export async function pollPlanStatus(args: { plan_id: string; wait_seconds?: number }): Promise<Record<string, unknown>> {
-  const load = async () => {
+  // P6-T53: ausdruecklicher Rueckgabetyp - nach dem Spread mit ausgelagertFeld kann TS den Union-Typ sonst nicht mehr auf status eingrenzen (TS2339).
+  const load = async (): Promise<Record<string, unknown>> => {
     const plan = await getBatchPlan(args.plan_id);
     return plan
-      ? buildPlanStatusResponse(plan)
+      ? { ...buildPlanStatusResponse(plan), ...await ausgelagertFeld(plan.id) }
       : { success: false, error: 'plan_not_found', message: `Plan ${args.plan_id} nicht gefunden.` };
   };
   const seconds = Math.max(0, Math.min(LONG_POLL_MAX_SECONDS, Number(args.wait_seconds ?? 0) || 0));
@@ -4789,16 +5771,21 @@ async function sharedPlanStatusOnce(args: {
     `SELECT ${totWaitSql('w')} AS tot FROM file_batch_waits w WHERE w.wait_token = $1::uuid`, [wait.wait_token],
   )).rows[0]?.tot === true;
   const expired = tot || new Date(wait.expires_at).getTime() <= Date.now();
-  const completedFiles = completedWaitFiles(wait);
+  const ziel = targetPlanId ? (await pool.query<{ expected_hashes: Record<string, string> }>(
+    'SELECT expected_hashes FROM file_batch_plans WHERE id=$1::bigint AND project=$2', [targetPlanId, args.project],
+  )).rows[0] : null;
+  const imZiel = ziel ? waitImZiel(wait, ziel.expected_hashes) : wait;
+  const completedFiles = completedWaitFiles(imZiel);
   return {
     success: true, wait_token: wait.wait_token, source_plan_id: wait.source_plan_id,
     primary_plan_id: wait.primary_plan_id, waiting_agent: wait.waiting_agent,
     ...(wait.waiting_identity_id ? {waiting_identity_id:wait.waiting_identity_id} : {}),
     ...(wait.primary_identity_id ? {primary_identity_id:wait.primary_identity_id} : {}),
     primary_agent: wait.primary_agent, status: expired && wait.status === "waiting" && !wait.primary_plan_id ? "expired" : wait.status,
-    shared_files: wait.shared_files, completed_files: completedFiles,
-    remaining_files: wait.shared_files.filter((filePath) => !completedFiles.includes(filePath)),
-    contributed_files: wait.contributed_files, no_change_files: wait.no_change_files,
+    shared_files: imZiel.shared_files, completed_files: completedFiles,
+    remaining_files: remainingWaitFiles(imZiel),
+    ausserhalb_zielplan: wait.shared_files.filter(pfad => !imZiel.shared_files.includes(pfad)),
+    contributed_files: imZiel.contributed_files, no_change_files: imZiel.no_change_files,
     contributions, expires_at: asIso(wait.expires_at), ready_at: wait.ready_at ? asIso(wait.ready_at) : null,
     target_plan_id: targetPlanId,
     target_plan_status: targetPlanId
@@ -4847,10 +5834,24 @@ export async function commitBatch(args: {
   const caller = resolveAgentId(args.agent_id);
   for (;;) {
     const result = await commitBatchOnce(args);
+    // P6-T53: jede commit-Antwort (Erfolg, Warten, Fehler) nennt die ausgelagerten Ops des Plans samt Zustand.
+    Object.assign(result, await ausgelagertFeld(args.plan_id));
+    // P22-T264 (34558 (3)): passt ein Web-Editor-User-Plan nicht (Drift, gescheiterte Op, Pruefsperre, FS-Drift), bleibt er offen und
+    // der Grund geht an den User (User-Inbox). Andere Plaene: keine Wirkung.
+    if (!result.success && result.status !== 'waiting_for_contributors') await meldeEditorUserPlanFehler(args.plan_id, result, caller);
+    // P22-T199 (Luecke 4): ohne Gate gibt es nichts zu warten - wait_seconds wird ignoriert, die Antwort sagt es.
+    if (result.coedit_methode === 'ohne_gate' && seconds > 0) {
+      result.message = `${result.message ?? ''} Hinweis: wait_seconds wird bei Schalter coedit_ohne_gate EIN ignoriert (kein Warten; commit schreibt sofort alle gueltigen Ops).`.trim();
+    }
     // P15-T22 Ziel 2: endgueltiges Diff an die file_versions des Batches haengen — nebenlaeufig nach dem
     // COMMIT, verzoegert und gefaehrdet den commit nicht (Fehler nur im Log; fehlt es, rechnet history/
     // get_version es beim Lesen nach).
-    if (result.success) diffNachCommitPlanen(result.plan_id);
+    // P22-T199: Teilcommit ohne Gate hat eine eigene batch_id (sonst batch_id = plan_id, unveraendert).
+    if (result.success) diffNachCommitPlanen(result.batch_id);
+    // P6-T55: Waits, deren Quell- UND Zielplan jetzt abgeschlossen sind, sichern (falls Ops nicht beigetragen) und schliessen.
+    // Nebenlaeufig nach dem COMMIT, gefaehrdet ihn nicht; dynamischer Import wegen Zyklus intern-waits -> file-batch.
+    if (result.success) void import('./intern-waits.js').then((m) => m.schliesseErledigteWaits(args.plan_id))
+      .catch((error) => console.error('[file-batch] P6-T55: erledigte Waits nicht geschlossen (non-blocking):', (error as Error).message));
     // P15-T36 Teil 2: kein Abbruch, aber ein Hinweis, welche .env-Variablen mit Wert der commit ueberschrieben
     // oder entfernt hat (nur Namen; Stand vor dem commit aus file_versions des Batches).
     if (result.success) {
@@ -4871,9 +5872,12 @@ export async function commitBatch(args: {
           ? 'Auf Platte beschreibt den Hashvergleich des verbundenen lokalen Daemons; ohne eindeutige Daemon-Antwort bleibt der Status unbekannt.'
           : 'PG->FS-Sync laeuft asynchron; ohne lokale Daemon-Bestaetigung ist auf_platte unbekannt. Vor lokaler Ausfuehrung kurz warten.',
         // P6-T44: fs_pruefung bleibt der Pre-Flight-Stand, gekennzeichnet; nach_commit nennt den Stand danach.
-        ...(result.fs_pruefung ? { fs_pruefung: fsPruefungNachCommit(result.fs_pruefung, files) } : {}),
+        // P6-T52: Hashes je Kennung ausblenden (Schalter fs_hashes_ausblenden, fuer den Aufrufer).
+        ...(result.fs_pruefung ? { fs_pruefung: await fsPruefungFuerAntwort(
+          (await getPool().query<{ project: string }>('SELECT project FROM file_batch_plans WHERE id = $1::bigint', [result.plan_id]).catch(() => ({ rows: [] as Array<{ project: string }> }))).rows[0]?.project ?? null,
+          fsPruefungNachCommit(result.fs_pruefung, files)) } : {}),
       };
-      const envListe = await envHinweiseFuerBatch(result.plan_id).catch(() => [] as string[]);
+      const envListe = await envHinweiseFuerBatch(result.batch_id).catch(() => [] as string[]);
       return envListe.length > 0 ? { ...mitSyncStatus, env_hinweise: envListe } : mitSyncStatus;
     }
     if (result.status !== 'waiting_for_contributors') return result;
@@ -4885,12 +5889,12 @@ export async function commitBatch(args: {
       }
       const bisInaktiv = Math.min(...blockers.map((b) => new Date(b.inaktiv_ab).getTime() - Date.now()));
       await sleepOrWake(Math.max(100, Math.min(LONG_POLL_INTERVAL_MS, rest, bisInaktiv + 50)));
-      const plan = (await getPool().query<{ project: string; owner_agent_id: string | null; owner_identity_id?:string|null; status: string }>(
-        `SELECT project, owner_agent_id, owner_identity_id, status::text AS status FROM file_batch_plans WHERE id = $1::bigint`,
+      const plan = (await getPool().query<{ project: string; owner_agent_id: string | null; owner_identity_id?:string|null; status: string; expected_hashes: Record<string, string> }>(
+        `SELECT project, owner_agent_id, owner_identity_id, status::text AS status, expected_hashes FROM file_batch_plans WHERE id = $1::bigint`,
         [args.plan_id],
       )).rows[0];
       if (!plan || plan.status !== 'open') break;
-      blockers = await readyGateBlockers(getPool(), { id: args.plan_id, project: plan.project, owner_agent_id: plan.owner_agent_id, owner_identity_id: plan.owner_identity_id }, caller);
+      blockers = await readyGateBlockers(getPool(), { id: args.plan_id, project: plan.project, owner_agent_id: plan.owner_agent_id, owner_identity_id: plan.owner_identity_id, expected_hashes: plan.expected_hashes }, caller);
       if (blockers.length === 0) break;
     }
   }
@@ -5057,6 +6061,10 @@ async function commitBatchOnce(args: {
   let beteiligt = caller !== null && fileCallerKey(plan.project,caller) === ownerAgentKey(plan);
   if (caller && (!aktuelleAgentIdentityId(plan.project,caller) || aktuellerAgentPrincipal()?.art === 'identity') && darfKoordinatorOderUser(caller)) beteiligt = true;
   if (caller && opAutoren.includes(fileCallerKey(plan.project,caller))) beteiligt = true;
+  // P22-T264 (34558 (1)): belegten Web-Editor-User-Plan darf jeder aktive Projektagent mit Ausweis committen (Ansage nur im Channel,
+  // keine gespeicherte Zuweisung). Kein allgemeines Fremdplanrecht: gilt nur fuer editor_userplan.
+  const editorUserPlan = await istEditorUserPlan(args.plan_id);
+  if (caller && !beteiligt && editorUserPlan && await aktiverProjektAgent(plan.project)) beteiligt = true;
   if (caller && !beteiligt) {
     const wait = await pool.query<{ beteiligt: boolean }>(
       `SELECT EXISTS (
@@ -5100,8 +6108,12 @@ async function commitBatchOnce(args: {
       message: `Fremder Plan: Owner ist ${ownerText}; Aufrufer ${caller ?? 'ohne agent_id'} ist nicht beteiligt. Deine offenen Plaene: ${eigeneText}. Pruefe die Plan-ID und committe einen eigenen Plan.`,
     };
   }
+  // P22-T199: Schalter coedit_ohne_gate EIN und gemeinsamer Plan mit MEHREREN Autoren (E1) -> commit ohne Gate
+  // (commitOhneGate): gescheiterte Ops, Pruefbefunde, Konflikte und nicht bereite Beitragende sperren nichts. Plaene mit
+  // einem Autor und Schalter AUS laufen unveraendert weiter unten.
+  const ohneGate = await ohneGatePlan(plan);
   const failedOps = failedOpsOf(plan.previews);
-  if (failedOps.length > 0) {
+  if (!ohneGate && failedOps.length > 0) {
     return {
       success: false,
       plan_id: args.plan_id,
@@ -5146,13 +6158,18 @@ async function commitBatchOnce(args: {
   let commitArgs = args;
   // P16-T23: Pruefdateien des Plans fuer den Nachlauf nach dem Schreiben (nur bei Schalter EIN wirksam).
   let nachlaufDateien: PruefDatei[] | undefined;
-  if (Array.isArray(plan.ops) && plan.ops.length > 0) {
+  if (!ohneGate && Array.isArray(plan.ops) && plan.ops.length > 0) {
     const pruef = await pruefeVorCommit(args.plan_id, args.befunde_quittieren, { project: plan.project, owner: plan.owner_agent_id, args: { ...args } });
     if (pruef.sperre) return pruef.sperre;
     nachlaufDateien = pruef.dateien;
     if (pruef.vermerk && !(args.agent_note ?? '').includes(pruef.vermerk)) {
       commitArgs = { ...args, agent_note: [args.agent_note, pruef.vermerk].filter(Boolean).join(' ') };
     }
+  }
+  // P22-T264 (34558 (2)): die Historie zeigt den User als Autor und den committenden Agenten (file_versions.agent_note).
+  if (editorUserPlan) {
+    const vermerk = `Autor: user (Web-Editor-User-Plan ${args.plan_id}); Committer: ${caller ?? 'unbekannt'}.`;
+    commitArgs = { ...commitArgs, agent_note: [commitArgs.agent_note, vermerk].filter(Boolean).join(' ') };
   }
   const distinctOpAgents = new Set(plan.ops.map((op) => opAgentKey(op,plan)));
   // Mehrere Tasks an derselben Datei brauchen je Task einen atomaren Snapshot.
@@ -5169,14 +6186,15 @@ async function commitBatchOnce(args: {
     if(err instanceof FsDriftFehler)return {success:false,plan_id:args.plan_id,status:'open',error:'fs_drift',geschrieben:false,fs_pruefung:err.fs_pruefung,message:err.message};
     throw err;
   }
-  const result=Number(coeditWaitCount.rows[0]?.count ?? 0)>0||distinctOpAgents.size>1||mehrereTasks
+  const result=ohneGate ? await commitOhneGate(commitArgs) : Number(coeditWaitCount.rows[0]?.count ?? 0)>0||distinctOpAgents.size>1||mehrereTasks
     ? await commitCoeditBatch(commitArgs,JSON.stringify([plan.ops,plan.expected_hashes])) : await commitLegacyLocked(commitArgs,plan);
   // P16-T23: geschrieben -> nichts starten, nur vormerken; die Antwort nennt den fertigen Aufruf build_pruefen
   // (Nachlauf-Schalter; sonst null, Antwort unveraendert).
   const vorgemerkt = result.success && nachlaufDateien
     ? await merkeBuildNachlaufVor(plan.project, args.plan_id, caller ?? plan.owner_agent_id, nachlaufDateien, (e) => speichereNachlaufErgebnis(args.plan_id, e))
     : null;
-  return {...result,fs_pruefung,...(vorgemerkt ? { build_pruefen: vorgemerkt } : {})};
+  // P6-T52: Erfolg -> commitBatch kuerzt nach fsPruefungNachCommit; sonst (z. B. waiting_for_contributors) hier.
+  return {...result,fs_pruefung:result.success ? fs_pruefung : await fsPruefungFuerAntwort(plan.project,fs_pruefung),...(vorgemerkt ? { build_pruefen: vorgemerkt } : {})};
 }
 
 /**
@@ -5242,6 +6260,13 @@ async function commitLegacyBody(
   }
 
   if (conflicts.length > 0) {
+    // P22-T264 (34569 b): ein Web-Editor-User-Plan bleibt bei Drift offen (kein stale, kein Rebase); commitBatch meldet den Grund an den User.
+    if (await istEditorUserPlan(args.plan_id)) {
+      return {
+        success: false, plan_id: args.plan_id, status: 'open', error: 'editor_userplan_drift', conflicts,
+        message: `${conflicts.length} Datei(en) wurden seit dem Abbild des Users geaendert. Der User-Plan bleibt offen, der Grund geht an den User (Inbox). Kein Rebase.`,
+      };
+    }
     await lockClient.query(
       `UPDATE file_batch_plans SET status = 'stale' WHERE id = $1`,
       [args.plan_id],
@@ -5550,7 +6575,7 @@ export async function cancelBatch(plan_id: string, agent_id?: string, grund?: st
         : plan.owner_agent_id;
       await client.query(
         `UPDATE file_batch_plans
-            SET ops = $2::jsonb, previews = $3::jsonb, expected_hashes = $4::jsonb, status = 'open',
+            SET ops = $2::jsonb, previews = $3::jsonb, expected_hashes = $4::jsonb, status = 'open', op_zustaende = NULL,
                 owner_agent_id = $5, owner_identity_id = ${fileIdentitySql(newOwnerIdentityId)}
           WHERE id = $1::bigint`,
         [plan_id, JSON.stringify(remainingOps), JSON.stringify(freshPreviews), JSON.stringify(expected), newOwner],
@@ -5686,6 +6711,9 @@ export async function cancelBatch(plan_id: string, agent_id?: string, grund?: st
       grund: `Plan ${plan_id} verworfen`, quittiereFuer: [...betroffene, caller ?? ''],
     });
     await client.query('COMMIT'); notifyPlanChange();
+    // P6-T55: wie nach commit - Waits mit abgeschlossenem Quell- UND Zielplan sichern und schliessen (nebenlaeufig).
+    void import('./intern-waits.js').then((m) => m.schliesseErledigteWaits(String(plan_id)))
+      .catch((error) => console.error('[file-batch] P6-T55: erledigte Waits nicht geschlossen (non-blocking):', (error as Error).message));
     return {
       ok: true, status: zielStatus, mode: 'cancelled', withdrawn_ops: plan.ops.length, remaining_ops: 0,
       ...(fremdeAutorenGanz.length > 0 ? { verworfen_fremd: fremdeAutorenGanz } : {}),
@@ -5824,9 +6852,24 @@ export function buildCancelResponse(planId: string, result: CancelBatchResult): 
   };
 }
 
+/** P6-T51: was plan_update am Plan veraendert hat (steht in jeder Antwort, Debug). */
+export interface PlanUpdateBilanz { ops_vorher: number; ops_nachher: number; entfernt: Array<{ index: number; file_path: string; action: string }> }
+
+function planUpdateBilanz(vorher: number, nachher: number, entfernt: Array<{ op: FileBatchOp; index: number }>): PlanUpdateBilanz {
+  return { ops_vorher: vorher, ops_nachher: nachher, entfernt: entfernt.map(({ op, index }) => ({ index, file_path: op.file_path, action: op.action })) };
+}
+
+/**
+ * P6-T51 (User 31.10.2026, Befund thought 8952e3af, Entscheidung Variante B): plan_update ohne op_index entfernte still alle
+ * eigenen Ops, obwohl Agenten eine Op ERGAENZEN wollten (moo 29670: 4 Ops -> 1). Jetzt haengt plan_update ohne op_index an;
+ * ersetzen nur ausdruecklich mit ersetzen_alle:true. Die Bilanz zeigt jedes Mal, was sich geaendert hat.
+ */
+const ersetztAlle = (args: { op_index?: number | null; ersetzen_alle?: boolean }): boolean =>
+  (args.op_index === undefined || args.op_index === null) && args.ersetzen_alle === true;
+
 /**
  * plan_update IM SELBEN Plan (28.09.2026), fuer alle Agenten: ersetzt die Op an
- * op_index (bzw. ohne op_index alle EIGENEN Ops des Aufrufers) durch ops[].
+ * op_index (bzw. ohne op_index mit ersetzen_alle alle EIGENEN Ops des Aufrufers; sonst haengt es an, P6-T51) durch ops[].
  * Unveraenderte Ops behalten ihre agent_id; neue Ops tragen die des Aufrufers.
  * Co-Edit-Beitraege eines anderen Agenten darf nur ihr Autor ersetzen; Ops des Owners
  * (Basis des Plans) und eigene darf jeder Beteiligte ersetzen. Validiert wird gegen
@@ -5835,12 +6878,12 @@ export function buildCancelResponse(planId: string, result: CancelBatchResult): 
  * NICHTS geaendert. Waits und Beitraege bleiben an derselben plan_id.
  */
 async function updatePlanInPlace(
-  args: { project: string; plan_id: string; ops: FileBatchOp[]; op_index?: number },
+  args: { project: string; plan_id: string; ops: FileBatchOp[]; op_index?: number; anhaengen?: boolean; ersetzen_alle?: boolean; task_id?: string },
   caller: string | null | undefined,
-): Promise<PlanBatchResult & { in_place: true }> {
+): Promise<PlanBatchResult & { in_place: true } & PlanUpdateBilanz> {
   if (!caller) throw new Error('agent_id ist fuer plan_update erforderlich');
   // P15-T36: plan_update im selben Plan laeuft nicht ueber planBatch -> hier dieselbe Pfadpruefung.
-  args = { ...args, ops: await normalisiereOps(args.project, await Promise.all(args.ops.map(async (op) => op.task_id !== undefined ? { ...op, task_id: await resolveProjectTaskId(args.project, op.task_id) } : op))) };
+  args = { ...args, ops: await normalisiereOps(args.project, await Promise.all((await (await import('./regex-glob.js')).expandiereMusterOps(args.project, args.ops)).map(async (op) => op.task_id !== undefined ? { ...op, task_id: await resolveProjectTaskId(args.project, op.task_id) } : op))) };
   const client = await getPool().connect();
   try {
     await client.query('BEGIN');
@@ -5848,7 +6891,7 @@ async function updatePlanInPlace(
       `SELECT id::text AS id, project, owner_agent_id, owner_identity_id, committed_by_identity_id, cancelled_by_identity_id, ops, expected_hashes, previews,
               status, open_for_coedit, notify_channel, reason,
               expires_at::text AS expires_at, created_at::text AS created_at,
-              committed_at::text AS committed_at
+              committed_at::text AS committed_at, op_zustaende
          FROM file_batch_plans
         WHERE id = $1::bigint AND project = $2
         FOR UPDATE`,
@@ -5865,7 +6908,16 @@ async function updatePlanInPlace(
     const replacement = args.ops.map((op) => ({ ...withoutCoeditMetadata(op), agent_id: caller, ...(aktuelleAgentIdentityId(args.project,caller) ? {author_identity_id:aktuelleAgentIdentityId(args.project,caller)!} : {}) }));
     let nextOps: FileBatchOp[];
     let replacedFrom: number;
-    if (args.op_index === undefined || args.op_index === null) {
+    // P6-T51: entfernte Ops (Bilanz); ohne op_index haengt es an, nur ersetzen_alle ersetzt alle eigenen.
+    let entfernt: Array<{ op: FileBatchOp; index: number }> = [];
+    const ohneIndex = args.op_index === undefined || args.op_index === null;
+    const anhaengen = ohneIndex && !ersetztAlle(args);
+    if (anhaengen) {
+      nextOps = [...plan.ops, ...replacement];
+      replacedFrom = plan.ops.length;
+    } else if (args.op_index === undefined || args.op_index === null) {
+      // Direkte Bedingung (nicht ohneIndex): sonst verliert TypeScript die Verengung von op_index im else-Zweig.
+      entfernt = plan.ops.map((op, index) => ({ op, index })).filter(({ op }) => opAgentKey(op,plan) === fileCallerKey(plan.project,caller));
       const others = plan.ops.filter((op) => opAgentKey(op,plan) !== fileCallerKey(plan.project,caller));
       nextOps = [...others, ...replacement];
       replacedFrom = others.length;
@@ -5874,16 +6926,26 @@ async function updatePlanInPlace(
         throw new Error(`op_index ${args.op_index} ausserhalb 0..${plan.ops.length - 1}`);
       }
       const author = authorOf(plan.ops[args.op_index]);
-      if (author !== null && (plan.ops[args.op_index].author_identity_id || aktuelleAgentIdentityId(plan.project,caller)
+      // P22-T264 (34569 c, U4): Ops des Web-Editor-User-Plans (Autor user, ohne Ausweis) darf ein beigetretener Agent ersetzen.
+      const userOp = plan.ops[args.op_index].agent_id === EDITOR_USER_AGENT && !plan.ops[args.op_index].author_identity_id
+        && await istEditorUserPlan(plan.id);
+      if (!userOp && author !== null && (plan.ops[args.op_index].author_identity_id || aktuelleAgentIdentityId(plan.project,caller)
         ? opAgentKey(plan.ops[args.op_index],plan) !== fileCallerKey(plan.project,caller)
         : author !== caller && author !== plan.owner_agent_id)) {
         throw new Error(`Op ${args.op_index} ist ein Co-Edit-Beitrag von ${author} — nur der Autor darf ihn ersetzen`);
       }
       nextOps = [...plan.ops];
+      entfernt = [{ op: plan.ops[args.op_index], index: args.op_index }];
       nextOps.splice(args.op_index, 1, ...replacement);
       replacedFrom = args.op_index;
     }
     if (nextOps.length === 0) throw new Error('plan_update wuerde den Plan leeren — dafuer cancel verwenden');
+    // P22-T219: plan_update mit task_id ordnet auch die schon geplanten eigenen Ops ohne Task zu; fremde bleiben.
+    const planTask = args.task_id;
+    if (planTask) nextOps = nextOps.map((op) => !op.task_id && opAgentKey(op,plan) === fileCallerKey(plan.project,caller) ? { ...op, task_id: planTask } : op);
+    // P22-T199: Schalter coedit_ohne_gate EIN und gemeinsamer Plan -> Ueberlappung, Drift und nicht anwendbare Ops sperren die
+    // Korrektur nicht; die Ops werden danach bewertet (fehlerhaft/konflikt/drift beim Autor, niemand blockiert).
+    const ohneGate = await ohneGatePlan({ ...plan, ops: nextOps });
     const isReplaced = (index: number) => index >= replacedFrom && index < replacedFrom + replacement.length;
 
     // P6-T21 (a): nur Dateien, die nach der Aenderung noch eine Op haben. Eine Datei ohne Op bliebe
@@ -5894,26 +6956,44 @@ async function updatePlanInPlace(
       Object.entries(plan.expected_hashes).filter(([filePath]) => verbleibend.has(filePath)),
     );
     const baselines = new Map<string, string>();
+    // P22-T217: Dateien mit Drift (nur ohne Gate) rechnet die Anker-Umrechnung nicht um - ihre Zeilen meinen die alte Basis.
+    const driftDateien = new Set<string>();
     for (const filePath of uniqueStrings([...Object.keys(expected), ...verbleibend])) {
       const content = (await getFileContentFromPg(args.project, filePath)) ?? '';
       const hash = contentHash(content);
       if (filePath in expected && expected[filePath] !== hash) {
+        // P22-T199: ohne Gate bleibt die alte Basis; der commit rechnet die Ops dieser Datei um (sonst drift).
+        if (ohneGate) { baselines.set(filePath, content); driftDateien.add(filePath); continue; }
         throw new Error(`Plan ${args.plan_id} ist veraltet: ${filePath} wurde ausserhalb des Plans geaendert — nichts geaendert (commit wuerde stale enden)`);
       }
       expected[filePath] = hash;
       baselines.set(filePath, content);
     }
+    // P22-T217 (Abnahme ed19eafd): ersetzte/angehaengte replace_lines/delete_lines mit veraltetem line_start und eindeutigem
+    // Anker wie bei plan verschieben (Schalter anker_umrechnung, AUS = null); fremde und unveraenderte Ops bleiben.
+    const anker = await ankerUmrechnungImPlan(args.project, nextOps, new Map([...baselines].filter(([filePath]) => !driftDateien.has(filePath))), isReplaced);
+    if (anker) nextOps = anker.ops;
+    const ankerZusatz = Object.values(anker?.fundstellen ?? {}).map(ankerFundstellenText).join('');
     const overlaps = detectCrossAgentConflicts(nextOps, baselines)
       .filter((conflict) => isReplaced(conflict.left_op_index) || isReplaced(conflict.right_op_index));
-    if (overlaps.length > 0) {
+    if (!ohneGate && overlaps.length > 0) {
       throw new Error(`plan_update ueberlappt mit Ops anderer Agenten — nichts geaendert: ${overlaps.map((c) => c.message).join(' | ')}. `
         + `Vollstaendig ansehen: files(action:'plan_status', plan_id:'${args.plan_id}', op_indices:[${uniqueStrings(overlaps.flatMap((c) => [String(c.left_op_index), String(c.right_op_index)])).join(',')}])`);
     }
     const combined = buildCombinedCoeditPreview({ ...plan, ops: nextOps, expected_hashes: expected }, baselines);
-    if (!combined.ok) throw new Error(`${combined.conflict.message} — nichts geaendert`);
+    if (!ohneGate && !combined.ok) throw new Error(`${combined.conflict.message}${ankerZusatz} — nichts geaendert`);
+    ergaenzeAnkerVorschau(combined.previews, anker?.umgerechnet, anker?.fundstellen);
+    // P22-T199: Zustaende an die neuen Op-Indizes anpassen; ersetzte Ops sind unbewertet (danach bewerteOffenePlanOps).
+    const alteZustaende = leseOpZustaende(plan.op_zustaende, plan.ops.length);
+    const neueZustaende: Array<OpZustand | null> = anhaengen
+      ? [...alteZustaende, ...replacement.map(() => null)]
+      : args.op_index === undefined || args.op_index === null
+      ? [...plan.ops.map((op, i) => ({ op, z: alteZustaende[i] })).filter(({ op }) => opAgentKey(op,plan) !== fileCallerKey(plan.project,caller)).map(({ z }) => z), ...replacement.map(() => null)]
+      : [...alteZustaende.slice(0, args.op_index), ...replacement.map(() => null), ...alteZustaende.slice(args.op_index + 1)];
     await client.query(
-      `UPDATE file_batch_plans SET ops = $2::jsonb, expected_hashes = $3::jsonb, previews = $4::jsonb, status = 'open' WHERE id = $1::bigint`,
-      [args.plan_id, JSON.stringify(nextOps), JSON.stringify(expected), JSON.stringify(combined.previews)],
+      `UPDATE file_batch_plans SET ops = $2::jsonb, expected_hashes = $3::jsonb, previews = $4::jsonb, status = 'open',
+              op_zustaende = CASE WHEN $5::boolean THEN $6::jsonb ELSE op_zustaende END WHERE id = $1::bigint`,
+      [args.plan_id, JSON.stringify(nextOps), JSON.stringify(expected), JSON.stringify(combined.previews), ohneGate, JSON.stringify(neueZustaende)],
     );
     if (plan.status === 'conflict') {
       await client.query(
@@ -5923,6 +7003,7 @@ async function updatePlanInPlace(
       );
     }
     await client.query('COMMIT'); notifyPlanChange();
+    if (ohneGate) await bewerteOffenePlanOps(plan.id, replacement.map((_, k) => replacedFrom + k));
     return {
       plan_id: plan.id,
       total_ops: nextOps.length,
@@ -5930,6 +7011,7 @@ async function updatePlanInPlace(
       expected_hashes: expected,
       previews: combined.previews,
       in_place: true,
+      ...planUpdateBilanz(plan.ops.length, nextOps.length, entfernt),
     };
   } catch (error) {
     await client.query('ROLLBACK').catch(() => {});
@@ -5942,7 +7024,8 @@ async function updatePlanInPlace(
 /**
  * plan_update (28.09.2026): korrigiert einen offenen Plan, ohne ihn zu ueberschreiben.
  * op_index gesetzt: ersetzt genau diese Op durch ops[] (1..n Ops, splice);
- * ohne op_index ersetzt ops[] alle Ops. Der neue Op-Satz laeuft komplett durch
+ * ohne op_index haengt ops[] an; ersetzen_alle:true ersetzt alle Ops (P6-T51).
+ * Der neue Op-Satz laeuft komplett durch
  * planBatch — Trockenlauf gegen den AKTUELLEN Stand, frische expected_hashes,
  * Co-Edit-Waits wie bei jedem plan — und bekommt eine EIGENE plan_id. Der alte
  * Plan wird erst danach cancelled, auch wenn der Folgeplan wieder eine
@@ -5952,9 +7035,21 @@ async function updatePlanInPlace(
  * von JEDEM Agenten im selben Plan geaendert (updatePlanInPlace).
  */
 export async function replanBatch(args:Parameters<typeof replanBatchKern>[0]):ReturnType<typeof replanBatchKern> {
-  const ops=await normalisiereOps(args.project,args.ops.map(withoutCoeditMetadata));
+  // P22-T219 (Stresstest P22-T214 B4): Ops ohne task_id erben die Task des Plans, sonst verlor plan_update sie.
+  const task_id=args.task_id!==undefined ? await resolveProjectTaskId(args.project,args.task_id) : undefined;
+  const geerbt=!task_id && args.ops.some((op)=>!op.task_id) ? await geerbteTaskId(args) : undefined;
+  // P6-T54: Regex-Glob-Ops auch im Folgeplan aufloesen (wie planBatch).
+  const ops=await normalisiereOps(args.project,(await (await import('./regex-glob.js')).expandiereMusterOps(args.project,args.ops)).map(withoutCoeditMetadata).map((op)=>geerbt && !op.task_id ? {...op,task_id:geerbt} : op));
   const fs_pruefung=await pruefeFsDrift(args.project,ops.flatMap(touchedPaths));
-  return {...await replanBatchKern({...args,ops}),fs_pruefung};
+  return {...await replanBatchKern({...args,ops,task_id}),fs_pruefung:await fsPruefungFuerAntwort(args.project,fs_pruefung),...(geerbt ? {task_geerbt:geerbt} : {})};
+}
+/** P22-T219: geerbte Task fuer plan_update - die der ersetzten Op (op_index) bzw. die einheitliche Task aller Plan-Ops. */
+async function geerbteTaskId(args:{project:string;plan_id:string;op_index?:number}):Promise<string|undefined> {
+  const plan=await getBatchPlan(args.plan_id);
+  if (!plan || plan.project!==args.project || !Array.isArray(plan.ops)) return undefined;
+  if (args.op_index!==undefined && args.op_index!==null) return plan.ops[args.op_index]?.task_id || undefined;
+  const tasks=new Set(plan.ops.map((op)=>op.task_id ?? ''));
+  return tasks.size===1 ? [...tasks][0] || undefined : undefined;
 }
 async function replanBatchKern(args: {
   project: string;
@@ -5962,9 +7057,15 @@ async function replanBatchKern(args: {
   agent_id?: string;
   ops: FileBatchOp[];
   op_index?: number;
+  /** P6-T51: ohne op_index ist Anhaengen der Standard; true nur zur Klarheit. */
+  anhaengen?: boolean;
+  /** P6-T51: ohne op_index ausdruecklich alle eigenen Ops ersetzen. */
+  ersetzen_alle?: boolean;
   open_for_coedit?: boolean;
   reason?: string;
-}): Promise<PlanBatchResult & { superseded_plan_id?: string; in_place?: boolean }> {
+  /** P22-T219: Task des plan_update-Aufrufs; ordnet auch die schon geplanten eigenen Ops ohne Task zu. */
+  task_id?: string;
+}): Promise<PlanBatchResult & { superseded_plan_id?: string; in_place?: boolean; message?: string; task_geerbt?: string } & Partial<PlanUpdateBilanz>> {
   if (!Array.isArray(args.ops) || args.ops.length === 0) throw new Error('ops[] darf nicht leer sein');
   args = { ...args, ops: await Promise.all(args.ops.map(async (op) => op.task_id !== undefined ? { ...op, task_id: await resolveProjectTaskId(args.project, op.task_id) } : op)) };
   const plan = await getBatchPlan(args.plan_id);
@@ -5973,9 +7074,14 @@ async function replanBatchKern(args: {
     throw new Error(`Plan ${args.plan_id} ist nicht offen (Status: ${plan.status}) — nur offene Plaene lassen sich korrigieren`);
   }
   const caller = resolveAgentId(args.agent_id);
+  // P22-T199 (t215): ein ohne-Gate-Plan (z. B. Rest-Plan nach Teilcommit mit nur noch Owner-Ops) wird immer im Plan korrigiert
+  // (SOLL 4: gleiche plan_id bleibt offen) - der Entwurfsweg mit neuer plan_id scheiterte dort an den Co-Edit-Waits.
   const ownDraft = failedOpsOf(plan.previews).length > 0
     && (!plan.owner_agent_id || fileCallerKey(plan.project,caller) === ownerAgentKey(plan))
-    && !plan.ops.some((op) => op.agent_id && opAgentKey(op,plan) !== ownerAgentKey(plan));
+    && !plan.ops.some((op) => op.agent_id && opAgentKey(op,plan) !== ownerAgentKey(plan))
+    && !(await ohneGatePlan(plan))
+    // P22-T264 (34569 d): ein Web-Editor-User-Plan wird immer im Plan korrigiert - dieselbe plan_id, nie ein Folgeentwurf.
+    && !(await istEditorUserPlan(plan.id));
   if (!ownDraft) {
     const imPlan = await updatePlanInPlace(args, caller);
     // P15-T17 E3: neu pruefen, Quittierungen bleiben (Schluessel ohne Zeilen).
@@ -5994,15 +7100,24 @@ async function replanBatchKern(args: {
 
   const baseOps = plan.ops.map(withoutCoeditMetadata);
   let nextOps: FileBatchOp[];
-  if (args.op_index === undefined || args.op_index === null) {
+  let entfernt: Array<{ op: FileBatchOp; index: number }> = [];
+  if ((args.op_index === undefined || args.op_index === null) && !ersetztAlle(args)) {
+    nextOps = [...baseOps, ...args.ops.map(withoutCoeditMetadata)];
+  } else if (args.op_index === undefined || args.op_index === null) {
+    // Eigener Entwurf: alle Ops sind eigene; ersetzen nur ausdruecklich (P6-T51).
+    entfernt = baseOps.map((op, index) => ({ op, index }));
     nextOps = args.ops.map(withoutCoeditMetadata);
   } else {
     if (!Number.isInteger(args.op_index) || args.op_index < 0 || args.op_index >= baseOps.length) {
       throw new Error(`op_index ${args.op_index} ausserhalb 0..${baseOps.length - 1}`);
     }
     nextOps = [...baseOps];
+    entfernt = [{ op: baseOps[args.op_index], index: args.op_index }];
     nextOps.splice(args.op_index, 1, ...args.ops.map(withoutCoeditMetadata));
   }
+
+  // P22-T219: plan_update mit task_id ordnet auch die uebrigen Entwurfs-Ops ohne Task zu (alle Ops sind eigene).
+  if (args.task_id) nextOps = nextOps.map((op) => op.task_id ? op : { ...op, task_id: args.task_id });
 
   // Befund 693bbf48 (e): der ersetzte Entwurf vermerkt seinen Folgeplan (plan_status.superseded_by).
   const supersede = (newPlanId: string) => getPool().query(
@@ -6019,7 +7134,9 @@ async function replanBatchKern(args: {
       reason: args.reason ?? plan.reason ?? undefined,
     });
     await supersede(result.plan_id);
-    return { ...result, superseded_plan_id: args.plan_id };
+    return { ...result, superseded_plan_id: args.plan_id, ...planUpdateBilanz(baseOps.length, nextOps.length, entfernt),
+      message: `NEUE plan_id ${result.plan_id} — ab jetzt ausschliesslich diese ID verwenden; Plan ${args.plan_id} wurde ersetzt. Nichts davon ist durch plan_update schon committed.`,
+    };
   } catch (error) {
     if (error instanceof PlanBatchOpsFailedError) {
       await supersede(error.plan_id);
@@ -6116,15 +7233,38 @@ export async function getBatchPlan(plan_id: string): Promise<FileBatchPlanRow | 
     `SELECT wait_token::text AS wait_token, primary_agent, primary_identity_id, primary_plan_id::text AS target_plan_id,
             -- P15-T27: toter Wait (kein Ziel, keine lebende Reservierung des Primaeragenten) -> expired
             CASE WHEN ${totWaitSql('w')} THEN 'expired' ELSE w.status::text END AS wait_status,
-            shared_files, contributed_files, no_change_files, deferred_op_indexes AS coedit_source_op_indexes
-       FROM file_batch_waits w
-      WHERE source_plan_id = $1::bigint AND status <> 'closed'
-      ORDER BY wait_token`,
+            ARRAY(SELECT pfad FROM unnest(w.shared_files) pfad
+              WHERE t.id IS NULL OR t.expected_hashes ? pfad) AS shared_files,
+            ARRAY(SELECT pfad FROM unnest(w.shared_files) pfad
+              WHERE t.id IS NOT NULL AND NOT (t.expected_hashes ? pfad)) AS ausserhalb_zielplan,
+            contributed_files, no_change_files, deferred_op_indexes AS coedit_source_op_indexes,
+            (SELECT jsonb_agg(jsonb_build_object('deferred_op_index',w.deferred_op_indexes[o.nr::int],
+              'task_id',o.op->>'task_id','file_path',o.op->>'file_path','action',o.op->>'action') ORDER BY o.nr)
+              FROM jsonb_array_elements(w.deferred_ops) WITH ORDINALITY o(op,nr)) AS deferred_op_zuordnung
+       FROM file_batch_waits w LEFT JOIN file_batch_plans t ON t.id=w.primary_plan_id AND t.project=w.project
+      WHERE w.source_plan_id = $1::bigint AND w.status <> 'closed'
+      ORDER BY w.wait_token`,
     [plan_id],
   );
+  // P22-T199: Schalter coedit_ohne_gate EIN (gemeinsamer Plan mit mehreren Autoren): kein Ready-Gate, Zustand je Op.
+  // Teilcommits (eigene batch_id) dieses Plans erscheinen, sobald es welche gibt (bei AUS gibt es keine).
+  const ohneGateSicht = row.status === 'open' && await ohneGatePlan(row);
+  let teilcommits: NonNullable<FileBatchPlanRow['teilcommits']> = [];
+  try {
+    teilcommits = (await pool.query<{ batch_id: string; committed_at: Date | string; reason: string | null; ops: number }>(
+      `SELECT id::text AS batch_id, committed_at, reason, jsonb_array_length(ops)::int AS ops FROM file_batch_plans
+        WHERE aus_plan_id = $1::bigint AND status = 'committed' ORDER BY committed_at, id`, [plan_id])).rows
+      .map((t) => ({ batch_id: t.batch_id, committed_at: asIso(t.committed_at), ops: t.ops, committed_by: /\[committed von ([^\]]+)\]/.exec(t.reason ?? '')?.[1] ?? null }));
+  } catch { teilcommits = []; }
+  let offen: OffeneOp[] | undefined;
+  if (ohneGateSicht) {
+    const z = (await pool.query<{ op_zustaende: unknown }>('SELECT op_zustaende FROM file_batch_plans WHERE id = $1::bigint', [plan_id])).rows[0]?.op_zustaende;
+    offen = offeneOpsAus({ owner_agent_id: row.owner_agent_id, ops: Array.isArray(row.ops) ? row.ops : [], op_zustaende: z });
+    if (offen.some((op) => op.zustand === 'unbewertet')) void bewerteOffenePlanOps(String(plan_id));
+  }
   // E1: auf wen ein commit gerade warten wuerde (aktive, noch nicht bereite Beitragende).
-  const commitWartetAuf = row.status === 'open' && waitRows.rows.length > 0
-    ? await readyGateBlockers(pool, { id: String(plan_id), project: row.project, owner_agent_id: row.owner_agent_id, owner_identity_id: row.owner_identity_id }, null)
+  const commitWartetAuf = !ohneGateSicht && row.status === 'open' && waitRows.rows.length > 0
+    ? await readyGateBlockers(pool, { id: String(plan_id), project: row.project, owner_agent_id: row.owner_agent_id, owner_identity_id: row.owner_identity_id, expected_hashes: row.expected_hashes }, null)
     : [];
   let overlapWarnings: CoeditConflictDetail[] = [];
   let insertNotes: CoeditInsertNote[] = [];
@@ -6146,6 +7286,8 @@ export async function getBatchPlan(plan_id: string): Promise<FileBatchPlanRow | 
     ...(overlapWarnings.length > 0 ? { overlap_warnings: overlapWarnings } : {}),
     ...(insertNotes.length > 0 ? { insert_notes: insertNotes } : {}),
     ...(commitWartetAuf.length > 0 ? { commit_wartet_auf: commitWartetAuf } : {}),
+    ...(offen ? { coedit_methode: 'ohne_gate' as const, offen } : {}),
+    ...(teilcommits.length > 0 ? { teilcommits } : {}),
     ...(eigeneWaits.rows.length > 0 ? { coedit_waits: eigeneWaits.rows.map(w=>{if(!w.primary_identity_id) delete w.primary_identity_id; return w;}) } : {}),
   };
 }
@@ -6349,6 +7491,8 @@ export async function buildCompactPlanStatusResponse(
     ops_count: Array.isArray(plan.ops) ? plan.ops.length : 0,
     count: ops.length,
     ops,
+    // P22-T201: Debug des Schattenstand-Puffers (nur Co-Edit ohne Gate): treffer/verlaengert/neuaufbau/aus, ms, letzter Fall.
+    ...(ansicht === 'befunde' && (plan as { coedit_methode?: string }).coedit_methode === 'ohne_gate' ? { schatten_puffer: schattenPufferStatus(plan.id) } : {}),
   });
 }
 
@@ -6493,6 +7637,17 @@ export function buildPlanStatusResponse(plan: FileBatchPlanRow): Record<string, 
           }
         : {};
     })(),
+    // P22-T199: Schalter coedit_ohne_gate EIN - Zustand je Op statt Ready-Gate; Teilcommits mit eigener batch_id.
+    ...(plan.coedit_methode
+      ? {
+          coedit_methode: plan.coedit_methode,
+          offen: plan.offen ?? [],
+          ohne_gate_hinweis: 'Schalter coedit_ohne_gate EIN: kein ready, kein Warten. commit schreibt jederzeit alle gueltigen Ops (offen[].zustand gueltig); '
+            + 'fehlerhafte, kollidierende oder gedriftete Ops bleiben beim Autor und blockieren niemanden. Korrektur: plan_update (op_index) bzw. coedit_add mit op_index.',
+          ...(failedOpsOf(previews).length > 0 ? { failed_hint: 'Schalter coedit_ohne_gate EIN: gescheiterte Ops sperren den commit nicht; geschrieben werden die gueltigen.' } : {}),
+        }
+      : {}),
+    ...(plan.teilcommits && plan.teilcommits.length > 0 ? { teilcommits: plan.teilcommits } : {}),
     reason: plan.reason,
     created_at: plan.created_at,
     committed_at: plan.committed_at,
@@ -6734,7 +7889,7 @@ async function ladeSchattenStand(plan: {
     `SELECT content FROM file_versions WHERE project = $1 AND file_path = $2 AND content_hash = $3
       ORDER BY (batch_id = $4::bigint) DESC NULLS LAST, id DESC LIMIT 1`,
     [plan.project, filePath, hash, plan.id],
-  )).rows[0]?.content ?? null);
+  )).rows[0]?.content ?? await abbildInhaltNachHash(plan.project, filePath, hash));
   const basen = new Map<string, string>();
   const drift = new Map<string, string>();
   for (const filePath of pfade) {
@@ -6844,9 +7999,38 @@ export async function getCodeIntelSchatten(plan: Parameters<typeof ladeSchattenS
   };
 }
 
+/**
+ * P22-T263 Leinwand (User 01.11.2026, thought ad8d1f41): Plan-Schatten je Datei VOLLSTAENDIG fuer die Editor-Leinwand.
+ * Basis und Endstand ungekuerzt (unmaskiert; maskiert wird in editor-plan-strom.ts), Zeilen-Diff mit Hunks (3 Zeilen Umfeld),
+ * je Hunk die erzeugenden Ops und die nicht anwendbaren Ops mit Grund. Nur lesend, dieselbe Op-Anwendung wie plan_status.
+ */
+export async function planSchattenVollstaendig(plan: Parameters<typeof ladeSchattenStand>[0]): Promise<{
+  dateien: Array<{
+    file_path: string; basis: string; ergebnis: string | null; d: DateiDiff | null; hunk_ops: number[][]; ops: number[];
+    neu: boolean; geloescht: boolean; drift?: string; zu_gross?: number;
+  }>;
+  nicht_anwendbar: Array<{ op_index: number; file_path: string; fehler: string }>;
+} | { fehler: string }> {
+  const stand = await ladeSchattenStand(plan);
+  if ('fehler' in stand) return { fehler: stand.fehler };
+  const ops = Array.isArray(plan.ops) ? plan.ops : [];
+  return {
+    dateien: schattenDateien(stand, ops).map((s) => {
+      const buf = stand.buffers.get(s.file_path);
+      return {
+        file_path: s.file_path, basis: stand.basen.get(s.file_path) ?? '', ergebnis: buf && !buf.deleted ? buf.finalContent : null,
+        d: s.d, hunk_ops: s.hunkOps, ops: s.ops, neu: s.neu, geloescht: s.geloescht,
+        ...(s.drift ? { drift: s.drift } : {}), ...(s.zu_gross ? { zu_gross: s.zu_gross } : {}),
+      };
+    }),
+    nicht_anwendbar: stand.angewendet.fehler.map((f) => ({ op_index: f.index, file_path: ops[f.index]?.file_path ?? '', fehler: f.message })),
+  };
+}
+
 /** plan_status-Antwort mit Diff je Datei ueber alle Ops (MCP-Server und REST-API). */
 export async function buildPlanStatusResponseMitDiff(plan: FileBatchPlanRow): Promise<Record<string, unknown>> {
-  const antwort = buildPlanStatusResponse(plan);
+  // P6-T53: ausgelagerte Ops auch im REST-plan_status (mit Diff).
+  const antwort = { ...buildPlanStatusResponse(plan), ...await ausgelagertFeld(plan.id) };
   // P15-T17 E3: gespeicherte Pruefbefunde (Zaehler je Op, op_indices_mit_befund) und im Diff unter ihrer Zeile.
   const gespeichert = await ladePlanBefunde(plan.id);
   const pruefung = befundUebersicht(gespeichert);
@@ -6910,15 +8094,17 @@ function gleicheHashes(a: Record<string, string>, b: Record<string, string>): bo
   return schluessel.length === Object.keys(b).length && schluessel.every((k) => a[k] === b[k]);
 }
 
-/** Notaus/Messvergleich: FEHLERPRUEFUNG_PLAN=0 schaltet Pruefung und commit-Sperre der Plaene ab (Standard an). */
-function planPruefungAn(): boolean {
-  return process.env.FEHLERPRUEFUNG_PLAN !== '0';
+/**
+ * Notaus/Messvergleich: Pruefung und commit-Sperre der Plaene an/aus (Standard an). P22-T199: Einstellung plan_pruefung aktiv
+ * (code_check build_einstellungen, projekt > global), Env FEHLERPRUEFUNG_PLAN nur noch Rueckfall (plan-pruef-einstellungen.ts).
+ */
+async function planPruefungAn(project: string | null): Promise<boolean> {
+  return (await lesePlanPruefEinstellungen(project)).aktiv.wert;
 }
 
-/** So lange gilt eine gespeicherte Pruefung bei unveraendertem Endstand (ms, Env FEHLERPRUEFUNG_GUELTIG_MS, Standard 60000). */
-function pruefungGueltigMs(): number {
-  const roh = Number(process.env.FEHLERPRUEFUNG_GUELTIG_MS);
-  return Number.isFinite(roh) && roh >= 0 ? roh : 60_000;
+/** So lange gilt eine gespeicherte Pruefung bei unveraendertem Endstand (ms; P22-T199: Einstellung gueltig_ms, Env FEHLERPRUEFUNG_GUELTIG_MS nur Rueckfall, Standard 60000). */
+async function pruefungGueltigMs(project: string | null): Promise<number> {
+  return (await lesePlanPruefEinstellungen(project)).gueltig_ms.wert;
 }
 
 /**
@@ -6939,6 +8125,9 @@ export async function pruefeGespeichertenPlan(
   )).rows[0];
   const ops = plan && Array.isArray(plan.ops) ? plan.ops : [];
   if (!plan || ops.length === 0) return null;
+  // P22-T199: Notaus je Projekt (Einstellung plan_pruefung aktiv); vorher in pruefeGespeichertenPlanSicher per Env.
+  if (!(await planPruefungAn(plan.project))) return null;
+  const gueltigMs = await pruefungGueltigMs(plan.project);
   const stand = await ladeSchattenStand(plan);
   if ('fehler' in stand) return null;
   const dateien = pruefDateienAus(stand, ops, plan.owner_agent_id, plan.owner_identity_id ?? null);
@@ -6948,7 +8137,7 @@ export async function pruefeGespeichertenPlan(
   // P16-T15: andere Paketdateien/Abhängigkeiten können sich trotz gleicher Plan-Hashes geändert haben.
   // Die Typstufe nutzt ihren eigenen Paketcache; gespeicherte Gesamtbefunde niemals blind wiederverwenden.
   if (!vorher?.typen && !vorher?.build && !dateien.some(d => /\.(?:ts|tsx|mts|cts|js|mjs|cjs)$/.test(d.file_path))
-    && vorher && vorher.status === 'fertig' && Date.now() - new Date(vorher.geprueft_am).getTime() < pruefungGueltigMs()
+    && vorher && vorher.status === 'fertig' && Date.now() - new Date(vorher.geprueft_am).getTime() < gueltigMs
     && gleicheHashes(vorher.ergebnis_hashes ?? {}, ergebnisHashesAus(dateien))
     && vorher.befunde.every(b=>(b.author_identity_id??null)===(b.op_index===null?null:ops[b.op_index]?.author_identity_id??null))) {
     pruefung = vorher;
@@ -6970,13 +8159,155 @@ async function pruefeGespeichertenPlanSicher(
   planId: string,
   quittierungen: Array<{ id: string; grund?: string }> = [],
 ): Promise<Awaited<ReturnType<typeof pruefeGespeichertenPlan>>> {
-  if (!planPruefungAn()) return null;
+  // P22-T199: der Notaus (plan_pruefung aktiv, je Projekt) wird jetzt in pruefeGespeichertenPlan nach dem Laden geprueft.
   try {
     return await pruefeGespeichertenPlan(planId, quittierungen);
   } catch (error) {
     console.error(`[file-batch] P15-T17: Pruefung von Plan ${planId} fehlgeschlagen (non-blocking): ${(error as Error).message}`);
     return null;
   }
+}
+
+// ─── P22-T264: Web-Editor-User-Plan ─────────────────────────────────────────────────────────────────────
+
+/** P22-T264: Agentenname der Ops, die der User im Web-Editor speichert (Owner des User-Plans, ohne Ausweis). */
+export const EDITOR_USER_AGENT = 'user';
+const EDITOR_USER_GRUND = 'P22-T264 Web-Editor: Aenderung des Users (Autor user)';
+
+/**
+ * P22-T264: belegter Web-Editor-User-Plan (Spalte editor_userplan, Schema 178; nur schreibeEditorUserPlan setzt sie). Eigene Abfrage
+ * ueber den Pool, nie im Transaktions-Client (ein Fehler dort braeche die laufende Transaktion ab). Wirft nie.
+ */
+async function istEditorUserPlan(planId: string): Promise<boolean> {
+  try {
+    return (await getPool().query<{ u: boolean }>('SELECT editor_userplan AS u FROM file_batch_plans WHERE id = $1::bigint', [planId])).rows[0]?.u === true;
+  } catch { return false; }
+}
+
+/** P22-T264 (34558 (1)): Commit-Recht fuer belegte User-Plaene - aktiver Agent DIESES Projekts mit Ausweis. Wirft nie. */
+async function aktiverProjektAgent(project: string): Promise<boolean> {
+  const p = aktuellerAgentPrincipal();
+  if (!p || p.art !== 'identity' || p.project !== project) return false;
+  try {
+    return ((await getPool().query("SELECT 1 FROM agent_identitaeten WHERE id = $1 AND project = $2 AND status = 'aktiv'", [p.identity_id, project])).rowCount ?? 0) > 0;
+  } catch { return false; }
+}
+
+/** P22-T264: die Basis eines User-Plans liegt im Editor-Abbild (editor_abbild_dateien), nicht zwingend in file_versions. Wirft nie. */
+async function abbildInhaltNachHash(project: string, filePath: string, hash: string): Promise<string | null> {
+  try {
+    return (await getPool().query<{ inhalt: string }>(
+      `SELECT d.inhalt FROM editor_abbild_dateien d JOIN editor_abbilder a ON a.id = d.abbild_id
+        WHERE a.project = $1 AND d.file_path = $2 AND d.basis_hash = $3 AND NOT d.maskiert
+        ORDER BY a.erstellt_am DESC LIMIT 1`, [project, filePath, hash])).rows[0]?.inhalt ?? null;
+  } catch { return null; }
+}
+
+/** P22-T264: Basisinhalt einer Plan-Datei - aktueller PG-Stand, wenn der Hash passt, sonst das Abbild, sonst der aktuelle Stand (Drift). */
+async function editorBasisInhalt(project: string, filePath: string, hash: string): Promise<string> {
+  const aktuell = (await getFileContentFromPg(project, filePath)) ?? '';
+  if (contentHash(aktuell) === hash) return aktuell;
+  return (await abbildInhaltNachHash(project, filePath, hash)) ?? aktuell;
+}
+
+const EDITOR_USERPLAN_OHNE_MELDUNG = new Set(['fremder_plan', 'already_committed', 'cancelled', 'plan_not_found', 'nothing_written', 'fs_plan_changed']);
+
+/**
+ * P22-T264 (34558 (3)): passt ein User-Plan beim commit nicht (Drift, gescheiterte Op, Pruefsperre, FS-Drift), bleibt er offen und der
+ * Grund geht an den User (bestehende User-Inbox). Fremd-/Statusfehler ohne Bezug zum Inhalt melden nichts. Wirft nie.
+ */
+async function meldeEditorUserPlanFehler(planId: string, result: CommitBatchResult, caller: string | null): Promise<void> {
+  if (result.success || EDITOR_USERPLAN_OHNE_MELDUNG.has(result.error)) return;
+  try {
+    const plan = (await getPool().query<{ project: string; u: boolean; status: string }>(
+      'SELECT project, editor_userplan AS u, status::text AS status FROM file_batch_plans WHERE id = $1::bigint', [planId])).rows[0];
+    if (!plan?.u) return;
+    const { postToInbox } = await import('./inbox.js');
+    await postToInbox(caller ?? 'system', 'user',
+      `Dein Web-Editor-User-Plan ${planId} wurde nicht committet (${result.error}): ${String(result.message ?? '').slice(0, 800)} `
+      + `Der Plan bleibt offen (Status ${plan.status}). ${caller ?? 'Der Agent'} kann korrigieren oder nachfragen; du kannst im Editor neu speichern.`,
+      plan.project);
+  } catch (error) {
+    console.error(`[file-batch] P22-T264: User-Inbox fuer Plan ${planId} nicht geschrieben: ${(error as Error).message}`);
+  }
+}
+
+/**
+ * P22-T264 (User 01.11.2026, thoughts 2a26e5e1 + 2d18aa69; Entwurf aa478ab3; Freigabe #t128-team 34580): Speichern im Web-Editor
+ * schreibt die gezielten Ops EINER Datei in den EINEN offenen User-Plan des Projekts (U2: neu oder dieselbe plan_id). Normaler
+ * files-Plan (file_batch_plans, Co-Edit an, editor_userplan), aber ohne planBatch: kein Neuplanen, kein Wait, keine Reservierung.
+ * expected_hashes der Datei = basis_hash des Abbilds (Freeze-Hash; Drift erkennt der normale commit). Vorschau = gemeinsamer
+ * Trockenlauf (buildCombinedCoeditPreview) gegen die Abbildbasis bzw. den Basisstand der uebrigen Plan-Dateien, danach dieselbe
+ * gespeicherte Pruefung wie plan/plan_update (pruefeGespeichertenPlanSicher: Syntax, Fehlermuster, Befunde je Op).
+ * User-Ops dieser Datei werden ersetzt; Korrekturen von Agenten und andere Dateien bleiben. Leere Ops nehmen die Datei zurueck;
+ * ein leerer Plan wird verworfen. Nur mit belegter Web-Editor-Herkunft (user-herkunft.ts, gesetzt nur in der REST-Route).
+ */
+export async function schreibeEditorUserPlan(args: {
+  project: string; file_path: string; basis: string; basis_hash: string; ops: FileBatchOp[];
+}): Promise<{ plan_id: string | null; status: FileBatchStatus | 'leer'; ops: FileBatchOp[]; expected_hashes: Record<string, string>; previews: OpPreview[];
+  pruefung?: ReturnType<typeof befundUebersicht> }> {
+  if (aktuelleUserHerkunft()?.kanal !== 'web-ui-editor') throw new Error('editor_userplan_nur_web_editor');
+  const userOps: FileBatchOp[] = (args.ops.length > 0 ? await normalisiereOps(args.project, args.ops.map(withoutCoeditMetadata)) : [])
+    .map((op) => ({ ...op, agent_id: EDITOR_USER_AGENT, reason: op.reason ?? EDITOR_USER_GRUND }));
+  if (userOps.some((op) => touchedPaths(op).some((filePath) => filePath !== args.file_path))) throw new Error('editor_userplan_pfad_abweichend');
+  const istUserOp = (op: FileBatchOp) => op.agent_id === EDITOR_USER_AGENT && !op.author_identity_id;
+  const betrifft = (op: FileBatchOp) => touchedPaths(op).includes(args.file_path);
+  let planId = '';
+  let ops: FileBatchOp[] = [];
+  let expected: Record<string, string> = {};
+  let previews: OpPreview[] = [];
+  const client = await getPool().connect();
+  try {
+    await client.query('BEGIN');
+    await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [`editor-userplan:${args.project}`]);
+    const alt = (await client.query<{ id: string; ops: FileBatchOp[]; expected_hashes: Record<string, string> }>(
+      `SELECT id::text AS id, ops, expected_hashes FROM file_batch_plans
+        WHERE project = $1 AND editor_userplan AND status = 'open' ORDER BY id LIMIT 1 FOR UPDATE`, [args.project])).rows[0];
+    const bisher: FileBatchOp[] = alt && Array.isArray(alt.ops) ? alt.ops : [];
+    const korrekturen = bisher.filter((op) => betrifft(op) && !istUserOp(op));
+    const altHash = alt?.expected_hashes?.[args.file_path];
+    if (alt && korrekturen.length > 0 && altHash && altHash !== args.basis_hash) {
+      throw new Error(`editor_userplan_basis_abweichend: ${args.file_path} hat im User-Plan ${alt.id} Korrekturen von Agenten auf einem anderen Abbild. `
+        + 'Im selben Abbild speichern oder mit dem Agenten klaeren.');
+    }
+    ops = [...bisher.filter((op) => !betrifft(op)), ...userOps, ...korrekturen];
+    const verbleibend = new Set(ops.flatMap(touchedPaths));
+    expected = Object.fromEntries(Object.entries(alt?.expected_hashes ?? {})
+      .filter(([filePath]) => verbleibend.has(filePath) && filePath !== args.file_path));
+    if (verbleibend.has(args.file_path)) expected[args.file_path] = args.basis_hash;
+    if (ops.length === 0) {
+      if (alt) await client.query(`UPDATE file_batch_plans SET status = 'cancelled', reason = CONCAT_WS(' ', reason, $2::text) WHERE id = $1::bigint`,
+        [alt.id, '[User hat alle Aenderungen im Web-Editor zurueckgenommen]']);
+      await client.query('COMMIT');
+      notifyPlanChange();
+      return { plan_id: alt?.id ?? null, status: alt ? 'cancelled' : 'leer', ops: [], expected_hashes: {}, previews: [] };
+    }
+    const baselines = new Map<string, string>();
+    for (const [filePath, hash] of Object.entries(expected)) {
+      baselines.set(filePath, filePath === args.file_path ? args.basis : await editorBasisInhalt(args.project, filePath, hash));
+    }
+    previews = buildCombinedCoeditPreview({ ops, expected_hashes: expected } as unknown as FileBatchPlanRow, baselines).previews;
+    if (alt) {
+      await client.query(`UPDATE file_batch_plans SET ops = $2::jsonb, expected_hashes = $3::jsonb, previews = $4::jsonb WHERE id = $1::bigint`,
+        [alt.id, JSON.stringify(ops), JSON.stringify(expected), JSON.stringify(previews)]);
+      planId = alt.id;
+    } else {
+      planId = (await client.query<{ id: string }>(
+        `INSERT INTO file_batch_plans (project, owner_agent_id, ops, expected_hashes, previews, open_for_coedit, reason, editor_userplan)
+         VALUES ($1, $2, $3::jsonb, $4::jsonb, $5::jsonb, true, $6, true) RETURNING id::text AS id`,
+        [args.project, EDITOR_USER_AGENT, JSON.stringify(ops), JSON.stringify(expected), JSON.stringify(previews),
+          'P22-T264 Web-Editor: User-Plan (Autor user; Agenten korrigieren im Co-Edit und committen)'])).rows[0].id;
+    }
+    await client.query('COMMIT');
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw error;
+  } finally {
+    client.release();
+  }
+  notifyPlanChange();
+  const geprueft = await pruefeGespeichertenPlanSicher(planId);
+  return { plan_id: planId, status: 'open', ops, expected_hashes: expected, previews, ...(geprueft ? { pruefung: befundUebersicht(geprueft.pruefung) } : {}) };
 }
 
 // P16-T16 E1: die Build-Warteschlange fuehrt eingereihte commits ueber denselben Weg aus (kein Import-Zyklus).
@@ -7113,6 +8444,8 @@ export function befundeQuittierenLesen(wert: unknown): Array<{ id: string; grund
  * Beitragenden (agent_id der Op); ein Kombinationsfehler an der spaeteren Op mit beteiligt.
  */
 export async function addCoeditContribution(args: Parameters<typeof addCoeditContributionKern>[0]): Promise<CoeditAddResult> {
+  // P22-T198: auch direkte Core-Aufrufer erhalten den Vertrag statt TypeError vor der Kernvalidierung.
+  if (!Array.isArray(args.ops) || args.ops.length === 0) throw new Error(`coedit_add fuer Plan ${args.plan_id} braucht ein nicht-leeres ops[] mit dem geplanten Beitrag (files plan, dann coedit_add).`);
   const ops=await normalisiereOps(args.project,args.ops.map(withoutCoeditMetadata));
   let fs_pruefung:FsPruefung;
   try {fs_pruefung=await pruefeFsDrift(args.project,ops.flatMap(touchedPaths));}
@@ -7120,8 +8453,31 @@ export async function addCoeditContribution(args: Parameters<typeof addCoeditCon
     if(err instanceof FsDriftFehler)return {success:false,plan_id:args.plan_id,appended_ops:0,already_consumed_ops:0,error:'fs_drift',fs_pruefung:err.fs_pruefung,message:err.message};
     throw err;
   }
-  const result = {...await addCoeditContributionKern({...args,ops}),fs_pruefung};
-  if (!result.success || !result.plan_id || !(Number(result.appended_ops) > 0)) return result;
+  const roh = {...await addCoeditContributionKern({...args,ops}),fs_pruefung:await fsPruefungFuerAntwort(args.project,fs_pruefung)};
+  if (!roh.success || !roh.plan_id) return roh;
+  const neu = Number(roh.appended_ops ?? 0);
+  // P22-T199 (E2): bei Schalter coedit_ohne_gate EIN den angenommenen Beitrag sofort bewerten und den Zustand der eigenen Ops
+  // nennen (fehlerhaft/konflikt blockieren niemanden; Korrektur per coedit_add mit op_index bzw. plan_update).
+  // t215: auch wenn dieser Aufruf nichts neu anhaengt (Wiederholung, already_consumed_ops) - dann alle Ops des Aufrufers.
+  let eigeneZustaende: OffeneOp[] | undefined;
+  let alleZustaende: OffeneOp[] | undefined;
+  if (await coeditOhneGate(args.project)) {
+    const gesamt = Number(roh.total_plan_ops ?? 0);
+    const idx = Array.from({ length: neu }, (_, k) => gesamt - neu + k).filter((i) => i >= 0);
+    await bewerteOffenePlanOps(roh.plan_id, idx, { nurUnbewertet: true });
+    const stand = (await getPool().query<{ owner_agent_id: string | null; ops: FileBatchOp[]; op_zustaende: unknown }>(
+      'SELECT owner_agent_id, ops, op_zustaende FROM file_batch_plans WHERE id = $1::bigint', [roh.plan_id])).rows[0];
+    const aufrufer = resolveAgentId(args.agent_id) ?? null;
+    if (stand) {
+      alleZustaende = offeneOpsAus(stand);
+      eigeneZustaende = alleZustaende.filter((op) => (neu > 0 ? idx.includes(op.op_index) : op.agent_id === aufrufer));
+    }
+  }
+  if (!(neu > 0)) return eigeneZustaende ? { ...roh, coedit_methode: 'ohne_gate', eigene_op_zustaende: eigeneZustaende } : roh;
+  const result = eigeneZustaende ? { ...roh, coedit_methode: 'ohne_gate', eigene_op_zustaende: eigeneZustaende } : roh;
+  // P22-T201 (Freigabe T1): bei EIN entfaellt die Gesamtplan-Pruefung nach coedit_add. Das Op-Gate hat jede neue Op schon auf
+  // dem kumulierten Stand ihrer Datei geprueft (Syntax/Fehlermuster); pruefung und eigene_befunde kommen aus den Op-Zustaenden.
+  if (eigeneZustaende && alleZustaende) return { ...result, ...opGatePruefungAntwort(alleZustaende, eigeneZustaende) };
   const ergebnis = await pruefeGespeichertenPlanSicher(result.plan_id);
   if (!ergebnis) return result;
   const caller = resolveAgentId(args.agent_id) ?? null;

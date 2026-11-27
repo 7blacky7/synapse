@@ -275,6 +275,10 @@ export interface RegelVerzeichnis {
   regeln?: string[];
   /** P22-T48 Diagnose: welche Regeln aus dem Typ/Profil voll kamen, welche Namen fehlen, wie viele nur als Name. */
   typ_regeln?: { typ: { schluessel: string; revision: number } | null; aus_typ: string[]; fehlend: string[]; als_verzeichnis: number };
+  /** P22-T315 (Schalter regeln_mit_inhalt): Kurzfassung je Name aus regeln (pflicht-kurz-Tag bzw. Textanfang). */
+  regeln_kurz?: Array<{ name: string; kurz: string }>;
+  /** P22-T315 Debug: Quelle der Kurzfassungen. */
+  regeln_kurz_quelle?: { schalter: boolean; anzahl: number; aus_tag: number; aus_text: number };
 }
 
 /** Ein gemeinsamer Block für REST und stdio, auch ohne sichtbare Regeln. */

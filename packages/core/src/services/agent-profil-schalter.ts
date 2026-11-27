@@ -6,16 +6,22 @@
  *     Setzen: User (authentifizierter User-Eingang) global/projekt, bestaetigter Koordinator (auch Legacy-Koordinator)
  *     fuer sein eigenes Projekt UND global (P22-T57, wie jev_schalten/ausweis_fristen; Audit gesetzt_von). Vorrang: projekt+funktion > projekt+alle > global+funktion >
  *     global+alle > Standard AUS. Lesefehler (z. B. vor Schema 113) -> AUS mit letzter_fehler.
- *     Gelesen wird NUR in Verwaltungspfaden, nie pro gewoehnlichem Tool-Aufruf.
+ *     Gelesen wird NUR in Verwaltungspfaden, nie pro gewoehnlichem Tool-Aufruf. Ausnahme nur ueber den Prozess-Puffer
+ *     leseProfilProduktSchalterGepuffert (kernTtlMs), z. B. P22-T199 coedit_ohne_gate je files-Aufruf.
  * (II) INTERNE TEST-OVERRIDES w1b_durchsetzung (Token-Selbstfeldpruefung F3, Neutralisierung der
  *     REST-Vorbelegung, Profil-Gate) und w1b_antwortanpassung (Paket C). Produktionsstandard per
  *     Env SYNAPSE_W1B_DURCHSETZUNG / SYNAPSE_W1B_ANTWORTANPASSUNG ('1' = EIN), Default AUS.
  *     Override nur bei SYNAPSE_INTERN_TOOL=1, modus 'freigegeben', befristet (intern-schalter.ts);
  *     Ablauf/Lesefehler/ohne intern -> Produktionsstandard. Ohne intern KEIN PG-Lesen.
  * AUS = t109-Verhalten. Bedeutung 'freigegeben' (aktiv=true heisst Funktion EIN, keine Pause).
+ * (III) P22-T287: Ebenen je Agent (identitaet bzw. agent > typ) UEBER projekt/global, nur fuer die Positivliste
+ *     ZIEL_FAEHIGE_FUNKTIONEN und nur bei Produkt-Schalter schalter_identitaet EIN (agent-profil-schalter-ziel.ts).
+ *     leseProfilProduktSchalter(funktion, project, ziel): S3 - Ziel NUR ausdruecklich (undefined/null = Projektsicht); Lesestellen, die
+ *     fuer den Aufrufer entscheiden, uebergeben zielDesAufrufers(project) (Fremd-Empfaenger-Regel).
  */
 import { getPool } from '../db/client.js';
-import { internToolAktiv } from './intern-tool.js';
+import { SCHALTER_ZIEL_FUNKTION, istZielFaehig, merkeSchalterQuelle, leseZielTreffer, leereZielWertPuffer, type SchalterZiel, type SchalterZielEbene, type SchalterZielTreffer } from './agent-profil-schalter-ziel.js';
+import { internToolAktiv } from './intern-tool-aktiv.js';
 import { AUSWEIS_FORMAT } from './agent-ausweis-format.js';
 
 export type W1bSchalterArt = 'durchsetzung' | 'antwortanpassung' | 'anmeldung';
@@ -35,7 +41,8 @@ export interface W1bSchalterStand {
   name: string;
   freigegeben: boolean;
   standard: boolean;
-  quelle: 'standard' | 'intern';
+  /** P22-T287 S2: 'produkt-schalter' nur bei leseAntwortanpassungSchalter (Produktquelle profil_antwortanpassung). */
+  quelle: 'standard' | 'intern' | 'produkt-schalter';
   bis: string | null;
   letzter_fehler: string | null;
 }
@@ -60,8 +67,32 @@ export async function leseW1bSchalter(art: W1bSchalterArt): Promise<W1bSchalterS
   }
 }
 
+/** P22-T287 S2: Produkt-Schalter der Antwortanpassung nach Profil (ziel-faehig). */
+export const PROFIL_ANTWORTANPASSUNG_FUNKTION = 'profil_antwortanpassung' as const;
+
+/**
+ * P22-T287 S2 (Konzept ebe24645): EINE Lesestelle fuer die Antwortanpassung (P22-T13 Paket C). Reihenfolge: intern-Override
+ * w1b_antwortanpassung (befristet, nur SYNAPSE_INTERN_TOOL=1) > Produkt-Schalter profil_antwortanpassung (identitaet > typ > projekt >
+ * global; Ziel wird ausdruecklich uebergeben, kein Aufrufkontext) > Env SYNAPSE_W1B_ANTWORTANPASSUNG > AUS. project null -> wie bisher
+ * nur Env/intern. Lesefehler des Produkt-Schalters -> Env-Standard, Debug in produkt.letzter_fehler. Gepuffert je Prozess (kernTtlMs).
+ */
+export async function leseAntwortanpassungSchalter(project: string | null, ziel: SchalterZiel | null):
+  Promise<W1bSchalterStand & { produkt?: ProfilProduktSchalterStand }> {
+  const basis = await leseW1bSchalter('antwortanpassung');
+  if (basis.quelle === 'intern' || !project) return basis;
+  const produkt = await leseProduktGepuffert(PROFIL_ANTWORTANPASSUNG_FUNKTION, project, ziel);
+  if (produkt.quelle === 'produkt-schalter' && !produkt.letzter_fehler) return { ...basis, freigegeben: produkt.aktiv, quelle: 'produkt-schalter', produkt };
+  return { ...basis, produkt };
+}
+
 export const PROFIL_PRODUKT_FUNKTIONEN = [
-  'agentennetzwerk',
+  // P22-T194: nur Telemetrie, Standard AUS und nur ausdrücklich; kein automatischer Neustart.
+  'cache_waechter', 'runtime_synapse_mods',
+  // P22-T257: User-Sicht der Ausweis-Kennung im Agententeam, Standard AUS.
+  'team_ausweis_zeigen',
+  // P22-T252: PG-Tombstones an PCs zustellen, Standard AUS.
+  'asset_tombstone_zustellung',
+  'agentennetzwerk', 'netzwerk_datengrundlage',
   'profilverwaltung', 'typkatalog', 'persona', 'task_bindung', 'agenten_ausweis',
   // P22-T44: Ausweis fuer mehrere Projekte (Visum/Arbeitsfreigabe), Standard AUS; wirkt nach dem Stand der Heimat (agent-ausweis-projekte.ts).
   'mehrprojekt',
@@ -82,6 +113,8 @@ export const PROFIL_PRODUKT_FUNKTIONEN = [
   'verbrauch',
   // P22-T58: Ueberwachung/Neustart der Runtime-Container durch die API (runtime-ueberwachung.ts), Standard AUS, nur ausdruecklich.
   'runtime_ueberwachung',
+  // P22-T190: CLI-Tool-Ausgabelimits + enger Read-Guard, je Projekt/global, Std AUS.
+  'runtime_tool_ausgabe', 'user_inbox', 'zeilen_anmerkungen',
   // P22-T62: Modellwahl des Hauptagenten aus den CLI-Listen (hauptagent-modelle.ts), Standard AUS, nur ausdruecklich.
   'hauptagent_cli_modelle',
   // P22-T63: Gespraechsverlauf des Hauptagenten-Chats serverseitig (hauptagent-verlauf.ts), STANDARD EIN (STANDARD_EIN), nur ausdruecklich.
@@ -117,6 +150,8 @@ export const PROFIL_PRODUKT_FUNKTIONEN = [
   'reverse_pe_ressourcen',
   'reverse_verknuepfungen', 'reverse_erkenntnisse',
   'reverse_siedler3',
+  // P18-T97: globaler Zulassungsstopp, Standard AUS; EIN lässt Altaufträge drainen.
+  'reverse_pipeline_halt',
   // P18-T85: Live-Fortschritt laufender Reverse-Container-Auftraege (reverse-fortschritt.ts), global, Standard AUS bis Abnahme, nur ausdruecklich.
   'reverse_fortschritt_live',
   // P18-T86/T88: fortsetzbare Blockübernahme; explizit global, Standard AUS.
@@ -133,12 +168,305 @@ export const PROFIL_PRODUKT_FUNKTIONEN = [
   // P18-T86: automatischer Reverse-Entstoerer (bisher Env SYNAPSE_REVERSE_ENTSTOERER, STANDARD EIN wie bisher) und WAV-Pregap
   // beim Audio-CD-Entpacken (bisher Env SYNAPSE_REVERSE_WAV_PREGAP, Standard AUS); beide global, nur ausdruecklich.
   'reverse_entstoerer_auto', 'reverse_wav_pregap',
+  // P18-T109: Reverse global ohne Bindung sichtbar, code_intel/asset_intel mit project=rev-…, zentrales Reverse-Fehlerlog;
+  // alle global, Standard AUS, nur ausdruecklich.
+  'reverse_global_sichtbar', 'reverse_intel_abruf', 'reverse_fehlerlog',
   // P22-T105: Ausweis-Channels still beitreten (auch im laufenden Lauf) und nicht verlassbar (ausweis-channels.ts), je Projekt,
   // Standard AUS bis Abnahme, nur ausdruecklich.
   'ausweis_channels',
+  // P22-T109: Container-Kontingent duerfen auch Koordinator (eigenes Projekt) und Main setzen, wenn der User es entschieden hat
+  // (Pflicht user_auftrag mit User-Zitat; agent-container.ts), je Projekt/global, Standard AUS, nur ausdruecklich.
+  'kontingent_delegiert',
+  // P22-T112: Chat mit Plattform-Agenten, im Zielprojekt, Standard AUS und nur ausdruecklich freigeben.
+  'plattform_agent_chat',
+  // P22-T189: unabhaengige Koordinator-Dockfenster, Standard AUS, nur ausdruecklich.
+  'koordinator_mehrfenster',
+  // P22-T191: Artefakt-Dateien und MCP-Ueberlauf, Standard AUS, nur ausdruecklich.
+  'artefakt_dateien', 'tool_antwort_ueberlauf',
+  // P22-T227: benannte Shell-Log-Stroeme, projektbezogen, Standard AUS.
+  'log_strom',
+  // P22-T79 (Befund d93b8a2e): Main verwaltet Agenten/Koordinatoren in allen User-Projekten (Positivliste in
+  // hauptagent-sonderstellung.ts, keine Projektarbeit), global, Standard AUS bis Abnahme, nur ausdruecklich.
+  'main_agentenverwaltung',
+  // P22-T107: Heartbeat der Koordinatoren ueber die API (koordinator-heartbeat.ts), je Projekt/global, Standard AUS, nur ausdruecklich.
+  'koordinator_heartbeat',
+  // P22-T113: Startort jedes Agenten in PG (agent-start-ort.ts), je Projekt/global, Standard AUS, nur ausdruecklich.
+  'agent_start_ort',
+  // P22-T116: Uebersicht aller Runtime-Agenten + Namenssuche in Identitaets-Wrapper-Status (runtime-agenten-uebersicht.ts), Standard AUS, nur ausdruecklich.
+  'runtime_agenten_uebersicht',
+  // P22-T116 Stufe 2: Runtime-Agenten steuern (stop/start/restart/wake) und Prozesse signalisieren (runtime-agenten-steuerung.ts), Standard AUS, nur ausdruecklich.
+  'runtime_agenten_steuerung',
+  // P22-T117: Modell-/CLI-Wechsel fuer Plattform-Agenten + Modell im Ausweis (plattform-agent-modellwechsel.ts), Standard AUS, nur ausdruecklich.
+  'plattform_agent_modellwechsel',
+  // P22-T114: Wake-Frist des Main-Turns an die Turn-Frist koppeln statt fester 30 s im Daemon (hauptagent-lauf.ts), Standard AUS, nur ausdruecklich.
+  'main_turn_wake_frist',
+  // P22-T119: angefordertes Zielmodell (spawn, runtime_modellwechsel) gewinnt gegen das Aufrufer-Modell (agent-token-tools.ts), Standard AUS.
+  'ausweis_zielmodell',
+  // P22-T119: modell_bestaetigt nach fachlich bestaetigtem Container-Start an den Lauf binden (plattform-agent-modellwechsel.ts), Standard AUS.
+  'modell_lauf_bindung',
+  // P22-T326: Modellwechsel ohne Startrezept (Rezept aus der Identitaet), externen Lauf nur mit Bestaetigung abloesen, Rueckfall auf das
+  // bisherige Rezept (plattform-agent-modellwechsel.ts); je Projekt/global, Standard AUS, nur ausdruecklich. AUS = Bestand.
+  'modellwechsel_rezept_erzeugen',
+  // P22-T332: Lauf eines beendeten Identitaets-Wrappers (stop, Absturz, Container-Neustart) abschliessen (lauf-ende.ts);
+  // je Projekt/global, Standard AUS, nur ausdruecklich. AUS = Bestand (Lauf bleibt aktiv bis zur naechsten Anmeldung).
+  'lauf_ende_bei_wrapper_ende',
+  // P22-T326 Fix 3: Debug - abgewiesene Plattform-Modellwechsel als Audit plattform_modellwechsel_abgelehnt (plattform-agent-modellwechsel.ts);
+  // je Projekt/global, Standard AUS, nur ausdruecklich.
+  'modellwechsel_ablehnung_audit',
+  // P22-T328: keine zweite Zustellung, wenn die Nachricht schon im Verlauf der Identitaet steht (z. B. nach Wake-Timeout;
+  // hauptagent-zustellung.ts); je Projekt/global, Standard AUS, nur ausdruecklich. AUS = Bestand.
+  'zustellung_verlauf_beleg',
+  // P22-T119: echter Absender statt 'rest-api' im REST-MCP-wake-Altweg (routes/mcp.ts, routes/specialists.ts), Standard AUS.
+  'wake_echter_absender',
+  // P22-T120: Antwort geweckter Agenten identitaetsadressiert an den Wecker, projektuebergreifend lesbar (wake-rueckadresse.ts, inbox.ts), Standard AUS.
+  'wake_antwort_identitaet',
+  // P22-T122: neue Darstellung des Runtime-Agenten-Panels (helles Design, Modellauswahl, Ort beim Agententeam; web-ui), Standard AUS.
+  'runtime_agenten_panel_neu',
+  // P22-T123: Tool-Karten im Chat aus tool_calls je Identitaet (verlauf-tool-karten.ts), Standard AUS, nur ausdruecklich.
+  'verlauf_tool_karten',
+  // P22-T125: Wrapper-Anzeigestatus aus belegter Ende-Ursache, beendet_* an Laufgeneration gebunden, 'du selbst' in der
+  // Runtime-Uebersicht (runtime-agenten-uebersicht.ts). DB-Status bleibt unveraendert. Standard AUS, nur ausdruecklich.
+  'wrapper_status_ursache',
+  // P22-T124: einheitliches Chatfenster wie der Main-Chat fuer Plattform-Agenten (web-ui EinheitlicherAgentChat), je Projekt der
+  // Zielidentitaet, Standard AUS, nur ausdruecklich.
+  'agent_chat_einheitlich',
+  // P22-T131: Ausweis-Parameter als agent_kennung bewerben (token bleibt angenommener Alias; agent-token-tools.ts), Standard AUS, nur ausdruecklich.
+  'agent_kennung_werbung',
+  // P22-T315: Regeln mit Kurzinhalt statt nur Namen bei Anmeldung/Wiederkehr (regel-kurzinhalt.ts), je Projekt/global, Standard AUS, nur ausdruecklich.
+  'regeln_mit_inhalt',
+  // P22-T315: neue Regel (memory write category rules) braucht anlass; bei:-Marke daraus automatisch (regel-anlass.ts), je Projekt/global, Standard AUS.
+  'regel_anlass_pflicht',
+  // P22-T134: Mod-Inbox - interaktive Claude-Code-Sitzungen ohne Wrapper ueber eine Mod am lokalen Daemon wecken (mod-inbox.ts),
+  // je Projekt/global, Standard AUS, nur ausdruecklich.
+  'mod_inbox',
+  // P22-T212: Vorpruefung der Mod-Inbox - die Mod reicht erst bei freier Sitzung ein und verwirft vorher quittierte Nachrichten
+  // (mod-inbox.ts pruefeModInboxErledigt), je Projekt/global, Standard AUS, nur ausdruecklich.
+  'mod_inbox_vorpruefung',
+  // P22-T139: Task-Bindung beim Setzen auf done automatisch loesen (agent-profil-vertrag.ts loeseBindungBeiErledigt, Audit 'Task erledigt'),
+  // je Projekt/global, Standard AUS, nur ausdruecklich.
+  'task_bindung_loesen_bei_done',
+  // P22-T141: Artefakt-Bewertung (Design-Gedaechtnis, artefakt-bewertung.ts) und Meldung jeder Bewertung an den Urheber per Inbox;
+  // beide global, Standard AUS, nur ausdruecklich.
+  'artefakt_bewertung', 'artefakt_bewertung_melden',
+  // P22-T144: Quittung zugestellter Nachrichten durch den Agenten (Quittungs-ID, chat quittieren, Erinnerung nach Neuanmeldung;
+  // inbox-quittung.ts), je Projekt/global, Standard AUS, nur ausdruecklich.
+  'inbox_quittung',
+  // P22-T154: Artefakte als Datenvorlagen (artefakt-vorlagen.ts): Vorlage + Quellen, Live-Neuzeichnen, artefakt(zeigen) per Ausweis
+  // ohne Hauptagenten-Session; alle global, Standard AUS, nur ausdruecklich.
+  'artefakt_vorlagen', 'artefakt_vorlagen_live', 'artefakt_ausweis_zeigen',
+  // P22-T165: Verweise im Artefakt anklickbar (data-synapse-verweis -> Lesefenster der Web-UI) und Radio-/details-Zustand ueber
+  // Live-Updates; global, Standard AUS, nur ausdruecklich.
+  'artefakt_verweise',
+  // P22-T166: Artefakte mit Skript NUR in den Top-Artefakten (iframe sandbox=allow-scripts + nur lesende Daten-Bruecke,
+  // artefakt-skript-bruecke.ts); global, Standard AUS, nur ausdruecklich.
+  'artefakt_skripte',
+  // P22-T157: Sitzungsverlaeufe je Ausweis zerlegen/einbetten (niedrigste Prioritaet) und search(action:'verlauf') (verlauf-einbetten.ts);
+  // beide global, Standard AUS, nur ausdruecklich.
+  'verlauf_einbetten', 'verlauf_suche',
+  // P22-T168: Zitat-Anhaenge im Chat der Web-UI (chat-zitate.ts): Verweise/Ausschnitte mit Anmerkung nur an den Empfaenger der
+  // Nachricht; je Projekt des Empfaengers (Main: global), Standard AUS, nur ausdruecklich.
+  'chat_zitate',
+  // P22-T172: aktuelle Task je Agent neben dem Namen in der Web-UI (agent-aktuelle-task.ts), je Projekt/global, Standard AUS, nur ausdruecklich.
+  'agent_aktuelle_task',
+  // P22-T178: Lauf-Herkunft je Agent neben dem Namen (api/cli/codex + Modell, agent-lauf-herkunft.ts), je Projekt/global, Standard AUS,
+  // nur ausdruecklich.
+  'agent_lauf_herkunft',
+  // P22-T173: Agenten-Identitaet umbenennen (admin identitaet_umbenennen, agent-umbenennung.ts; alter Name wird Alias), je Projekt/global,
+  // Standard AUS, nur ausdruecklich.
+  'agent_umbenennung',
+  // P22-T179: kostenpflichtige API-Agenten ausser dem Main (Arbeitsagent, Koordinator) mit Freigabe je Identitaet
+  // (api-agent-freigabe.ts), je Projekt/global, Standard AUS, nur ausdruecklich.
+  'api_agenten',
+  // P3-T16: wiederkehrende Plaene (plan-wiederkehr.ts, standard-plaene.ts): automatische Rueckstellung nach einem Durchlauf,
+  // plan(durchlauf_abschliessen), plan(standard_plaene); je Projekt/global, Standard AUS, nur ausdruecklich.
+  'wiederkehr_plaene',
+  // P10-T88 N2: Aehnlichkeitspruefung beim Speichern (speicher-aehnlichkeit.ts): aehnlich-Liste bzw. Modus pruefen_vor_anlegen fuer
+  // User-Ideen; je Projekt/global, Standard AUS, nur ausdruecklich.
+  'speicher_aehnlichkeit', 'speicher_aehnlichkeit_pruefen',
+  // P10-T88 N1: Pins (Thoughts/Dateiversionen frueherer Agenten) in plan(get, task_id) und gebundenen Tasks bei chat(anmelden)
+  // (task-pins.ts); je Projekt/global, Standard AUS, nur ausdruecklich.
+  'task_pins',
+  // P22-T183: API-Agenten laufen direkt IM synapse-api-Prozess (Lauf-Verwaltung api-agent-lauf-dienst.ts, rest-api api-agent-lauf.ts);
+  // je Projekt/global, Standard AUS, nur ausdruecklich.
+  'api_agenten_lauf_intern',
+  // P22-T202: ausdrueckliche Laufwahl CLI/API in der Web-UI, Standard AUS.
+  'api_agenten_auswahl',
+  // P22-T278: DeepSeek-API direkt als eigener Anbieter (api-deepseek.ts); je Projekt/global, Standard AUS, nur ausdruecklich.
+  'api_deepseek_direkt',
+  // P22-T286: API-Laufzeiten schreiben ihren Turn zusaetzlich in hauptagent_verlauf (api-agent-lauf.ts, agent-verlauf.ts);
+  // je Projekt/global, Standard AUS bis Abnahme, nur ausdruecklich. AUS = Bestand.
+  'api_verlauf_hauptverlauf',
+  // P22-T333 (Befund 44bb5bff): API-Laufwahl robust (rest-api api-agent-auswahl.ts, core api-wahl-sperre.ts): Stopp-Wartezeit bis
+  // modellwechsel_spawn_warte_ms mit Wrapper-Nachlese, eine Wahl in phase 'fehler' sperrt keine CLI-Starts/-Auftraege, Hinweis im Stand
+  // und im Modell-Chip; je Projekt/global, Standard AUS bis Abnahme, nur ausdruecklich. AUS = Bestand.
+  'api_laufwahl_robust',
+  // P22-T335 (User 09.11.2026): mit Visum zusaetzlich Direktnachrichten an jeden Agenten des Projekts (chat send/inbox_send;
+  // agent-ausweis-projekte.ts visumNachrichtErlaubt, Gate agent-token-tools.ts); gelesen im ZIELprojekt, je Projekt/global,
+  // Standard AUS bis Abnahme, nur ausdruecklich. AUS = Bestand (visum_nur_lesen).
+  'visum_nachrichten',
+  // P22-T331: chat(anmelden) uebernimmt das tatsaechlich laufende Modell (anmelde-modell.ts: Selbstauskunft model bzw. einziger
+  // frischer Wrapper) in modell_bestaetigt; je Projekt/global, Standard AUS bis Abnahme, nur ausdruecklich. AUS = Bestand.
+  'anmelde_modell',
+  // P22-T210: chat inbox_send prueft am Tool-Eingang den Empfaenger im Zielprojekt (inbox.ts inboxEmpfaengerBekannt); unbekannt ->
+  // empfaenger_unbekannt mit Kandidaten statt stiller Zeile mit to_identity_id NULL; je Projekt/global, Standard AUS bis Abnahme.
+  'inbox_empfaenger_pruefen',
+  // P22-T287 Paket 0: Werkzeugergebnisse im API-Lauf je Aufruf auf einen Anteil des Modellfensters kuerzen (api-tool-ausgabe.ts,
+  // Regel codexToolAusgabe, Werte runtime_tool_ausgabe je Identitaet); je Projekt/global/Ziel, Standard AUS, nur ausdruecklich. AUS = ungekuerzt.
+  'api_tool_ausgabe',
+  // P22-T310: Seitengroesse fuer MCP-Antworten ALLER Agenten aus dem Modellfenster (api-tool-ausgabe.ts
+  // leseToolAusgabeSeitenGrenze/begrenzeAntwortFuerAgent, mcp.ts fuehreToolsCallAus); je Projekt/global, ziel-faehig,
+  // Standard AUS, nur ausdruecklich. AUS = Bestand (unveraendert).
+  'tool_ausgabe_seiten',
+  // P22-T311: Mechanik 'Standard EIN in aktiven Projekten' (leseProfilProduktSchalter standardAktivesProjekt, Katalog
+  // schalterKatalog) und Notfall-Recht ohne Ausweis auf Ebene projekt/global; je Projekt/global, Standard AUS bis Abnahme, nur ausdruecklich.
+  'schalter_standard_aktive_projekte',
+  // P22-T199: Co-Edit ohne Ready-Gate (coedit-methode.ts; EIN = neue Methode, AUS = Ready-Gate wie bisher); je Projekt/global,
+  // Standard AUS, nur ausdruecklich. Gelesen je files-Aufruf ueber leseProfilProduktSchalterGepuffert.
+  'coedit_ohne_gate',
+  // P22-T217: Anker-Umrechnung veralteter replace_lines/delete_lines im Plan (anker-umrechnung.ts); je Projekt/global,
+  // Standard AUS, nur ausdruecklich. Gelesen je files-plan mit Kandidaten-Op ueber leseProfilProduktSchalterGepuffert.
+  'anker_umrechnung',
+  // P22-T222: Web-UI zeigt die neue Huelle SynapseWorkspace aus den P26-Modulen statt SynapseWorkspaceMock (web-ui App.tsx);
+  // je Projekt/global, Standard AUS, nur ausdruecklich. AUS/Lesefehler = alte Oberflaeche.
+  'web_ui_neue_oberflaeche',
+  // P22-T230: Web-UI-Seitenleiste 'Aktives Projekt': Unterzeile = letzte 3 aktiv bearbeitete Tasks, Klick oeffnet die bestehende
+  // Projektsuche (ProjectSelector) als Feld an der Karte; je Projekt/global, Standard AUS, nur ausdruecklich. AUS = bisherige Karte.
+  'seitenleiste_projekt_tasks',
+  // P22-T253: neu geordneter Arbeitsbereich, Standard AUS.
+  'web_ui_arbeitsbereich',
+  // P22-T254: Channel-Suche und gemeinsames Channel-Fenster, Standard AUS.
+  'web_ui_channel_suche',
+  // P22-T270: Agententeam als Suche (erster Eintrag „Ausweis erstellen“) + Ausweis-Fenster mit Bearbeiten und Channel-Zuweisung
+  // (web-ui AgentenTeamSuche/AusweisFenster); je Projekt/global, Standard AUS, nur ausdruecklich. AUS = bisherige Agententeam-Seite.
+  'web_ui_agententeam_suche',
+  // P22-T280: Hauptagent- und Koordinatorfenster ueber dem HUD (gemeinsamer Fensterstapel + Portal, web-ui agentfenster-stapel.ts);
+  // je Projekt/global, Standard AUS, nur ausdruecklich. AUS = Fenster bleiben im Hauptbereich wie bisher.
+  'web_ui_agentfenster',
+  // P22-T289: Klick auf einen Agenten im Channel (Mitglied, Absender) bzw. in der Agententeam-Suche oeffnet das gemeinsame
+  // Agentenfenster (web-ui AgentFenster.tsx, Stapel agentfenster-stapel.ts); je Projekt/global, Standard AUS, nur ausdruecklich.
+  // AUS = bisherige Wege (Channel: ChannelAgentFensterWeiche, Agententeam: Ausweis-Fenster).
+  'web_ui_agentfenster_alle',
+  // P22-T255: Channel-Knoten und Ergebnisdetails im Agentennetzwerk.
+  'web_ui_netzwerk_details',
+  // P22-T164: projektübergreifende Live-Artefaktübersicht, Standard AUS.
+  'web_ui_live_artefakte',
+  // P22-T256: Editor mit Freeze und geprüftem User-Plan, Standard AUS.
+  'editor_modul',
+  // P22-T263: Editor-Live-Plan als durchgehender Strom aus PG (editor-plan-strom.ts; wirkt nur mit editor_modul); je Projekt/global,
+  // Standard AUS, nur ausdruecklich. AUS = Live-Plaene je Datei mit Nachleuchten wie P22-T262.
+  'editor_plan_strom',
+  // P22-T266: Syntax-Hervorhebung im Editor (CodeMirror 6, lazy; web-ui components/editor/syntax.ts); je Projekt/global, Standard AUS,
+  // nur ausdruecklich. AUS = Textfeld und Klartext wie P22-T262.
+  'editor_syntax',
+  // P22-T263 Leinwand (User 01.11.2026, thought ad8d1f41): Explorer im Editor einklappbar; eingeklappt zeigt die Mitte die Plaene des
+  // Plan-Stroms mit ihren Aenderungen vollstaendig (editor-plan-strom.ts leseEditorPlanAenderungen, web-ui editor/PlanLeinwand.tsx);
+  // wirkt nur mit editor_modul UND editor_plan_strom; je Projekt/global, Standard AUS, nur ausdruecklich. AUS = Editor wie bisher.
+  'editor_plan_leinwand',
+  // P22-T229: Agentennetzwerk - Visum-Agenten bringen ihre Heimat-Projektsonne mit, Impulse laufen zur Sonne des Zielprojekts, fremde Sonne
+  // blendet nach Zugangsende aus (web-ui netzwerk/sonnen.ts, core agentennetzwerk.ts visum_sonnen); je Projekt/global, Standard AUS, nur ausdruecklich.
+  'netzwerk_visum_sonnen',
+  // P22-T226: Projektdateien als Artefaktquelle; projekt/global, Standard AUS.
+  'datei_vertrag',
+  // P22-T196: Web-UI-Uebersicht als globales Agentennetzwerk (kompakte Leiste + alle Projekte mit Aktivitaet als Sonnen);
+  // global/projekt, Standard AUS, nur ausdruecklich. AUS/Lesefehler = bisherige Uebersicht (OverviewView.tsx).
+  'uebersicht_netzwerk',
+  // P27-T9: Live-Dateiereignisse vor Erstscan, global, Standard EIN.
+  'index_live_vorrang',
+  // P27-T2/T3: Stau-Waechter der Warteschlangen + Hinweis warteschlangen_stau in Tool-Antworten (warteschlangen-waechter.ts),
+  // global, Standard AUS, nur ausdruecklich.
+  'warteschlangen_stau',
+  // P27-T11: Altbestand in Warteschlangen ausblenden statt loeschen (warteschlangen-altbestand.ts, admin warteschlangen_aufraeumen);
+  // global, Standard AUS, nur ausdruecklich. AUS = ausfuehren abgewiesen, Verlaufslisten unveraendert.
+  'warteschlangen_altbestand',
+  // P22-T238: Projekt-Assets ohne Inspector generisch auf den Share uebertragen (asset-transfer-generisch.ts);
+  // je Projekt/global, Standard AUS, nur ausdruecklich. AUS/Lesefehler = nur Formate mit Inspector.
+  'asset_transfer_generisch',
+  // P22-T271: asset_index_wirklichkeit (P22-T236) entfernt - 'Index = Wirklichkeit' gilt immer; alte PG-Zeilen werden ignoriert.
+  // P22-T237: Zustellung Share -> Projektordner sichtbar (asset-pc-zustellung.ts: Daemon-Stand, Asset-Sync AUS, Status-Route,
+  // User-Upload in den Share); je Projekt/global, Standard AUS, nur ausdruecklich. AUS/Lesefehler = Altverhalten.
+  'asset_pc_zustellung',
+  // P22-T206: verwaiste staged-Publikationssperre nur mit Besitzernachweis automatisch loesen (asset-sperren-recovery.ts);
+  // je Projekt/global, Standard AUS, nur ausdruecklich. AUS = nur pruefen/anzeigen.
+  'asset_publish_recovery',
+  // P22-T241: Reverse-Altbestand im Projekt-.intern aufraeumen (asset-intern-inventar.ts; Inventar immer lesbar); je Projekt/global,
+  // Standard AUS, nur ausdruecklich. AUS = nur Vorschau.
+  'asset_intern_aufraeumen',
+  // P22-T243 (+P22-T208): volle Shell-Ausgabe in Teilen (auch ueber 1 MB, auch laufend) und gedeckelte Abrufe mit Hinweis
+  // (shell-ausgabe.ts); je Projekt/global, Standard AUS, nur ausdruecklich. AUS = Altverhalten (output 1 MB).
+  'shell_ausgabe_voll',
+  // P22-T277: Koordinatoren verwalten jedes Projekt ausser synapse (Projektschalter, build_einstellungen, Ausweise; Positivliste in
+  // koordinator-projektverwaltung.ts); global, Standard AUS, nur ausdruecklich. AUS = Bestand.
+  'koordinator_projektverwaltung',
+  // P10-T90: Zwangs-Pin - Pflicht-Memory an einen Stamm; schreibende files-Ops darunter fuer ueberwachte Claude-CLI-Kontexte gesperrt bis
+  // memory read im Lauf + Kontext (zwangs-pin.ts, admin zwangs_pins); je Projekt/global, Standard AUS, nur ausdruecklich.
+  'zwangs_pin',
+  // P22-T287: Produkt-Schalter je Agent (Ebenen identitaet/agent/typ ueber projekt/global, agent-profil-schalter-ziel.ts); je Projekt/global,
+  // Standard AUS, nur ausdruecklich. AUS = Zielregeln werden ignoriert, Setzen auf Zielebenen antwortet funktion_aus.
+  'schalter_identitaet',
+  // P22-T287 (User-Korrektur 27f9c071): Agenten nach alter Methode OHNE Ausweis setzen Regeln der Ebene agent (Name/Muster; nur Projekt
+  // der Anfrage, Grund Pflicht, Audit herkunft ohne_ausweis; agent-profil-schalter-ziel.ts); je Projekt/global, Standard AUS, nur ausdruecklich.
+  'schalter_setzen_ohne_ausweis',
+  // P22-T287 S2: Produktquelle fuer w1b_antwortanpassung (leseAntwortanpassungSchalter; Hinweise/Kontextstufe aus dem Agentenprofil,
+  // P22-T13 Paket C); ziel-faehig (identitaet > typ > projekt > global), Standard AUS, nur ausdruecklich. intern-Override behaelt Vorrang.
+  'profil_antwortanpassung',
+  // P22-T287 S2: kontextprofil_* mit ziel identity:<id> schreiben ins Agentenprofil (kontextprofil-bruecke.ts, profil_aendern-Weg) statt
+  // coming_soon; je Projekt/global, Standard AUS, nur ausdruecklich. AUS = Altverhalten.
+  'kontextprofil_bruecke',
+  // P22-T330: SSE-Route /events ueber EINEN gemeinsamen LISTEN-Client ausserhalb des Hauptpools (rest-api sse-listen-verteiler.ts);
+  // nur global gelesen, Standard AUS, nur ausdruecklich, bis zur Abnahme nicht freigegeben. AUS = je Stream eine Pool-Verbindung.
+  'sse_gemeinsamer_listen',
+  // P22-T334 K4 (Befund 383be560): specialist spawn ohne ort leitet den Ort aus dem Startort von Ziel bzw. Aufrufer ab, 'pc' ohne
+  // verbundenen PC-Daemon wird sofort abgewiesen (agenten-anlage-hilfen.ts); je Projekt/global, Standard AUS bis Abnahme. AUS = Bestand.
+  'spawn_ort_ableiten',
+  // P22-T334 K6: Fehlantworten von spawn/agent_vorbereiten tragen den Stand aller Schalter der Agentenverwaltung; je Projekt/global,
+  // Standard AUS bis Abnahme. AUS = Bestand.
+  'agentenverwaltung_stand',
+  // P22-T334 K10: Projektname ohne Gross-/Kleinschreibung aufloesen (global gelesen) und Beispielaufrufe in Fehlantworten; Standard AUS
+  // bis Abnahme. AUS = Bestand.
+  'aufruf_hilfen',
+  // P22-T334 K5 (User-Entscheidung 09.11.2026, memory user-entscheidung-kontingent-unbegrenzt-api-koordinatoren-2026-11-09): aktive
+  // Projekte OHNE eigene Kontingentzeile haben ein unbegrenztes Container-Kontingent (agent-container.ts leseContainerKontingent); eine
+  // gesetzte Zeile gilt weiter. Je Projekt/global, Standard AUS bis Abnahme. AUS = Bestand (Standard 0).
+  'kontingent_unbegrenzt',
+  // P22-T334 K7 (dieselbe User-Entscheidung): Koordinatoren duerfen API-Modelle nutzen; runtime_modellwechsel auf eine API-Runtime
+  // verweist auf die API-Laufwahl samt offenen Blockern statt api_runtime_nicht_verfuegbar (plattform-agent-modellwechsel.ts). Freigabe
+  // und Budget je Projekt bleiben. Je Projekt/global, Standard AUS bis Abnahme. AUS = Bestand.
+  'api_runtime_koordinatoren',
+  // P6-T52 (User 26.11.2026, Korrektur): PG/FS-Hashes in files-Antworten (plan/plan_update/coedit_add/commit, auch fs_drift-Fehler) fuer
+  // die Kennung vollstaendig ausblenden (file-fs-drift.ts fsPruefungFuerAntwort); ziel-faehig, wirkt je Kennung (identitaet/agent/typ),
+  // projekt/global nur Vorgabe; STANDARD EIN, nur ausdruecklich. AUS = Hashes sichtbar (Bestand), z. B. Koordinator oder Test-Agent.
+  'fs_hashes_ausblenden',
+  // P22-T341: Wissens-/Verlaufs-/Such-Embeddings direkt an gesunde GPU-Knoten (embeddings/knoten-direkt.ts), CPU-Rueckfall;
+  // global gelesen, Standard AUS, nur ausdruecklich. AUS = Bestand (alles ueber die lokale Queue/OLLAMA_URL der API).
+  'embedding_knoten_direkt',
+  // P22-T341 Schritt 2/3: Embeddings der API als work_jobs-Auftrag (kind embedding) an GPU-Knoten; global, Standard AUS, nur ausdruecklich.
+  'embedding_knoten_auftrag',
+  // P22-T340: Skill-Vorschlags-Vorbereitung in Tool-Antworten mit eigener Frist (skill-hook.ts holeSkillVorschlaegeFuerAufruf,
+  // SYNAPSE_ANTWORT_ZUSATZ_FRIST_MS, Standard 3000); je Projekt/global, Standard AUS, nur ausdruecklich. AUS = Bestand (Antwort wartet).
+  'antwort_zusatz_frist',
+  // P24-T17: Pruefknoten - Build-Pruefung per work_jobs-Claim auf einem Tray-Rechner (rest-api pruefknoten-vermittler.ts) und
+  // Abschalten des Server-Pruefcontainers als Rueckfall; beide global, Standard AUS, nur ausdruecklich.
+  'pruefknoten', 'pruefcontainer_server_aus',
+  // P24-T18: Agenten-Runtimes (claude/codex) auf dem Synapse-Server nicht anlegen/starten (rest-api agent-runtime/
+  // runtime-container-spez.ts pruefeRuntimeServerFreigabe, Lesestelle ensureContainer beider Driver); global, Standard AUS, nur ausdruecklich.
+  // Beruehrt keine Helfer auf anderen Systemen (Pruefknoten, ausgelagerte Runtimes) und stoppt keine laufenden Container.
+  'runtime_server_aus',
+  // P24-T23: Agenten-Runtimes auf Tray-Knoten (rest-api agent-runtime/container-zugriff.ts leseRuntimeKnotenSchalter, Knotenweg ab
+  // Schritt 2b); global, Standard AUS, nur ausdruecklich. AUS = Bestand (Runtimes nur auf dem lokalen Docker der API).
+  'runtime_knoten',
+  // P24-T18 Folge: workspace_server_aus (global radikal ODER je Projekt; rest-api server-aus-schalter.ts, Lesestelle
+  // workspace-orchestrator.ts ensureProjectRunning) und reverse_server_aus (nur global; Lesestelle reverse-container-transport.ts
+  // start fuer Reverse-Tools). Standard AUS, nur ausdruecklich; Env WORKSPACE_DISABLED/SYNAPSE_REVERSE_ENABLED gelten weiter.
+  'workspace_server_aus', 'reverse_server_aus',
+  // Freigabe je Kennung fuer intern work_jobs_beenden (core intern-work-jobs.ts hatWorkJobsFreigabe): nur ziel_ebene identitaet, gesetzt
+  // von User/Koordinator, befristet ab gesetzt_am (SYNAPSE_WORK_JOBS_FREIGABE_STUNDEN, 24). Standard AUS, nur ausdruecklich.
+  'work_jobs_beenden',
+  // P24-T22: Plan-Typpruefung ueber den Pruefknoten mit inhaltsadressierten Quellen (rest-api pruefknoten-vermittler.ts,
+  // Knoten-Cache compute-node-agent pruefknoten.ts); global, Standard AUS = Bestand, nur ausdruecklich.
+  'pruefknoten_quellen_cache',
 ] as const;
 /** Funktionen, die 'alle' bewusst NICHT einschliesst (nur ausdruecklich schaltbar). */
-export const NUR_AUSDRUECKLICH: readonly string[] = ['agentennetzwerk', 'db_lesen', 'hex_adressen', 'hex_entschluesseln', 'hex_formate', 'hex_lesen', 'mehrprojekt', 'tool_beschreibungen_kurz', 'fall_skill_hinweis', 'tool_liste_je_verbindung', 'tool_antworten_schlank', 'fall_skill_faelle', 'shell_fremde_ergebnisse', 'verbrauch', 'runtime_ueberwachung', 'hauptagent_cli_modelle', 'hauptagent_verlauf', 'runtime_status_stabil', 'verlauf_token_zaehlung', 'verlauf_alle_richtungen', 'main_korridor', 'verlauf_uebergabe', 'main_warteschlange', 'agenten_entfernung', 'startkontext', 'main_lesezugriff', 'agent_verlauf_alle', 'spezialisten_container', 'chat_get_eigene', 'agent_anmeldungen', 'reverse_s3', 'reverse_siedler3', 'reverse_pe_ressourcen', 'reverse_verknuepfungen', 'reverse_erkenntnisse', 'reverse_fortschritt_live', 'reverse_blockuebernahme', 'reverse_asset_registrierung', 'reverse_parser_adapter', 'reverse_leser', 'reverse_leser_nachzug', 'reverse_leser_hinweise', 'reverse_leser_runtime_verwaltung', 'reverse_entstoerer_auto', 'reverse_wav_pregap', 'ausweis_channels'];
+export const NUR_AUSDRUECKLICH: readonly string[] = ['pruefknoten', 'pruefcontainer_server_aus', 'runtime_server_aus', 'runtime_knoten', 'workspace_server_aus', 'reverse_server_aus', 'work_jobs_beenden', 'pruefknoten_quellen_cache', 'antwort_zusatz_frist', 'embedding_knoten_direkt', 'embedding_knoten_auftrag', 'fs_hashes_ausblenden', 'anmelde_modell', 'inbox_empfaenger_pruefen', 'spawn_ort_ableiten', 'agentenverwaltung_stand', 'aufruf_hilfen', 'kontingent_unbegrenzt', 'api_runtime_koordinatoren', 'visum_nachrichten', 'api_laufwahl_robust', 'sse_gemeinsamer_listen', 'zustellung_verlauf_beleg', 'modellwechsel_ablehnung_audit', 'lauf_ende_bei_wrapper_ende', 'modellwechsel_rezept_erzeugen', 'schalter_identitaet', 'api_tool_ausgabe', 'tool_ausgabe_seiten', 'schalter_standard_aktive_projekte', 'schalter_setzen_ohne_ausweis', 'profil_antwortanpassung', 'kontextprofil_bruecke', 'web_ui_agentfenster', 'web_ui_agentfenster_alle', 'zwangs_pin', 'koordinator_projektverwaltung', 'web_ui_agententeam_suche', 'editor_modul', 'editor_plan_strom', 'editor_plan_leinwand', 'editor_syntax', 'web_ui_live_artefakte', 'asset_tombstone_zustellung', 'web_ui_netzwerk_details', 'web_ui_channel_suche', 'web_ui_arbeitsbereich', 'team_ausweis_zeigen', 'shell_ausgabe_voll', 'warteschlangen_stau', 'warteschlangen_altbestand', 'asset_intern_aufraeumen', 'asset_publish_recovery', 'asset_pc_zustellung', 'asset_transfer_generisch', 'index_live_vorrang', 'log_strom', 'uebersicht_netzwerk', 'netzwerk_visum_sonnen', 'api_agenten_auswahl', 'api_deepseek_direkt', 'coedit_ohne_gate', 'anker_umrechnung', 'web_ui_neue_oberflaeche', 'seitenleiste_projekt_tasks', 'cache_waechter', 'runtime_synapse_mods', 'artefakt_dateien', 'tool_antwort_ueberlauf', 'runtime_tool_ausgabe', 'user_inbox', 'zeilen_anmerkungen', 'koordinator_mehrfenster', 'reverse_pipeline_halt', 'agentennetzwerk', 'netzwerk_datengrundlage', 'db_lesen', 'hex_adressen', 'hex_entschluesseln', 'hex_formate', 'hex_lesen', 'mehrprojekt', 'tool_beschreibungen_kurz', 'fall_skill_hinweis', 'tool_liste_je_verbindung', 'tool_antworten_schlank', 'fall_skill_faelle', 'shell_fremde_ergebnisse', 'verbrauch', 'runtime_ueberwachung', 'hauptagent_cli_modelle', 'hauptagent_verlauf', 'runtime_status_stabil', 'verlauf_token_zaehlung', 'verlauf_alle_richtungen', 'main_korridor', 'verlauf_uebergabe', 'main_warteschlange', 'agenten_entfernung', 'startkontext', 'main_lesezugriff', 'agent_verlauf_alle', 'spezialisten_container', 'chat_get_eigene', 'agent_anmeldungen', 'reverse_s3', 'reverse_siedler3', 'reverse_pe_ressourcen', 'reverse_verknuepfungen', 'reverse_erkenntnisse', 'reverse_fortschritt_live', 'reverse_blockuebernahme', 'reverse_asset_registrierung', 'reverse_parser_adapter', 'reverse_leser', 'reverse_leser_nachzug', 'reverse_leser_hinweise', 'reverse_leser_runtime_verwaltung', 'reverse_entstoerer_auto', 'reverse_wav_pregap', 'reverse_global_sichtbar', 'reverse_intel_abruf', 'reverse_fehlerlog', 'ausweis_channels', 'kontingent_delegiert', 'plattform_agent_chat', 'main_agentenverwaltung', 'koordinator_heartbeat', 'agent_start_ort', 'runtime_agenten_uebersicht', 'runtime_agenten_steuerung', 'plattform_agent_modellwechsel', 'main_turn_wake_frist', 'ausweis_zielmodell', 'modell_lauf_bindung', 'wake_echter_absender', 'wake_antwort_identitaet', 'runtime_agenten_panel_neu', 'verlauf_tool_karten', 'agent_kennung_werbung', 'wrapper_status_ursache', 'agent_chat_einheitlich', 'mod_inbox', 'mod_inbox_vorpruefung', 'task_bindung_loesen_bei_done', 'artefakt_bewertung', 'artefakt_bewertung_melden', 'inbox_quittung', 'datei_vertrag', 'artefakt_vorlagen', 'artefakt_vorlagen_live', 'artefakt_ausweis_zeigen', 'artefakt_verweise', 'artefakt_skripte', 'verlauf_einbetten', 'verlauf_suche', 'chat_zitate', 'agent_aktuelle_task', 'agent_lauf_herkunft', 'agent_umbenennung', 'api_agenten', 'wiederkehr_plaene', 'speicher_aehnlichkeit', 'speicher_aehnlichkeit_pruefen', 'task_pins', 'api_agenten_lauf_intern', 'api_verlauf_hauptverlauf'];
 /**
  * P22-T63: Funktionen mit Standard EIN (keine Zeile = EIN, Lesefehler = EIN mit letzter_fehler). Bisher nur hauptagent_verlauf:
  * reine Speicherung/Anzeige des eigenen Chats; AUS stellt das Altverhalten (Verlauf nur im Browser-Tab) her.
@@ -146,7 +474,7 @@ export const NUR_AUSDRUECKLICH: readonly string[] = ['agentennetzwerk', 'db_lese
 // P22-T78/T79: startkontext (Zustellung des eigenen Verlaufs je neuem Lauf) und main_lesezugriff (nur lesen, User-Grundsatz) ebenso.
 // P22-T81: agent_verlauf_alle (reine Speicherung des eigenen Verlaufs jeder Identitaet) ebenso.
 // P22-T86: chat_get_eigene (Fehlerkorrektur, schraenkt die Sicht von chat get mit Ausweis ein) ebenso.
-export const STANDARD_EIN: readonly string[] = ['hauptagent_verlauf', 'startkontext', 'main_lesezugriff', 'agent_verlauf_alle', 'chat_get_eigene', 'reverse_entstoerer_auto'];
+export const STANDARD_EIN: readonly string[] = ['index_live_vorrang', 'hauptagent_verlauf', 'startkontext', 'main_lesezugriff', 'agent_verlauf_alle', 'chat_get_eigene', 'reverse_entstoerer_auto', 'fs_hashes_ausblenden'];
 /**
  * W12 V7: 'schattenprofile' und 'token_abruf' sind im Produkt-Schalter 'agenten_ausweis' aufgegangen. Die alten Namen
  * bleiben nur LESBAR/setzbar (Altschalter-Rueckfall des Ausweis-Kerns, bestehende Zeilen), sind aber nicht mehr im Katalog.
@@ -183,7 +511,31 @@ export interface AusweisKernStand {
 
 const KERN_PUFFER = new Map<string, { bis: number; stand: ProfilProduktSchalterStand }>();
 /** Puffer verwerfen (Tests; automatisch nach jedem Schreiben eines Produkt-Schalters im eigenen Prozess). */
-export function leereAusweisKernCache(): void { KERN_PUFFER.clear(); }
+export function leereAusweisKernCache(): void { KERN_PUFFER.clear(); ZIEL_IRGENDWO.clear(); leereZielWertPuffer(); }
+/**
+ * P22-T287 S3b (N1): Gibt es im Projekt irgendeine wirksame Zielregel (aktiv=true) fuer die Funktion? Fuer Schutzpfade, die fuer die
+ * Sache entscheiden (z. B. Pflicht-Tags eines Zwangs-Pins) und nicht fuer den Schreiber. Nur bei schalter_identitaet EIN; gepuffert
+ * (kernTtlMs, geleert mit leereAusweisKernCache); Lesefehler -> false.
+ */
+const ZIEL_IRGENDWO = new Map<string, { bis: number; wert: boolean }>();
+export async function zielRegelIrgendwoAktiv(funktion: ProfilProduktFunktion, project: string | null): Promise<boolean> {
+  if (!project || !istZielFaehig(funktion)) return false;
+  if (!(await leseProduktGepuffert(SCHALTER_ZIEL_FUNKTION, project, null)).aktiv) return false;
+  const ttl = kernTtlMs();
+  const k = funktion + '\u0000' + project;
+  const jetzt = Date.now();
+  const c = ttl > 0 ? ZIEL_IRGENDWO.get(k) : undefined;
+  if (c && c.bis > jetzt) return c.wert;
+  try {
+    const r = await getPool().query('SELECT 1 FROM agent_profil_schalter_ziel WHERE funktion=$1 AND project=$2 AND aktiv LIMIT 1', [funktion, project]);
+    const wert = r.rows.length > 0;
+    if (ttl > 0) ZIEL_IRGENDWO.set(k, { bis: jetzt + ttl, wert });
+    return wert;
+  } catch { return false; }
+}
+/** P22-T287 S3 (P5): Puffer-Messung je Prozess (alle gepufferten Produkt-Schalter-Lesungen). */
+const PUFFER_ZAEHLER = { treffer: 0, fehlgriffe: 0 };
+export function produktPufferDiagnose(): { treffer: number; fehlgriffe: number } { return { ...PUFFER_ZAEHLER }; }
 /** Puffer-TTL je Prozess (Env SYNAPSE_W1B_GATE_TTL_MS, Standard 5000, 0 = aus); auch fuer die Ausweis-Fristen (P22-T45). */
 export function kernTtlMs(): number {
   const roh = process.env.SYNAPSE_W1B_GATE_TTL_MS;
@@ -191,15 +543,43 @@ export function kernTtlMs(): number {
   const n = Number(roh);
   return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 5_000;
 }
-async function leseProduktGepuffert(funktion: ProfilProduktFunktion, project: string | null): Promise<ProfilProduktSchalterStand> {
+async function leseProduktGepuffert(funktion: ProfilProduktFunktion, project: string | null, ziel?: SchalterZiel | null): Promise<ProfilProduktSchalterStand> {
   const ttl = kernTtlMs();
-  const schluessel = funktion + '\u0000' + (project ?? '');
+  // P22-T287 S3: Ziel nur ausdruecklich (kein Aufrufkontext); mit Ziel gehoert es in den Schluessel. S3b (H4): nur bei ziel-faehiger
+  // Funktion UND schalter_identitaet EIN - sonst Puffer je Projekt wie vor T287.
+  let z = ziel ?? null;
+  if (z && (!project || funktion === SCHALTER_ZIEL_FUNKTION || !istZielFaehig(funktion)
+    || !(await leseProduktGepuffert(SCHALTER_ZIEL_FUNKTION, project, null)).aktiv)) z = null;
+  const schluessel = funktion + '\u0000' + (project ?? '') + (z ? '\u0000' + (z.identity_id ?? '') + '\u0000' + (z.agent_id ?? '') : '');
   const jetzt = Date.now();
   const c = ttl > 0 ? KERN_PUFFER.get(schluessel) : undefined;
-  if (c && c.bis > jetzt) return c.stand;
-  const stand = await leseProfilProduktSchalter(funktion, project);
+  if (c && c.bis > jetzt) {
+    PUFFER_ZAEHLER.treffer++;
+    // S3b (N2): Debug-Quelle auch beim Puffertreffer (der Stand traegt ziel_ebene/ziel des Treffers).
+    if (c.stand.ziel_ebene && c.stand.ziel && project) await merkeSchalterQuelle(funktion, project, { ebene: c.stand.ziel_ebene, ziel: c.stand.ziel, aktiv: c.stand.aktiv });
+    return c.stand;
+  }
+  PUFFER_ZAEHLER.fehlgriffe++;
+  const stand = await leseProfilProduktSchalter(funktion, project, z);
   if (ttl > 0 && !stand.letzter_fehler) KERN_PUFFER.set(schluessel, { bis: jetzt + ttl, stand });
   return stand;
+}
+/** P22-T199: Produkt-Schalter je Prozess gepuffert (kernTtlMs, wie der Ausweis-Kern) fuer Lesestellen je Tool-Aufruf. */
+export function leseProfilProduktSchalterGepuffert(funktion: ProfilProduktFunktion, project: string | null, ziel?: SchalterZiel | null): Promise<ProfilProduktSchalterStand> {
+  return leseProduktGepuffert(funktion, project, ziel);
+}
+/**
+ * P22-T287 S4b: Zielstufe fuer Lesestellen mit EIGENER Aufloesung (leseMainSchalter, leseVerlaufStufe2Schalter, ausweis_channels):
+ * NUR der Treffer einer Regel je Agent fuer das ausdrueckliche Ziel (gestartete bzw. empfangende Identitaet), sonst null = Bestand der
+ * Lesestelle. Ohne Ziel/Projekt, nicht ziel-faehig oder schalter_identitaet AUS -> null ohne weitere Abfrage. Gepuffert wie
+ * leseProfilProduktSchalterGepuffert (Ziel im Schluessel nur bei EIN, H4). Keine eigene Rangfolge: Treffer = ziel_ebene des Stands.
+ */
+export async function zielTrefferFuer(funktion: ProfilProduktFunktion, ziel: (SchalterZiel & { project?: string | null }) | null | undefined): Promise<ProfilProduktSchalterStand | null> {
+  const project = ziel?.project ?? null;
+  if (!ziel || !project || !istZielFaehig(funktion)) return null;
+  if (!(await leseProduktGepuffert(SCHALTER_ZIEL_FUNKTION, project, null)).aktiv) return null;
+  const s = await leseProduktGepuffert(funktion, project, { identity_id: ziel.identity_id ?? null, agent_id: ziel.agent_id ?? null });
+  return s.ziel_ebene && !s.letzter_fehler ? s : null;
 }
 
 interface KernRoh { aktiv: boolean; quelle: AusweisKernQuelle; fehler: string | null }
@@ -220,7 +600,8 @@ async function ausweisKernRoh(p: string | null): Promise<KernRoh> {
   // 2. Produkt-Schalter (projekt > global; PG = Quelle fuer alle Prozesse)
   const prod = await leseProduktGepuffert(AUSWEIS_KERN_FUNKTION, p);
   if (prod.letzter_fehler) fehler = fehler ?? prod.letzter_fehler;
-  else if (prod.quelle === 'produkt-schalter') return { aktiv: prod.aktiv, quelle: 'produkt-schalter', fehler };
+  // P22-T311: Standard EIN im aktiven Projekt (Mechanik schalter_standard_aktive_projekte) gilt wie ein gesetzter Produkt-Schalter.
+  else if (prod.quelle === 'produkt-schalter' || prod.wert_quelle === 'standard_aktives_projekt') return { aktiv: prod.aktiv, quelle: 'produkt-schalter', fehler };
   // 3. Produktionsstandard per Env
   if (process.env.SYNAPSE_AGENTEN_AUSWEIS === '1') return { aktiv: true, quelle: 'standard', fehler };
   // 4. Altschalter (Rueckfall)
@@ -326,11 +707,24 @@ export async function ausweisSchattenAktiv(project: string, mitAnmeldung = true)
 }
 
 export interface ProfilProduktSchalterStand {
+  stillgelegt?: boolean; historischer_wert?: boolean; nachfolger?: string;
   funktion: ProfilProduktFunktion;
   project: string | null;
   aktiv: boolean;
   quelle: 'standard' | 'produkt-schalter';
   ebene: 'global' | 'projekt' | null;
+  /**
+   * P22-T287: Treffer einer Agent-Regel. ebene bleibt 'projekt' (die Regel gehoert zum Projekt, Vertrag der Verbraucher unveraendert);
+   * ziel_ebene identitaet|agent|typ und ziel (identity_id, agent_id/Muster, typ_id) nennen die Herkunft. ziel_fehler = Zielregeln nicht lesbar.
+   */
+  ziel_ebene?: SchalterZielEbene;
+  ziel?: string;
+  ziel_muster?: boolean;
+  ziel_fehler?: string;
+  /** P22-T311 Debug: Herkunft des wirksamen Werts (quelle bleibt standard|produkt-schalter). */
+  wert_quelle?: SchalterWertQuelle;
+  /** P22-T311 Debug: Stand der Regel 'Standard EIN in aktiven Projekten' (nur wenn keine Zeile gilt). */
+  standard_aktive_projekte?: { mechanik: boolean; projekt_aktiv: boolean | null; freigegeben: boolean; fehler?: string };
   regel_funktion: ProfilProduktFunktion | 'alle' | null;
   gesetzt_von: string | null;
   gesetzt_am: string | null;
@@ -351,13 +745,139 @@ function istFunktion(f: string): f is ProfilProduktFunktion {
   return (PROFIL_PRODUKT_FUNKTIONEN as readonly string[]).includes(f) || (ALT_AUSWEIS_FUNKTIONEN as readonly string[]).includes(f);
 }
 
+import {leseReversePipelineHalt,setzeReversePipelineHalt} from './reverse-pipeline-halt.js';
+
+/**
+ * P22-T287: Zielstufe vor projekt/global. Nur Positivliste, nur bei schalter_identitaet EIN; Lesefehler -> keine Zielregel
+ * (projekt/global wie bisher) mit fehler fuer das Debugfeld ziel_fehler.
+ */
+async function zielStufe(funktion: string, project: string | null, ziel: SchalterZiel | null | undefined): Promise<{ treffer: SchalterZielTreffer | null; fehler: string | null }> {
+  if (!project || !ziel || !istZielFaehig(funktion)) return { treffer: null, fehler: null };
+  try {
+    if (!(await leseProduktGepuffert(SCHALTER_ZIEL_FUNKTION, project, null)).aktiv) return { treffer: null, fehler: null };
+    const treffer = await leseZielTreffer(funktion, project, ziel);
+    if (treffer) await merkeSchalterQuelle(funktion, project, treffer);
+    return { treffer, fehler: null };
+  } catch {
+    return { treffer: null, fehler: 'schalter_ziel_nicht_lesbar' };
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// P22-T311 (User-Grundsatz 08.11.2026, memory grundsatz-schalter-standard-ein-aktive-projekte): in AKTIVEN Projekten
+// (projects.enabled: Web-UI-Liste bool_or(enabled), Tray setProjectEnabled) gilt fuer FREIGEGEBENE Schalter Standard EIN, wenn
+// keine Zeile (projekt/global/'alle') und keine Zielregel greift. Ausdruecklich gesetzte Werte gewinnen weiter, auch AUS.
+// Mechanik hinter schalter_standard_aktive_projekte (Standard AUS bis Abnahme). Eine Lesestelle, keine Kopie je Projekt.
+// ---------------------------------------------------------------------------------------------
+export const SCHALTER_STANDARD_FUNKTION = 'schalter_standard_aktive_projekte' as const;
+export type SchalterWertQuelle = 'identitaet' | 'agent' | 'typ' | 'projekt' | 'global' | 'standard_aktives_projekt' | 'standard';
+/** Ausnahmen laut User (Standard bleibt AUS, auch in aktiven Projekten), mit Grund. */
+export const STANDARD_AKTIVE_PROJEKTE_AUSNAHMEN: Readonly<Record<string, string>> = {
+  reverse_pipeline_halt: 'Notbremse', coedit_ohne_gate: 'Sicherung weg', api_agenten: 'Kosten', api_agenten_lauf_intern: 'Kosten',
+  api_deepseek_direkt: 'Kosten', persona: 'nur auf User-Wunsch', koordinator_projektverwaltung: 'Rechte ueber Projektgrenzen',
+  asset_intern_aufraeumen: 'loescht', artefakt_bewertung_melden: 'Spam', reverse_siedler3: 'Altschalter', schattenprofile: 'Altschalter',
+  token_abruf: 'Altschalter',
+  // P22-T330: prozessweiter Infrastruktur-Schalter, nur global gelesen.
+  sse_gemeinsamer_listen: 'prozessweit, nur global',
+  // Befund 08.11.2026 (thought 08c5c214, Koordinator): setzen ein neues Tool-Schema bzw. Verhalten bei den Agenten voraus, loeschen
+  // lokal oder erzeugen Last ueber alle aktiven Projekte -> nur ausdruecklich je Projekt/global.
+  inbox_quittung: 'braucht chat-Parameter quittung (alte Clients: quittung_fehlt)',
+  runtime_tool_ausgabe: 'Read-Guard verlangt Claude Code >= 2.1.295 im Container',
+  runtime_synapse_mods: 'verwaltete Container-Mods fuer alle Container-Agenten', cache_waechter: 'Container-Mod (Messung) ab naechstem CLI-Start',
+  mod_inbox: 'weckt interaktive Claude-Code-Sitzungen ueber eine installierte Mod', mod_inbox_vorpruefung: 'wirkt nur mit mod_inbox',
+  asset_tombstone_zustellung: 'Tombstones an PCs = lokales Loeschen', asset_pc_zustellung: 'schreibt Share-Dateien in Projektordner',
+  asset_transfer_generisch: 'Transferlast aller Projekt-Assets ohne Inspector', anker_umrechnung: 'rechnet Plan-Zeilenangaben still um',
+  // Koordinator 08.11.2026: agenten_ausweis, mehrprojekt, main_agentenverwaltung, kontingent_delegiert sind KEINE Ausnahme (User will
+  // Ausweis und Visum in allen Projekten; Kontingent kostet nur mit container_agenten_max > 0 und User-Auftrag).
+};
+/** Noch nicht abgenommen: mit der Freigabe (Zeile entfernen) automatisch EIN in aktiven Projekten. */
+export const NICHT_FREIGEGEBEN: readonly string[] = ['anmelde_modell', 'inbox_empfaenger_pruefen', 'spawn_ort_ableiten', 'agentenverwaltung_stand', 'aufruf_hilfen', 'kontingent_unbegrenzt', 'api_runtime_koordinatoren', 'visum_nachrichten', 'api_laufwahl_robust', 'sse_gemeinsamer_listen', 'zustellung_verlauf_beleg', 'modellwechsel_ablehnung_audit', 'lauf_ende_bei_wrapper_ende', 'modellwechsel_rezept_erzeugen', 'schalter_identitaet', 'profil_antwortanpassung', 'kontextprofil_bruecke',
+  'tool_liste_je_verbindung', 'tool_ausgabe_seiten', 'api_tool_ausgabe', SCHALTER_STANDARD_FUNKTION];
+export interface SchalterKatalogEintrag { funktion: string; freigegeben: boolean; standard_aktive_projekte: boolean; ausnahme_grund: string | null }
+/** P22-T311 Katalogfeld je Schalter: freigegeben + Standard in aktiven Projekten. reverse_* bleiben wie sie sind (global). */
+export function schalterKatalogEintrag(funktion: string): SchalterKatalogEintrag {
+  // Gegenpruefung P22-T311: die Mechanik selbst nie ueber ihren eigenen Standard (auch nach Freigabe), sonst liest
+  // standardAktivesProjekt die Mechanik ueber leseProfilProduktSchalter -> standardAktivesProjekt ... ohne Ende.
+  const ausnahme = funktion === SCHALTER_STANDARD_FUNKTION ? 'Mechanik selbst, nur ausdruecklich'
+    : STANDARD_AKTIVE_PROJEKTE_AUSNAHMEN[funktion] ?? (funktion.startsWith('reverse_') ? 'globaler Reverse-Schalter bleibt wie er ist' : null);
+  const freigegeben = !NICHT_FREIGEGEBEN.includes(funktion);
+  return { funktion, freigegeben, standard_aktive_projekte: freigegeben && ausnahme === null && !STANDARD_EIN.includes(funktion as ProfilProduktFunktion), ausnahme_grund: ausnahme };
+}
+export function schalterKatalog(): SchalterKatalogEintrag[] {
+  return (PROFIL_PRODUKT_FUNKTIONEN as readonly string[]).map(schalterKatalogEintrag);
+}
+const PROJEKT_AKTIV_PUFFER = new Map<string, { bis: number; aktiv: boolean }>();
+const PROJEKT_AKTIV_TTL_MS = 30_000;
+export function leereProjektAktivPuffer(): void { PROJEKT_AKTIV_PUFFER.clear(); }
+/** Aktives Projekt = COALESCE(bool_or(projects.enabled), false) (wie isProjectEnabled), 30 s gepuffert. Lesefehler -> null. */
+export async function projektAktivFuerSchalter(project: string): Promise<boolean | null> {
+  const c = PROJEKT_AKTIV_PUFFER.get(project);
+  if (c && c.bis > Date.now()) return c.aktiv;
+  try {
+    const r = await getPool().query<{ aktiv: boolean }>({
+      text: 'SELECT COALESCE(bool_or(enabled), false) AS aktiv FROM projects WHERE name = $1', values: [project], query_timeout: 2000,
+    } as import('pg').QueryConfig & { query_timeout: number });
+    const aktiv = r.rows[0]?.aktiv === true;
+    PROJEKT_AKTIV_PUFFER.set(project, { bis: Date.now() + PROJEKT_AKTIV_TTL_MS, aktiv });
+    return aktiv;
+  } catch {
+    return null;
+  }
+}
+/** Ohne Zeile: Standard aktives Projekt (Mechanik EIN, freigegeben, Projekt aktiv) oder Standard. Wirft nie. */
+async function standardAktivesProjekt(basis: ProfilProduktSchalterStand): Promise<ProfilProduktSchalterStand> {
+  const k = schalterKatalogEintrag(basis.funktion);
+  if (!basis.project || !k.standard_aktive_projekte) return { ...basis, wert_quelle: 'standard' };
+  try {
+    const mechanik = (await leseProduktGepuffert(SCHALTER_STANDARD_FUNKTION, basis.project, null)).aktiv === true;
+    if (!mechanik) return { ...basis, wert_quelle: 'standard', standard_aktive_projekte: { mechanik, projekt_aktiv: null, freigegeben: true } };
+    const aktiv = await projektAktivFuerSchalter(basis.project);
+    const debug = { mechanik, projekt_aktiv: aktiv, freigegeben: true, ...(aktiv === null ? { fehler: 'projektstatus_nicht_lesbar' } : {}) };
+    return aktiv === true ? { ...basis, aktiv: true, wert_quelle: 'standard_aktives_projekt', standard_aktive_projekte: debug }
+      : { ...basis, wert_quelle: 'standard', standard_aktive_projekte: debug };
+  } catch {
+    return { ...basis, wert_quelle: 'standard', standard_aktive_projekte: { mechanik: false, projekt_aktiv: null, freigegeben: true, fehler: 'mechanik_nicht_lesbar' } };
+  }
+}
+/** P22-T311: Schalter-Historie (projekt + global) fuer Web-UI/Debug aus agent_profil_schalter_ziel_verlauf (ziel '-'). Lesefehler -> []. */
+export async function leseSchalterVerlauf(project: string | null, limit = 50): Promise<Array<Record<string, unknown>>> {
+  try {
+    const r = await getPool().query({
+      text: `SELECT ebene, NULLIF(project, '') AS project, funktion, alt, neu, grund, gesetzt_von, herkunft, setter_agent_id, setter_identity_id, wann
+        FROM agent_profil_schalter_ziel_verlauf
+        WHERE ziel = '-' AND ebene IN ('projekt','global') AND (ebene = 'global' OR project = $1)
+        ORDER BY wann DESC LIMIT $2`,
+      values: [project ?? '', Math.max(1, Math.min(500, Math.floor(limit)))], query_timeout: 2000,
+    } as import('pg').QueryConfig & { query_timeout: number });
+    return r.rows.map((z: Record<string, unknown>) => ({ ...z, wann: z.wann instanceof Date ? z.wann.toISOString() : z.wann }));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * EINE Lesestelle fuer Produkt-Schalter. ziel (P22-T287 S3): nur ausdruecklich - Objekt = fuer genau diesen Agenten (Aufrufer ueber
+ * zielDesAufrufers, anderer Agent ueber dessen identity_id), undefined/null = ohne Agent-Ebenen (Projektsicht).
+ */
 export async function leseProfilProduktSchalter(
-  funktion: ProfilProduktFunktion, project?: string | null,
+  funktion: ProfilProduktFunktion, project?: string | null, ziel?: SchalterZiel | null,
 ): Promise<ProfilProduktSchalterStand> {
-  if(funktion==='reverse_pe_ressourcen'||funktion==='reverse_siedler3'||funktion==='reverse_fortschritt_live'||funktion==='reverse_blockuebernahme'||funktion==='reverse_asset_registrierung'||funktion==='reverse_parser_adapter'||funktion==='reverse_leser'||funktion==='reverse_leser_nachzug'||funktion==='reverse_leser_runtime_verwaltung'||funktion==='reverse_leser_hinweise'||funktion==='reverse_entstoerer_auto'||funktion==='reverse_wav_pregap')project=null; // global library, same value in every project
+  if(funktion==='reverse_pipeline_halt')return leseReversePipelineHalt(getPool());
+  // P22-T287: Projekt der Anfrage fuer die Zielstufe merken - globale Reverse-Schalter lesen projekt/global ohne Projekt, eine Regel je
+  // Kennung (z. B. reverse_leser_hinweise AUS fuer einen Agenten) haengt aber am Projekt des Ausweises.
+  const zielProjekt = project ?? null;
+  if(funktion==='reverse_pe_ressourcen'||funktion==='reverse_siedler3'||funktion==='reverse_fortschritt_live'||funktion==='reverse_blockuebernahme'||funktion==='reverse_asset_registrierung'||funktion==='reverse_parser_adapter'||funktion==='reverse_leser'||funktion==='reverse_leser_nachzug'||funktion==='reverse_leser_runtime_verwaltung'||funktion==='reverse_leser_hinweise'||funktion==='reverse_entstoerer_auto'||funktion==='reverse_wav_pregap'||funktion==='reverse_global_sichtbar'||funktion==='reverse_intel_abruf'||funktion==='reverse_fehlerlog')project=null; // global library, same value in every project
   const basis: ProfilProduktSchalterStand = { funktion, project: project ?? null, aktiv: STANDARD_EIN.includes(funktion), quelle: 'standard',
     ebene: null, regel_funktion: null, gesetzt_von: null, gesetzt_am: null, grund: null, letzter_fehler: null };
   if (!istFunktion(funktion)) return { ...basis, letzter_fehler: 'funktion_unbekannt' };
+  // P22-T287: identitaet bzw. agent > typ > projekt > global > Standard.
+  const zs = await zielStufe(funktion, zielProjekt, ziel);
+  if (zs.treffer) {
+    const t = zs.treffer;
+    return { ...basis, aktiv: t.aktiv, quelle: 'produkt-schalter', ebene: 'projekt', ziel_ebene: t.ebene, ziel: t.ziel, ...(t.muster ? { ziel_muster: true } : {}),
+      regel_funktion: funktion, gesetzt_von: t.gesetzt_von, gesetzt_am: t.gesetzt_am, grund: t.grund, wert_quelle: t.ebene };
+  }
+  if (zs.fehler) basis.ziel_fehler = zs.fehler;
   try {
     const r = await getPool().query<SchalterZeile>({
       text: `SELECT ebene, project, funktion, aktiv, grund, gesetzt_von, gesetzt_am FROM agent_profil_schalter
@@ -368,10 +888,12 @@ export async function leseProfilProduktSchalter(
     } as import('pg').QueryConfig & { query_timeout: number });
     const rang = (z: SchalterZeile) => (z.ebene === 'projekt' ? 2 : 0) + (z.funktion === funktion ? 1 : 0);
     const z = [...r.rows].sort((a, b) => rang(b) - rang(a))[0];
-    if (!z) return basis;
-    return { ...basis, aktiv: z.aktiv, quelle: 'produkt-schalter', ebene: z.ebene,
+    // P22-T311: ohne Zeile ggf. Standard EIN im aktiven Projekt (sonst Standard wie bisher).
+    if (!z) return funktion==='reverse_siedler3'?{...basis,aktiv:false,stillgelegt:true,nachfolger:'reverse leser_liste'}:await standardAktivesProjekt(basis);
+    return { ...basis, aktiv: funktion==='reverse_siedler3'?false:z.aktiv, quelle: 'produkt-schalter', ebene: z.ebene,
+      ...(funktion==='reverse_siedler3'?{stillgelegt:true,historischer_wert:z.aktiv,nachfolger:'reverse leser_liste'}:{}),
       regel_funktion: z.funktion as ProfilProduktFunktion | 'alle', gesetzt_von: z.gesetzt_von,
-      gesetzt_am: z.gesetzt_am.toISOString(), grund: z.grund };
+      gesetzt_am: z.gesetzt_am.toISOString(), grund: z.grund, wert_quelle: z.ebene };
   } catch {
     return { ...basis, letzter_fehler: 'produkt_schalter_nicht_lesbar' };
   }
@@ -388,6 +910,11 @@ export interface ProfilSchalterAkteur {
    * Koordinator: mit Ausweis muss er aktiver Koordinator DIESES Projekts sein, als Legacy-Koordinator ist es Pflicht.
    */
   aufruf_project?: string | null;
+  /**
+   * P22-T311 Notfall-Recht (User 'immer nur mit grund'): Agent OHNE Ausweis (alte Anmeldung, agent_id) setzt projekt (eigenes/fremdes)
+   * oder global; nur mit schalter_setzen_ohne_ausweis + schalter_standard_aktive_projekte EIN, Grund >= 10 Zeichen; Audit 'ohne_ausweis:<id>'.
+   */
+  ohne_ausweis?: string;
 }
 
 /**
@@ -397,6 +924,10 @@ export interface ProfilSchalterAkteur {
  */
 const schalterGeschriebenHooks = new Set<() => void>();
 export function registriereSchalterGeschrieben(hook: () => void): void { schalterGeschriebenHooks.add(hook); }
+/** P22-T287: nach dem Schreiben eines Ziel-Schalters (agent-profil-schalter-ziel.ts) dieselben Puffer verwerfen. */
+export function meldeSchalterGeschrieben(): void {
+  for (const hook of schalterGeschriebenHooks) { try { hook(); } catch { /* Puffer-Invalidierung darf das Schreiben nie scheitern lassen */ } }
+}
 
 export async function setzeProfilProduktSchalter(
   e: { ebene: 'global' | 'projekt'; project?: string | null; funktion: ProfilProduktFunktion | 'alle'; aktiv: boolean; grund: string },
@@ -404,7 +935,8 @@ export async function setzeProfilProduktSchalter(
 ): Promise<ProfilProduktSchalterStand> {
   if (e.funktion !== 'alle' && !istFunktion(e.funktion)) throw new ProfilSchalterFehler('funktion_unbekannt');
   if (e.ebene !== 'global' && e.ebene !== 'projekt') throw new ProfilSchalterFehler('ebene_ungueltig');
-  if((e.funktion==='reverse_pe_ressourcen'||e.funktion==='reverse_siedler3'||e.funktion==='reverse_fortschritt_live'||e.funktion==='reverse_blockuebernahme'||e.funktion==='reverse_asset_registrierung'||e.funktion==='reverse_parser_adapter'||e.funktion==='reverse_leser'||e.funktion==='reverse_leser_nachzug'||e.funktion==='reverse_leser_hinweise'||e.funktion==='reverse_leser_runtime_verwaltung')&&e.ebene!=='global')throw new ProfilSchalterFehler('nur_global');
+  if((e.funktion==='reverse_pe_ressourcen'||e.funktion==='reverse_siedler3'||e.funktion==='reverse_fortschritt_live'||e.funktion==='reverse_blockuebernahme'||e.funktion==='reverse_asset_registrierung'||e.funktion==='reverse_parser_adapter'||e.funktion==='reverse_leser'||e.funktion==='reverse_leser_nachzug'||e.funktion==='reverse_leser_hinweise'||e.funktion==='reverse_leser_runtime_verwaltung'||e.funktion==='reverse_global_sichtbar'||e.funktion==='reverse_intel_abruf'||e.funktion==='reverse_fehlerlog')&&e.ebene!=='global')throw new ProfilSchalterFehler('nur_global');
+  if(e.funktion==='reverse_pipeline_halt'&&e.ebene!=='global')throw new ProfilSchalterFehler('nur_global');
   const project = e.ebene === 'projekt' ? (e.project ?? '').trim() : null;
   if (e.ebene === 'projekt' && !project) throw new ProfilSchalterFehler('project_fehlt');
   if (typeof e.grund !== 'string' || e.grund.trim().length < 5) throw new ProfilSchalterFehler('grund_fehlt');
@@ -417,6 +949,9 @@ export async function setzeProfilProduktSchalter(
   }
   let wer: string;
   let setter: string | null = null;
+  // P22-T311: Herkunft und agent_id des Setzenden fuer den Schalter-Verlauf (Web-UI-Historie).
+  let herkunft: 'user' | 'ausweis' | 'legacy_koordinator' | 'ohne_ausweis' = 'user';
+  let setterAgent: string | null = null;
   // P22-T57 (User 20.10.2026): Koordinator setzt auch global, gleiche Pruefung wie auf Projektebene. Projektebene: das
   // Schalter-Projekt; global: das Projekt des Aufrufs (ohne Angabe beim Ausweis dessen eigenes Projekt).
   const aufruf = typeof akteur.aufruf_project === 'string' && akteur.aufruf_project.trim() ? akteur.aufruf_project.trim() : null;
@@ -424,12 +959,18 @@ export async function setzeProfilProduktSchalter(
   if (akteur.system === 'user') {
     wer = 'user';
   } else if (akteur.identity_id) {
+    // P22-T277: Koordinator eines anderen Projekts setzt Schalter von B nur auf Projektebene und nur mit Freigabe der Ausweis-Grenze
+    // (Aufrufkontext koordinator_verwaltung === B, B nicht ausgenommen); global bleibt wie bisher.
+    const fremdVerwaltung = e.ebene === 'projekt' && !!rechtProjekt
+      && (await import('./agent-bezug.js')).aktuellerAgentAufruf()?.koordinator_verwaltung === rechtProjekt
+      && !(await import('./koordinator-projektverwaltung.js')).istKoordinatorVerwaltungAusgenommen(rechtProjekt);
     const r = await getPool().query(
-      "SELECT 1 FROM agent_identitaeten WHERE id=$1 AND ($2::text IS NULL OR project=$2) AND status='aktiv' AND rolle='koordinator'",
-      [akteur.identity_id, rechtProjekt]);
+      "SELECT 1 FROM agent_identitaeten WHERE id=$1 AND ($2::text IS NULL OR project=$2 OR $3::boolean) AND status='aktiv' AND rolle='koordinator'",
+      [akteur.identity_id, rechtProjekt, fremdVerwaltung]);
     if (!r.rows.length) throw new ProfilSchalterFehler('recht_fehlt');
     wer = akteur.identity_id;
     setter = akteur.identity_id;
+    herkunft = 'ausweis';
   } else if (akteur.legacy_koordinator && rechtProjekt) {
     // P22-T34: Legacy-Koordinator (Rolle/Namensmuster koordinator, Name gehoert keiner Token-Identitaet) wie Koordinator mit Ausweis.
     const agent = akteur.legacy_koordinator.trim();
@@ -438,15 +979,45 @@ export async function setzeProfilProduktSchalter(
     const eigene = await getPool().query('SELECT 1 FROM agent_identitaeten WHERE project=$1 AND agent_id=$2 LIMIT 1', [rechtProjekt, agent]);
     if (eigene.rows.length) throw new ProfilSchalterFehler('recht_fehlt');
     wer = 'legacy:' + agent;
+    herkunft = 'legacy_koordinator';
+    setterAgent = agent;
+  } else if (akteur.ohne_ausweis && rechtProjekt) {
+    // P22-T311 Notfall-Recht: nur mit Pflichtgrund, beiden Schaltern im Rechte-Projekt, Name ohne Ausweis-Identitaet, nicht 'alle'.
+    const agent = akteur.ohne_ausweis.trim();
+    if (!agent || e.funktion === 'alle') throw new ProfilSchalterFehler('recht_fehlt');
+    if (e.grund.trim().length < 10) throw new ProfilSchalterFehler('grund_fehlt');
+    const [mech, darf] = await Promise.all([leseProfilProduktSchalter(SCHALTER_STANDARD_FUNKTION, rechtProjekt),
+      leseProfilProduktSchalter('schalter_setzen_ohne_ausweis', rechtProjekt)]);
+    if (!mech.aktiv || !darf.aktiv) throw new ProfilSchalterFehler('ohne_ausweis_aus');
+    // Nachzug (Koordinator 08.11.2026): ein frueherer Name (Alias, agent_namens_aliase P22-T173) einer aktiven Ausweis-Identitaet
+    // zaehlt wie ihr Name. Lesefehler (Tabelle fehlt) -> Abbruch des Setzens, nie stillschweigend durchlassen.
+    const ausweis = await getPool().query(
+      `SELECT 1 FROM agent_identitaeten WHERE agent_id=$1 AND status='aktiv'
+       UNION ALL SELECT 1 FROM agent_namens_aliase a JOIN agent_identitaeten i ON i.id::text = a.identity_id
+        WHERE a.alter_name=$1 AND i.status='aktiv' LIMIT 1`, [agent]);
+    if (ausweis.rows.length) throw new ProfilSchalterFehler('recht_fehlt');
+    wer = 'ohne_ausweis:' + agent;
+    herkunft = 'ohne_ausweis';
+    setterAgent = agent;
   } else {
     throw new ProfilSchalterFehler('recht_fehlt');
   }
-  await getPool().query(
+  const altWert = e.funktion === 'reverse_pipeline_halt' ? null : (await getPool().query<{ aktiv: boolean }>(
+    "SELECT aktiv FROM agent_profil_schalter WHERE ebene=$1 AND COALESCE(project,'')=COALESCE($2,'') AND funktion=$3",
+    [e.ebene, project, e.funktion]).catch(() => ({ rows: [] as Array<{ aktiv: boolean }> }))).rows[0]?.aktiv ?? null;
+  if(e.funktion==='reverse_siedler3')throw new ProfilSchalterFehler('funktion_stillgelegt');
+  if(e.funktion==='reverse_pipeline_halt')await setzeReversePipelineHalt(getPool(),e.aktiv,e.grund.trim(),wer,setter);
+  else await getPool().query(
     `INSERT INTO agent_profil_schalter (ebene, project, funktion, aktiv, grund, gesetzt_von, setter_identity_id, gesetzt_am)
      VALUES ($1,$2,$3,$4,$5,$6,$7,NOW())
      ON CONFLICT (ebene, (COALESCE(project, '')), funktion) DO UPDATE SET aktiv=EXCLUDED.aktiv, grund=EXCLUDED.grund,
        gesetzt_von=EXCLUDED.gesetzt_von, setter_identity_id=EXCLUDED.setter_identity_id, gesetzt_am=EXCLUDED.gesetzt_am`,
     [e.ebene, project, e.funktion, e.aktiv, e.grund.trim(), wer, setter]);
+  // P22-T311: jede Aenderung projekt/global in den vorhandenen Schalter-Verlauf (Schema 182, ziel '-'); Fehler bricht das Setzen nie ab.
+  await getPool().query(
+    `INSERT INTO agent_profil_schalter_ziel_verlauf (ebene, project, ziel, funktion, alt, neu, grund, gesetzt_von, setter_identity_id, herkunft, setter_agent_id)
+     VALUES ($1, COALESCE($2,''), '-', $3, $4, $5, $6, $7, $8, $9, $10)`,
+    [e.ebene, project, e.funktion, altWert, e.aktiv, e.grund.trim(), wer, setter, herkunft, setterAgent]).catch(() => undefined);
   for (const hook of schalterGeschriebenHooks) { try { hook(); } catch { /* Puffer-Invalidierung darf das Schreiben nie scheitern lassen */ } }
   return leseProfilProduktSchalter(e.funktion === 'alle' ? 'profilverwaltung' : e.funktion, project);
 }

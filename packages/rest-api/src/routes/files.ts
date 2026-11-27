@@ -119,6 +119,9 @@ export async function filesRoutes(fastify: FastifyInstance): Promise<void> {
       replace?: string;
       /** search_replace: alle Vorkommen ersetzen (Default false = Suchtext muss genau einmal vorkommen) */
       replace_all?: boolean;
+      /** P6-T54: search ist ein Regex (Ersatz mit $1, $<name>); flags i/m/s/u/y. */
+      regex?: boolean;
+      flags?: string;
       new_path?: string;
       agent_id?: string;
       /** P15-T17 E-b: Syntaxbefund quittieren, NUR bei absichtlich fehlerhaftem Inhalt (Pflichtgrund). */
@@ -136,6 +139,8 @@ export async function filesRoutes(fastify: FastifyInstance): Promise<void> {
       search,
       replace,
       replace_all,
+      regex,
+      flags,
       new_path,
       agent_id,
       quittieren,
@@ -268,7 +273,8 @@ export async function filesRoutes(fastify: FastifyInstance): Promise<void> {
           }
           // P15-T10: ohne replace_all muss der Suchtext genau einmal vorkommen — sonst nichts schreiben
           // (409 bei Mehrdeutigkeit, 404 wenn er nicht vorkommt; vorher: alle ersetzt bzw. success:true).
-          const sr = searchReplaceEindeutig(currentContent, search, replace, replace_all === true);
+          const sr = searchReplaceEindeutig(currentContent, search, replace, replace_all === true,
+            { regex: regex === true, flags: typeof flags === 'string' ? flags : undefined });
           if (!sr.ok) {
             return reply.status(sr.count === 0 ? 404 : 409).send({
               success: false,

@@ -10,6 +10,7 @@
  *   - completeSpecialistJob(id, res)      → void (inkl. NOTIFY)
  *   - waitForSpecialistJob(id, ms)        → SpecialistJobResult
  *   - expirePendingSpecialistJobs(maxSec) → number
+ *   - gibVerwaisteZustellJobsFrei(identity, host, daemonId) → string[] (P22-T144)
  *
  * NEBENEFFEKTE:
  *   - PostgreSQL: INSERT/UPDATE auf specialist_jobs
@@ -32,7 +33,11 @@ export type SpecialistAction =
   // den Rotations-Marker auf dem Rechner, auf dem der Wrapper laeuft.
   | 'rotate'
   // P22-T6: Nachricht an einen Agenten im Runtime-Container zustellen (Container-Daemon -> Wrapper -> Modell).
-  | 'zustellen';
+  | 'zustellen'
+  // P22-T116: Debug/Steuerung der Runtime-Agenten (runtime-agenten-steuerung.ts): Log lesen, Prozessliste, Signal an PID.
+  | 'log_lesen'
+  | 'prozesse'
+  | 'prozess_signal';
 
 export interface SpecialistJobRow {
   actor_identity_id?: string | null;
@@ -87,7 +92,13 @@ function formatResult(row: SpecialistJobRow): SpecialistJobResult {
  * Reiht einen Specialist-Job ein. NOTIFY auf 'specialist_job_created' kommt
  * automatisch via Trigger.
  */
-export async function enqueueSpecialistJob(args: {
+// P22-T202: serialisiert gegen die explizite API-Wahl; Stop/Zustellung bleiben unveraendert.
+export async function enqueueSpecialistJob(args: { project: string; action: SpecialistAction; args: Record<string, unknown> }): Promise<{ id: string }> {
+  const { mitCliStartSperre } = await import('./api-agent-auswahl.js');
+  return mitCliStartSperre(args.project, args.action, args.args, () => reiheSpecialistJobEin(args));
+}
+
+async function reiheSpecialistJobEin(args: {
   project: string;
   action: SpecialistAction;
   args: Record<string, unknown>;
@@ -136,6 +147,7 @@ export async function enqueueSpecialistJob(args: {
     const res = await pool.query<{ id: string }>(
       'INSERT INTO specialist_jobs(project,action,args,actor_identity_id,target_identity_id) VALUES($1,$2,$3::jsonb,$4,$5) RETURNING id',
       [args.project,args.action,JSON.stringify(jobArgs),aktuelleAgentIdentityId(args.project),targetIdentity]);
+    await merkeStartOrtAusJobSicher(args.project, args.action, jobArgs, null, 'specialist_jobs:auftrag');
     return { id: res.rows[0].id };
   }
   const res = await pool.query<{ id: string }>(
@@ -144,7 +156,19 @@ export async function enqueueSpecialistJob(args: {
      RETURNING id`,
     [args.project, args.action, JSON.stringify(jobArgs)],
   );
+  await merkeStartOrtAusJobSicher(args.project, args.action, jobArgs, null, 'specialist_jobs:auftrag');
   return { id: res.rows[0].id };
+}
+
+/** P22-T113: Startort aus dem Job merken (Schalter agent_start_ort; lazy gegen Importzyklen, wirft nie). */
+async function merkeStartOrtAusJobSicher(project: string, action: string, jobArgs: Record<string, unknown>, hostname: string | null, quelle: string): Promise<void> {
+  try {
+    const { merkeStartOrtAusJob } = await import('./agent-start-ort.js');
+    await merkeStartOrtAusJob({ project, action, args: jobArgs, hostname, quelle });
+    // P22-T117 (R4): beim Enqueue NUR die Startabsicht (plattform_modell_absicht); das Laufmodell schreibt completeSpecialistJob
+    // erst nach bestaetigtem Start. Schalter plattform_agent_modellwechsel; wirft nie.
+    await (await import('./plattform-agent-modellwechsel.js')).merkeModellAbsicht({ project, action, args: jobArgs });
+  } catch { /* Zusatzinformation, nie ein Startfehler */ }
 }
 
 /** P22-T6: Runtimes, deren Container-Daemon Spezialisten-Jobs ausfuehrt (args.target_runtime). */
@@ -193,6 +217,8 @@ export async function claimPendingSpecialistJob(
       [daemonId, job.id],
     );
     await client.query('COMMIT');
+    // P22-T113: PC-Daemon claimt -> Hostname als Startziel (Container-Jobs tragen ihre Runtime schon seit dem Auftrag).
+    if (!runtime && hostname) await merkeStartOrtAusJobSicher(project, job.action, (job.args ?? {}) as Record<string, unknown>, hostname, 'specialist_jobs:claim');
     return upd.rows[0];
   } catch (err) {
     try { await client.query('ROLLBACK'); } catch { /* ignore */ }
@@ -210,7 +236,7 @@ export async function completeSpecialistJob(
   completion: SpecialistJobCompletion,
 ): Promise<void> {
   const pool = getPool();
-  await pool.query(
+  const upd = await pool.query(
     `UPDATE specialist_jobs
      SET status = $2,
          result = $3::jsonb,
@@ -218,7 +244,8 @@ export async function completeSpecialistJob(
          message = $5,
          completed_at = NOW(),
          updated_at = NOW()
-     WHERE id = $1`,
+     WHERE id = $1
+     RETURNING project, action, args, target_identity_id`,
     [
       id,
       completion.status,
@@ -227,6 +254,14 @@ export async function completeSpecialistJob(
       completion.message ?? null,
     ],
   );
+  // P22-T117 (R4): Modell erst nach bestaetigtem Start an die Laufgeneration binden (spawn/spawn_batch, auch Namensstarts). Wirft nie.
+  const row = (upd.rows[0] ?? null) as { project: string; action: string; args: Record<string, unknown>; target_identity_id: string | null } | null;
+  if (row && completion.status === 'done' && (row.action === 'spawn' || row.action === 'spawn_batch')) {
+    try {
+      await (await import('./plattform-agent-modellwechsel.js')).merkeAusweisModellNachStart({ id, project: row.project, action: row.action,
+        args: row.args ?? {}, target_identity_id: row.target_identity_id ?? null, result: completion.result ?? null });
+    } catch { /* Zusatzinformation, nie ein Abschlussfehler */ }
+  }
   await pool.query(`SELECT pg_notify($1, $2)`, [doneChannelForJob(id), completion.status]);
 }
 
@@ -311,4 +346,30 @@ export async function expirePendingSpecialistJobs(maxAgeSec: number = 30): Promi
     await pool.query(`SELECT pg_notify($1, $2)`, [doneChannelForJob(row.id), 'rejected']);
   }
   return res.rows.length;
+}
+
+/**
+ * P22-T144 (Befund thought 8ec16245): Zustell-Jobs einer Identitaet, die ein abgeloester Daemon desselben Hosts geclaimt hat und
+ * nie abschliessen wird (Daemon-Neustart waehrend der Uebergabe), auf failed 'daemon_neugestartet' setzen und den Wartenden
+ * wecken. Sonst haelt waitForSpecialistJob die Identitaet bis zur Turnfrist fest (Vorfall: 10 min). Rueckgabe: Job-IDs.
+ */
+export async function gibVerwaisteZustellJobsFrei(identityId: string, host: string, daemonId: string): Promise<string[]> {
+  const pool = getPool();
+  const res = await pool.query<{ id: string }>(
+    `UPDATE specialist_jobs
+     SET status = 'failed',
+         error = 'daemon_neugestartet',
+         message = 'Zustell-Job eines abgeloesten Daemons freigegeben (P22-T144)',
+         completed_at = NOW(),
+         updated_at = NOW()
+     WHERE action = 'zustellen' AND status = 'running'
+       AND args->>'identity_id' = $1 AND args->>'target_hostname' = $2
+       AND claimed_by IS DISTINCT FROM $3
+     RETURNING id`,
+    [identityId, host, daemonId],
+  );
+  for (const row of res.rows) {
+    await pool.query(`SELECT pg_notify($1, $2)`, [doneChannelForJob(row.id), 'failed']);
+  }
+  return res.rows.map((r) => r.id);
 }

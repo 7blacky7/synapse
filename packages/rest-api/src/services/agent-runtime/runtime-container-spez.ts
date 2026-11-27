@@ -11,7 +11,41 @@
  * den Drivern seinen bisherigen Weg (tail -f, Installation per setup).
  */
 import type Docker from 'dockerode';
-import { leseRuntimeUeberwachungWerte, type RuntimeUeberwachungWerte } from '@synapse/core';
+import { leseRuntimeUeberwachungWerte, knotenAuftragSchalter, registriereInternQuelle, type RuntimeUeberwachungWerte } from '@synapse/core';
+
+/**
+ * P24-T18 (User 26.11.2026): Schalter runtime_server_aus (Produkt-Schalter, global, Standard AUS). AN = auf diesem Server
+ * (API-Prozess, lokaler Docker) werden keine Agenten-Runtime-Container angelegt oder gestartet. Lesestelle: ensureContainer
+ * der Driver (setup, start, Nachrichten, Terminal, Ueberwachungs-Neustart). Wirkt nur auf den lokalen Docker der API -
+ * Pruefknoten und Runtimes auf Tray-Knoten laufen ueber work_jobs und sind nicht betroffen. Laufende Container werden nicht
+ * gestoppt. Debug: intern(status) Quelle runtime_server (geprueft/gesperrt/letzter).
+ */
+export class RuntimeServerAusError extends Error {
+  readonly code = 'runtime_server_aus';
+  constructor(runtime: string) {
+    super(`runtime_server_aus: Agenten-Runtime '${runtime}' auf dem Synapse-Server deaktiviert (Produkt-Schalter runtime_server_aus AN). Runtimes auf anderen Rechnern sind davon nicht betroffen.`);
+    this.name = 'RuntimeServerAusError';
+  }
+}
+const runtimeServerZaehler = { geprueft: 0, gesperrt: 0, letzter: null as null | { runtime: string; zeit: string; gesperrt: boolean } };
+let runtimeServerQuelle = false;
+export function runtimeServerZustand(): Record<string, unknown> { return { ...runtimeServerZaehler }; }
+
+/** Wirft RuntimeServerAusError, wenn der Schalter AN ist. Lesefehler -> AUS (Bestand). */
+export async function pruefeRuntimeServerFreigabe(runtime: string, schalter: () => Promise<boolean> = () => knotenAuftragSchalter('runtime_server_aus')): Promise<void> {
+  if (!runtimeServerQuelle) {
+    runtimeServerQuelle = true;
+    try { registriereInternQuelle('runtime_server', () => runtimeServerZustand()); } catch { /* Diagnose optional */ }
+  }
+  runtimeServerZaehler.geprueft++;
+  const aus = await schalter();
+  runtimeServerZaehler.letzter = { runtime, zeit: new Date().toISOString(), gesperrt: aus };
+  if (aus) {
+    runtimeServerZaehler.gesperrt++;
+    console.error(`[runtime_server_aus] ${runtime}: Start/Anlage auf dem Server abgelehnt (Schalter AN)`);
+    throw new RuntimeServerAusError(runtime);
+  }
+}
 
 export const AGENT_RUNTIME_IMAGE_NAME = 'synapse-agent-runtime';
 export const AGENT_RUNTIME_IMAGE_LABEL = 'agent-runtime';

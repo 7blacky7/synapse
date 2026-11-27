@@ -77,6 +77,27 @@ async function usableNode(
   ) ?? null;
 }
 
+/**
+ * P22-T341 (a): Grund fuer 403 node_not_usable, damit der Knoten-Agent und das Log zeigen, WARUM (vorher 14943x ohne Grund;
+ * Ursache war ein veralteter Heartbeat -> effectiveStatus failed). Keine Geheimnisse, nur Kategorien.
+ */
+async function unusableGrund(
+  auth: AuthTokenRow | null,
+  nodeId: string,
+  deps: EmbeddingNodeRouteDependencies,
+): Promise<string> {
+  if (!tokenAllowsNode(auth, nodeId)) return 'token_scope';
+  try {
+    const node = (await listEmbeddingNodes(deps.db)).find((n) => n.node_id === nodeId);
+    if (!node) return 'nicht_registriert';
+    if (node.service_token_hash !== auth!.token_hash) return 'token_veraltet';
+    if (node.compatibilityProblems.length) return `inkompatibel:${node.compatibilityProblems.join(',')}`;
+    return `status:${node.effectiveStatus}`;
+  } catch {
+    return 'unbekannt';
+  }
+}
+
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
 function validRegistration(input: EmbeddingNodeRegistration): boolean {
@@ -240,7 +261,7 @@ export function createEmbeddingNodeRoutes(
           return reply.code(403).send({ success: false, error: 'node_token_mismatch' });
         }
         try { parseComputeNodeExtension(input, input.nodeId); }
-        catch { return reply.code(400).send({ success: false, error: 'invalid_node_resources' }); }
+        catch (e) { return reply.code(400).send({ success: false, error: 'invalid_node_resources', grund: e instanceof Error ? e.message.slice(0, 300) : String(e).slice(0, 300) }); }
         const reference = await getEmbeddingReferenceContract();
         // ⚠⚠ HIER STAND BIS ZUM 01.08.2026 AUCH EINE FREI-SCHWELLE, UND SIE WAR DIE
         // VIERTE UND LETZTE STELLE DERSELBEN FALLE.
@@ -323,7 +344,7 @@ export function createEmbeddingNodeRoutes(
           return reply.code(400).send({ success: false, error: 'invalid_heartbeat' });
         }
         try { parseComputeNodeExtension(body, nodeId); }
-        catch { return reply.code(400).send({ success: false, error: 'invalid_node_resources' }); }
+        catch (e) { return reply.code(400).send({ success: false, error: 'invalid_node_resources', grund: e instanceof Error ? e.message.slice(0, 300) : String(e).slice(0, 300) }); }
         if(body.controlObservation!==undefined&&apiCapabilitiesForClient(request.headers[API_CONTRACT_HEADER])?.features.includes('compute_control')){
           try{parseComputeControlObservation(body.controlObservation);}catch{return reply.code(400).send({success:false,error:'invalid_control_observation'});}
         }
@@ -358,7 +379,7 @@ export function createEmbeddingNodeRoutes(
         const { nodeId } = request.params;
         const auth = await principal(request, deps);
         const node = await usableNode(auth, nodeId, deps);
-        if (!node) return reply.code(403).send({ success: false, error: 'node_not_usable' });
+        if (!node) return reply.code(403).send({ success: false, error: 'node_not_usable', grund: await unusableGrund(auth, nodeId, deps) });
         const control=await controlFields(node,request);
         if('control' in control){
           if(request.body?.bootId!==node.boot_id)return reply.code(409).send({success:false,error:'control_boot_mismatch'});
@@ -414,7 +435,7 @@ export function createEmbeddingNodeRoutes(
         const { nodeId, chunkId } = request.params;
         const auth = await principal(request, deps);
         const node = await usableNode(auth, nodeId, deps);
-        if (!node) return reply.code(403).send({ success: false, error: 'node_not_usable' });
+        if (!node) return reply.code(403).send({ success: false, error: 'node_not_usable', grund: await unusableGrund(auth, nodeId, deps) });
         const {
           claimToken, contentHash, vector, model, modelDigest, quantization,
           nativeDimension, targetDimension, numCtx,
@@ -474,7 +495,7 @@ export function createEmbeddingNodeRoutes(
         const { nodeId } = request.params;
         const auth = await principal(request, deps);
         const node = await usableNode(auth, nodeId, deps);
-        if (!node) return reply.code(403).send({ success: false, error: 'node_not_usable' });
+        if (!node) return reply.code(403).send({ success: false, error: 'node_not_usable', grund: await unusableGrund(auth, nodeId, deps) });
         const body = request.body ?? {};
         const items = Array.isArray(body.items) ? body.items : [];
         const itemsOk = items.length > 0 && items.length <= MAX_STAPEL && items.every((i) =>

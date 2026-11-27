@@ -18,6 +18,7 @@ import { getPool } from '../db/client.js';
 import { aktuellerAgentPrincipal, type IdentitaetsAgentPrincipal } from './agent-bezug.js';
 import type { AusloeserHinweis, HinweisKontext, HinweisQuelle } from './ausloeser-hinweise.js';
 import { leseAusweisKern } from './agent-profil-schalter.js';
+import { aliaseZwischenRevisionen } from './agent-namens-alias.js';
 import {
   W12_DIENSTE, W12NichtUmgesetzt, formatiereProfilUpdate,
   type FortsetzungsInfo, type GebundeneTask, type ProfilBlock, type ProfilDiff, type ProfilDiffArt, type ProfilDiffEintrag,
@@ -28,6 +29,8 @@ export const PROFIL_UPDATE_QUELLE_ID = 'w1b.profil_update';
 /** Der Zustelltext wird von der Registry auf 240 Zeichen gekuerzt; Rest-Hinweis passt dann noch hinein. */
 export const PROFIL_UPDATE_HINWEIS_ZEICHEN = 190;
 const MAX_TASKS = 20;
+/** P22-T139: profil_lesen liest offene und erledigte gebundene Tasks in einer Abfrage. */
+const MAX_TASKS_PROFIL = 200;
 
 const istObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 const strList = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []);
@@ -200,6 +203,10 @@ export async function berechneDiff(identity_id: string, von_revision: number | n
     eintraege.push({ bereich: 'typ', art: 'geaendert', schluessel: tb?.schluessel ?? ta?.schluessel ?? 'typ', text });
   }
   if (ra.persona !== rb.persona) eintraege.push({ bereich: 'sonstiges', art: 'geaendert', schluessel: 'persona', text: 'Persona geaendert' });
+  // P22-T173: Umbenennung (eigene Profil-Revision mit gleichem Inhalt) als Eintrag 'Name alt -> neu'.
+  for (const a of await aliaseZwischenRevisionen(identity_id, von_revision ?? 0, nach_revision)) {
+    eintraege.push({ bereich: 'sonstiges', art: 'geaendert', schluessel: 'name', text: `Name ${a.alter_name} -> ${a.neuer_name}` });
+  }
   const p = await getPool().query<{ project: string }>('SELECT project FROM agent_identitaeten WHERE id=$1', [identity_id]);
   const project = p.rows[0]?.project ?? '';
   if (project) {
@@ -240,12 +247,22 @@ export async function profilBlock(identity_id: string): Promise<ProfilBlock> {
 
 /** W12-C: plan_task_bindungen mit identity_id (art identitaet oder Team-Mitglied); erledigte Tasks entfallen. */
 export async function gebundeneTasks(project: string, identity_id: string): Promise<GebundeneTask[]> {
+  return leseGebundeneTasks(project, identity_id, false, MAX_TASKS);
+}
+
+/** P22-T139: dieselbe Abfrage fuer profil_lesen, offene und erledigte (status done) Tasks getrennt. */
+export async function gebundeneTasksGetrennt(project: string, identity_id: string): Promise<{ offen: GebundeneTask[]; erledigt: GebundeneTask[] }> {
+  const alle = await leseGebundeneTasks(project, identity_id, true, MAX_TASKS_PROFIL);
+  return { offen: alle.filter((t) => t.status !== 'done'), erledigt: alle.filter((t) => t.status === 'done') };
+}
+
+async function leseGebundeneTasks(project: string, identity_id: string, mitErledigten: boolean, limit: number): Promise<GebundeneTask[]> {
   const r = await getPool().query<{ task_id: string; art: string; kurz: string | null; titel: string | null; status: string | null }>(
     `SELECT b.task_id, b.art, t.task->>'kurz_id' AS kurz, t.task->>'title' AS titel, t.task->>'status' AS status
        FROM plan_task_bindungen b
        LEFT JOIN LATERAL (SELECT x.task FROM plan_tasks x WHERE x.project = b.project AND (x.id = b.task_id OR x.task->>'kurz_id' = b.task_id) LIMIT 1) t ON true
-      WHERE b.project=$1 AND $2 = ANY(b.identity_ids) AND COALESCE(t.task->>'status', '') <> 'done'
-      ORDER BY b.gesetzt_am DESC LIMIT ${MAX_TASKS}`, [project, identity_id]);
+      WHERE b.project=$1 AND $2 = ANY(b.identity_ids)${mitErledigten ? '' : " AND COALESCE(t.task->>'status', '') <> 'done'"}
+      ORDER BY b.gesetzt_am DESC LIMIT ${limit}`, [project, identity_id]);
   return r.rows.map((z): GebundeneTask => ({
     task_id: z.task_id, kurz_id: z.kurz ?? null, titel: z.titel ?? null, status: z.status ?? null, art: z.art === 'team' ? 'team' : 'identitaet',
   }));
@@ -361,7 +378,11 @@ export async function baueFortsetzungsErgaenzung(p: IdentitaetsAgentPrincipal, o
   } catch { /* Profilblock ist Zugabe */ }
   try {
     const t = await gebundeneTasks(p.project, p.identity_id);
-    if (t.length) out.gebundene_tasks = t;
+    // P10-T88 N1: mit Schalter task_pins vorhandene Arbeit frueherer Agenten (Pins) an jeder gebundenen Task; AUS = unveraendert.
+    const { ergaenzeTaskPins } = await import('./task-pins.js');
+    // P22-T287 S3b (H5): Ziel ausdruecklich = diese Identitaet (nicht der Aufrufkontext).
+    const mitPins = await ergaenzeTaskPins(p.project, t as unknown as Array<Record<string, unknown>>, 'task_id', { identity_id: p.identity_id });
+    if (t.length) out.gebundene_tasks = (mitPins?.tasks ?? t) as unknown as typeof t;
   } catch { /* Zugabe */ }
   // Profil-Channels gehoeren zum Profilblock: im selben Lauf nicht erneut (Beitritt ist idempotent und wurde schon gemeldet).
   if (abgleich) {

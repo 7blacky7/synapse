@@ -380,20 +380,23 @@ function searchReplaceRoh(
  * Startpositionen aller Vorkommen eines Suchstrings (gleiche Logik wie searchReplace: exakt zuerst,
  * Whitespace-tolerant nur ohne exakten Treffer — P15-T34).
  */
-function trefferPositionen(content: string, search: string): number[] {
+/** P22-T198: dieselben exakten/toleranten Treffer inkl. ENDE fuer die Co-Edit-Projektion. */
+export function findeSuchBereiche(content: string, search: string): Array<{ start: number; end: number }> {
   if (!search) return [];
-  const exakt: number[] = [];
-  for (let i = content.indexOf(search); i !== -1; i = content.indexOf(search, i + search.length)) exakt.push(i);
+  const exakt: Array<{ start: number; end: number }> = [];
+  for (let i = content.indexOf(search); i !== -1; i = content.indexOf(search, i + search.length))
+    exakt.push({ start: i, end: i + search.length });
   if (exakt.length > 0) return exakt;
   const escapedSearch = search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const flexibleSearch = escapedSearch.replace(/[ \t]+/g, '[ \\t]+');
   try {
-    const positionen = Array.from(content.matchAll(new RegExp(flexibleSearch, 'g')), (m) => m.index ?? 0);
-    if (positionen.length > 0) return positionen;
-  } catch {
-    // Ungültiger Regex — kein toleranter Treffer
-  }
-  return [];
+    return Array.from(content.matchAll(new RegExp(flexibleSearch, 'g')), m => ({
+      start: m.index ?? 0, end: (m.index ?? 0) + m[0].length,
+    }));
+  } catch { return []; }
+}
+function trefferPositionen(content: string, search: string): number[] {
+  return findeSuchBereiche(content, search).map(treffer => treffer.start);
 }
 
 /** 1-basierte Zeilennummern zu aufsteigenden Zeichenpositionen. */
@@ -435,6 +438,8 @@ export function findeTreffer(
   return { count: positionen.length, lines: zeilenZuPositionen(content, positionen), suche, ersatz };
 }
 
+import { regexErsetzen } from './regex-ersetzung.js';
+
 /**
  * Handlungsleitende Fehlermeldung fuer einen search_replace-Suchtext, der nicht genau einmal
  * vorkommt (P15-T10). Nennt Trefferzahl und Zeilen und was der Agent tun soll.
@@ -458,8 +463,14 @@ export function searchReplaceEindeutig(
   content: string,
   search: string,
   replace: string,
-  replaceAll = false
+  replaceAll = false,
+  regex?: { regex?: boolean; flags?: string } | null
 ): { ok: boolean; content: string; count: number; lines: number[]; error?: string; fuzzyMatches?: FuzzyMatch[] } {
+  // P6-T54: regex:true -> regex-ersetzung.ts (Zeitlimit, Gruppen im Ersatz); sonst woertlich wie bisher.
+  if (regex?.regex === true) {
+    const rx = regexErsetzen(content, search, replace, { flags: regex.flags, replaceAll });
+    return { ok: rx.ok, content: rx.content, count: rx.count, lines: rx.lines, ...(rx.error ? { error: rx.error } : {}) };
+  }
   const treffer = findeTreffer(content, search, replace);
   if (treffer.count === 0) {
     return { ok: false, content, count: 0, lines: [], error: trefferFehlerMeldung(0, [], search), fuzzyMatches: findSimilarLines(content, search) };
@@ -499,6 +510,10 @@ export interface BatchEdit {
   search: string;
   replace: string;
   replace_all?: boolean;
+  /** P6-T54: search ist ein regulaerer Ausdruck (regex-ersetzung.ts; Ersatz mit $1 usw.). Ohne regex bleibt alles woertlich. */
+  regex?: boolean;
+  /** P6-T54: Regex-Flags i, m, s, u, y (g setzt files selbst). */
+  flags?: string;
 }
 
 /**
@@ -555,6 +570,19 @@ export function searchReplaceBatch(
   for (let i = 0; i < edits.length; i++) {
     const edit = edits[i];
     const search_preview = edit.search.slice(0, 80);
+    // P6-T54: Regex-Edit (atomar wie die woertlichen Edits; Fehler nennt Code, Trefferzahl und Zeilen).
+    if (edit.regex === true) {
+      const rx = regexErsetzen(current, edit.search, edit.replace, { flags: edit.flags, replaceAll: edit.replace_all === true });
+      if (!rx.ok) {
+        const reason = rx.code === 'multiple_matches' ? 'multiple_matches' : 'no_match';
+        failed.push({ index: i, search_preview, reason, count: rx.count, lines: rx.lines, message: `Edit ${i}: ${rx.error}` });
+        warnings.push({ index: i, search_preview, reason: rx.code === 'multiple_matches' ? `multiple_matches (${rx.count} occurrences)` : (rx.code ?? 'no_match') });
+        continue;
+      }
+      current = rx.content;
+      applied++;
+      continue;
+    }
     // Dieselbe Trefferlogik wie searchReplace (Whitespace-tolerant, CRLF-Variante).
     const treffer = findeTreffer(current, edit.search, edit.replace);
     if (treffer.count === 0 || (treffer.count > 1 && !edit.replace_all)) {

@@ -31,6 +31,7 @@ import type { WrapperStatusRow } from '@synapse/core';
 import { readStatus, removeSpecialist } from '@synapse/agents';
 import type { WatcherManager } from './manager.js';
 import { registriereSkillsProxy,istLoopback } from './skills-proxy.js';
+import { registriereModInbox } from './mod-inbox.js';
 import type { ApiWeiterleitung } from './api-weiterleitung.js';
 // P9-T27 letzter Schritt: im API-Weg (Daemon ohne DATABASE_URL) holen die Tray-Endpunkte alles ueber die API.
 import { daemonJobsWeg } from './daemon-jobs-api.js';
@@ -151,6 +152,18 @@ export function buildApi(opts: BuildApiOptions): FastifyInstance {
     if(!manager.get(req.params.name))return reply.code(404).send({success:false,error:'projekt_unbekannt'});
     const state=await manager.assetSync.status(req.params.name);
     return {success:true,...(state??{modus:'aus'})};
+  });
+
+  // P22-T240 (d): Aufraeumwerkzeug des Asset-Sync-Zustandsordners (pc-before-install-Duplikate, verwaiste Temp-Dateien).
+  // Nur lokal. Standard Vorschau; Loeschen nur mit {ausfuehren:true, bestaetigt:true} (USER-FREIGABE). limit = max. Dateien je Lauf.
+  app.post<{Params:{name:string};Body:{ausfuehren?:unknown;bestaetigt?:unknown;limit?:unknown}}>('/projects/:name/asset-sync/aufraeumen',async(req,reply)=>{
+    if(!istLoopback(req.ip)||req.headers.origin!==undefined)return reply.code(403).send({success:false,error:'nur_lokal'});
+    if(!manager.get(req.params.name))return reply.code(404).send({success:false,error:'projekt_unbekannt'});
+    const b=req.body??{},limit=typeof b.limit==='number'&&Number.isSafeInteger(b.limit)&&b.limit>0?b.limit:undefined;
+    if(b.ausfuehren===true&&b.bestaetigt!==true)return reply.code(400).send({success:false,error:'bestaetigung_fehlt',hinweis:'Ausfuehren braucht bestaetigt:true (User-Freigabe).'});
+    const r=await manager.assetSync.aufraeumen(req.params.name,{ausfuehren:b.ausfuehren===true,bestaetigt:b.bestaetigt===true,limit});
+    if(!r)return reply.code(409).send({success:false,error:'asset_sync_nicht_verwaltet'});
+    return {success:true,...r};
   });
 
   // ---- GET /reverse/status -----------------------------------------------
@@ -679,6 +692,10 @@ export function buildApi(opts: BuildApiOptions): FastifyInstance {
   // ---- POST /skills/:aktion ----------------------------------------------
   // Skill-DB fuer lokale Werkzeuge (skill-db.mjs, Hooks) mit dem Daemon-Token (P12-T19).
   registriereSkillsProxy(app);
+
+  // ---- P22-T134: Mod-Inbox (nur lokal) ------------------------------------
+  // Claude-Code-Mods interaktiver Sitzungen holen hier Nachrichten ab und quittieren den Turnstart (mod-inbox.ts).
+  registriereModInbox(app);
 
   // ---- 404-Fallback -------------------------------------------------------
   app.setNotFoundHandler((_req, reply) => {

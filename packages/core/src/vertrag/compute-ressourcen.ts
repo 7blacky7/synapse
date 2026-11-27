@@ -69,7 +69,13 @@ function measurement(raw: unknown, receivedAt: string, env: ApiVertragUmgebung, 
   if (!['unknown','measured','estimated'].includes(String(quality))) throw new TypeError('Ungültige Messqualität');
   const measuredAt = a.measuredAt === undefined || a.measuredAt === null ? null : String(a.measuredAt);
   const measuredMs = measuredAt === null ? NaN : Date.parse(measuredAt);
-  if (measuredAt !== null && (!Number.isFinite(measuredMs) || measuredMs > Date.parse(receivedAt))) throw new TypeError('Ungültige Messzeit');
+  // P24-T17: Uhrenversatz Knoten/Server tolerieren (Live-Befund 26.11.2026: wenige ms Vorlauf des PCs -> invalid_node_resources).
+  // Einstellwert SYNAPSE_COMPUTE_TELEMETRY_SKEW_MS (Standard 5000, 0 = ohne Toleranz).
+  const skewRoh = Number(env.SYNAPSE_COMPUTE_TELEMETRY_SKEW_MS);
+  const skew = Number.isFinite(skewRoh) && skewRoh >= 0 ? skewRoh : 5000;
+  if (measuredAt !== null && (!Number.isFinite(measuredMs) || measuredMs > Date.parse(receivedAt) + skew)) {
+    throw new TypeError(`Ungültige Messzeit (measuredAt ${measuredAt} liegt mehr als ${skew} ms nach der Serverzeit ${receivedAt})`);
+  }
   if (value !== null && (scope === null || measuredAt === null || quality === 'unknown')) throw new TypeError('Messwert ohne Herkunft');
   const ttl = Number(env.SYNAPSE_COMPUTE_TELEMETRY_MAX_AGE_MS);
   const freshness = value === null || !Number.isFinite(measuredMs) || !(ttl > 0) ? 'unknown'

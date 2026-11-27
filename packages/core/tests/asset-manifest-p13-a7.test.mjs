@@ -10,6 +10,7 @@ import {AssetManifestKern} from '../dist/services/asset-manifest.js';
 import {AssetUploadKern} from '../dist/services/asset-upload.js';
 import {AssetSpeicher} from '../dist/services/asset-speicher.js';
 import {ladeAssetKonfiguration} from '../dist/config/asset-konfig.js';
+import {zieheSpaltenNach} from './_helfer/privatschema-spalten.mjs';
 const pg=createRequire(new URL('../package.json',import.meta.url))('pg');
 const schema='p13_a7_'+randomUUID().replaceAll('-','');
 const ctx={bereich:'projekt',ziel_ref:'p13_a7',host_id:'daemon_test'};
@@ -24,10 +25,13 @@ async function connection(){
 }
 before(async()=>{
  admin=await connection();await admin.query('CREATE SCHEMA '+schema);await admin.query('SET search_path TO '+schema+',public');
- for(const file of ['95_asset_intel.sql','96_asset_transport.sql','98_asset_upload.sql','99_asset_manifest.sql']){
+ // (angepasst P25-T10, P13-T29: ziel_belegt legt einen Konflikteingang an; ohne 100 landete er in public.asset_konflikt_eingaenge -> FK-Fehler)
+ for(const file of ['95_asset_intel.sql','96_asset_transport.sql','98_asset_upload.sql','99_asset_manifest.sql','100_asset_konflikte.sql']){
   const sql=await fs.readFile(new URL('../src/db/schema-sql/'+file,import.meta.url),'utf8');await admin.query(sql);
   await admin.query(sql); // idempotent mirror DDL
  }
+ // (angepasst P25-T10, Handliste ohne spaetere Spalten, z. B. asset_revisionen.restore_until aus P13-T29): Spalten aus public nachziehen.
+ await zieheSpaltenNach(admin,schema);
  root=await fs.mkdtemp(join(tmpdir(),'p13-a7-'));
  cfg=ladeAssetKonfiguration({SYNAPSE_ASSET_ENABLED:'1',SYNAPSE_PROJEKTE_ROOT:root});
  db={connect:connection,async query(s,v){const c=await connection();try{return await c.query(s,v);}finally{await c.release();}}};
@@ -43,6 +47,17 @@ async function bytes(id,revision,c=ctx){const r=await upload().bytes(c,{asset_id
 const input=(v,extra={})=>({event_id:randomUUID(),asset_id:v.asset_id,basis_revision:v.revision,...extra});
 test('A7 feature is absent on deployed baseline (positive counterpart here)',()=>{
  assert.equal(typeof AssetManifestKern,'function');assert.equal(typeof AssetSpeicher.prototype.mutierePfad,'function');
+});
+// P22-T252 User 33047/33049: PC offline -> Tombstone bleibt im Delta, eine andere Veröffentlichung läuft weiter.
+test('P22-T252 Offline-Löschauftrag blockiert unabhängige Veröffentlichung nicht',async()=>{
+ const m=manifest(), before=await m.manifest(ctx), original=await put('t252/offline.png','offline-t252');
+ const deleted=await m.mutieren(ctx,'loeschen',input(original));
+ const other=await put('t252/parallel.png','parallel-t252');
+ assert.ok(other.asset_id,'P22-T252 unabhängiges Asset veröffentlicht');
+ assert.equal(await bytes(other.asset_id,other.revision),'parallel-t252','P22-T252 Veröffentlichung lesbar');
+ const delta=await m.aenderungen(ctx,{cursor:before.aenderungs_cursor});
+ assert.ok(delta.eintraege.some(e=>e.asset_id===original.asset_id&&e.metadaten.deleted_at),'P22-T252 Tombstone nach Offline-Zeit im Delta');
+ assert.ok(deleted.deleted_at,'P22-T252 Löschung gespeichert');
 });
 test('explicit rename keeps ID, requires old path, no byte upload, revision readers preserved',async()=>{
  const v=await put('rename/from.png','rename-bytes'),s=new AssetSpeicher({konfiguration:cfg});

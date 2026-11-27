@@ -1,6 +1,7 @@
 /** P18-T43: persistente Planung im vorhandenen Executor-Takt; keine eigene Queue.
  * Nur gespeicherte Reverse-Dateien. Keine Projektbytes, Originale oder XP-Arbeitsordner.
  * Jeder Schreibschritt 1 Zeile/TX, eigene Hash-/Policy-Fences, keine Löschung alter Läufe. */
+import {fordereReverseAdmission,leseReversePipelineHalt,belegeReverseAdmission,pruefeReverseFachbindung,ReverseAdmissionFehler} from './reverse-pipeline-halt.js';
 import {Pool,type PoolClient} from 'pg';
 import {randomUUID} from 'node:crypto';
 import {constants} from 'node:fs';
@@ -24,6 +25,74 @@ interface Punkt {
 function fail(code:string):never {throw new ReverseLeserFehler(code);}
 const hash=(v:unknown)=>reverseLeserHash(reverseLeserKanonisch(v));
 const uuid=(h:string)=>h.slice(0,8)+'-'+h.slice(8,12)+'-4'+h.slice(13,16)+'-a'+h.slice(17,20)+'-'+h.slice(20,32);
+/** Nur fuer Tests/Diagnose: Lauf-ID aus der deterministischen Identitaet. */
+export const reverseLeserLaufUuid=uuid;
+const LAUF_SPALTEN='id,work_job_id,status,einstellungen_revision,diagnose,runtime_sha256,runtime_image_digest';
+/**
+ * P18-T112: Laufwahl bei Einstell-/Policy-Wechsel. Ein erfolgreicher Nachzuglauf (fertig/teilweise) IRGENDEINER Revision fuer dieselbe
+ * Quelle/Hash/Leser/Runtime zaehlt als erledigt (Ergebnisse bleiben, kein Doppellauf). Nur ein gescheiterter/abgebrochener Lauf ohne
+ * spaeteren Erfolg wird mit eigener Identitaet je Revision neu geplant; die alte Generation bleibt unveraendert.
+ */
+export async function reverseLeserLaufWahl(db:Db,d:{eintrag_id:string;id:string;sha256:string},leserId:string,
+ pin:{runtime_sha256?:string;runtime_image_digest?:string},identity:string,revision:string,p:string)
+ :Promise<{art:'erledigt';id:string;job:string|null}|{art:'plan';identity:string;alt:Record<string,any>|undefined}>{
+ const lies=async(x:string)=>(await db.query('SELECT '+LAUF_SPALTEN+' FROM reverse_leser_laeufe WHERE id=$1 AND eintrag_id=$2',[uuid(x),d.eintrag_id])).rows[0];
+ let alt=await lies(identity);
+ if(alt&&(alt.einstellungen_revision!==revision||alt.diagnose?.policy_revision!==p)){
+  if(['fertig','teilweise'].includes(String(alt.status)))return {art:'erledigt',id:alt.id,job:alt.work_job_id??null};
+  const ok=(await db.query(`SELECT id,work_job_id FROM reverse_leser_laeufe WHERE eintrag_id=$1 AND datei_id=$2::bigint AND leser_id=$3 AND quell_sha256=$4
+   AND runtime_sha256 IS NOT DISTINCT FROM $5 AND runtime_image_digest IS NOT DISTINCT FROM $6 AND diagnose->>'nachzug'='true' AND status IN ('fertig','teilweise')
+   ORDER BY created_at DESC,id LIMIT 1`,[d.eintrag_id,d.id,leserId,d.sha256,pin.runtime_sha256??null,pin.runtime_image_digest??null])).rows[0];
+  if(ok)return {art:'erledigt',id:ok.id,job:ok.work_job_id??null};
+  if(['fehler','abgebrochen'].includes(String(alt.status))){identity=hash([identity,revision,p]);alt=await lies(identity);}
+ }
+ return {art:'plan',identity,alt};
+}
+/** Regulaere Paarauswahl (unveraendert): kein Checkpoint, offener Scan oder geaenderte Quelldateien. */
+export const REVERSE_LESER_NACHZUG_PAAR_SQL=`SELECT e.id AS eintrag_id,z.leser_id,c.status,c.einstellungen_revision,c.policy_revision,c.scan_id
+  FROM reverse_eintraege e CROSS JOIN reverse_leser_zustaende z
+  LEFT JOIN reverse_leser_nachzug c ON c.eintrag_id=e.id AND c.leser_id=z.leser_id
+  WHERE e.status='bestaetigt' AND z.status='aktiv'
+  AND EXISTS(SELECT 1 FROM reverse_medien m JOIN reverse_schichten s ON s.medium_id=m.id
+   WHERE m.eintrag_id=e.id AND s.schicht='E' AND s.aktuell AND s.status IN('fertig','teilweise'))
+  AND (c.eintrag_id IS NULL OR c.status='offen' OR EXISTS(SELECT 1 FROM reverse_dateien d
+   WHERE d.eintrag_id=e.id AND (d.id>c.scan_bis OR d.updated_at>c.quellstand)))
+  ORDER BY c.updated_at NULLS FIRST,e.id,z.leser_id LIMIT 1`;
+/** P18-T112: nicht offene Checkpoints (fertig/teilweise) mit mindestens einer Quelle, deren Nachzuglauf gescheitert/abgebrochen ist und
+ * die keinen erfolgreichen Lauf hat - unabhaengig von Zeitstempeln. Ob neu gescannt wird, entscheidet die Checkpoint-Revision. */
+export const REVERSE_LESER_NACHZUG_ERSATZ_SQL=`SELECT e.id AS eintrag_id,z.leser_id,c.status,c.einstellungen_revision,c.policy_revision,c.scan_id
+  FROM reverse_leser_nachzug c JOIN reverse_eintraege e ON e.id=c.eintrag_id JOIN reverse_leser_zustaende z ON z.leser_id=c.leser_id
+  WHERE e.status='bestaetigt' AND z.status='aktiv' AND c.status<>'offen'
+  AND EXISTS(SELECT 1 FROM reverse_medien m JOIN reverse_schichten s ON s.medium_id=m.id
+   WHERE m.eintrag_id=e.id AND s.schicht='E' AND s.aktuell AND s.status IN('fertig','teilweise'))
+  AND EXISTS(SELECT 1 FROM reverse_leser_laeufe l WHERE l.eintrag_id=e.id AND l.leser_id=z.leser_id AND l.diagnose->>'nachzug'='true'
+   AND l.status IN('fehler','abgebrochen')
+   AND NOT EXISTS(SELECT 1 FROM reverse_leser_laeufe ok WHERE ok.eintrag_id=l.eintrag_id AND ok.datei_id=l.datei_id AND ok.leser_id=l.leser_id
+    AND ok.quell_sha256=l.quell_sha256 AND ok.status IN('fertig','teilweise')))
+  ORDER BY c.updated_at,e.id,z.leser_id LIMIT $1 OFFSET $2`;
+/** Aktuelle Einstell-/Policy-Revision eines Eintrags, wie Scan und Laeufe sie pinnen. */
+export async function reverseLeserNachzugRevisionen(db:Db,id:string):Promise<{revision:string;policy:string}>{
+ return {revision:(await snapshot(db,id)).revision,policy:await policy(db,id)};
+}
+/** P18-T112: Paarwahl. Ein Ersatzscan entsteht, wenn der Checkpoint unter einer anderen Einstell-/Policy-Revision lief als der aktuellen
+ * und eine Quelle ohne Erfolg gescheitert ist (fertiger Scan mit spaeter gescheiterten Jobs, oder nach Pinfehler 'teilweise'). Nach dem
+ * Neustart traegt der Checkpoint die aktuelle Revision; scheitert der Ersatz erneut in derselben Revision, entsteht kein Dauer-Neuscan. */
+export async function waehleReverseLeserNachzugPaar(db:Db):Promise<Record<string,any>|undefined>{
+ const pair=(await db.query(REVERSE_LESER_NACHZUG_PAAR_SQL)).rows[0];if(pair)return pair;
+ // Die aktuelle Revision ist je Eintrag nur in JS bestimmbar: seitenweise blaettern, damit Paare unter aktueller Revision
+ // (bleibender Fehler) ein veraltetes Paar nicht dauerhaft verdecken (51d793a5). Revision je Eintrag nur einmal lesen.
+ const seite=50,revisionen=new Map<string,{revision:string;policy:string}|null>();
+ for(let offset=0;;offset+=seite){
+  const rows=(await db.query(REVERSE_LESER_NACHZUG_ERSATZ_SQL,[seite,offset])).rows;
+  for(const k of rows){
+   const id=String(k.eintrag_id);
+   if(!revisionen.has(id))revisionen.set(id,await reverseLeserNachzugRevisionen(db,id).catch(()=>null));
+   const r=revisionen.get(id);
+   if(r&&(k.einstellungen_revision!==r.revision||k.policy_revision!==r.policy))return k;
+  }
+  if(rows.length<seite)return undefined;
+ }
+}
 const PUNKT='eintrag_id,leser_id,datei_cursor::text,hash_cursor,scan_bis::text,scan_id::text,einstellungen_revision,policy_revision,runtime_sha256,runtime_image_digest,status,geprueft::text,passend::text,auftraege::text,offen::text';
 /** B1: gehaltene Clients nie neu verbinden und keine fremde TX abschließen. */
 async function tx<T>(db:ReverseLeserDb,run:(c:PoolClient)=>Promise<T>):Promise<T>{
@@ -49,8 +118,13 @@ export async function reverseLeserProjektarbeitVorrang(db:Db):Promise<boolean>{
 }
 /** Gemeinsamer Claim-/Publikationscheck, nur für echte Nachzugläufe. Keine fremden Eintragsinhalte. */
 export async function reverseLeserNachzugFreigegeben(db:Db,jobId:string):Promise<boolean>{
- const l=(await db.query("SELECT eintrag_id,diagnose FROM reverse_leser_laeufe WHERE work_job_id=$1 AND diagnose->>'nachzug'='true'",[jobId])).rows[0];
- if(!l)return true;
+ const rows=(await db.query("SELECT l.*,w.kind,w.capability,w.project,w.scope,w.profile_id,w.input_ref FROM reverse_leser_laeufe l JOIN work_jobs w ON w.id=l.work_job_id WHERE l.work_job_id=$1",[jobId])).rows;
+ if(rows.length!==1)return false;const l=rows[0];
+ // Der ausdrücklich angelegte Testlauf bleibt ein eigener, isolierter Weg.
+ if(l.diagnose?.testmodus===true)return true;
+ if(l.diagnose?.nachzug!==true)return false;
+ if(await pruefeReverseFachbindung(db,{id:jobId,kind:l.kind,capability:l.capability,project:l.project,scope:l.scope,
+  inputRef:l.input_ref,profileId:l.profile_id},true))return false;
  if(!(await schalter(db)).aktiv||!await reverseEintragAktiv(db,l.eintrag_id))return false;
  return await policy(db,l.eintrag_id)===l.diagnose.policy_revision;
 }
@@ -64,7 +138,7 @@ async function guard(db:Db,id:string,r:ReverseLeserRevision,s:ReverseEinstellSna
 }
 async function mutation<T>(db:ReverseLeserDb,id:string,r:ReverseLeserRevision,s:ReverseEinstellSnapshot,p:string,params:unknown,run:(c:PoolClient)=>Promise<T>,d?:Datei){
  reverseLeserTxBudget(s,1,params);
- return tx(db,async c=>{await c.query("SELECT set_config('statement_timeout',$1,true)",[String(reverseZahl(s,'leser_statement_timeout_ms'))]);
+ return tx(db,async c=>{await fordereReverseAdmission(c);await c.query("SELECT set_config('statement_timeout',$1,true)",[String(reverseZahl(s,'leser_statement_timeout_ms'))]);
   await guard(c,id,r,s,p,d);return run(c);});
 }
 /** Nur begrenzte Magicbytes lesen; Hashprüfung der vollständigen Datei erst beim regulären Claim. */
@@ -104,26 +178,37 @@ async function stand(db:Db,id:string){
  * Claim-Auswahl nimmt ausschließlich Aufträge MIT bestätigter Laufbindung. */
 async function auftrag(db:ReverseLeserDb,d:Datei,r:ReverseLeserRevision,s:ReverseEinstellSnapshot,p:string,pin:LeserRuntimePin){
  await pruefeLeserRuntimeBindung(db,pin);
- const identity=hash([d.eintrag_id,d.id,d.sha256,r.id,pin.runtime_sha256,pin.runtime_image_digest]),id=uuid(identity),generation=id;
- const alt=(await db.query("SELECT id,work_job_id,status,einstellungen_revision,diagnose,runtime_sha256,runtime_image_digest FROM reverse_leser_laeufe WHERE id=$1 AND eintrag_id=$2",[id,d.eintrag_id])).rows[0];
+ // P18-T112: Laufwahl bei Revisionswechsel (siehe reverseLeserLaufWahl). Offene alte Laeufe schliesst der Executor; der Scan ersetzt sie.
+ const wahl=await reverseLeserLaufWahl(db,d,r.id,pin,hash([d.eintrag_id,d.id,d.sha256,r.id,pin.runtime_sha256,pin.runtime_image_digest]),s.revision,p);
+ if(wahl.art==='erledigt')return {id:wahl.id,job:wahl.job,neu:false};
+ const identity=wahl.identity,id=uuid(identity),generation=id,alt=wahl.alt;
  if(alt){
+  if(!alt.diagnose?.admission)fail('reverse_admission_nicht_belegt');
   if(alt.runtime_sha256!==pin.runtime_sha256||alt.runtime_image_digest!==pin.runtime_image_digest)fail('leser_runtime_laufpin_geaendert');
   if(alt.einstellungen_revision!==s.revision||alt.diagnose.policy_revision!==p)fail('leser_nachzug_laufpin_veraltet');
   return {id:alt.id,job:alt.work_job_id,neu:false};
  }
  const input={kind:'reverse-leser',capability:'reverse_leser',project:'reverse-bibliothek',scope:'reverse',priority:'nachzug' as const,
   inputRef:{scope:'reverse',id:d.eintrag_id,revision:d.id,sha256:d.sha256},
-  resourceNeed:{cpu:reverseZahl(s,'e_cpu'),ram:reverseZahl(s,'e_ram_mib'),vram:0,gpu:false},idempotencyKey:'reverse-leser-nachzug:'+identity};
+  resourceNeed:{cpu:reverseZahl(s,'e_cpu'),ram:reverseZahl(s,'e_ram_mib'),vram:0,gpu:false},idempotencyKey:'reverse-leser-nachzug:'+identity+':'+randomUUID()};
  const jobs=createWorkJobService({pool:db as unknown as WorkJobPool});
  // P20 schreibt zusätzlich UUID und Requesthash; auch diese Bytes zählen, nicht nur der Eingabeumschlag.
  const jobParams=[id,input.kind,input.capability,null,input.project,input.scope,JSON.stringify(input.inputRef),JSON.stringify(input.resourceNeed),input.priority,input.idempotencyKey,'0'.repeat(64),null];
- const job=await mutation(db,d.eintrag_id,r,s,p,jobParams,c=>jobs.enqueue(input,c as unknown as WorkJobClient),d);
- const diagnose={nachzug:true,nachzug_identitaet:identity,policy_revision:p,quell_storage_key:d.storage_key};
- const params=[id,d.eintrag_id,d.id,r.id,d.sha256,generation,job.id,s.revision,diagnose,pin.runtime_sha256,pin.runtime_image_digest];
- const row=await mutation(db,d.eintrag_id,r,s,p,params,c=>c.query(`INSERT INTO reverse_leser_laeufe
-  (id,eintrag_id,datei_id,leser_id,quell_sha256,generation,work_job_id,einstellungen_revision,diagnose,runtime_sha256,runtime_image_digest)
-  VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$11) ON CONFLICT(id) DO NOTHING RETURNING id`,params),d);
- return {id,job:job.id,neu:!!row.rowCount};
+ return tx(db,async c=>{
+  await fordereReverseAdmission(c);await guard(c,d.eintrag_id,r,s,p,d);
+  await c.query("SELECT set_config('statement_timeout',$1,true)",[String(reverseZahl(s,'leser_statement_timeout_ms'))]);
+  const job=await jobs.enqueue(input,c as unknown as WorkJobClient);
+  const diagnose={nachzug:true,nachzug_identitaet:identity,policy_revision:p,quell_storage_key:d.storage_key};
+  const params=[id,d.eintrag_id,d.id,r.id,d.sha256,generation,job.id,s.revision,diagnose,pin.runtime_sha256,pin.runtime_image_digest];
+  // G1-G3: Job + Lauf + Beleg sind dieselbe TX; Grenzfehler rollt alles zurück.
+  reverseLeserTxBudget(s,3,[jobParams,params]);
+  const row=await c.query(`INSERT INTO reverse_leser_laeufe
+   (id,eintrag_id,datei_id,leser_id,quell_sha256,generation,work_job_id,einstellungen_revision,diagnose,runtime_sha256,runtime_image_digest)
+   VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$11) ON CONFLICT(id) DO NOTHING RETURNING id`,params);
+  if(!row.rowCount)fail('reverse_fachbindung_ungueltig');
+  await belegeReverseAdmission(c,job.id,id,true);
+  return {id,job:job.id,neu:true};
+ });
 }
 async function punkt(db:ReverseLeserDb,id:string,r:ReverseLeserRevision,s:ReverseEinstellSnapshot,p:string,neu=false,image?:LeserRuntimeImage):Promise<Punkt>{
  const alt=(await db.query<Punkt>('SELECT '+PUNKT+' FROM reverse_leser_nachzug WHERE eintrag_id=$1 AND leser_id=$2',[id,r.id])).rows[0];
@@ -157,7 +242,9 @@ async function fortschritt(db:ReverseLeserDb,c:Punkt,r:ReverseLeserRevision,s:Re
  });
 }
 /** Ein begrenzter Schritt; Vorschau schreibt weder Checkpoint noch Auftrag, auch bei AUS. */
-export async function reverseLeserNachziehen(db:ReverseLeserDb,o:{eintrag_id:string;leser_id:string;vorschau?:boolean;root?:string;automatisch?:boolean;image?:LeserRuntimeImage}){
+async function reverseLeserNachziehenIntern(db:ReverseLeserDb,o:{eintrag_id:string;leser_id:string;vorschau?:boolean;root?:string;automatisch?:boolean;image?:LeserRuntimeImage}){
+ const halt=await leseReversePipelineHalt(db);
+ if(o.vorschau===false&&(halt.aktiv||halt.letzter_fehler))return {status:'gehalten',grund:halt.letzter_fehler??'reverse_pipeline_gehalten'};
  const id=o.eintrag_id,s=await snapshot(db,id),sch=await schalter(db);
  if(!await reverseEintragAktiv(db,id))return {status:'uebersprungen_inaktiv',eintrag_id:id,schalter:sch};
  const r=await leseReverseLeserRevision(db,o.leser_id);
@@ -188,6 +275,7 @@ export async function reverseLeserNachziehen(db:ReverseLeserDb,o:{eintrag_id:str
     jobNeu=(await auftrag(db,d,r,s,p,{runtime_sha256:c.runtime_sha256,runtime_image_digest:c.runtime_image_digest})).neu;
    }
   }catch(e){
+   if(e instanceof ReverseAdmissionFehler)throw e;
    const code=(e as {code?:string}).code??(e as Error).message;
    if(['leser_nachzug_aus','leser_eintrag_inaktiv','leser_einstellungen_geaendert','leser_revision_inaktiv'].includes(code))throw e;
    fehler=/^[a-zA-Z0-9_]+$/.test(code)?code:'leser_nachzug_probe_fehlgeschlagen';
@@ -203,19 +291,15 @@ export async function reverseLeserNachziehen(db:ReverseLeserDb,o:{eintrag_id:str
 }
 /** Durable Polling aus dem vorhandenen Takt. Ein Paar und höchstens PG-Blockzeilen pro Aufruf.
  * Neue Registryrevisionen besitzen einen eigenen Checkpoint; fertige Scans werden bei neuen Quelldaten neu gestartet. */
+export async function reverseLeserNachziehen(...args:Parameters<typeof reverseLeserNachziehenIntern>){
+ try{return await reverseLeserNachziehenIntern(...args);}catch(e){if(e instanceof ReverseAdmissionFehler)return {status:'gehalten',grund:e.code};throw e;}
+}
 export async function planeReverseLeserNachzug(db:ReverseLeserDb,root?:string,image?:LeserRuntimeImage){
+ const halt=await leseReversePipelineHalt(db);if(halt.aktiv||halt.letzter_fehler)return {status:'gehalten',grund:halt.letzter_fehler??'reverse_pipeline_gehalten'};
  const sch=await schalter(db);if(!sch.aktiv)return {status:'leser_nachzug_aus'};
  if(!(db instanceof Pool))fail('leser_nachzug_pool_erforderlich');
  if(await reverseLeserProjektarbeitVorrang(db))return {status:'projektarbeit_hat_vorrang'};
- const pair=(await db.query(`SELECT e.id AS eintrag_id,z.leser_id,c.status,c.einstellungen_revision,c.policy_revision,c.scan_id
-  FROM reverse_eintraege e CROSS JOIN reverse_leser_zustaende z
-  LEFT JOIN reverse_leser_nachzug c ON c.eintrag_id=e.id AND c.leser_id=z.leser_id
-  WHERE e.status='bestaetigt' AND z.status='aktiv'
-  AND EXISTS(SELECT 1 FROM reverse_medien m JOIN reverse_schichten s ON s.medium_id=m.id
-   WHERE m.eintrag_id=e.id AND s.schicht='E' AND s.aktuell AND s.status IN('fertig','teilweise'))
-  AND (c.eintrag_id IS NULL OR c.status='offen' OR EXISTS(SELECT 1 FROM reverse_dateien d
-   WHERE d.eintrag_id=e.id AND (d.id>c.scan_bis OR d.updated_at>c.quellstand)))
-  ORDER BY c.updated_at NULLS FIRST,e.id,z.leser_id LIMIT 1`)).rows[0];
+ const pair=await waehleReverseLeserNachzugPaar(db);
  if(!pair)return {status:'fertig'};
  if(!await reverseEintragAktiv(db,pair.eintrag_id))return {status:'uebersprungen_inaktiv'};
  if(pair.status&&pair.status!=='offen'){
@@ -225,6 +309,7 @@ export async function planeReverseLeserNachzug(db:ReverseLeserDb,root?:string,im
  }
  try{return await reverseLeserNachziehen(db,{eintrag_id:pair.eintrag_id,leser_id:pair.leser_id,vorschau:false,root,automatisch:true,image});}
  catch(e){
+  if(e instanceof ReverseAdmissionFehler)return {status:'gehalten',grund:e.code};
   // Ein veralteter Scan blockiert keine anderen Paare oder gesunden Folgejobs (F1).
   const code=(e as Error).message,s=await snapshot(db,pair.eintrag_id);
   const params=[pair.eintrag_id,pair.leser_id,/^[a-zA-Z0-9_]+$/.test(code)?code:'leser_nachzug_fehlgeschlagen',pair.scan_id??null];
@@ -234,6 +319,17 @@ export async function planeReverseLeserNachzug(db:ReverseLeserDb,root?:string,im
  }
 }
 /** Metadatenereignis nach Speicherung; verlorene Notifications sind durch den persistenten Scan abgedeckt. */
+/** P22-T275: Kandidaten eines Entdecke-Blocks gebuendelt melden: Schalter einmal, Eintrag-Pruefung je Eintrag, ein Statement je Block
+ * (statt drei Abfragen je Datei). Liefert die Zahl gemeldeter Dateien. */
+export async function meldeReverseLeserKandidaten(db:Db,dateien:Array<{eintrag_id:string;id:string}>,block=1000):Promise<number>{
+ if(!dateien.length||!(await schalter(db)).aktiv)return 0;
+ const aktiv=new Map<string,boolean>();
+ for(const d of dateien)if(!aktiv.has(d.eintrag_id))aktiv.set(d.eintrag_id,await reverseEintragAktiv(db,d.eintrag_id));
+ const nutz=dateien.filter(d=>aktiv.get(d.eintrag_id)).map(d=>JSON.stringify({eintrag_id:d.eintrag_id,datei_id:d.id}));
+ const n=Math.max(1,block);
+ for(let i=0;i<nutz.length;i+=n)await db.query("SELECT pg_notify('reverse_leser_kandidat',u.p) FROM unnest($1::text[]) AS u(p)",[nutz.slice(i,i+n)]);
+ return nutz.length;
+}
 export async function meldeReverseLeserKandidat(db:Db,eintragId:string,dateiId:string){
  if(!(await schalter(db)).aktiv||!await reverseEintragAktiv(db,eintragId))return;
  await db.query("SELECT pg_notify('reverse_leser_kandidat',$1)",[JSON.stringify({eintrag_id:eintragId,datei_id:dateiId})]);

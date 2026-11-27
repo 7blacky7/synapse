@@ -531,10 +531,14 @@ export class TaskBindungFehler extends Error {
   constructor(public readonly code: string, message?: string) { super(message ?? code); }
 }
 
+/** P22-T139: der Loese-Weg, genannt bei bindung_ungueltig und in profil_lesen (erledigte gebundene Tasks). */
+export const TASK_BINDUNG_LOESEN_HINWEIS = 'Bindung loesen: task_bindung_entblocken (bindung_task_id, grund) oder task_bindung_aendern mit bindung_art "offen" '
+  + 'ohne bindung_identity_ids (grund Pflicht). Die Bindung wird geloescht, die Task ist danach offen; das Audit bleibt.';
+
 const TASK_BINDUNG_GRUND_TEXT: Record<string, string> = {
   grund_fehlt: 'Grund ist Pflicht (nicht leer).',
   team_leer: 'Ein Team braucht mindestens ein Mitglied; ein leeres Team ist kein Entblocken.',
-  bindung_ungueltig: 'Ungueltige Task-Bindung.',
+  bindung_ungueltig: 'Ungueltige Task-Bindung. ' + TASK_BINDUNG_LOESEN_HINWEIS,
 };
 
 interface TaskBindungZeile { art: 'identitaet' | 'team'; identity_ids: string[]; revision: number }
@@ -741,6 +745,29 @@ export async function vormerkenTaskBindungBearbeiten(project: string, task_id: s
 export async function pruefeTaskBindungBearbeiten(project: string, task_id: string, ref: string = task_id, bearbeiter?: TaskBearbeiter): Promise<string | null> {
   const p = aktuellerAgentPrincipal();
   return pruefeTaskBindungBearbeitenFuer(project, task_id, p && p.art === 'identity' ? p : null, ref, bearbeiter);
+}
+
+/** P22-T139: Produkt-Schalter (Katalog PROFIL_PRODUKT_FUNKTIONEN, Standard AUS, nur ausdruecklich). */
+export const TASK_BINDUNG_LOESEN_BEI_DONE = 'task_bindung_loesen_bei_done' as const;
+
+/**
+ * P22-T139: Bindung einer gerade erledigten Task loesen, wenn der Produkt-Schalter task_bindung_loesen_bei_done EIN ist (Standard AUS).
+ * Wirkung wie entblocken: Zeile loeschen + Audit-Aktion entblocken (wer 'system:task_erledigt', Grund 'Task erledigt'). Die Bindung
+ * kann unter der UUID oder der Kurz-ID stehen (task_ids). Liefert die geloesten task_ids; Schalter AUS oder keine Bindung -> [].
+ */
+export async function loeseBindungBeiErledigt(project: string, task_ids: readonly (string | null | undefined)[]): Promise<string[]> {
+  if (!(await leseProfilProduktSchalter(TASK_BINDUNG_LOESEN_BEI_DONE, project)).aktiv) return [];
+  const ids = [...new Set(task_ids.filter((x): x is string => typeof x === 'string' && x.trim() !== ''))];
+  if (!ids.length) return [];
+  return mitTransaktion(async (c) => {
+    const r = await c.query<TaskBindungZeile & { task_id: string }>(
+      'SELECT task_id, art, identity_ids, revision FROM plan_task_bindungen WHERE project=$1 AND task_id=ANY($2::text[]) FOR UPDATE', [project, ids]);
+    for (const z of r.rows) {
+      await c.query('DELETE FROM plan_task_bindungen WHERE project=$1 AND task_id=$2', [project, z.task_id]);
+      await schreibeBindungsAudit(c, project, z.task_id, 'entblocken', zeileZuBindung(z), { art: 'offen' }, 'system:task_erledigt', null, 'Task erledigt');
+    }
+    return r.rows.map((z) => z.task_id);
+  });
 }
 
 export const taskBindungDienst: TaskBindungDienst = {
@@ -961,7 +988,8 @@ export interface Startkonfiguration {
   /** Dieselbe Vorlage mit Platzhalter {TOKEN} (fuer Anzeige/Logs ohne Wert). */
   startsatz_vorlage: string;
   /** Erste Aktion des Agenten. */
-  erste_aktion: { tool: 'chat'; argumente: { action: 'anmelden'; token: string } };
+  /** P22-T131: bei Schalter agent_kennung_werbung EIN steht der Ausweis unter agent_kennung statt token. */
+  erste_aktion: { tool: 'chat'; argumente: { action: 'anmelden'; token?: string; agent_kennung?: string } };
   /** ISO-Zeitpunkt der Erstnutzungsfrist; null = bereits aktiv. */
   erstnutzung_bis: string | null;
   /** Nur Daemon-Spezialisten (Bestand): Env-Name, den der Daemon selbst setzt. Kein neues Konzept. */
@@ -985,20 +1013,24 @@ export interface AgentVorbereitenAusgabe {
   startkonfiguration: Startkonfiguration;
 }
 
-export const STARTSATZ_VORLAGE = 'Dein Synapse-Agenten-Ausweis: {TOKEN}. Erste Aktion: chat(action:"anmelden", token:"{TOKEN}"). '
+// P22-T131: reiner Textersatz (keine Logik, kein Schalter hier) fuer die agent_kennung-Variante.
+import { textMitAgentKennung } from './agent-kennung-texte.js';
+export const STARTSATZ_VORLAGE = 'Deine Synapse-Agenten-Kennung (kein Geheimnis, nur ein Erkennungszeichen): {TOKEN}. Erste Aktion: chat(action:"anmelden", token:"{TOKEN}"). '
   + 'Danach bei JEDEM Synapse-Aufruf token:"{TOKEN}" mitgeben (ersetzt agent_id, project und role). '
-  + 'Neuer Kontext/Neustart: wieder chat(anmelden, token), nie chat(register). Ausweis nie in Channel, Thought oder Log schreiben.';
+  + 'Neuer Kontext/Neustart: wieder chat(anmelden, token), nie chat(register). Kennung nicht in Channel, Thought oder Log schreiben.';
 
 export function startsatzText(token: string, erstnutzung_bis: string | null): string {
   const satz = STARTSATZ_VORLAGE.split('{TOKEN}').join(token);
-  return erstnutzung_bis ? `${satz} Erste Anmeldung bis ${erstnutzung_bis}, sonst verfaellt der Ausweis.` : satz;
+  return erstnutzung_bis ? `${satz} Erste Anmeldung bis ${erstnutzung_bis}, sonst verfaellt die Kennung.` : satz;
 }
 
-export function baueStartkonfiguration(token: string, erstnutzung_bis: string | null, startart?: Startart): Startkonfiguration {
+/** P22-T131: kennung=true (Schalter agent_kennung_werbung EIN) -> Startsatz/Vorlage/erste Aktion mit agent_kennung; Standard = Bestand. */
+export function baueStartkonfiguration(token: string, erstnutzung_bis: string | null, startart?: Startart, kennung = false): Startkonfiguration {
+  const k = (s: string): string => (kennung ? textMitAgentKennung(s) : s);
   return {
-    startsatz: startsatzText(token, erstnutzung_bis),
-    startsatz_vorlage: STARTSATZ_VORLAGE,
-    erste_aktion: { tool: 'chat', argumente: { action: 'anmelden', token } },
+    startsatz: k(startsatzText(token, erstnutzung_bis)),
+    startsatz_vorlage: k(STARTSATZ_VORLAGE),
+    erste_aktion: { tool: 'chat', argumente: kennung ? { action: 'anmelden', agent_kennung: token } : { action: 'anmelden', token } },
     erstnutzung_bis,
     ...(startart === 'spezialist' ? { bestand_env: 'SYNAPSE_AGENT_TOKEN' as const } : {}),
   };
@@ -1144,9 +1176,9 @@ export function tokenBereitEntprellungMs(): number {
 }
 
 export function tokenBereitText(token: string): string {
-  return `Dein Agenten-Ausweis ist bereit: ${token}. Ab sofort bei JEDEM Synapse-Aufruf token:"${token}" mitgeben `
-    + '(ersetzt agent_id, project und role). Neuer Kontext: chat(action:"anmelden", token:<Ausweis>), nie chat(register). '
-    + 'Ausweis nie in Channel, Thought oder Log schreiben.';
+  return `Deine Agenten-Kennung ist bereit: ${token}. Ab sofort bei JEDEM Synapse-Aufruf token:"${token}" mitgeben `
+    + '(ersetzt agent_id, project und role). Neuer Kontext: chat(action:"anmelden", token:<Kennung>), nie chat(register). '
+    + 'Kennung nicht in Channel, Thought oder Log schreiben.';
 }
 
 export type ProfilDiffBereich =
@@ -1222,6 +1254,8 @@ export interface GebundeneTask {
   titel: string | null;
   status: string | null;
   art: 'identitaet' | 'team';
+  /** P10-T88 N1: nur mit Schalter task_pins - Thoughts/Dateiversionen frueherer Agenten an der Task (juengste IDs). */
+  pins?: { thoughts: number; dateiversionen: number; thought_ids?: string[]; dateiversion_ids?: string[] };
 }
 
 export interface ProfilUpdateDienst {
@@ -1234,10 +1268,10 @@ export interface ProfilUpdateDienst {
 }
 
 // ---- W12-D: verbindliche Texte (nur Texte, keine Logik) --------------------------------------
-export const TEXT_AGENT_TOKEN_FEHLT = 'agent_token_fehlt: Dieser Agent hat einen Agenten-Ausweis. Gib ihn bei jedem Aufruf als '
-  + 'token mit; neuer Kontext: chat(action:"anmelden", token:<Ausweis>). Ausweis verloren: Koordinator/User ruft ihn mit '
+export const TEXT_AGENT_TOKEN_FEHLT = 'agent_token_fehlt: Dieser Agent hat eine Agenten-Kennung. Gib sie bei jedem Aufruf als '
+  + 'token mit; neuer Kontext: chat(action:"anmelden", token:<Kennung>). Kennung verloren: Koordinator/User ruft sie mit '
   + 'admin(action:"token_abrufen", project, ziel_identity_id, anlass) ab.';
-export const TEXT_NEUINSTANZ = 'Neuinstanz/Neustart/Modellwechsel mit Ausweis: chat(action:"anmelden", token:<Ausweis>), nie chat(register).';
+export const TEXT_NEUINSTANZ = 'Neuinstanz/Neustart/Modellwechsel mit Kennung: chat(action:"anmelden", token:<Kennung>), nie chat(register).';
 /** Konkreter Aufruf im Koordinator-Hinweis 'Schattenprofil wartet' (ersetzt SCHATTEN_ABRUF_TEXT). */
 export function schattenBestaetigenAufruf(project: string, schattenprofil_id: string, revision: number): string {
   return `admin(action:"schattenprofil_bestaetigen", project:"${project}", schattenprofil_id:"${schattenprofil_id}", `

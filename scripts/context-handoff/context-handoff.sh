@@ -1,1 +1,0 @@
-/home/blacky/.claude/skills/synapse-nutzung/scripts/context-handoff.sh
