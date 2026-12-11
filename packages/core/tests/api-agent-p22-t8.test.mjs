@@ -262,7 +262,7 @@ try{
   const j=r.json();
   check(r.statusCode===200&&j.success===true&&j.message.stop_reason==='tool_use'&&j.message.content.some(b=>b.type==='tool_use'&&b.input.action==='get'),'Antwort mit tool_use durchgereicht ('+r.statusCode+')');
   check(anfragen.length===1&&anfragen[0].url.startsWith('/v1/messages')&&anfragen[0].headers['x-api-key']===KEY&&anfragen[0].headers['anthropic-version']==='2023-06-01','Anbieter bekommt x-api-key + anthropic-version 2023-06-01');
-  check(anfragen[0].body.model==='claude-opus-5-5'&&anfragen[0].body.max_tokens===32000&&anfragen[0].body.stream===true&&anfragen[0].body.tools[0].name==='mcp__synapse__thought'&&anfragen[0].body.system==='Du bist der Hauptagent.','Alias -> Anbieter-Modell, max_tokens gekappt, Strom, Tools/System');
+  check(anfragen[0].body.model==='claude-opus-5-5'&&anfragen[0].body.max_tokens===32000&&anfragen[0].body.stream===true&&anfragen[0].body.tools[0].name==='mcp__synapse__thought'&&(typeof anfragen[0].body.system==='string'?anfragen[0].body.system:anfragen[0].body.system?.[0]?.text)==='Du bist der Hauptagent.','Alias -> Anbieter-Modell, max_tokens gekappt, Strom, Tools/System');
   check(nah(j.kosten.usd,(1000*4+50*20)/1e6)&&j.kosten.usd_quelle==='antwort'&&typeof j.rest_usd==='number','Kosten + Rest in der Antwort');
   check(!r.body.includes(KEY),'Key nie in der Antwort');
   check((await pool.query("SELECT count(*)::int n FROM agent_verbrauch WHERE quelle='api_worker' AND usd IS NOT NULL")).rows[0].n>=4,'Transport bucht in agent_verbrauch');

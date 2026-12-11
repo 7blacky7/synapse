@@ -45,7 +45,7 @@ import { AnbieterDirekt, WerkzeugeDirekt, WERKZEUG_PRAEFIX } from './api-agent-d
 import type { rufeApiTransport } from './api-agent-transport.js';
 import { apiKeyAusweich } from './api-agent-transport.js';
 import { anthropicSchemaStand } from './api-anthropic-schema.js';
-import { kompaktStand, kompaktAktiv } from './api-werkzeug-kompakt.js';
+import { kompaktStand, kompaktAktiv, anmeldeSchlank, verlaufKuerzStand } from './api-werkzeug-kompakt.js';
 import type { apiLaufWerkzeugListe, apiLaufWerkzeugAufruf } from '../routes/mcp.js';
 
 type Db = NonNullable<Parameters<typeof leseApiLaufEinstellungen>[0]>;
@@ -67,6 +67,15 @@ export const RUECKFALL_AUFTRAG_VON = 'api-tageslimit' as const;
 
 export const NACH_NEUSTART_UNBEKANNT = 'Ergebnis nach Neustart der synapse-api unbekannt - der Aufruf wurde NICHT wiederholt. '
   + 'Vor einem erneuten Aufruf den Zustand pruefen (z. B. files history, plan, thought), damit nichts doppelt geschrieben wird.';
+/** P29-T8 (User 11.12.2026): der Altverlauf wird NICHT mitgeschickt; Wissensweg fuer den Agenten (Anmeldung/Systemprompt und Neustart-Nachricht). */
+export const WISSENSWEG_KURZ = 'Aelteres steht nicht in diesem Kontext: (1) eigene Verlaufssuche search(action:"verlauf", query, deine agent_kennung), (2) Thoughts/Memories/Tasks suchen, '
+  + '(3) passenden Fall-Skill nutzen, (4) im Notfall im Channel den Koordinator fragen.';
+/** Automatische Kurzfassung, wenn der Agent keine eigene Uebergabe schreiben kann (Fehler, Budget): die letzten Textnachrichten. */
+export function kurzUebergabe(nachrichten: ApiNachricht[]): string {
+  const zeilen = nachrichten.filter(n => n.inhalt.some(b => b.typ === 'text') && !JSON.stringify(n.inhalt).includes('Dein Kontext ist fast voll'))
+    .slice(-8).map(n => `${n.rolle}: ${text(n.inhalt as Array<{ typ: string; text?: string }>).trim().slice(0, 700)}`).filter(z => z.length > 8);
+  return zeilen.length ? '(Automatische Kurzfassung - der Agent konnte keine eigene Uebergabe schreiben.)\n' + zeilen.join('\n') : '';
+}
 export const UEBERGABE_AUFTRAG = 'Dein Kontext ist fast voll, gleich beginnt eine neue Sitzung mit leerem Verlauf. Schreibe JETZT eine vollstaendige '
   + 'Uebergabe fuer dich selbst: Auftrag, erledigt, offen, naechster Schritt, wichtige IDs (Tasks, thoughts, Plaene, Dateien). '
   + 'Antworte NUR mit dem Uebergabetext, ohne Werkzeugaufrufe.';
@@ -232,6 +241,10 @@ export class LaufVerwaltung {
     gestartet_am: new Date().toISOString(), takte: 0, turns: 0, letzter_takt: null as string | null, fehler_takt: null as string | null,
     schalter_aus: {} as Record<string, string>, letzte: [] as Array<Record<string, unknown>>, preisabgleich: null as unknown,
     ruckfall_container: { anzahl: 0, fehlgeschlagen: 0, letzter: null as Record<string, unknown> | null },
+    /** P29-T8: Neustarts wegen der absoluten Token-Grenze (neustart_tokens_max). */
+    neustart_tokens: 0,
+    /** P29-T8: Neustarts mit automatischer Kurzfassung statt eigener Uebergabe. */
+    uebergabe_automatisch: 0,
     // P22-T286: Debug des API-Verlaufs in hauptagent_verlauf (Schalter, Zeilen, Gruende).
     hauptverlauf: { zeilen: 0, uebersprungen: 0, anmeldung_lang: 0, letzter_grund: null as string | null,
       letzter_fehler: null as string | null, main_schreiber_weg: 0 },
@@ -399,6 +412,7 @@ export class LaufVerwaltung {
       anthropic_schema_bereinigt: { ...anthropicSchemaStand },
       // P29-T8: Groesse der Werkzeugliste vorher/nachher (Zeichen, ca. Tokens) und Aufrufe von werkzeug_info.
       werkzeug_kompakt: { aktiv: kompaktAktiv(), ...kompaktStand, prompt_cache: process.env.SYNAPSE_API_CACHE !== '0' },
+      verlauf_kuerzen: { aktiv: process.env.SYNAPSE_API_VERLAUF_KUERZEN !== '0', ...verlaufKuerzStand },
     };
   }
 
@@ -533,7 +547,9 @@ export class LaufVerwaltung {
     let system = l.system_prompt ?? '';
     try {
       const anm = await ausfuehrer.rufe(WERKZEUG_PRAEFIX + 'chat', { action: 'anmelden', agent_kennung: ausweis });
-      const t = text(anm.inhalt);
+      // P29-T8: Anmeldetext schlank (Notbremse SYNAPSE_API_WERKZEUG_KOMPAKT=0).
+      const tRoh = text(anm.inhalt);
+      const t = kompaktAktiv() ? anmeldeSchlank(tRoh) : tRoh;
       if (!anm.fehler && t) {
         // P22-T286/K3: AUS = Bestand mit Kappung; EIN = voll (Lauf-Nachweis verhindert Doppelzustellung).
         const anmeldetext = verlaufAn ? t : t.slice(0, ANMELDUNG_MAX_ZEICHEN);
@@ -543,7 +559,7 @@ export class LaufVerwaltung {
     } catch { /* ohne Anmeldetext weiter; Werkzeuge pruefen den Ausweis selbst */ }
     if (startBlock?.text) system = `${startBlock.text}\n\n${system}`;
     system += `\n\nDu laeufst als API-Agent direkt in der synapse-api (Modell ${l.modell}). Deine Agenten-Kennung: ${ausweis} - bei jedem `
-      + 'Synapse-Aufruf als agent_kennung mitgeben. Du arbeitest ausschliesslich mit den angebotenen Synapse-Werkzeugen (kein Bash, kein lokales Dateisystem).';
+      + 'Synapse-Aufruf als agent_kennung mitgeben. Du arbeitest ausschliesslich mit den angebotenen Synapse-Werkzeugen (kein Bash, kein lokales Dateisystem). ' + WISSENSWEG_KURZ;
     const s: Sitzung = { sitzung: l.sitzung, system: system.trim(), werkzeuge: await ausfuehrer.liste(), ausfuehrer };
     this.sitzungen.set(l.identity_id, s);
     // P22-T286/K4: den gebauten Prompt an der Sitzung ablegen (einmaliges Onboarding, Wiederverwendung nach Prozessneustart).
@@ -900,7 +916,11 @@ export class LaufVerwaltung {
     let fehler: string | null = a.ergebnis.ende === 'anbieter_fehler' ? a.code : null;
     let kontext: Ausfuehrung | null = a;
     const schwelle = e.neustart_schwelle_prozent.wert / 100;
-    if (a.anteil !== null && a.anteil >= schwelle && a.ergebnis.ende !== 'abgebrochen' && !signal.aborted) {
+    // P29-T8: zusaetzlich absolute Grenze (das Prozent-Fenster allein liegt bei DeepSeek 1M bei 800k, bei Haiku bei 160k Tokens je Aufruf);
+    // nur bei einem Verlauf ueber 6 Nachrichten, damit ein grosser Systemprompt allein keinen Dauer-Neustart ausloest.
+    const ueberTokens = a.kontext !== null && a.kontext >= e.neustart_tokens_max.wert && verlauf.nachrichten().length > 6;
+    if (((a.anteil !== null && a.anteil >= schwelle) || ueberTokens) && a.ergebnis.ende !== 'abgebrochen' && !signal.aborted) {
+      if (ueberTokens && !(a.anteil !== null && a.anteil >= schwelle)) this.stat.neustart_tokens += 1;
       turns += 1;
       // P22-T286/R3: der Uebergabe-Turn laeuft NICHT als Chat-Antwort des Users - Uebergabe gehoert als api-Zeilen in den Verlauf.
       ctx.mainChat = false;
@@ -920,16 +940,19 @@ export class LaufVerwaltung {
     await verlauf.fuegeHinzu({ rolle: 'user', inhalt: [{ typ: 'text', text: UEBERGABE_AUFTRAG }] });
     const a = await this.fuehreAus(l, s, verlauf, signal, 1);
     await this.schliesseTurn(turnId, a, a.ergebnis.ende === 'fertig' ? 'uebergabe' : a.ergebnis.ende);
-    const uebergabe = a.ergebnis.text.trim();
-    if (a.ergebnis.ende !== 'fertig' || !uebergabe) {
+    // P29-T8: schreibt der Agent keine Uebergabe (Fehler, Budget), ersetzt eine automatische Kurzfassung sie - der Neustart bleibt nicht aus.
+    const eigene = a.ergebnis.ende === 'fertig' ? a.ergebnis.text.trim() : '';
+    const uebergabe = eigene || kurzUebergabe(verlauf.nachrichten());
+    if (!uebergabe) {
       this.merke({ identity_id: l.identity_id, ende: 'uebergabe_fehlgeschlagen', code: a.code });
       return 'uebergabe_fehlgeschlagen';
     }
+    if (!eigene) { this.stat.uebergabe_automatisch += 1; this.merke({ identity_id: l.identity_id, ende: 'uebergabe_automatisch', code: a.code }); }
     const prozent = Math.round((vorher.anteil ?? 0) * 100);
     let thoughtId: string | null = null;
     try {
       const r = await s.ausfuehrer.rufe(WERKZEUG_PRAEFIX + 'thought', {
-        action: 'add', project: l.project, tags: ['session-uebergabe', 'api-lauf-neustart'],
+        action: 'add', project: l.project, tags: ['session-uebergabe', 'uebergabe', 'api-lauf-neustart'],
         content: `UEBERGABE ${l.agent_id} (API-Lauf ${l.modell}, Neustart bei Kontext ${prozent} %, Sitzung ${l.sitzung}):\n${uebergabe}`,
       });
       thoughtId = /"id"\s*:\s*"([0-9a-f-]{36})"/.exec(text(r.inhalt))?.[1] ?? null;
@@ -939,7 +962,7 @@ export class LaufVerwaltung {
     const ctx: TurnKontext = { verlaufAn: await leseApiVerlaufHauptverlaufSchalter(l.project).then(x => x.aktiv).catch(() => false), mainChat: false, letzteTextRef: null };
     const v2 = await VerlaufPg.oeffne(this.db, l.identity_id, neu, (n, nr) => this.verlaufsNachricht(l, ctx, neu, nr, n), (nr) => this.loescheVerlauf(l, neu, nr));
     await v2.fuegeHinzu({ rolle: 'user', inhalt: [{ typ: 'text', text: `[Neustart der Sitzung bei Kontext ${prozent} %. Deine Uebergabe`
-      + `${thoughtId ? ' (thought ' + thoughtId + ')' : ''}:]\n${uebergabe}` }] }, { marke: 'uebergabe' });
+      + `${thoughtId ? ' (thought ' + thoughtId + ')' : ''}:]\n${uebergabe}\n\n${WISSENSWEG_KURZ}` }] }, { marke: 'uebergabe' });
     await v2.fuegeHinzu({ rolle: 'assistant', inhalt: [{ typ: 'text', text: 'Uebergabe gelesen. Ich setze mit der naechsten Nachricht fort.' }] }, { marke: 'uebergabe' });
     // P22-T286/N4: Nicht-Main bekommt eine generische Wechsel-Zeile (meta thought_id/von/nach/anlass).
     if (ctx.verlaufAn && l.rolle !== 'main') {

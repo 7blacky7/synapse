@@ -95,12 +95,21 @@ CREATE TABLE IF NOT EXISTS api_agent_sitzung_prompt (
 );
 CREATE INDEX IF NOT EXISTS idx_api_agent_sitzung_prompt_identity ON api_agent_sitzung_prompt (identity_id);
 CREATE TABLE IF NOT EXISTS api_agent_lauf_einstellungen (
-  name TEXT PRIMARY KEY CHECK (name IN ('api_laeufe_max','buendel_sekunden','neustart_schwelle_prozent','lease_sekunden')),
+  name TEXT PRIMARY KEY CHECK (name IN ('api_laeufe_max','buendel_sekunden','neustart_schwelle_prozent','lease_sekunden','neustart_tokens_max')),
   wert NUMERIC(18,6) NOT NULL CHECK (wert > 0),
   grund TEXT NOT NULL,
   gesetzt_von TEXT NOT NULL,
   gesetzt_am TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+-- P29-T8: bestehende Tabellen erhalten den neuen Namen neustart_tokens_max in der CHECK-Liste (idempotent).
+DO $neustart_tokens$ DECLARE c RECORD; BEGIN
+  FOR c IN SELECT conname FROM pg_constraint WHERE conrelid = 'api_agent_lauf_einstellungen'::regclass AND contype = 'c'
+    AND pg_get_constraintdef(oid) LIKE '%neustart_schwelle_prozent%' AND pg_get_constraintdef(oid) NOT LIKE '%neustart_tokens_max%' LOOP
+    EXECUTE format('ALTER TABLE api_agent_lauf_einstellungen DROP CONSTRAINT %I', c.conname);
+    ALTER TABLE api_agent_lauf_einstellungen ADD CONSTRAINT api_agent_lauf_einstellungen_name_check
+      CHECK (name IN ('api_laeufe_max','buendel_sekunden','neustart_schwelle_prozent','lease_sekunden','neustart_tokens_max'));
+  END LOOP;
+END $neustart_tokens$;
 CREATE TABLE IF NOT EXISTS api_modell_preisstand (
   alias TEXT PRIMARY KEY,
   quelle TEXT NOT NULL,

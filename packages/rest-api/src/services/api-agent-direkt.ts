@@ -13,7 +13,7 @@ import {
 } from '@synapse/core';
 import { rufeApiTransport, TransportFehler, type TransportKontext } from './api-agent-transport.js';
 import { apiLaufWerkzeugListe, apiLaufWerkzeugAufruf, apiLaufZugang } from '../routes/mcp.js';
-import { kompaktAktiv, kompakteListe, infoAntwort, WERKZEUG_INFO_NAME } from './api-werkzeug-kompakt.js';
+import { kompaktAktiv, kompakteListe, infoAntwort, WERKZEUG_INFO_NAME, kuerzeAlteErgebnisse } from './api-werkzeug-kompakt.js';
 
 export const WERKZEUG_PRAEFIX = 'mcp__synapse__';
 
@@ -32,7 +32,7 @@ export class AnbieterDirekt implements ApiAnbieterAdapter {
     try {
       const e = await (this.o.transport ?? rufeApiTransport)({
         kontext: this.o.kontext, modell: this.o.modell, system: a.system, max_tokens: a.max_tokens,
-        verlauf: a.verlauf, werkzeuge: a.werkzeuge, signal: a.signal,
+        verlauf: kuerzeAlteErgebnisse(a.verlauf), werkzeuge: a.werkzeuge, signal: a.signal,
       });
       if (e.kontext_tokens !== null) this.letzterKontext = e.kontext_tokens;
       if (e.hinweis) this.hinweis = e.hinweis;

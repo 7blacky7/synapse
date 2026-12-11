@@ -104,6 +104,7 @@ try{
  check(ra.neu.length===2&&ra.neu[0].key===KEY_WEB&&ra.neu[1].key===KEY_ENV,'A: erst Web-UI-Key, dann genau ein Versuch mit Umgebungs-Key',ra.neu.map(x=>x.key===KEY_WEB?'web':'env'));
  // P29-T8: Prompt-Caching - System als Block mit cache_control (ephemeral).
 check(Array.isArray(ra.neu[0].body?.system)&&ra.neu[0].body.system[0].cache_control?.type==='ephemeral'&&typeof ra.neu[0].body.system[0].text==='string','P29-T8: System-Prompt mit cache_control ephemeral',ra.neu[0].body?.system);
+{const ms=ra.neu[0].body?.messages,lb=ms?.at(-1)?.content?.at?.(-1);check(lb?.cache_control?.type==='ephemeral','P29-T8: zweite Cache-Marke auf dem letzten Block der letzten Nachricht',lb);}
 const ha=await zeilen(a.identity_id,'api_schluessel_ausweich');
  check(ha.length===1&&/Server-Umgebung/.test(ha[0])&&(await offen(a.identity_id))===0&&(await lauf(a.identity_id)).status==='bereit','A: Hinweis im Chat, Auftrag beantwortet, Lauf bereit',{ha,l:await lauf(a.identity_id)});
  check(ra.zustand.anthropic_key_ausweich.erfolgreich===1&&!JSON.stringify(ra.zustand).includes(KEY_ENV),'A: Debug zaehlt das Ausweichen ohne Key-Wert',ra.zustand.anthropic_key_ausweich);
@@ -160,6 +161,44 @@ delete process.env.SYNAPSE_API_KEY_AUSWEICHEN;delete process.env.SYNAPSE_API_CAC
  const lg=await lauf(g.identity_id);
  check(spawns.length===1&&spawns[0].task.includes('P29 Auftrag fuer den Rueckfall')&&spawns[0].task.includes('Anbieter-Budgets anthropic-api'),'G: genau ein Container-Agent mit offenem Auftrag',{n:spawns.length,task:spawns[0]?.task?.slice(0,200)});
  check(lg.status==='gestoppt'&&/^rueckfall_container: .*Wochenlimit erschoepft \(anbieter_budget_erschoepft\)/.test(lg.letzter_fehler??'')&&(await offen(g.identity_id))===0,'G: Lauf gestoppt mit Marke, Wochenlimit, Eingang uebergeben',lg);
+
+ // H (P29-T8, Koordinator 44491): Neustart mit Uebergabe ab absoluter Token-Grenze, obwohl das Prozent-Fenster (200k) nicht erreicht ist.
+ const h=await C.W12_DIENSTE.ausweis.agentVorbereiten({project:P,name:'p29-tokengrenze',rolle:'subagent',grund:'P29 Testidentitaet'},USER);
+ await C.legeApiLaufAn({identity_id:h.identity_id,project:P,agent_id:h.agent_id,rolle:'subagent',modell:'api-haiku',anbieter:'anthropic-api',gestartet_von:'test-p29'});
+ await C.legeApiEingangAn({identity_id:h.identity_id,text:'P29 langer Auftrag',quelle:'auftrag',absender:'user'});
+ const aufrufe=[];let runde=0;
+ const uebergabeId=randomUUID();
+ const antwort=(inhalt,stop)=>({anbieter:'anthropic-api',antwort:{inhalt,stop,stop_roh:null,nutzung:{input:50000,output:5,cache_read:0,cache_creation:0},kosten_usd:0.0001},kosten:{usd:0.0001},rest_usd:0,kontext_tokens:50000});
+ v=new L.LaufVerwaltung({db:pool,ausweis:async()=>h.token,
+  liste:async()=>[{name:'chat',description:'Chat',inputSchema:{type:'object',properties:{}}},{name:'thought',description:'Thought',inputSchema:{type:'object',properties:{}}}],
+  aufruf:async name=>({content:[{type:'text',text:name==='thought'?JSON.stringify({success:true,id:uebergabeId}):'ok'}]}),
+  transport:async()=>{aufrufe.push(1);runde+=1;
+   return runde<=3?antwort([{typ:'werkzeug_aufruf',id:'t'+runde,name:'mcp__synapse__chat',eingabe:{action:'identitaet'}}],'werkzeug'):antwort([{typ:'text',text:runde===4?'Fertig.':'UEBERGABE-TEXT'}],'ende');}});
+ const sitzungVorher=(await pool.query('SELECT sitzung::text s FROM api_agent_laeufe WHERE identity_id=$1',[h.identity_id])).rows[0].s;
+ await v.takt();await v.warteAufTurns();
+ const lh=(await pool.query('SELECT sitzung::text s,neustarts FROM api_agent_laeufe WHERE identity_id=$1',[h.identity_id])).rows[0];
+ check(lh.neustarts===1&&lh.s!==sitzungVorher&&aufrufe.length===5,'H: Neustart bei 50k Tokens (Fenster nur 25 %), Uebergabe-Turn, neue Sitzung',{lh,aufrufe:aufrufe.length});
+ check(v.zustand().neustart_tokens===1,'H: Debug zustand().neustart_tokens zaehlt den Neustart',v.zustand().neustart_tokens);
+ await v.beende();
+
+ // I (P29-T8 Stufe 5): scheitert der Uebergabe-Turn, ersetzt eine automatische Kurzfassung ihn; Neustart-Nachricht nennt den Wissensweg.
+ const i2=await C.W12_DIENSTE.ausweis.agentVorbereiten({project:P,name:'p29-kurzfassung',rolle:'subagent',grund:'P29 Testidentitaet'},USER);
+ await C.legeApiLaufAn({identity_id:i2.identity_id,project:P,agent_id:i2.agent_id,rolle:'subagent',modell:'api-haiku',anbieter:'anthropic-api',gestartet_von:'test-p29'});
+ await C.legeApiEingangAn({identity_id:i2.identity_id,text:'P29 zweiter langer Auftrag',quelle:'auftrag',absender:'user'});
+ let runde2=0;const thoughts=[];
+ v=new L.LaufVerwaltung({db:pool,ausweis:async()=>i2.token,
+  liste:async()=>[{name:'chat',description:'Chat',inputSchema:{type:'object',properties:{}}},{name:'thought',description:'Thought',inputSchema:{type:'object',properties:{}}}],
+  aufruf:async(name,args)=>{if(name==='thought')thoughts.push(args);return {content:[{type:'text',text:name==='thought'?JSON.stringify({success:true,id:randomUUID()}):'ok'}]};},
+  transport:async()=>{runde2+=1;
+   if(runde2===5)throw Object.assign(new Error('anfrage_abgelehnt'),{code:'anfrage_abgelehnt'});
+   return runde2<=3?antwort([{typ:'werkzeug_aufruf',id:'u'+runde2,name:'mcp__synapse__chat',eingabe:{action:'identitaet'}}],'werkzeug'):antwort([{typ:'text',text:'Fertig zwei.'}],'ende');}});
+ await v.takt();await v.warteAufTurns();
+ const li=(await pool.query('SELECT neustarts FROM api_agent_laeufe WHERE identity_id=$1',[i2.identity_id])).rows[0];
+ const th=thoughts.find(x=>Array.isArray(x.tags)&&x.tags.includes('uebergabe'));
+ check(li.neustarts===1&&th&&/Automatische Kurzfassung/.test(th.content)&&th.tags.includes('session-uebergabe')&&v.zustand().uebergabe_automatisch===1,'I: Uebergabe-Turn scheitert -> automatische Kurzfassung, Neustart, Tag uebergabe',{li,tags:th?.tags,inhalt:th?.content?.slice(0,200)});
+ const neuNachricht=(await pool.query("SELECT inhalt::text t FROM api_agent_verlauf WHERE identity_id=$1 AND sitzung=(SELECT sitzung FROM api_agent_laeufe WHERE identity_id=$1) ORDER BY nr LIMIT 1",[i2.identity_id])).rows[0]?.t??'';
+ check(/search\(action:\\"verlauf\\"/.test(neuNachricht)||/search\(action:"verlauf"/.test(neuNachricht),'I: Neustart-Nachricht nennt die Verlaufssuche',neuNachricht.slice(0,300));
+ await v.beende();
 }catch(e){failures.push(mask(e.message));console.error('FAIL Abbruch: '+mask(e.stack));}
 finally{
  await v?.beende().catch(()=>{});

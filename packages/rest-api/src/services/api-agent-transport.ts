@@ -160,6 +160,17 @@ export async function rufeApiTransport(a: TransportAnfrage): Promise<TransportEr
   return rufeAnthropic(a);
 }
 
+/** P29-T8: zweite Cache-Marke auf dem letzten Block der letzten Nachricht (Verlauf bis dahin kommt ab dem naechsten Schritt aus dem Cache). */
+export function mitCacheMarke(messages: unknown): unknown {
+  if (!Array.isArray(messages) || !messages.length) return messages;
+  const letzte = messages[messages.length - 1] as { content?: unknown };
+  const inhalt: unknown[] | null = typeof letzte.content === 'string' ? [{ type: 'text', text: letzte.content }] : Array.isArray(letzte.content) ? [...letzte.content] : null;
+  const b = inhalt?.[inhalt.length - 1] as { type?: string } | undefined;
+  if (!inhalt || !b || typeof b !== 'object' || b.type === 'thinking' || b.type === 'redacted_thinking') return messages;
+  inhalt[inhalt.length - 1] = { ...b, cache_control: { type: 'ephemeral' } };
+  return [...messages.slice(0, -1), { ...letzte, content: inhalt }];
+}
+
 async function rufeAnthropic(a: TransportAnfrage): Promise<TransportErgebnis> {
   const messages = a.anthropic ? a.anthropic.messages : nachAnthropic(a.verlauf ?? []);
   // P29-T2: Anthropic erlaubt keine Kombinatoren auf oberster Ebene des input_schema (nur dieser Anbieter).
@@ -179,7 +190,7 @@ async function rufeAnthropic(a: TransportAnfrage): Promise<TransportErgebnis> {
     let nachricht: Awaited<ReturnType<ReturnType<Anthropic['messages']['stream']>['finalMessage']>>;
     try {
       const params = {
-        model: reservierung.anbieter_modell, max_tokens: reservierung.max_tokens, messages,
+        model: reservierung.anbieter_modell, max_tokens: reservierung.max_tokens, messages: cacheAn ? mitCacheMarke(messages) : messages,
         // P29-T8: Prompt-Caching (System + Werkzeuge vorn); gleiche Praefixe kosten ab dem zweiten Schritt nur den Lesepreis. SYNAPSE_API_CACHE=0 = aus.
         ...(a.system ? { system: cacheAn ? [{ type: 'text', text: a.system, cache_control: { type: 'ephemeral' } }] : a.system } : {}),
         ...(tools.length ? { tools: cacheAn && !a.system ? (tools as Array<Record<string, unknown>>).map((t, i) => (i === tools.length - 1 ? { ...t, cache_control: { type: 'ephemeral' } } : t)) : tools } : {}),

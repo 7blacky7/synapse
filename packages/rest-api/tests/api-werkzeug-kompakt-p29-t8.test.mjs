@@ -63,6 +63,36 @@ const aus=await direkt().liste();
 check(JSON.stringify(aus)===JSON.stringify(voll),'SYNAPSE_API_WERKZEUG_KOMPAKT=0: volle Liste wie bisher');
 delete process.env.SYNAPSE_API_WERKZEUG_KOMPAKT;
 
+// F: Anmeldetext schlank (Rauschen raus, Regeln/Profil/Aufgaben bleiben)
+const anm={success:true,principal:{agent_id:'x',project:'p'},agentOnboarding:{message:'ANMELDUNG',rules:[{name:'r1',content:'REGEL EINS',vollstaendig:true}],
+ regel_verzeichnis:{regeln:Array.from({length:50},(_,i)=>'regel-'+i),abruf:'memory'},profil:{typ:{schluessel:'claude-subagent'}},
+ gebundene_tasks:[{task_id:'P1-T1',titel:'Titel',status:'in_progress',pins:{thought_ids:['a','b'],dateiversion_ids:[]}}],design_vorlieben:'viel',erklaerung_faelle:'x'.repeat(200)},
+ pending_events:[{event_id:1}],shell_activity:[{job_id:'j'}],skill_suggestions:[{skill_name:'s'}],warteschlangen_stau:[{name:'q'}]};
+const roh=JSON.stringify(anm),schlank=K.anmeldeSchlank(roh),sj=JSON.parse(schlank);
+check(schlank.length<roh.length*0.6&&!('pending_events' in sj)&&!('shell_activity' in sj)&&!('skill_suggestions' in sj)&&!('warteschlangen_stau' in sj)&&!('design_vorlieben' in sj.agentOnboarding),'Anmeldetext: Rauschfelder entfallen, deutlich kuerzer',{roh:roh.length,schlank:schlank.length});
+check(sj.principal.agent_id==='x'&&sj.agentOnboarding.rules[0].content==='REGEL EINS'&&sj.agentOnboarding.profil.typ.schluessel==='claude-subagent'&&sj.agentOnboarding.gebundene_tasks[0].titel==='Titel'&&!('pins' in sj.agentOnboarding.gebundene_tasks[0])&&sj.agentOnboarding.regel_verzeichnis.anzahl===50,'Anmeldetext: Identitaet, Regeln, Profil, Aufgaben bleiben; Verzeichnis nur als Anzahl',sj.agentOnboarding);
+check(K.anmeldeSchlank('Anmeldung bestaetigt.')==='Anmeldung bestaetigt.','Anmeldetext ohne JSON bleibt unveraendert');
+
+// G: alte Werkzeugergebnisse frueherer Turns kuerzen (Original bleibt, laufender Turn voll)
+const gross=z=>[{typ:'text',text:z.repeat(5000)}];
+const erg=(id,inhalt)=>({rolle:'user',inhalt:[{typ:'werkzeug_ergebnis',aufruf_id:id,fehler:false,inhalt}]});
+const aufr=id=>({rolle:'assistant',inhalt:[{typ:'werkzeug_aufruf',id,name:'x',eingabe:{}}]});
+const txt=t=>({rolle:'user',inhalt:[{typ:'text',text:t}]});
+const verl=[txt('alt'),aufr('1'),erg('1',gross('A')),{rolle:'assistant',inhalt:[{typ:'text',text:'ok'}]},txt('neu'),aufr('2'),erg('2',[...gross('B'),{typ:'bild',media_type:'image/png',daten:'AAAA'}])];
+const vorher=JSON.stringify(verl);
+const gek=K.kuerzeAlteErgebnisse(verl);
+check(gek[2].inhalt[0].inhalt[0].text.length<1000&&/gekuerzt: 5000 Zeichen/.test(gek[2].inhalt[0].inhalt[0].text),'altes Werkzeugergebnis auf unter 1000 Zeichen gekuerzt',gek[2].inhalt[0].inhalt[0].text.length);
+check(gek[6]===verl[6]&&JSON.stringify(gek[0])===JSON.stringify(verl[0])&&gek[1]===verl[1],'Ergebnis des laufenden Turns, Texte und Aufrufe unveraendert');
+check(JSON.stringify(verl)===vorher,'Original wird nicht veraendert');
+check(K.kuerzeAlteErgebnisse(verl.slice(0,3))===verl.slice(0,3)||JSON.stringify(K.kuerzeAlteErgebnisse(verl.slice(0,3)))===JSON.stringify(verl.slice(0,3)),'nur ein Turn: nichts gekuerzt');
+process.env.SYNAPSE_API_VERLAUF_KUERZEN='0';
+check(K.kuerzeAlteErgebnisse(verl)===verl,'SYNAPSE_API_VERLAUF_KUERZEN=0: unveraendert');
+delete process.env.SYNAPSE_API_VERLAUF_KUERZEN;
+const TR=await import('../dist/services/api-agent-transport.js');
+const m=TR.mitCacheMarke([{role:'user',content:[{type:'text',text:'a'}]},{role:'user',content:[{type:'tool_result',tool_use_id:'1',content:'x'}]}]);
+check(m[1].content[0].cache_control?.type==='ephemeral'&&!m[0].content[0].cache_control,'zweite Cache-Marke nur auf dem letzten Block der letzten Nachricht',m);
+check(TR.mitCacheMarke([{role:'assistant',content:[{type:'thinking',thinking:'x'}]}])[0].content[0].cache_control===undefined,'thinking-Block bekommt keine Marke');
+
 // E: Prompt-Caching im Anthropic-Aufruf wird in api-anbieter-fehler-p29-t2.test.mjs gegen den Fake-Anthropic geprueft.
 
 if(failures.length){console.error(failures.length+' von '+checks+' Pruefungen fehlgeschlagen');process.exit(1);}

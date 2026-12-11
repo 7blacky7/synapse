@@ -40,13 +40,15 @@ export async function leseApiLaufSchalter(project: string | null): Promise<ApiLa
 // ---------------------------------------------------------------------------------------------
 // Einstellwerte
 // ---------------------------------------------------------------------------------------------
-export const API_LAUF_EINSTELLUNG_NAMEN = ['api_laeufe_max', 'buendel_sekunden', 'neustart_schwelle_prozent', 'lease_sekunden'] as const;
+export const API_LAUF_EINSTELLUNG_NAMEN = ['api_laeufe_max', 'buendel_sekunden', 'neustart_schwelle_prozent', 'lease_sekunden', 'neustart_tokens_max'] as const;
 export type ApiLaufEinstellungName = typeof API_LAUF_EINSTELLUNG_NAMEN[number];
 export const API_LAUF_EINSTELLUNG_STANDARD: Record<ApiLaufEinstellungName, { standard: number; min: number; max: number }> = {
   api_laeufe_max: { standard: 3, min: 1, max: 10 },
   buendel_sekunden: { standard: 10, min: 1, max: 300 },
   neustart_schwelle_prozent: { standard: 80, min: 10, max: 98 },
   lease_sekunden: { standard: 120, min: 30, max: 3600 },
+  /** P29-T8: absolute Kontextgrenze (Eingabe-Tokens des letzten Aufrufs) fuer den Neustart mit Uebergabe, unabhaengig vom Fenster des Modells (DeepSeek 1M, Haiku 200k). */
+  neustart_tokens_max: { standard: 40000, min: 20000, max: 1000000 },
 };
 export type ApiLaufEinstellungen = Record<ApiLaufEinstellungName, { wert: number; quelle: 'standard' | 'einstellung' }> & { letzter_fehler: string | null };
 
