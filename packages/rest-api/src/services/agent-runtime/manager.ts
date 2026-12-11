@@ -92,7 +92,10 @@ export class AgentRuntimeManager {
     cliUpdate: async (runtime, o) => {
       const d = this.driver(runtime);
       if (!d.cliUpdate) throw new Error('Runtime ohne Container: ' + runtime);
-      return d.cliUpdate(o);
+      const r = await d.cliUpdate(o);
+      // Vorrang-Auftrag 11.12.: nach dem Update die Modellliste der CLI sofort neu lesen (veralteter CLI-Cache wird verworfen).
+      if (r.ok && d.modelle) void d.modelle({ neu: true }).catch(() => undefined);
+      return r;
     },
   };
 

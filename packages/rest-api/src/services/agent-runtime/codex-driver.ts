@@ -334,7 +334,7 @@ export class CodexRuntimeDriver implements AgentRuntimeDriver {
     return this.modellProbe.run(async () => {
       const config = await this.repository.get('codex');
       return leseCliModelleImContainer(this.zugriff, config, 'codex', {
-        env: this.runtimeEnv(),
+        env: this.runtimeEnv(), neu: o.neu === true,
         istEigener: (info) => { try { this.assertOwnedContainer(config!, info); return true; } catch { return false; } },
       });
     });

@@ -97,6 +97,16 @@ export const CLI_MODELLE_SKRIPT = [
   "        visibility: m.visibility, priority: m.priority, context_window: m.context_window, max_context_window: m.max_context_window })) };",
   "  } catch (e) { return { datei, fehler: kurz(e), models: [] }; }",
   "}",
+  "function frischeCodexCache() {",
+  "  const datei = path.join(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'models_cache.json');",
+  "  try {",
+  "    const c = JSON.parse(fs.readFileSync(datei, 'utf8'));",
+  "    const v = version('codex') || '';",
+  "    const alt = !c.fetched_at || !(Date.now() - Date.parse(c.fetched_at) < 3600000);",
+  "    const andere = !!(c.client_version && v && v.indexOf(String(c.client_version)) < 0);",
+  "    if (alt || andere) fs.unlinkSync(datei);",
+  "  } catch {}",
+  "}",
   "function codexCli(fertig) {",
   "  const r = { ok: false, data: [], fehler: null, cli_meldungen: [] };",
   "  let p; try { p = cp.spawn('codex', ['app-server'], { stdio: ['pipe', 'pipe', 'pipe'] }); } catch (e) { r.fehler = kurz(e); return fertig(r); }",
@@ -134,7 +144,7 @@ export const CLI_MODELLE_SKRIPT = [
   "  senden({ method: 'initialize', id: 0, params: { clientInfo: { name: 'synapse_modelle', title: 'Synapse', version: '1' } } });",
   "}",
   "if (runtime === 'claude') aus(claude());",
-  "else if (runtime === 'codex') { const cache = codexCache(); const cli_version = version('codex'); codexCli((cli) => aus({ runtime, cli_version, cli, cache })); }",
+  "else if (runtime === 'codex') { if (process.argv[2] === 'neu') frischeCodexCache(); const cache = codexCache(); const cli_version = version('codex'); codexCli((cli) => aus({ runtime, cli_version, cli, cache })); }",
   "else aus({ runtime, fehler: 'runtime_unbekannt' });",
 ].join('\n');
 
@@ -259,7 +269,9 @@ export function normalisiereCodexModelle(roh: Record<string, unknown>, jetzt = n
 /** Liest die Modellliste im eigenen, laufenden Container (Agent-Runtime- oder Basis-Image mit node). */
 export async function leseCliModelleImContainer(
   docker: Docker | RuntimeContainerZugriff, config: RuntimeConfiguration | null, runtime: 'claude' | 'codex',
-  o: { env: string[]; istEigener: (info: Docker.ContainerInspectInfo) => boolean; timeout_ms?: number; jetzt?: () => Date },
+  o: { env: string[]; istEigener: (info: Docker.ContainerInspectInfo) => boolean; timeout_ms?: number; jetzt?: () => Date;
+    /** Vorrang-Auftrag 11.12.: ausdruecklich neu lesen - die Cache-Datei der Codex-CLI wird vorher verworfen, wenn sie veraltet ist. */
+    neu?: boolean },
 ): Promise<CliModellListe> {
   const jetzt = (o.jetzt ?? (() => new Date()))();
   if (!config) return leer(runtime, 'nicht_konfiguriert', jetzt);
@@ -275,7 +287,7 @@ export async function leseCliModelleImContainer(
   if (!info.State?.Running) return leer(runtime, 'container_laeuft_nicht', jetzt);
   let r: { stdout: string; stderr: string; exitCode: number | null };
   try {
-    r = await z.execCapture(config.containerName, ['/usr/local/bin/node', '-e', CLI_MODELLE_SKRIPT, runtime], o.env, o.timeout_ms ?? 30_000);
+    r = await z.execCapture(config.containerName, ['/usr/local/bin/node', '-e', CLI_MODELLE_SKRIPT, runtime, ...(o.neu ? ['neu'] : [])], o.env, o.timeout_ms ?? 30_000);
   } catch (error) {
     return leer(runtime, 'abfrage_fehlgeschlagen: ' + ((error as Error)?.message ?? String(error)).slice(0, 200), jetzt);
   }
