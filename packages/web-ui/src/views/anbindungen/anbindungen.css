@@ -1,5 +1,18 @@
 /* P30-T3: Seite Anbindungen. Rahmen, Kopf, Kennzahlen und Knoepfe kommen aus workspace-mock.css; hier nur Eigenes, alles an .anbindungen-page. */
 .anbindungen-page .an-kopfknoepfe{display:flex;gap:8px;flex-wrap:wrap}
+/* P29-T3 S3: CLI-Katalog (nur mit Schalter cli_katalog) */
+.anbindungen-page .an-kat-container{display:grid;gap:4px;color:var(--muted);font:700 9px "IBM Plex Mono",monospace;text-transform:uppercase}
+.anbindungen-page .an-kat-container select{height:32px;padding:0 10px;border:1px solid var(--border);background:var(--soft);color:var(--text);font-size:12px}
+.anbindungen-page .an-kat-liste{border-top:1px solid var(--border)}
+.anbindungen-page .an-kat-zeile{display:grid;grid-template-columns:34px minmax(0,1.2fr) minmax(0,1fr) minmax(0,1fr) auto;gap:14px;align-items:start;padding:12px 14px;border:1px solid var(--border);border-top:0;background:var(--panel)}
+.anbindungen-page .an-kat-zeile strong{display:block;font-size:13px}
+.anbindungen-page .an-kat-zeile small{display:block;margin-top:2px;color:var(--muted);font-size:10px;line-height:1.45}
+.anbindungen-page .an-kat-zeile small.an-kat-hinweis{color:var(--faint)}
+.anbindungen-page .an-kat-ziel{display:grid;gap:4px;color:var(--muted);font:700 9px "IBM Plex Mono",monospace;text-transform:uppercase}
+.anbindungen-page .an-kat-ziel input{height:30px;padding:0 8px;border:1px solid var(--border);background:var(--soft);color:var(--text);font-size:12px}
+.anbindungen-page .an-kat-knoepfe{display:flex;flex-wrap:wrap;gap:6px;justify-content:flex-end}
+@media (max-width:1280px){.anbindungen-page .an-kat-zeile{grid-template-columns:34px minmax(0,1fr) minmax(0,1fr)}.anbindungen-page .an-kat-knoepfe{grid-column:2/4;justify-content:flex-start}}
+@media (max-width:760px){.anbindungen-page .an-kat-zeile{grid-template-columns:34px minmax(0,1fr)}.anbindungen-page .an-kat-zeile>div:nth-of-type(n+3){grid-column:1/-1}}
 .anbindungen-page button:disabled{opacity:.45;cursor:default}
 .anbindungen-page .an-schwelle{display:inline-flex;align-items:center;gap:6px;color:var(--muted);font:11px "IBM Plex Mono",monospace}
 .anbindungen-page .an-schwelle input{width:72px;padding:4px 6px;border:1px solid var(--border);border-radius:0;background:var(--panel);color:var(--text);font:inherit}

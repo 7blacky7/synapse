@@ -8,6 +8,7 @@
  *   GET  /api/anbindungen/container/:runtime/logs      nur mit Produkt-Schalter anbindungen_seite, Ausgabe maskiert
  *   GET|PUT /api/anbindungen/router/:identity_id       P30-T8: Auto-Router eines Agenten (Rechte wie die Agentensteuerung)
  *   GET /api/anbindungen/meldungen, POST …/:id/erledigt, PUT /api/anbindungen/waechter   P30-T9: Ablehnungen und Stillstand
+ *   GET /api/anbindungen/cli-katalog[?container=], PUT …/cli-katalog/auswahl, POST …/cli-katalog/aktion   P29-T3: CLI-Katalog (Schalter cli_katalog, Standard AUS)
  * RECHTE: User, Koordinator von synapse, Hauptagent ohne API-Freigaben (core pruefeAnbindungRecht).
  * DEBUG: Schalter mit Quelle in jeder Antwort; fehlende Werte stehen als null mit Grund da, nie geraten.
  */
@@ -21,6 +22,7 @@ import {
   leseRouter, setzeRouter, routerTakt,
   waechterTakt, leseMeldungen, erledigeMeldung, setzeStillstandMinuten,
   leseVeniceKeyStand, setzeVeniceKey, entferneVeniceKey,
+  CliKatalogFehler, leseCliKatalogSchalter, stelleKatalogSicher, listeKatalog, leseAuswahl, setzeAuswahl, CLI_CONTAINER_STANDARD,
 } from '@synapse/core';
 import { testeVeniceKey } from '../services/venice-key-test.js';
 import { routerDienste } from '../services/anbindung-router-wechsel.js';
@@ -29,6 +31,7 @@ import type { getAgentRuntimeManager } from '../services/agent-runtime/manager.j
 import { runtimeZugriff } from '../services/agent-runtime/container-zugriff.js';
 import { leseRuntimeOrt } from '../services/agent-runtime/knoten-zugriff.js';
 import { apiAnbieterStand } from '../services/api-agent-auswahl.js';
+import { fuehreKatalogAktionAus } from '../services/agent-runtime/cli-katalog-ausfuehrung.js';
 
 type CliRuntime = (typeof ANBINDUNG_CLI_ANBIETER)[number];
 export interface AnbindungenDeps {
@@ -345,5 +348,53 @@ export async function anbindungenRoutes(fastify: FastifyInstance, deps: Anbindun
       const maskiert = await maskiereShellAntwort(undefined, { output: dockerLogText(Buffer.from(roh)) });
       return { success: true, runtime: rt, tail, text: maskiert.output };
     } catch (error) { return deps.fehler(reply, error); }
+  });
+
+  // P29-T3 S2: CLI-Katalog (Schalter cli_katalog, Standard AUS). Rechte wie die uebrige Seite (pruefeAnbindungRecht).
+  const katalogFehler = (error: unknown): unknown => (error instanceof CliKatalogFehler ? new ProfilVerwaltungFehler(error.code, { grund: error.message }) : error);
+  const katalogEin = async () => {
+    const s = await leseCliKatalogSchalter();
+    if (!s.aktiv) throw new ProfilVerwaltungFehler('funktion_aus', { funktion: 'cli_katalog', quelle: s.quelle });
+    return s;
+  };
+  const akteurName = (von: unknown): string => {
+    const v = (von ?? {}) as { agent_id?: unknown; art?: unknown; label?: unknown };
+    return String(v.agent_id ?? v.label ?? v.art ?? 'unbekannt').slice(0, 80);
+  };
+
+  fastify.get<{ Querystring: { container?: string } }>('/api/anbindungen/cli-katalog', async (request, reply) => {
+    try {
+      await recht(request);
+      const schalter = await leseCliKatalogSchalter();
+      if (!schalter.aktiv) return { success: true, schalter, katalog: [], container: [], auswahl: [], hinweis: 'Schalter cli_katalog ist AUS (Standard).' };
+      await stelleKatalogSicher();
+      const bekannt = await getPool().query<{ container_name: string }>('SELECT DISTINCT container_name FROM agent_runtime_instances ORDER BY container_name');
+      const container = [...new Set([CLI_CONTAINER_STANDARD, ...bekannt.rows.map((r) => r.container_name)])];
+      const gewaehlt = request.query.container && container.includes(request.query.container) ? request.query.container : container[0];
+      return { success: true, schalter, katalog: await listeKatalog(), container, gewaehlt, auswahl: await leseAuswahl(gewaehlt) };
+    } catch (error) { return deps.fehler(reply, katalogFehler(error)); }
+  });
+
+  fastify.put<{ Body: { container?: unknown; cli_id?: unknown; installieren?: unknown; version_wunsch?: unknown; kanal?: unknown; autoupdate?: unknown } }>('/api/anbindungen/cli-katalog/auswahl', async (request, reply) => {
+    try {
+      const von = await recht(request);
+      await katalogEin();
+      const b = request.body ?? {};
+      const zeile = await setzeAuswahl(b.container, b.cli_id, { installieren: b.installieren !== false, version_wunsch: b.version_wunsch, kanal: b.kanal, autoupdate: b.autoupdate === true }, akteurName(von));
+      request.log.info({ container: zeile.container_name, cli: zeile.cli_id, von: akteurName(von) }, 'cli-katalog: Auswahl gesetzt');
+      return { success: true, auswahl: zeile };
+    } catch (error) { return deps.fehler(reply, katalogFehler(error)); }
+  });
+
+  fastify.post<{ Body: { container?: unknown; cli_id?: unknown; aktion?: unknown; ziel?: unknown } }>('/api/anbindungen/cli-katalog/aktion', async (request, reply) => {
+    try {
+      const von = await recht(request);
+      await katalogEin();
+      const b = request.body ?? {};
+      const e = await fuehreKatalogAktionAus({ container: b.container, cli_id: b.cli_id, aktion: b.aktion, ziel: b.ziel, akteur: akteurName(von) });
+      request.log.info({ container: e.container, cli: e.cli_id, aktion: e.aktion, ok: e.ok, von: akteurName(von) }, 'cli-katalog: Aktion ausgefuehrt');
+      // success=true auch bei fehlgeschlagener Aktion (ok/fehler stehen im Koerper), damit die Web-UI Ausgabe und Fehlertext anzeigen kann.
+      return { ...e, success: true };
+    } catch (error) { return deps.fehler(reply, katalogFehler(error)); }
   });
 }

@@ -120,6 +120,7 @@ export const SCHALTER_WIRKUNG: Readonly<Record<string, string>> = {
   api_venice_direkt: 'Venice.ai als API-Anbieter (venice-api, OpenAI-Format, Preise aus GET /models; api-venice.ts). AUS = Modelle sichtbar, aber nicht startbar.',
   anbindungen_waechter: 'Ablehnungen und Stillstand: Meldung an Koordinator, Channel und User, Aufgabe blockieren (agent-meldungen.ts).',
   anbindungen_router: 'Auto-Router je Agent: Takt und Tab im Agentenfenster; wechselt Modelle nach Kontingent, Preis, Budget (anbindung-router.ts).',
+  cli_katalog: 'CLI-Katalog: Auswahl und Installation weiterer Coding-Agent-CLIs je Runtime-Container zur Laufzeit (nur Allow-List-Installer, cli-katalog-dienst.ts, Web-UI Anbindungen; Notbremse Env SYNAPSE_CLI_KATALOG=0). Standard AUS.',
   cli_container_gemeinsam: 'Claude und Codex in EINEM gemeinsamen Runtime-Container synapse-runtime-cli mit einstellbarem Speicherlimit (container_memory_mb_cli); AUS = je Runtime ein Container (cli-container-schalter.ts, Notbremse Env SYNAPSE_CLI_CONTAINER_GEMEINSAM=0). Standard AUS.',
   wechsel_uebergabe_agent: 'Modellwechsel: der laufende Agent schreibt zuerst seine Uebergabe (thought, Tag uebergabe), Frist 120 s; der neue Lauf bekommt nur Uebergabe + Anmeldung (agent-uebergabe-anforderung.ts).',
   api_laufwahl_robust: 'API-Laufwahl robust: Stopp-Wartezeit, Fehlerphase sperrt keine CLI-Starts (api-wahl-sperre.ts).',

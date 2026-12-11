@@ -71,6 +71,9 @@ export function AgentRuntimeControl({
   const [model, setModel] = useState(meta.defaultModel);
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
+  // P29-T3 (Fix-Auftrag 4): Fehler einer Aktion (Einrichten, Start, ...) bleiben stehen, bis die naechste Aktion beginnt; der 3-s-Statusabruf
+  // loeschte sie bisher sofort (setError('') bei jedem erfolgreichen Abruf). Ladefehler des Status laufen getrennt.
+  const [statusFehler, setStatusFehler] = useState('');
   const [notice, setNotice] = useState('');
   const [compactTerminalOpen, setCompactTerminalOpen] = useState(false);
 
@@ -81,6 +84,7 @@ export function AgentRuntimeControl({
     setModel(meta.defaultModel);
     setError('');
     setNotice('');
+    setStatusFehler('');
     setCompactTerminalOpen(false);
   }, [runtime, meta.defaultRoot]);
 
@@ -96,9 +100,9 @@ export function AgentRuntimeControl({
     try {
       const next = await getAgentRuntimeStatus(runtime);
       applyStatus(next);
-      setError('');
+      setStatusFehler('');
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : String(reason));
+      setStatusFehler(reason instanceof Error ? reason.message : String(reason));
     }
   }, [applyStatus, runtime]);
 
@@ -176,7 +180,7 @@ export function AgentRuntimeControl({
       {status?.configured && status.container.status !== 'running' && <p className="runtime-feedback warning">Der vorhandene Runtime-Eintrag ist nicht aktiv. Container starten, bevor das Login-Terminal verwendet wird.</p>}
       {terminalBlockReason && <p className="runtime-feedback warning" role="status">{terminalBlockReason}</p>}
       {compactTerminalOpen && !terminalBlockReason && status?.container.status === 'running' && status.installed && <div className="codex-compact-terminal"><AgentRuntimeTerminal runtime={runtime} /></div>}
-      {(error || notice) && <p className={error ? 'runtime-feedback error' : 'runtime-feedback'}>{error || notice}</p>}
+      {(error || statusFehler || notice) && <p className={error || statusFehler ? 'runtime-feedback error' : 'runtime-feedback'} role={error || statusFehler ? 'alert' : 'status'}>{error || statusFehler || notice}</p>}
     </article>;
   }
 
@@ -203,7 +207,7 @@ export function AgentRuntimeControl({
     {!terminalBlockReason
       ? <AgentRuntimeTerminal runtime={runtime} />
       : <div className="runtime-feedback warning" role="status">{terminalBlockReason}<br /><button type="button" disabled={!!busy || !rootPath.trim() || probeBlocked} onClick={() => void setup()}>{busy === 'Einrichtung' ? 'Installation läuft …' : 'Installation abschließen'}</button></div>}
-    {(error || notice) && <p className={error ? 'runtime-feedback error' : 'runtime-feedback'}>{error || notice}</p>}
+    {(error || statusFehler || notice) && <p className={error || statusFehler ? 'runtime-feedback error' : 'runtime-feedback'} role={error || statusFehler ? 'alert' : 'status'}>{error || statusFehler || notice}</p>}
   </div>;
 
   if (tab === 'assignment') return <div className="codex-assignment">
@@ -211,7 +215,7 @@ export function AgentRuntimeControl({
     <p>Erst nach laufendem Container und erfolgreichem Login zuweisen. Der Main-Chat verwendet danach die ausgewählte echte Runtime.</p>
     {!status?.assignedToMain && (status?.container.status !== 'running' || status?.authentication.status !== 'authenticated') && <p className="runtime-feedback warning">Zuweisung gesperrt: {status?.container.status !== 'running' ? meta.label + '-Container zuerst starten' : 'im Runtime-Terminal zuerst mit ' + meta.loginCommand + ' anmelden'}.</p>}
     <button type="button" className={status?.assignedToMain ? '' : 'primary-action'} disabled={!!busy || (!status?.assignedToMain && (status?.container.status !== 'running' || status?.authentication.status !== 'authenticated'))} onClick={() => void assign()}>{status?.assignedToMain ? 'Zuweisung lösen' : meta.label + ' dem Main-Agenten zuweisen'}</button>
-    {(error || notice) && <p className={error ? 'runtime-feedback error' : 'runtime-feedback'}>{error || notice}</p>}
+    {(error || statusFehler || notice) && <p className={error || statusFehler ? 'runtime-feedback error' : 'runtime-feedback'} role={error || statusFehler ? 'alert' : 'status'}>{error || statusFehler || notice}</p>}
   </div>;
 
   if (tab === 'history') return <div className="infra-history">
@@ -230,7 +234,7 @@ export function AgentRuntimeControl({
     </section>
     <div className="runtime-route"><span>main-agent</span><i>→</i><span>AgentRuntime</span><i>→</i><span>{meta.driver}</span><i>→</i><span>{status?.model || status?.version || meta.label}</span></div>
     {status?.diagnostic && <p className="runtime-feedback warning" role="status">{status.diagnostic.message}</p>}
-    {(error || notice) && <p className={error ? 'runtime-feedback error' : 'runtime-feedback'}>{error || notice}</p>}
+    {(error || statusFehler || notice) && <p className={error || statusFehler ? 'runtime-feedback error' : 'runtime-feedback'} role={error || statusFehler ? 'alert' : 'status'}>{error || statusFehler || notice}</p>}
   </div>;
 }
 

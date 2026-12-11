@@ -107,6 +107,10 @@ RUN ln -s /opt/synapse/gemini-cli/node_modules/.bin/gemini /usr/local/bin/gemini
 # (runtime_synapse_mods AUS, Standard) gibt er eine leere managed Policy aus und die CLI startet wie bisher.
 # SYNAPSE_RUNTIME_MOD_POLICY=1 unten ist nur die Faehigkeit dieses Images, kein Schalter.
 COPY docker/synapse-agent-runtime/managed-settings.json /etc/claude-code/managed-settings.json
+# P29-T3 S1-Rest: Probelauf fuer Katalog-CLIs (nur im Wegwerf-Container ausfuehren, siehe Kopf der Datei).
+COPY docker/synapse-agent-runtime/probelauf-cli.mjs /opt/synapse/probelauf-cli.mjs
+# P29-T3: Pflicht-Nachweis zwei echte Daemons im gemeinsamen Container (Wegwerf-Container, Fake-API).
+COPY docker/synapse-agent-runtime/zweidaemon-test.mjs /opt/synapse/zweidaemon-test.mjs
 RUN ln -s /opt/synapse/${SYNAPSE_REVISION} /opt/synapse/current \
  && printf '%s\n' "${SYNAPSE_REVISION}" > /opt/synapse/REVISION \
  && ln -s /opt/synapse/current/dist/runtime-cli.js /usr/local/bin/synapse-runtime \

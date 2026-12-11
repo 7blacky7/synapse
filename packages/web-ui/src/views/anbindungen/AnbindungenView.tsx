@@ -15,6 +15,7 @@ import {
   startartText, statusText, usdText, abgleichHinweise, guthabenText, schwelleEingabe, aenderungText, zeitText, budgetEingabe, budgetZeileAnbieter, type AbgleichStand, type BudgetStandAnbieter, type AnbindungAnbieter, type AnbindungContainer, type AnbindungModell, type ApiKosten,
 } from './anbindungen-logik';
 import { VeniceKeyFeld } from './VeniceKeyFeld';
+import { CliKatalogAbschnitt } from './CliKatalogAbschnitt';
 import './anbindungen.css';
 
 type Dialog = { art: 'container' } | { art: 'api' } | { art: 'logs'; name: string; text: string } | { art: 'budget'; anbieter: string; name: string; betrag: string; zeitraum: string } | null;
@@ -192,6 +193,7 @@ export function AnbindungenView() {
     <div className="an-liste">{gruppe('cli').map(zeile)}</div>
     <div className="an-abschnitt"><div><h2>APIs</h2><p>Anbieter mit Schlüssel. Sie laufen über die Synapse-API.</p></div><button type="button" className="secondary-action" onClick={() => setDialog({ art: 'api' })}>+ API hinzufügen</button></div>
     <div className="an-liste">{gruppe('api').map(zeile)}</div>
+    <CliKatalogAbschnitt />
 
     {dialog && <div className="an-schleier" onPointerDown={(e) => { if (e.target === e.currentTarget) setDialog(null); }}>
       <div className={'an-dialog' + (dialog.art === 'logs' ? ' breit' : '')} role="dialog" aria-modal="true"

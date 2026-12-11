@@ -34,18 +34,21 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
+import { KATALOG_ALLOWLIST, katalogNpmPakete, istKatalogName } from './cli-katalog-allowlist.js';
 
+/** Standard-CLIs jedes Runtime-Daemons (SYNAPSE_RUNTIME_CLIS-Default). Katalog-CLIs (cli-katalog-allowlist.ts) kommen nur per ausdruecklichem Auftrag dazu. */
 export const CLI_NAMEN = ['claude', 'codex'] as const;
-export type CliName = typeof CLI_NAMEN[number];
+/** claude | codex | Name aus der Katalog-Allow-List (Pfadsicherheit: nur feste Schluessel, siehe istCliName). */
+export type CliName = string;
 
 export function istCliName(wert: string): wert is CliName {
-  return (CLI_NAMEN as readonly string[]).includes(wert);
+  return (CLI_NAMEN as readonly string[]).includes(wert) || istKatalogName(wert);
 }
 
 /** npm-Paket je CLI: Versionsaufloesung (dist-tags) und bei Codex die Installation selbst. */
 export const CLI_PAKET: Record<CliName, string> = {
   claude: '@anthropic-ai/claude-code',
-  codex: '@openai/codex',
+  ...katalogNpmPakete(),
 };
 
 export interface CliLayout {
@@ -221,17 +224,21 @@ export const standardInstaller: CliInstaller = {
         fs.rmSync(wegwerf, { recursive: true, force: true });
       }
     }
-    // Codex: festes Paket in ein eigenes Versionsverzeichnis (pnpm, User-Regel). Store auf dem beschreibbaren Mount.
+    const spez = KATALOG_ALLOWLIST[cli];
+    if (!spez || spez.art !== 'npm' || !CLI_PAKET[cli]) {
+      throw new CliVersionFehler('installer_unbekannt', `Fuer "${cli}" gibt es (noch) keinen freigegebenen Installer (Allow-List cli-katalog-allowlist.ts)`);
+    }
+    // npm-Allow-List (Codex und Katalog-CLIs): festes Paket in ein eigenes Versionsverzeichnis (pnpm, User-Regel). Store auf dem beschreibbaren Mount.
     const store = (process.env.SYNAPSE_CLI_PNPM_STORE ?? '').trim() || path.join(layout.basis, '.pnpm-store');
-    fs.writeFileSync(path.join(zielDir, 'package.json'), JSON.stringify({ name: `synapse-cli-codex-${version}`, private: true }, null, 2) + '\n');
-    const lauf = await fuehreAus('pnpm', ['add', '--dir', zielDir, '--ignore-workspace', '--store-dir', store, `${CLI_PAKET.codex}@${version}`], {
+    fs.writeFileSync(path.join(zielDir, 'package.json'), JSON.stringify({ name: `synapse-cli-${cli}-${version}`, private: true }, null, 2) + '\n');
+    const lauf = await fuehreAus('pnpm', ['add', '--dir', zielDir, '--ignore-workspace', '--store-dir', store, `${CLI_PAKET[cli]}@${version}`], {
       env: cliUmgebung({ CI: '1' }), cwd: zielDir, timeoutMs: 15 * 60_000,
     });
-    if (lauf.code !== 0) throw new CliVersionFehler('installer_fehler', `pnpm add ${CLI_PAKET.codex}@${version} Exit ${lauf.code}: ${(lauf.stderr || lauf.stdout).slice(-1500)}`);
-    const paketDir = path.join(zielDir, 'node_modules', ...CLI_PAKET.codex.split('/'));
+    if (lauf.code !== 0) throw new CliVersionFehler('installer_fehler', `pnpm add ${CLI_PAKET[cli]}@${version} Exit ${lauf.code}: ${(lauf.stderr || lauf.stdout).slice(-1500)}`);
+    const paketDir = path.join(zielDir, 'node_modules', ...CLI_PAKET[cli].split('/'));
     const pj = JSON.parse(fs.readFileSync(path.join(paketDir, 'package.json'), 'utf8')) as { bin?: string | Record<string, string> };
-    const bin = typeof pj.bin === 'string' ? pj.bin : pj.bin?.codex;
-    if (!bin) throw new CliVersionFehler('installer_fehler', `${CLI_PAKET.codex}@${version} ohne bin-Eintrag codex`);
+    const bin = typeof pj.bin === 'string' ? pj.bin : (pj.bin?.[spez.bin] ?? (pj.bin ? Object.values(pj.bin)[0] : undefined));
+    if (!bin) throw new CliVersionFehler('installer_fehler', `${CLI_PAKET[cli]}@${version} ohne bin-Eintrag ${spez.bin}`);
     return { einstieg: path.relative(zielDir, path.join(paketDir, bin)) };
   },
 

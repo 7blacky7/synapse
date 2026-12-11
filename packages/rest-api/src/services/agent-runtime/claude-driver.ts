@@ -854,6 +854,8 @@ export class ClaudeRuntimeDriver implements AgentRuntimeDriver {
     try {
       const info = await this.zugriff.inspiziere(config.containerName);
       this.assertOwnedContainer(config, info);
+      // P29-T3 (Fix-Auftrag 3): der gemeinsame CLI-Container darf bei Schalter cli_container_gemeinsam AUS nicht gestartet werden (Ueberwachung, Nachrichten, Terminal).
+      if (config.containerName === CLI_CONTAINER_NAME && !(await leseCliContainerSchalter()).aktiv) throw new Error('cli_container_gemeinsam AUS: gemeinsamer CLI-Container wird nicht gestartet');
       return { name: config.containerName, id: config.containerName };
     } catch (error) {
       if (!/no such container/i.test((error as Error).message)) throw error;

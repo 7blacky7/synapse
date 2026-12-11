@@ -49,6 +49,15 @@ test('Spez claude/codex unveraendert (Name gesetzt, Limit je Container)', () => 
   assert.ok(cx.Env.includes('CODEX_HOME=/root/.codex') && !cx.Env.includes('CLAUDE_CONFIG_DIR=/root/.claude'));
 });
 
+test('Daemon-Zugang: config.json je Runtime nur im gemeinsamen CLI-Container, sonst unveraendert', async () => {
+  const Z = await lade('packages/rest-api/dist/services/agent-runtime/daemon-zugang.js');
+  assert.equal(Z.runtimeDaemonConfigPfad('synapse-runtime-cli', 'claude'), '/root/.synapse/file-watcher/claude/config.json');
+  assert.equal(Z.runtimeDaemonConfigPfad('synapse-runtime-cli', 'codex'), '/root/.synapse/file-watcher/codex/config.json');
+  assert.equal(Z.runtimeDaemonConfigPfad('synapse-runtime-claude', 'claude'), Z.RUNTIME_DAEMON_CONFIG_PFAD);
+  assert.equal(Z.runtimeDaemonConfigPfad('synapse-runtime-cli'), Z.RUNTIME_DAEMON_CONFIG_PFAD);
+  assert.equal(Z.runtimeDaemonConfigPfad('synapse-runtime-cli', '../x'), Z.RUNTIME_DAEMON_CONFIG_PFAD, 'ungueltiger Runtime-Name faellt auf den Standardpfad (kein Pfadsprung)');
+});
+
 test('Launcher: Namenliste, Fehler, Backoff', () => {
   assert.deepEqual(M.runtimeNamenAusEnv({ SYNAPSE_RUNTIME_NAMES: 'claude, codex ,claude' }), ['claude', 'codex']);
   assert.deepEqual(M.runtimeNamenAusEnv({ SYNAPSE_RUNTIME_NAME: 'codex' }), ['codex']);
@@ -68,6 +77,8 @@ test('Launcher: eigene Umgebung je Kind (state, run, clis) nur bei mehreren Name
   assert.equal(x.SYNAPSE_RUNTIME_RUN_DIR, '/tmp/synapse-runtime/codex');
   assert.notEqual(c.SYNAPSE_RUNTIME_RUN_DIR, x.SYNAPSE_RUNTIME_RUN_DIR, 'getrennte daemon.pid');
   assert.equal(c.SYNAPSE_RUNTIME_CLIS, 'claude');
+  assert.equal(c.SYNAPSE_DAEMON_CONFIG_DIR, '/root/.synapse/file-watcher/claude', 'eigenes config.json je Daemon');
+  assert.equal(x.SYNAPSE_DAEMON_CONFIG_DIR, '/root/.synapse/file-watcher/codex');
   assert.equal(x.SYNAPSE_RUNTIME_CLIS, 'codex');
   assert.equal(c.SYNAPSE_RUNTIME_HOST, 'synapse-runtime-cli');
   const einzel = M.kindEnv({}, 'codex', false);

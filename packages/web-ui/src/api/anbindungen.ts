@@ -3,6 +3,7 @@ import { apiFetch } from './auth';
 import { fehlerMeldung, type AbgleichStand, type BudgetStandAnbieter, type AnbindungAnbieter, type AnbindungContainer, type ApiKosten } from '../views/anbindungen/anbindungen-logik';
 import type { ApiBudgetStand, ApiKeyStand } from '../components/api-budget-logik';
 import type { VeniceKeyStand, VeniceKeyTest } from '../views/anbindungen/venice-key-logik';
+import type { KatalogAktionAntwort, KatalogStand, AuswahlZeile } from '../views/anbindungen/cli-katalog-logik';
 
 async function json<T>(pfad: string, init?: RequestInit): Promise<T> {
   const r = await apiFetch(pfad, init);
@@ -35,6 +36,13 @@ export const testeVeniceKey = () => json<{ test: VeniceKeyTest }>('/api/anbindun
 export const ladeBudgets = () => json<BudgetStandAnbieter>('/api/anbindungen/budgets');
 export const setzeBudget = (anbieter: string, grenze_usd: number | null, zeitraum: string) =>
   json<BudgetStandAnbieter>('/api/anbindungen/budgets', koerper('PUT', { anbieter, grenze_usd, zeitraum, grund: 'Seite Anbindungen: Anbieter-Budget' }));
+/** P29-T3 S3: CLI-Katalog (Schalter cli_katalog); bei AUS liefert die API schalter.aktiv=false und nichts weiter. */
+export const ladeKatalog = (container: string | null) =>
+  json<KatalogStand>('/api/anbindungen/cli-katalog' + (container ? '?container=' + encodeURIComponent(container) : ''));
+export const setzeKatalogAuswahl = (b: { container: string; cli_id: string; installieren: boolean; version_wunsch: string | null }) =>
+  json<{ auswahl: AuswahlZeile }>('/api/anbindungen/cli-katalog/auswahl', koerper('PUT', b));
+export const fuehreKatalogAktion = (b: { container: string; cli_id: string; aktion: string; ziel: string | null }) =>
+  json<KatalogAktionAntwort>('/api/anbindungen/cli-katalog/aktion', koerper('POST', b));
 export const ladeApiStand = () => json<{ budget: ApiBudgetStand; api_key: ApiKeyStand }>('/api/main-agent/api');
 export const sendeApiKey = (pfad: string, methode: string, body: Record<string, unknown>) =>
   json(pfad, koerper(methode, { ...body, grund: 'Seite Anbindungen: API-Schluessel' }));

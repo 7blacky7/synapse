@@ -65,6 +65,7 @@ export const PROFIL_SCHALTER_ZWECK: Readonly<Record<string, string>> = {
   anbindungen_freigaben: 'Account-weite Modellfreigaben: freigeschaltet gilt fuer alle Agenten (Standard AUS bis Abnahme).',
   anbindungen_seite: 'Seite Anbindungen mit Container-Neustart und -Logs (Standard AUS bis Abnahme).',
   api_venice_direkt: 'Venice.ai als API-Anbieter (Standard AUS).',
+  cli_katalog: 'CLI-Katalog: weitere Coding-Agent-CLIs je Container installieren (Standard AUS).',
   cli_container_gemeinsam: 'Claude und Codex in einem gemeinsamen Runtime-Container (Standard AUS).',
   wechsel_uebergabe_agent: 'Modellwechsel: laufender Agent schreibt zuerst seine Uebergabe (Standard AUS).',
   anbindungen_waechter: 'Meldet Ablehnungen und Stillstand und blockiert die abgelehnte Aufgabe (Standard AUS).',

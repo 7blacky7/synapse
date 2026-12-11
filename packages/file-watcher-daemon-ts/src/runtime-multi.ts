@@ -8,6 +8,7 @@
  *        Ohne SYNAPSE_RUNTIME_NAMES startet nur ein Kind mit dem vorhandenen SYNAPSE_RUNTIME_NAME (Verhalten wie runtime-main).
  */
 import { spawn, type ChildProcess } from 'node:child_process';
+import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
@@ -35,7 +36,9 @@ export function kindEnv(env: NodeJS.ProcessEnv, name: string, mehrere: boolean):
   if (!mehrere) return basis;
   const state = (env.SYNAPSE_RUNTIME_STATE_DIR ?? '').trim() || '/state/executor';
   const run = (env.SYNAPSE_RUNTIME_RUN_DIR ?? '').trim() || '/tmp/synapse-runtime';
-  const eigen: NodeJS.ProcessEnv = { SYNAPSE_RUNTIME_STATE_DIR: state + '/' + name, SYNAPSE_RUNTIME_RUN_DIR: run + '/' + name };
+  // Pilot-Befund df0489e4: je Daemon eigenes config.json (synapse_api_token ist je Runtime-Scope ausgestellt) -> eigenes Konfigverzeichnis.
+  const home = (env.HOME ?? '').trim() || '/root';
+  const eigen: NodeJS.ProcessEnv = { SYNAPSE_RUNTIME_STATE_DIR: state + '/' + name, SYNAPSE_RUNTIME_RUN_DIR: run + '/' + name, SYNAPSE_DAEMON_CONFIG_DIR: home + '/.synapse/file-watcher/' + name };
   if (name === 'claude' || name === 'codex') eigen.SYNAPSE_RUNTIME_CLIS = name;
   return { ...basis, ...eigen };
 }
@@ -78,7 +81,13 @@ export function starteMulti(env: NodeJS.ProcessEnv = process.env, log: (z: strin
   return { beende };
 }
 
-const eigenerStart = process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.argv[1]);
+// Pilot-Befund df0489e4: /opt/synapse/current ist ein Symlink auf das Revisionsverzeichnis. import.meta.url ist der aufgeloeste (Real-)Pfad,
+// process.argv[1] der Symlinkpfad -> der Vergleich war false und der Launcher beendete sich still mit Exit 0. Beide Seiten per realpath aufloesen.
+export function istHauptmodul(argv1: string | undefined, modulUrl: string): boolean {
+  if (!argv1) return false;
+  try { return fs.realpathSync(fileURLToPath(modulUrl)) === fs.realpathSync(path.resolve(argv1)); } catch { return false; }
+}
+const eigenerStart = istHauptmodul(process.argv[1], import.meta.url);
 if (eigenerStart) {
   const { beende } = starteMulti();
   process.on('SIGTERM', beende);

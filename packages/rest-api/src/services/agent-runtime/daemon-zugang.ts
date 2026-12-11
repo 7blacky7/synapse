@@ -20,9 +20,20 @@ import {
 } from '@synapse/core';
 import { issueServiceToken, SERVICE_TOKEN_TTL_MS } from '../auth.js';
 import { LokalDockerZugriff, runtimeZugriff, KNOTEN_API_PLATZHALTER, type RuntimeContainerZugriff } from './container-zugriff.js';
+import { CLI_CONTAINER_NAME } from './runtime-container-spez.js';
 
 /** Datei im Container, die der Daemon (config.ts loadConfig/leseApiZugang) liest. */
 export const RUNTIME_DAEMON_CONFIG_PFAD = '/root/.synapse/file-watcher/config.json';
+
+/**
+ * P29-T3 (Pilot-Befund df0489e4): Im gemeinsamen CLI-Container laufen zwei Runtime-Daemons mit JE EIGENEM Token (Scope je Runtime) -
+ * jeder liest sein config.json aus /root/.synapse/file-watcher/<runtime>/ (Env SYNAPSE_DAEMON_CONFIG_DIR, runtime-multi.ts).
+ * Sonst ueberschreibt der zweite Zugang den ersten. Alle anderen Container: Pfad unveraendert.
+ */
+export function runtimeDaemonConfigPfad(containerName: string, runtime?: string): string {
+  if (runtime && containerName === CLI_CONTAINER_NAME && /^[a-z]{2,16}$/.test(runtime)) return '/root/.synapse/file-watcher/' + runtime + '/config.json';
+  return RUNTIME_DAEMON_CONFIG_PFAD;
+}
 
 /** Adresse der API aus Sicht des Containers (proxynet, wie claude-driver SYNAPSE_HAUPTAGENT_MCP_URL). */
 export function runtimeDaemonApiUrl(): string {
@@ -65,7 +76,7 @@ async function containerLaeuftDocker(containerName: string, runtime?: string): P
 async function schreibeConfigDocker(containerName: string, felder: Record<string, string | null>, runtime?: string): Promise<void> {
   const z = runtime ? zugriffFuer(runtime) : lokalerZugriff();
   const info = await z.execMitEingabe(containerName, {
-    cmd: ['node', '-e', CONFIG_SCHREIB_SKRIPT, RUNTIME_DAEMON_CONFIG_PFAD],
+    cmd: ['node', '-e', CONFIG_SCHREIB_SKRIPT, runtimeDaemonConfigPfad(containerName, runtime)],
     eingabe: Buffer.from(JSON.stringify(felder), 'utf8'),
     demux: true,
     // P24-T23: der Knoten setzt seine eigene API-Adresse (LAN/Tunnel laut Tray) fuer den Platzhalter ein.

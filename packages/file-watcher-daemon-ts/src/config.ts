@@ -115,6 +115,9 @@ export function daemonDir(): string {
 }
 
 export function configDir(): string {
+  // P29-T3: im gemeinsamen CLI-Container hat jeder Runtime-Daemon sein eigenes Konfigverzeichnis (runtime-multi.ts kindEnv).
+  const eigen = (process.env.SYNAPSE_DAEMON_CONFIG_DIR ?? '').trim();
+  if (eigen) return eigen;
   const home = process.env.HOME || os.homedir();
   if (!home) return '/tmp/synapse-file-watcher';
   return path.join(home, '.synapse', 'file-watcher');

@@ -213,7 +213,10 @@ test('Runtime-Konfig: Autoupdate Standard AN, 0 nur Test-Ausschalter, behalten S
   assert.equal(k.cliBasis.wert, '/root/.local/share/synapse-cli');
   assert.equal(leseRuntimeKonfig({ SYNAPSE_RUNTIME_CLI_AUTOUPDATE: '0' }).autoupdate.wert, false);
   assert.equal(leseRuntimeKonfig({ SYNAPSE_RUNTIME_CLI_BEHALTEN: '1' }).behalten.wert, 2);
-  assert.throws(() => leseRuntimeKonfig({ SYNAPSE_RUNTIME_CLIS: 'claude,gemini' }), /unbekannte CLI/);
+  // P29-T3: Katalog-CLIs (z. B. gemini) sind gueltige Namen; Standard bleibt claude,codex; Unbekanntes wird weiter abgelehnt.
+  assert.deepEqual(k.clis.wert, ['claude', 'codex']);
+  assert.deepEqual(leseRuntimeKonfig({ SYNAPSE_RUNTIME_CLIS: 'claude,gemini' }).clis.wert, ['claude', 'gemini']);
+  assert.throws(() => leseRuntimeKonfig({ SYNAPSE_RUNTIME_CLIS: 'claude,grok' }), /unbekannte CLI/);
 });
 
 test('Startprofil runtime: Bundle, Status ohne Zugangswerte, DB gesperrt, keine PC-Dienste/Ports, Shutdown raeumt PID', async () => {
