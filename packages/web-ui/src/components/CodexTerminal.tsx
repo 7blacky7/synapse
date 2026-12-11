@@ -11,6 +11,7 @@ import {
   type AgentRuntimeName,
   type TerminalSessionHandle,
 } from '../api/agent-runtime';
+import { planeWiederverbindung, sitzungFehlt } from './terminal-wiederverbinden';
 import '../codex-runtime.css';
 
 const terminalMeta: Record<AgentRuntimeName, {
@@ -55,16 +56,26 @@ export function AgentRuntimeTerminal({ runtime = 'codex' }: { runtime?: AgentRun
   const connectInFlightRef = useRef(false);
   const inputQueueRef = useRef<Promise<void>>(Promise.resolve());
   const resizeTimerRef = useRef<number | null>(null);
+  // P30-T12: Eingaben gehen nur an eine verbundene Sitzung; Streamabbruch -> automatische Wiederverbindung statt Fehlerstapel.
+  const verbundenRef = useRef(false);
+  const verbundenSeitRef = useRef<number | null>(null);
+  const versuchRef = useRef(0);
+  const neuTimerRef = useRef<number | null>(null);
+  const neuVerbindenRef = useRef<((grund: string) => void) | null>(null);
+  const connectRef = useRef<(() => Promise<void>) | null>(null);
 
   const sendRawInput = useCallback((data: string) => {
     const active = sessionRef.current;
-    if (!active || !data) return;
+    // Vor dem Verbindungsaufbau (z. B. Terminal-Antworten von xterm) nichts an eine alte oder noch fehlende Sitzungs-ID senden.
+    if (!active || !data || !verbundenRef.current) return;
     inputQueueRef.current = inputQueueRef.current
       .catch(() => undefined)
       .then(() => sendTerminalInput(active, data))
       .catch((error) => {
-        setState('error');
-        writeLine(terminalRef.current, '\r\n[eingabefehler] ' + (error instanceof Error ? error.message : String(error)));
+        if (sessionRef.current !== active) return; // Sitzung inzwischen ersetzt
+        const text = error instanceof Error ? error.message : String(error);
+        if (sitzungFehlt(text)) { verbundenRef.current = false; neuVerbindenRef.current?.('Sitzung beim Server nicht mehr vorhanden'); return; }
+        writeLine(terminalRef.current, '\r\n[eingabefehler] ' + text);
       });
   }, []);
 
@@ -143,6 +154,8 @@ export function AgentRuntimeTerminal({ runtime = 'codex' }: { runtime?: AgentRun
   }, []);
 
   const disconnect = useCallback(async () => {
+    verbundenRef.current = false;
+    if (neuTimerRef.current !== null) { window.clearTimeout(neuTimerRef.current); neuTimerRef.current = null; }
     abortRef.current?.abort();
     abortRef.current = null;
     const active = sessionRef.current;
@@ -171,24 +184,30 @@ export function AgentRuntimeTerminal({ runtime = 'codex' }: { runtime?: AgentRun
       setSessionId(nextSession.sessionId);
       void streamTerminalSession(nextSession, {
         onConnected: () => {
+          if (sessionRef.current !== nextSession) return;
+          verbundenRef.current = true;
+          verbundenSeitRef.current = Date.now();
           setState('connected');
           writeLine(terminalRef.current, '[verbunden] Persistentes ' + meta.homeLabel + ' ist eingebunden.');
           terminalRef.current?.focus();
           fitAndResize();
         },
-        onOutput: (data) => terminalRef.current?.write(data),
+        onOutput: (data) => { if (sessionRef.current === nextSession) terminalRef.current?.write(data); },
         onExit: () => {
+          if (sessionRef.current !== nextSession) return;
+          verbundenRef.current = false;
           setState('offline');
           writeLine(terminalRef.current, '\r\n[beendet] Terminalprozess wurde geschlossen.');
         },
         onError: (message) => {
-          setState('error');
-          writeLine(terminalRef.current, '\r\n[fehler] ' + message);
+          if (sessionRef.current !== nextSession) return;
+          verbundenRef.current = false;
+          neuVerbindenRef.current?.(message);
         },
       }, controller.signal).catch((error) => {
-        if (controller.signal.aborted) return;
-        setState('error');
-        writeLine(terminalRef.current, '\r\n[streamfehler] ' + (error instanceof Error ? error.message : String(error)));
+        if (controller.signal.aborted || sessionRef.current !== nextSession) return;
+        verbundenRef.current = false;
+        neuVerbindenRef.current?.('Stream: ' + (error instanceof Error ? error.message : String(error)));
       });
     } catch (error) {
       setState('error');
@@ -197,6 +216,23 @@ export function AgentRuntimeTerminal({ runtime = 'codex' }: { runtime?: AgentRun
       connectInFlightRef.current = false;
     }
   }, [disconnect, fitAndResize, meta.homeLabel, runtime]);
+
+  const neuVerbinden = useCallback((grund: string) => {
+    if (neuTimerRef.current !== null || connectInFlightRef.current) return;
+    const plan = planeWiederverbindung({ versuche: versuchRef.current, verbundenSeit: verbundenSeitRef.current, jetzt: Date.now() });
+    if (plan.aktion === 'aufgeben') {
+      versuchRef.current = plan.versuche;
+      setState('error');
+      writeLine(terminalRef.current, '\r\n[fehler] ' + grund + ' – automatische Wiederverbindung gescheitert, bitte „Erneut verbinden“.');
+      return;
+    }
+    versuchRef.current = plan.versuch;
+    setState('connecting');
+    writeLine(terminalRef.current, '\r\n[verbindung unterbrochen] ' + grund + ' – verbinde neu (' + plan.versuch + '/2) …');
+    neuTimerRef.current = window.setTimeout(() => { neuTimerRef.current = null; void connectRef.current?.(); }, plan.wartenMs);
+  }, []);
+  neuVerbindenRef.current = neuVerbinden;
+  connectRef.current = connect;
 
   useEffect(() => {
     terminalRef.current?.reset();
