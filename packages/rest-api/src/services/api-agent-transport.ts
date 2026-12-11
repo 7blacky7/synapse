@@ -19,7 +19,7 @@ import Anthropic from '@anthropic-ai/sdk';
 import { anthropicWerkzeuge } from './api-anthropic-schema.js';
 import {
   reserviereApiAufruf, schliesseApiAufrufAb, leseApiModelle, aktuellerApiKey, ausweichApiKey, anthropicKopfzeilenAktuell, istWorkspaceFehlt, API_WORKSPACE_HINWEIS,
-  API_ANBIETER, API_ANBIETER_OPENROUTER, API_ANBIETER_DEEPSEEK, API_DEEPSEEK_FUNKTION, leseDeepseekSchalter, API_ANBIETER_VENICE, API_VENICE_FUNKTION, leseVeniceSchalter, nachAnthropic, vonAnthropic, stopAusAnthropic, nachOpenAi, werkzeugeNachOpenAi, antwortAusOpenAi,
+  API_ANBIETER, API_ANBIETER_OPENROUTER, API_ANBIETER_DEEPSEEK, API_DEEPSEEK_FUNKTION, leseDeepseekSchalter, API_ANBIETER_VENICE, API_VENICE_FUNKTION, leseVeniceSchalter, aktuellerVeniceKey, nachAnthropic, vonAnthropic, stopAusAnthropic, nachOpenAi, werkzeugeNachOpenAi, antwortAusOpenAi,
   nutzungAusOpenAi,
   type ApiAnbieter, type ApiNachricht, type ApiWerkzeugDef, type ApiAnbieterAntwort, type ApiUsage, type ApiNutzung,
 } from '@synapse/core';
@@ -352,8 +352,8 @@ async function rufeVenice(a: TransportAnfrage): Promise<TransportErgebnis> {
   if (!schalter.aktiv) {
     throw new TransportFehler('funktion_aus', 503, `Venice direkt ist AUS (Produkt-Schalter ${API_VENICE_FUNKTION}, Quelle ${schalter.quelle})`);
   }
-  const { key } = veniceSchluessel();
-  if (!key) throw new TransportFehler('api_zugang_fehlt', 503, `Kein Venice-Key in der Umgebung der synapse-api (${VENICE_KEY_ENV}, Rueckfall ${VENICE_KEY_RUECKFALL_ENV})`);
+  const { key } = await aktuellerVeniceKey();
+  if (!key) throw new TransportFehler('api_zugang_fehlt', 503, `Kein Venice-Key: unter Anbindungen › API hinzufügen hinterlegen oder in der Umgebung der synapse-api setzen (${VENICE_KEY_ENV}, Rueckfall ${VENICE_KEY_RUECKFALL_ENV})`);
   return rufeOpenAiFormat(a, {
     anbieter: API_ANBIETER_VENICE, name: 'Venice', key, url: `${veniceBasis()}/chat/completions`,
     kopf: {}, zusatz: { stream: false, venice_parameters: { include_venice_system_prompt: false } }, reasoning_zurueck: false,

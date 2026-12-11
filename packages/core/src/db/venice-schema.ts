@@ -17,4 +17,14 @@ VALUES
   ('vn-uncensored', 'venice-uncensored-1-2', 'venice-api', 32000, ARRAY[]::TEXT[], 'node', '@synapse/agents/api-worker', 73, 88, NULL, NULL, NULL, NULL, NULL),
   ('vn-glm-5',      'zai-org-glm-5',         'venice-api', 128000, ARRAY[]::TEXT[], 'node', '@synapse/agents/api-worker', 73, 88, NULL, NULL, NULL, NULL, NULL)
 ON CONFLICT (alias) DO NOTHING;
+-- Venice-Schluessel aus der Web-UI (Chiffre im Server-Tresor, genau eine Zeile; core api-venice-schluessel.ts).
+CREATE TABLE IF NOT EXISTS api_venice_schluessel (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  chiffre TEXT NOT NULL,
+  schluessel_id TEXT NOT NULL,
+  letzte4 TEXT NOT NULL,
+  grund TEXT NOT NULL,
+  gesetzt_von TEXT NOT NULL,
+  gesetzt_am TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
 `;

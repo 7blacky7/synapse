@@ -20,7 +20,9 @@ import {
   leseAnbieterBudgets, leseBudgetSchalter, setzeAnbieterBudget, leseGuthabenSchwelle, setzeGuthabenSchwelle,
   leseRouter, setzeRouter, routerTakt,
   waechterTakt, leseMeldungen, erledigeMeldung, setzeStillstandMinuten,
+  leseVeniceKeyStand, setzeVeniceKey, entferneVeniceKey,
 } from '@synapse/core';
+import { testeVeniceKey } from '../services/venice-key-test.js';
 import { routerDienste } from '../services/anbindung-router-wechsel.js';
 import { abgleichQuellen } from '../services/anbindung-abgleich-quellen.js';
 import type { getAgentRuntimeManager } from '../services/agent-runtime/manager.js';
@@ -143,6 +145,25 @@ export async function anbindungenRoutes(fastify: FastifyInstance, deps: Anbindun
     try {
       return { success: true, stillstand_minuten: await setzeStillstandMinuten(await deps.akteur(request), request.body?.stillstand_minuten) };
     } catch (error) { return deps.fehler(reply, error); }
+  });
+
+  // P29-T10: Venice-Schluessel aus der Web-UI (nur User; Antworten nur Stand, nie der Wert). Schalter hauptagent_api_key_webui wie beim Anthropic-Key.
+  const veniceKeyAkteur = async (request: FastifyRequest) => (await deps.akteur(request)) as Parameters<typeof setzeVeniceKey>[0];
+  fastify.get('/api/anbindungen/venice-key', async (request, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    try { await recht(request); return { success: true, venice_key: await leseVeniceKeyStand() }; } catch (error) { return deps.fehler(reply, error); }
+  });
+  fastify.put<{ Body: { key?: unknown; grund?: unknown } }>('/api/anbindungen/venice-key', async (request, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    try { return { success: true, venice_key: await setzeVeniceKey(await veniceKeyAkteur(request), { key: request.body?.key, grund: request.body?.grund ?? 'Seite Anbindungen: Venice-Schluessel' }) }; } catch (error) { return deps.fehler(reply, error); }
+  });
+  fastify.delete('/api/anbindungen/venice-key', async (request, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    try { return { success: true, venice_key: await entferneVeniceKey(await veniceKeyAkteur(request), { grund: 'Seite Anbindungen: Venice-Schluessel entfernt' }) }; } catch (error) { return deps.fehler(reply, error); }
+  });
+  fastify.post('/api/anbindungen/venice-key/testen', async (request, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    try { await recht(request); return { success: true, test: await testeVeniceKey() }; } catch (error) { return deps.fehler(reply, error); }
   });
 
   // P30-T5: Budget je Anbieter.

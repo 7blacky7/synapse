@@ -8,10 +8,10 @@
  */
 import {
   aktuellerApiKey, anthropicKopfzeilen, aktualisiereOpenRouterPreise, ladeOpenRouterKatalog, leseApiModelle, ANBINDUNG_CLI_ANBIETER,
-  ladeVeniceModelle, aktualisiereVenicePreise,
+  ladeVeniceModelle, aktualisiereVenicePreise, aktuellerVeniceKey,
   type AbgleichAnbieter, type AbgleichQuellen,
 } from '@synapse/core';
-import { openRouterSchluessel, openRouterBasis, deepseekSchluessel, deepseekBasis, veniceSchluessel, veniceBasis } from './api-agent-transport.js';
+import { openRouterSchluessel, openRouterBasis, deepseekSchluessel, deepseekBasis, veniceBasis } from './api-agent-transport.js';
 import type { getAgentRuntimeManager } from './agent-runtime/manager.js';
 
 const ZEITLIMIT_MS = 15_000;
@@ -92,7 +92,7 @@ export async function pruefeAnbieter(o: AbgleichOptionen = {}): Promise<Abgleich
   const venice = async (): Promise<AbgleichAnbieter> => {
     let z = { ...leer('venice-api', 'api'), hinweis: 'Preise je Modell aus GET /models (model_spec.pricing).' as string | null };
     try {
-      const { key } = veniceSchluessel();
+      const { key } = await aktuellerVeniceKey();
       if (!key) return { ...z, status: 'ohne_zugang' };
       const modelle = await ladeVeniceModelle({ basis: veniceBasis(), key, holen });
       z = vergleiche(z, modelle.map((m) => m.id), registriert('venice-api'), true) as typeof z;
@@ -121,7 +121,7 @@ export const abgleichQuellen = (o: AbgleichOptionen = {}): AbgleichQuellen => ({
   preise: async () => {
     const r = await aktualisiereOpenRouterPreise({ holen: o.holen });
     // P29-T10: Venice-Preise nur mit Key (ohne Key kein Netzaufruf); ein Fehler dort bricht den Lauf nicht ab (letzter guter Preis bleibt).
-    const { key } = veniceSchluessel();
+    const { key } = await aktuellerVeniceKey();
     if (key) await aktualisiereVenicePreise({ basis: veniceBasis(), key, holen: o.holen }).catch(() => undefined);
     return r;
   },

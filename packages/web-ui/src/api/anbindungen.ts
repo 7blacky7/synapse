@@ -2,6 +2,7 @@
 import { apiFetch } from './auth';
 import { fehlerMeldung, type AbgleichStand, type BudgetStandAnbieter, type AnbindungAnbieter, type AnbindungContainer, type ApiKosten } from '../views/anbindungen/anbindungen-logik';
 import type { ApiBudgetStand, ApiKeyStand } from '../components/api-budget-logik';
+import type { VeniceKeyStand, VeniceKeyTest } from '../views/anbindungen/venice-key-logik';
 
 async function json<T>(pfad: string, init?: RequestInit): Promise<T> {
   const r = await apiFetch(pfad, init);
@@ -28,6 +29,9 @@ export const ladeKosten = () => {
 export const ladeAbgleich = () => json<AbgleichStand>('/api/anbindungen/abgleich');
 export const starteAbgleich = () => json<AbgleichStand>('/api/anbindungen/abgleich', { method: 'POST' });
 export const setzeSchwelle = (usd: number) => json('/api/anbindungen/guthaben-schwelle', koerper('PUT', { guthaben_schwelle_usd: usd }));
+export const ladeVeniceKey = () => json<{ venice_key: VeniceKeyStand }>('/api/anbindungen/venice-key');
+export const sendeVeniceKey = (methode: 'PUT' | 'DELETE', body: Record<string, unknown>) => json<{ venice_key: VeniceKeyStand }>('/api/anbindungen/venice-key', koerper(methode, body));
+export const testeVeniceKey = () => json<{ test: VeniceKeyTest }>('/api/anbindungen/venice-key/testen', koerper('POST', {}));
 export const ladeBudgets = () => json<BudgetStandAnbieter>('/api/anbindungen/budgets');
 export const setzeBudget = (anbieter: string, grenze_usd: number | null, zeitraum: string) =>
   json<BudgetStandAnbieter>('/api/anbindungen/budgets', koerper('PUT', { anbieter, grenze_usd, zeitraum, grund: 'Seite Anbindungen: Anbieter-Budget' }));
