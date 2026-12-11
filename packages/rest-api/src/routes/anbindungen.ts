@@ -1,0 +1,202 @@
+/**
+ * P30-T2: Routen der Seite „Anbindungen“ (Container & APIs) - account-weit, ohne Projektfilter (thought fe3f7771).
+ * Registriert in agent-runtimes.ts (derselbe Guard, derselbe Runtime-Manager).
+ *   GET  /api/anbindungen/modelle                      Anbieter (CLI-Runtimes und APIs) mit Modellen, Freigabe, Preis, Sperrgrund
+ *   PUT  /api/anbindungen/freigaben                    {anbieter, modell|null, frei: true|false|null, grund}
+ *   GET  /api/anbindungen/container                    je Runtime-Container Ort, Laufzeit, RAM, Image, Anmeldung; dazu synapse-api
+ *   POST /api/anbindungen/container/:runtime/neustart  nur mit Produkt-Schalter anbindungen_seite
+ *   GET  /api/anbindungen/container/:runtime/logs      nur mit Produkt-Schalter anbindungen_seite, Ausgabe maskiert
+ * RECHTE: User, Koordinator von synapse, Hauptagent ohne API-Freigaben (core pruefeAnbindungRecht).
+ * DEBUG: Schalter mit Quelle in jeder Antwort; fehlende Werte stehen als null mit Grund da, nie geraten.
+ */
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import {
+  ANBINDUNG_CLI_ANBIETER, ANBINDUNG_API_ANBIETER, ANBINDUNG_ALLE_MODELLE, ANBINDUNGEN_SEITE_FUNKTION,
+  leseAnbindungSchalter, leseAnbindungZeilen, bewerteAnbindung, setzeAnbindungFreigabe, pruefeAnbindungRecht, type AnbindungAkteur,
+  leseApiModelle, leseApiBudget, synapseModellId, getPool, WRAPPER_ZIEL_SQL, maskiereShellAntwort, ProfilVerwaltungFehler,
+} from '@synapse/core';
+import type { getAgentRuntimeManager } from '../services/agent-runtime/manager.js';
+import { runtimeZugriff } from '../services/agent-runtime/container-zugriff.js';
+import { leseRuntimeOrt } from '../services/agent-runtime/knoten-zugriff.js';
+import { apiAnbieterStand } from '../services/api-agent-auswahl.js';
+
+type CliRuntime = (typeof ANBINDUNG_CLI_ANBIETER)[number];
+export interface AnbindungenDeps {
+  manager: ReturnType<typeof getAgentRuntimeManager>;
+  akteur: (request: FastifyRequest) => Promise<AnbindungAkteur | null>;
+  fehler: (reply: FastifyReply, error: unknown) => unknown;
+}
+
+const API_NAMEN: Record<string, string> = { 'anthropic-api': 'Anthropic API', 'openrouter-api': 'OpenRouter', 'deepseek-api': 'DeepSeek' };
+export const ABHILFE: Record<string, string> = {
+  gesperrt: 'Auf der Seite Anbindungen freischalten.',
+  nicht_freigeschaltet: 'Auf der Seite Anbindungen freischalten.',
+  preis_unbekannt: 'Preisabgleich ausfuehren; ohne Preis kein kostenpflichtiger Aufruf.',
+  api_zugang_fehlt: 'API-Schluessel des Anbieters hinterlegen.',
+  budget_fehlt: 'API-Budget setzen.',
+  budget_erschoepft: 'API-Budget ist fuer den Zeitraum verbraucht.',
+  deepseek_aus: 'Produkt-Schalter api_deepseek_direkt einschalten.',
+  nicht_konfiguriert: 'Runtime einrichten.',
+  cli_nicht_installiert: 'Runtime einrichten (CLI fehlt im Container).',
+  nicht_angemeldet: 'Im Login-Terminal mit dem Abo anmelden.',
+  container_aus: 'Container starten.',
+  keine_modelle: 'Modellliste der CLI ist leer.',
+};
+
+function cliRuntime(wert: string): CliRuntime {
+  if (!(ANBINDUNG_CLI_ANBIETER as readonly string[]).includes(wert)) throw new ProfilVerwaltungFehler('runtime_ungueltig', { erlaubt: [...ANBINDUNG_CLI_ANBIETER] });
+  return wert as CliRuntime;
+}
+
+/** Docker-Logs ohne TTY sind gerahmt (8 Byte Kopf je Block). */
+export function dockerLogText(roh: Buffer): string {
+  const teile: Buffer[] = [];
+  let i = 0;
+  while (i + 8 <= roh.length && roh[i] <= 2 && roh[i + 1] === 0 && roh[i + 2] === 0 && roh[i + 3] === 0) {
+    const n = roh.readUInt32BE(i + 4);
+    teile.push(roh.subarray(i + 8, i + 8 + n));
+    i += 8 + n;
+  }
+  return (i === 0 ? roh : Buffer.concat(teile)).toString('utf8');
+}
+
+export async function anbindungenRoutes(fastify: FastifyInstance, deps: AnbindungenDeps): Promise<void> {
+  const { manager } = deps;
+  const recht = async (request: FastifyRequest) => pruefeAnbindungRecht(await deps.akteur(request));
+  const seiteEin = async () => {
+    const s = await leseAnbindungSchalter(ANBINDUNGEN_SEITE_FUNKTION);
+    if (!s.aktiv) throw new ProfilVerwaltungFehler('funktion_aus', { funktion: ANBINDUNGEN_SEITE_FUNKTION, quelle: s.quelle });
+  };
+
+  fastify.get('/api/anbindungen/modelle', async (request, reply) => {
+    try {
+      await recht(request);
+      const [schalter, zeilen, budget, apiModelle, zugang, statuses] = await Promise.all([
+        leseAnbindungSchalter(), leseAnbindungZeilen(), leseApiBudget(), leseApiModelle(), apiAnbieterStand(null), manager.listStatuses(),
+      ]);
+      const bewerte = (anbieter: string, modell: string, standard: boolean) => ({
+        ...(schalter.aktiv ? bewerteAnbindung(zeilen, anbieter, modell, standard) : { frei: standard, quelle: 'standard' as const }),
+        eintrag: zeilen.find((z) => z.anbieter === anbieter && z.modell === modell)?.frei ?? null,
+      });
+      const anbieterAn = (anbieter: string) => zeilen.find((z) => z.anbieter === anbieter && z.modell === ANBINDUNG_ALLE_MODELLE)?.frei ?? null;
+      const zeile = (grund: string | null) => ({ waehlbar: !grund, grund_code: grund, abhilfe: grund ? ABHILFE[grund] ?? null : null });
+      const cli = await Promise.all(ANBINDUNG_CLI_ANBIETER.map(async (rt) => {
+        const d = manager.driver(rt);
+        const s = statuses.find((x) => x.runtime === rt);
+        const grund = !s || !s.configured ? 'nicht_konfiguriert' : !s.installed ? 'cli_nicht_installiert'
+          : s.container.status !== 'running' ? 'container_aus' : s.authentication.status !== 'authenticated' ? 'nicht_angemeldet' : null;
+        const liste = grund || !d.modelle ? null : await d.modelle().catch(() => null);
+        return {
+          id: rt, art: 'cli' as const, name: d.label, eintrag: anbieterAn(rt), anmeldung: s?.authentication.status ?? 'unknown',
+          grund_code: grund ?? (liste?.modelle.length ? null : 'keine_modelle'), stand: liste?.stand ?? null,
+          modelle: (liste?.modelle ?? []).map((m) => {
+            const modell = synapseModellId(rt, m.id);
+            const f = bewerte(rt, modell, true);
+            return { modell, name: m.name, kontext: m.kontext_ein, preis_ein: null, preis_aus: null, ...f, ...zeile(f.frei ? null : 'gesperrt') };
+          }),
+        };
+      }));
+      const api = ANBINDUNG_API_ANBIETER.map((anbieter) => {
+        const z = zugang[anbieter] as { vorhanden: boolean; quelle: string | null; schalter_aktiv?: boolean };
+        return {
+          id: anbieter, art: 'api' as const, name: API_NAMEN[anbieter], eintrag: anbieterAn(anbieter), anmeldung: z.vorhanden ? 'authenticated' : 'not_authenticated',
+          grund_code: z.vorhanden ? null : 'api_zugang_fehlt', stand: null,
+          modelle: apiModelle.filter((m) => m.anbieter === anbieter).map((m) => {
+            const f = bewerte(anbieter, m.alias, budget.erlaubte_modelle.includes(m.alias));
+            const grund = !f.frei ? 'nicht_freigeschaltet' : !(m.eingabe && m.ausgabe) ? 'preis_unbekannt' : !z.vorhanden ? 'api_zugang_fehlt'
+              : anbieter === 'deepseek-api' && !z.schalter_aktiv ? 'deepseek_aus' : !budget.gesetzt ? 'budget_fehlt' : budget.erschoepft ? 'budget_erschoepft' : null;
+            return { modell: m.alias, name: m.anbieter_modell, kontext: m.context_window, preis_ein: m.eingabe, preis_aus: m.ausgabe, ...f, ...zeile(grund) };
+          }),
+        };
+      });
+      return { success: true, schalter, anbieter: [...cli, ...api] };
+    } catch (error) { return deps.fehler(reply, error); }
+  });
+
+  fastify.put<{ Body: { anbieter?: unknown; modell?: unknown; frei?: unknown; grund?: unknown } }>('/api/anbindungen/freigaben', async (request, reply) => {
+    try {
+      const b = request.body ?? {};
+      const gesetzt = await setzeAnbindungFreigabe(await deps.akteur(request), { anbieter: b.anbieter, modell: b.modell, frei: b.frei, grund: b.grund });
+      return { success: true, freigabe: gesetzt, schalter: await leseAnbindungSchalter() };
+    } catch (error) { return deps.fehler(reply, error); }
+  });
+
+  fastify.get('/api/anbindungen/container', async (request, reply) => {
+    try {
+      await recht(request);
+      const statuses = await manager.listStatuses();
+      const cli = await Promise.all(ANBINDUNG_CLI_ANBIETER.map(async (rt) => {
+        const s = statuses.find((x) => x.runtime === rt);
+        const d = manager.driver(rt);
+        const ort = await leseRuntimeOrt(rt).catch(() => null);
+        let gestartet: string | null = null, ram: number | null = null, ramGrenze: number | null = null, messGrund: string | null = null;
+        const z = runtimeZugriff(rt);
+        await z?.aufloesen?.();
+        const docker = z?.lokalerDocker() ?? null;
+        if (!docker) messGrund = 'runtime_nur_lokal';
+        else if (s?.container.status === 'running') {
+          try {
+            const c = docker.getContainer(s.container.name);
+            const [info, stats] = await Promise.all([c.inspect(), c.stats({ stream: false })]);
+            gestartet = info.State?.StartedAt ?? null;
+            const m = stats.memory_stats as { usage?: number; limit?: number; stats?: { inactive_file?: number; cache?: number } } | undefined;
+            ram = m?.usage === undefined ? null : m.usage - (m.stats?.inactive_file ?? m.stats?.cache ?? 0);
+            ramGrenze = m?.limit ?? null;
+          } catch (error) { messGrund = error instanceof Error ? error.message.slice(0, 200) : String(error); }
+        }
+        const agenten = await getPool().query<{ n: number }>(
+          `SELECT count(*)::int AS n FROM agent_identitaet_wrapper_status w WHERE w.status IN ('running','idle') AND ${WRAPPER_ZIEL_SQL} = $1`, [rt])
+          .then((r) => r.rows[0]?.n ?? 0).catch(() => null);
+        const knoten = ort?.ort === 'knoten';
+        return {
+          art: 'cli' as const, runtime: rt, name: d.label, ort: knoten ? 'knoten' : 'server', rechner: knoten ? ort?.knoten_id ?? null : 'server',
+          status: s?.container.status ?? 'not_created', image: s?.image ?? null, gestartet_am: gestartet,
+          laufzeit_s: gestartet ? Math.max(0, Math.round((Date.now() - Date.parse(gestartet)) / 1000)) : null,
+          ram_bytes: ram, ram_grenze_bytes: ramGrenze, messung_grund: messGrund, agenten,
+          clis: [{ runtime: rt, name: d.label, anmeldung: s?.authentication.status ?? 'unknown', version: s?.version ?? null }],
+          aktionen: docker ? ['neustart', 'logs'] : ['neustart'],
+        };
+      }));
+      const apiLaeufe = await getPool().query<{ n: number }>('SELECT count(*)::int AS n FROM api_agent_laeufe WHERE lease_token IS NOT NULL AND lease_bis > NOW()')
+        .then((r) => r.rows[0]?.n ?? 0).catch(() => null);
+      const api = {
+        art: 'api' as const, runtime: null, name: 'synapse-api', ort: 'server', rechner: 'server', status: 'running', image: null,
+        gestartet_am: new Date(Date.now() - process.uptime() * 1000).toISOString(), laufzeit_s: Math.round(process.uptime()),
+        ram_bytes: process.memoryUsage().rss, ram_grenze_bytes: null, messung_grund: null, agenten: apiLaeufe, clis: [], aktionen: [],
+      };
+      return { success: true, schalter: await leseAnbindungSchalter(ANBINDUNGEN_SEITE_FUNKTION), container: [...cli, api] };
+    } catch (error) { return deps.fehler(reply, error); }
+  });
+
+  fastify.post<{ Params: { runtime: string } }>('/api/anbindungen/container/:runtime/neustart', async (request, reply) => {
+    try {
+      const von = await recht(request);
+      await seiteEin();
+      const rt = cliRuntime(request.params.runtime);
+      const status = await manager.driver(rt).status();
+      const z = runtimeZugriff(rt);
+      if (!z || !status.configured || status.container.status === 'not_created') throw new ProfilVerwaltungFehler('nicht_konfiguriert', { runtime: rt });
+      await z.aufloesen?.();
+      await z.neustart(status.container.name, 10);
+      request.log.info({ runtime: rt, von }, 'anbindungen: Container neu gestartet');
+      return { success: true, status: await manager.driver(rt).status() };
+    } catch (error) { return deps.fehler(reply, error); }
+  });
+
+  fastify.get<{ Params: { runtime: string }; Querystring: { tail?: string } }>('/api/anbindungen/container/:runtime/logs', async (request, reply) => {
+    try {
+      await recht(request);
+      await seiteEin();
+      const rt = cliRuntime(request.params.runtime);
+      const status = await manager.driver(rt).status();
+      const z = runtimeZugriff(rt);
+      await z?.aufloesen?.();
+      const docker = z?.lokalerDocker() ?? null;
+      if (!docker) throw new ProfilVerwaltungFehler('runtime_nur_lokal', { runtime: rt });
+      const tail = Math.min(1000, Math.max(1, Math.trunc(Number(request.query.tail)) || 200));
+      const roh = await docker.getContainer(status.container.name).logs({ stdout: true, stderr: true, tail, timestamps: true });
+      const maskiert = await maskiereShellAntwort(undefined, { output: dockerLogText(Buffer.from(roh)) });
+      return { success: true, runtime: rt, tail, text: maskiert.output };
+    } catch (error) { return deps.fehler(reply, error); }
+  });
+}

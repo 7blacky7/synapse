@@ -1,4 +1,4 @@
-import { leseApiLaufWahl, mitApiWahlSperre, type ApiLaufWahl } from '@synapse/core';
+import { leseApiLaufWahl, leseWirksameApiLaufWahl, mitApiWahlSperre, type ApiLaufWahl } from '@synapse/core';
 import { AgentRuntimeRepository } from './repository.js';
 import { CodexRuntimeDriver } from './codex-driver.js';
 import { ClaudeRuntimeDriver } from './claude-driver.js';
@@ -238,7 +238,8 @@ export class AgentRuntimeManager {
 
   async mainApiWahl(): Promise<{ identity_id: string; wahl: ApiLaufWahl } | null> {
     const id = await hauptagentIdentitaetsId();
-    const wahl = id ? await leseApiLaufWahl(id) : null;
+    // P29-T2: gescheiterte Wahl wird bei api_laufwahl_robust aufgeloest -> CLI-Weg.
+    const wahl = id ? await leseWirksameApiLaufWahl(id) : null;
     return id && wahl ? {identity_id:id,wahl} : null;
   }
 

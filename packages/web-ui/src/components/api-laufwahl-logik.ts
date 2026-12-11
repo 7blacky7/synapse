@@ -88,6 +88,15 @@ export const laufZeile = (l: ApiLauf): string => l.status + ' · Sitzung ' + usd
   + (l.offene_eingaenge ? ' · ' + l.offene_eingaenge + ' offen' : '');
 
 const HINWEIS: Record<string, string> = {
+  // P29-T2: jede Sperre nennt Grund und Ausweg statt des Rohcodes.
+  api_wechsel_nicht_bereit: 'Der letzte Modellwechsel ist nicht abgeschlossen. Im Modell-Chip ein CLI-Modell oder dasselbe API-Modell erneut wählen.',
+  api_lauf_nicht_bereit: 'Der API-Lauf ist angehalten oder hat einen Fehler. Im Modell-Chip das API-Modell erneut wählen oder auf ein CLI-Modell wechseln.',
+  api_lauf_gewaehlt: 'Für diesen Agenten ist ein API-Modell gewählt. Erst im Modell-Chip ein CLI-Modell wählen.',
+  modell_nicht_erlaubt: 'Das Modell ist im globalen Budget nicht erlaubt (Einstellungen › API-Agenten › Budget).',
+  modell_nicht_freigegeben: 'Das Modell ist für diesen Agenten nicht freigegeben (Einstellungen › API-Agenten › Freigaben je Agent).',
+  api_agent_gesperrt: 'Dieser Agent ist für API-Modelle gesperrt (Einstellungen › API-Agenten › Freigaben je Agent).',
+  preis_unbekannt: 'Für dieses Modell fehlt ein Preis in der Modell-Registry. Bitte ein anderes Modell wählen.',
+  modell_unbekannt: 'Dieses Modell gibt es in der Modell-Registry nicht (mehr). Bitte ein anderes wählen.',
   budget_fehlt: 'Kein API-Budget gesetzt (Einstellungen › API-Agenten › Budget).', budget_erschoepft: 'Das globale API-Budget ist erreicht.',
   api_freigabe_fehlt: 'Für diesen Agenten fehlt eine API-Freigabe (Einstellungen › API-Agenten › Freigaben je Agent).', agent_budget_erschoepft: 'Das eigene API-Limit ist erreicht.',
   // P22-T279 Punkt 8: jeder Blocker nennt den Schalter bzw. den Ort zum Beheben.

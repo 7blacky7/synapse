@@ -31,6 +31,17 @@ export async function leseApiLaufWahl(identityId: string): Promise<ApiLaufWahl |
     "SELECT startrezept->'api_lauf_wahl' AS w FROM agent_identitaeten WHERE id=$1", [identityId]);
   return r.rows[0]?.w ?? null;
 }
+/**
+ * P29-T2: wirksame Wahl fuer den Chat-/Sitzungsweg des Hauptagenten. Eine GESCHEITERTE Wahl (phase 'fehler') wird bei Schalter
+ * api_laufwahl_robust EIN im Projekt der Identitaet unter der CLI/API-Sperre entfernt (sperrendeApiWahlen, mit Audit) und zaehlt
+ * nicht mehr; AUS = Bestand. Nicht innerhalb von mitApiWahlSperre aufrufen (eigene Sperre).
+ */
+export async function leseWirksameApiLaufWahl(identityId: string): Promise<ApiLaufWahl | null> {
+  const w = await leseApiLaufWahl(identityId);
+  if (w?.phase !== 'fehler') return w;
+  const sperrend = await mitApiWahlSperre([identityId], db => sperrendeApiWahlen(db, [identityId]));
+  return sperrend.length ? w : null;
+}
 // P22-T202 P1 (d317829a): Sperre und API-Belegung liegen im Blattmodul; Runtime-Auftraege nutzen dieselbe Grenze.
 export { mitApiWahlSperre, versucheApiWahlSperre, apiBelegteIdentitaeten, OHNE_API_SPERRE_ARTEN, offeneCliStarts, aktiveApiLaeufe, laufendeCliWrapper, type ApiBelegung } from './api-wahl-sperre.js';
 // P22-T333: Schalter api_laufwahl_robust und die gemeinsame Sperr-Entscheidung.

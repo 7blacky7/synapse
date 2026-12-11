@@ -1,0 +1,138 @@
+/**
+ * P30-T2 (User 11.12.2026, thought fe3f7771; Vorschlag 0d1a8b64): account-weite Freigaben und Routen der Seite Anbindungen.
+ *   pnpm -C packages/core build && pnpm -C packages/rest-api build
+ *   node packages/rest-api/tests/anbindungen-p30-t2.test.mjs   (DATABASE_URL = synapse_test:5433)
+ * Nur synapse_test, eigenes privates Schema, kein Docker, kein Anbieteraufruf.
+ */
+import assert from 'node:assert/strict';
+import {randomUUID} from 'node:crypto';
+import {createRequire} from 'node:module';
+import {dirname,resolve,join} from 'node:path';
+import {fileURLToPath,pathToFileURL} from 'node:url';
+
+const repo=resolve(dirname(fileURLToPath(import.meta.url)),'../../..');
+const load=(...p)=>import(pathToFileURL(join(repo,...p)).href);
+const require=createRequire(join(repo,'packages/core/package.json'));
+const requireApi=createRequire(join(repo,'packages/rest-api/package.json'));
+const url=new URL(process.env.SYNAPSE_DATABASE_URL||process.env.DATABASE_URL||'http://invalid');
+assert.equal(url.port,'5433');assert.equal(url.pathname,'/synapse_test');
+for(const k of ['SYNAPSE_DATABASE_URL','SYNAPSE_AGENT_TOKEN','SYNAPSE_W1B_DURCHSETZUNG','SYNAPSE_MAIN_SYNAPSE','SYNAPSE_HAUPTAGENT','SYNAPSE_HAUPTAGENT_API',
+ 'SYNAPSE_AGENTEN_AUSWEIS','SYNAPSE_ANTHROPIC_API_KEY','ANTHROPIC_API_KEY','ANTHROPIC_AUTH_TOKEN'])delete process.env[k];
+Object.assign(process.env,{SYNAPSE_SHELL_JOB:'1',SYNAPSE_SKIP_EMBEDDINGS:'1',PARSER_LOOP_DISABLED:'1',SYNAPSE_INTERN_TOOL:'0',SYNAPSE_AGENT_BEZUG_MODUS:'beide',
+ SYNAPSE_W1B_GATE_TTL_MS:'0',SYNAPSE_AUTH_DISABLED:'1',DOCKER_SOCKET:'/nicht/vorhanden/docker.sock',
+ QDRANT_URL:'http://127.0.0.1:1',OLLAMA_URL:'http://127.0.0.1:1',EMBEDDING_BASE_URL:'http://127.0.0.1:1'});
+const {Pool}=require('pg'),admin=new Pool({connectionString:url.href});
+const schema='p30_t2_'+process.pid+'_'+randomUUID().slice(0,8);
+const P='p30-t2-projekt';
+const failures=[];let core,pool,app,checks=0;
+const mask=s=>String(s).replace(/sai_[a-z0-9]{1,64}/g,'[AUSWEIS]').replace(/postgres(?:ql)?:\/\/[^\s]+/g,'[DB]');
+function check(ok,label,info){checks++;if(ok)return;failures.push(label);console.error('FAIL '+label+(info!==undefined?' | DEBUG tatsaechlich: '+mask(JSON.stringify(info)).slice(0,600):''));}
+async function section(name,fn){try{await fn();console.log('ABSCHNITT '+name+' durchlaufen');}catch(e){failures.push(name+': '+mask(e.message));console.error('FAIL Abschnitt '+name+': '+mask(e.stack));}}
+const err=async f=>{try{await f();return 'kein_fehler';}catch(e){return e.code??e.message;}};
+
+try{
+ await admin.query('CREATE SCHEMA '+schema);
+ for(const {tablename}of(await admin.query("SELECT tablename FROM pg_tables WHERE schemaname='public' ORDER BY tablename")).rows){
+  const q='"'+tablename.replaceAll('"','""')+'"';
+  await admin.query('CREATE TABLE '+schema+'.'+q+' (LIKE public.'+q+' INCLUDING ALL)');
+ }
+ const serials=await admin.query("SELECT table_name,column_name FROM information_schema.columns WHERE table_schema=$1 AND column_default LIKE 'nextval(%' ORDER BY 1,2",[schema]);
+ for(const [i,r]of serials.rows.entries()){
+  const quote=s=>'"'+s.replaceAll('"','""')+'"',sequence=schema+'.private_serial_'+i;
+  await admin.query('CREATE SEQUENCE '+sequence);
+  await admin.query('ALTER TABLE '+schema+'.'+quote(r.table_name)+' ALTER COLUMN '+quote(r.column_name)+" SET DEFAULT nextval('"+sequence+"'::regclass)");
+ }
+ url.searchParams.set('options','-c search_path='+schema+',public');process.env.DATABASE_URL=url.href;
+ core=await load('packages/core/dist/index.js');pool=core.getPool();
+ for(const file of ['agent-identitaet-schema','agent-bezug-schema','agent-profil-schema','agent-ausweis-schema','agent-ausweis-nr-schema','agent-runtime-auftraege-schema',
+  'agent-verbrauch-schema','agent-api-budget-schema','api-agent-freigaben-schema','anbindung-freigaben-schema']){
+  const module=await load('packages/core/dist/db/'+file+'.js');
+  await pool.query(Object.values(module).find(v=>typeof v==='string'));
+ }
+ await pool.query('CREATE SEQUENCE IF NOT EXISTS agent_ausweis_nr');
+ await pool.query(`INSERT INTO model_registry (alias, full_id, provider, context_window, env_required, runtime_binary, runtime_path, corridor_min, corridor_max,
+   pricing_input_usd_per_mtok, pricing_output_usd_per_mtok, output_limit) VALUES
+  ('api-haiku','claude-haiku','anthropic-api',200000,ARRAY[]::TEXT[],'node','x',73,88,1,5,1000),
+  ('api-sonnet','claude-sonnet','anthropic-api',200000,ARRAY[]::TEXT[],'node','x',80,97,2,10,1000)
+  ON CONFLICT (alias) DO UPDATE SET pricing_input_usd_per_mtok=EXCLUDED.pricing_input_usd_per_mtok, pricing_output_usd_per_mtok=EXCLUDED.pricing_output_usd_per_mtok`);
+ const C=core,USER={art:'user'};
+ await C.setzeProfilProduktSchalter({ebene:'global',funktion:'alle',aktiv:true,grund:'Test P30 alle'},{system:'user'});
+ await C.setzeProfilProduktSchalter({ebene:'projekt',project:P,funktion:'api_agenten',aktiv:true,grund:'Test P30 api_agenten'},{system:'user'});
+ await C.setzeApiSchalter(USER,{aktiv:true,grund:'Test P30 API-Funktion'});
+ await C.setzeApiBudget(USER,{grenze_usd:5,zeitraum:'tag',erlaubte_modelle:['api-haiku'],grund:'Test P30 Budget nur Haiku'});
+ const vor=(name,rolle)=>C.W12_DIENSTE.ausweis.agentVorbereiten({project:P,name,rolle,grund:'Test P30 '+name},USER);
+ const W=await vor('p30-arbeit','subagent'),K=await vor('p30-koord','koordinator');
+ const S=await C.W12_DIENSTE.ausweis.agentVorbereiten({project:'synapse',name:'p30-koord-synapse',rolle:'koordinator',grund:'Test P30 Verwaltung'},USER);
+ const KO={art:'identity',identity_id:S.identity_id},FREMD={art:'identity',identity_id:K.identity_id},SUB={art:'identity',identity_id:W.identity_id};
+ const schalter=(funktion,aktiv)=>C.setzeProfilProduktSchalter({ebene:'global',funktion,aktiv,grund:'Test P30 '+funktion},{system:'user'});
+ const reserviere=modell=>C.reserviereApiAufruf({zugang:'agent',identity_id:W.identity_id,project:P,modell,max_tokens:100,eingabe_zeichen:300});
+ const setze=(anbieter,modell,frei,akteur=USER)=>C.setzeAnbindungFreigabe(akteur,{anbieter,modell,frei,grund:'Test P30 Freigabe'});
+
+ await section('A Schema 185 und Regel',async()=>{
+  await pool.query(C.ANBINDUNG_FREIGABEN_SCHEMA_SQL);
+  const z=[{anbieter:'codex',modell:'*',frei:false},{anbieter:'codex',modell:'codex/x',frei:true},{anbieter:'claude',modell:'*',frei:true},{anbieter:'claude',modell:'opus',frei:false}];
+  check(C.bewerteAnbindung(z,'codex','codex/x',true).frei===false,'A Anbieter AUS schlaegt Modellzeile');
+  check(C.bewerteAnbindung(z,'claude','opus',true).frei===false,'A Modellzeile schlaegt Anbieter EIN');
+  check(C.bewerteAnbindung(z,'claude','haiku',false).frei===true,'A Anbieter EIN gibt alle uebrigen frei');
+  check(C.bewerteAnbindung(z,'deepseek-api','ds',false).quelle==='standard','A ohne Zeile Standard');
+ });
+
+ await section('B Rechte',async()=>{
+  check((await setze('codex','codex/x',false,KO)).gesetzt_von.startsWith('koordinator:'),'B Koordinator synapse darf setzen, Protokoll nennt den Agenten');
+  check(await err(()=>setze('anthropic-api','api-sonnet',true,FREMD))==='recht_fehlt','B Koordinator eines fremden Projekts darf keine Geldfreigabe');
+  check(await err(()=>setze('codex','codex/x',true,FREMD))==='recht_fehlt','B Koordinator eines fremden Projekts darf account-weit nichts');
+  check(await err(()=>setze('codex','codex/x',true,SUB))==='recht_fehlt','B Arbeitsagent darf nicht');
+  check(await err(()=>setze('codex','codex/x',true,null))==='recht_fehlt','B ohne Akteur nicht');
+  check(await err(()=>setze('fremd','m',true))==='anbieter_unbekannt','B unbekannter Anbieter');
+  await setze('codex','codex/x',null);
+  check((await C.leseAnbindungZeilen()).length===0,'B null entfernt die Zeile');
+ });
+
+ await section('C Schalter AUS = Bestand',async()=>{
+  await setze('anthropic-api','api-sonnet',true);
+  check(await err(()=>reserviere('api-sonnet'))==='modell_nicht_erlaubt','C AUS: Zeile wirkt nicht',await err(()=>reserviere('api-sonnet')));
+  check(await err(()=>reserviere('api-haiku'))==='api_freigabe_fehlt','C AUS: ohne Einzelfreigabe gesperrt');
+ });
+
+ await section('D Schalter EIN: freigeschaltet gilt fuer alle',async()=>{
+  await schalter('anbindungen_freigaben',true);
+  check((await reserviere('api-haiku')).reserviert_usd>0,'D Budgetliste gilt ohne Einzelfreigabe');
+  check((await reserviere('api-sonnet')).reserviert_usd>0,'D account-weit freigeschaltet ohne Budgetlisten-Eintrag');
+  await setze('anthropic-api',null,false);
+  check(await err(()=>reserviere('api-haiku'))==='modell_nicht_erlaubt','D Anbieter AUS sperrt alles');
+  await setze('anthropic-api',null,null);
+  await C.setzeApiFreigabe(USER,{identity_id:W.identity_id,modelle:['api-haiku'],aktiv:false,grund:'Test P30 Verbot'});
+  check(await err(()=>reserviere('api-haiku'))==='api_agent_gesperrt','D Einzelfreigabe aktiv=false ist Verbot');
+  await C.setzeApiFreigabe(USER,{identity_id:W.identity_id,modelle:['api-haiku'],grenze_usd:0.0001,grund:'Test P30 Limit'});
+  check(await err(()=>reserviere('api-sonnet'))==='agent_budget_erschoepft','D Einzelfreigabe wirkt nur als Limit');
+  await C.entferneApiFreigabe(USER,{identity_id:W.identity_id,grund:'Test P30 Ende'});
+ });
+
+ await section('E Routen',async()=>{
+  const {agentRuntimeRoutes}=await load('packages/rest-api/dist/routes/agent-runtimes.js');
+  app=requireApi('fastify')({logger:false});await app.register(agentRuntimeRoutes);
+  const m=(await app.inject({method:'GET',url:'/api/anbindungen/modelle'})).json();
+  const an=m.anbieter?.find(a=>a.id==='anthropic-api'),sonnet=an?.modelle.find(x=>x.modell==='api-sonnet');
+  check(m.success&&m.anbieter.length===5&&m.schalter.aktiv===true,'E modelle: fuenf Anbieter, Schalterstand',m);
+  check(sonnet?.frei===true&&sonnet.quelle==='modell'&&sonnet.preis_ein===2,'E modelle: Freigabe mit Quelle und Preis',sonnet);
+  check(sonnet?.grund_code==='api_zugang_fehlt'&&typeof sonnet.abhilfe==='string','E modelle: Sperrgrund mit Abhilfe',sonnet);
+  const put=await app.inject({method:'PUT',url:'/api/anbindungen/freigaben',payload:{anbieter:'anthropic-api',modell:'api-sonnet',frei:false,grund:'Test P30 Route'}});
+  check(put.statusCode===200&&put.json().freigabe.frei===false,'E PUT freigaben',put.json());
+  const c=(await app.inject({method:'GET',url:'/api/anbindungen/container'})).json();
+  check(c.success&&c.container.map(x=>x.name).length===3&&c.container[2].name==='synapse-api'&&c.container[2].ram_bytes>0,'E container: zwei CLI und synapse-api',c);
+  const n=await app.inject({method:'POST',url:'/api/anbindungen/container/claude/neustart'});
+  check(n.statusCode>=400&&n.body.includes('funktion_aus'),'E neustart ohne anbindungen_seite abgewiesen',n.body);
+  const l=await app.inject({method:'GET',url:'/api/anbindungen/container/claude/logs'});
+  check(l.statusCode>=400&&l.body.includes('funktion_aus'),'E logs ohne anbindungen_seite abgewiesen',l.body);
+  const {dockerLogText}=await load('packages/rest-api/dist/routes/anbindungen.js');
+  const kopf=Buffer.from([1,0,0,0,0,0,0,3]);
+  check(dockerLogText(Buffer.concat([kopf,Buffer.from('abc'),kopf,Buffer.from('def')]))==='abcdef'&&dockerLogText(Buffer.from('roh'))==='roh','E dockerLogText entrahmt');
+ });
+}finally{
+ if(app)await app.close().catch(()=>{});
+ if(pool)await pool.end().catch(()=>{});
+ await admin.query('DROP SCHEMA IF EXISTS '+schema+' CASCADE').catch(()=>{});
+ await admin.end();
+}
+console.log('P30-T2: '+(checks-failures.length)+'/'+checks+' Pruefungen bestanden');
+process.exit(failures.length?1:0);

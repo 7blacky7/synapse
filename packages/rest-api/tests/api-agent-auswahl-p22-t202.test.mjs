@@ -141,11 +141,17 @@ try{
    check(buchungen===0,'Main-Route bucht Fake-API-Usage nicht nochmals als Abo-Verbrauch',buchungen);
  }finally{await mainApp.close();await mainWorker.beende();}
  check(netz===0,'keine Netzwerk-/Modellaufrufe',netz);
- const ui=await readFile(new URL('../../web-ui/src/components/ApiAgentLaufwahl.tsx',import.meta.url),'utf8');
- check(ui.includes('Einstellungen &gt; API-Agenten')&&ui.includes('kosten_bestaetigt:kosten')&&ui.includes('api_freigabe_fehlt'),'UI explizite Kostenwahl und Budget-Link');
+ // P29-T2: seit P22-T281 sitzt die Laufwahl im Modell-Chip (ApiAgentLaufwahl.tsx zeigt nur noch laufende Agenten); die Texte zu
+ // Freigabe und Budget stehen in api-laufwahl-logik.ts. Geprueft bleibt: ausdruecklicher Kostenknopf und Weg zur Einstellung.
+ const komponente=f=>readFile(new URL('../../web-ui/src/components/'+f,import.meta.url),'utf8');
+ const chip=await komponente('HauptagentModellChip.tsx'),logik=await komponente('api-laufwahl-logik.ts');
+ check(chip.includes('kostenpflichtig starten')&&chip.includes('kosten_bestaetigt: true')&&logik.includes('Einstellungen › API-Agenten')&&logik.includes('api_freigabe_fehlt'),'UI explizite Kostenwahl und Budget-Hinweis');
  console.log('P22-T202 '+checks+' Prüfungen grün; network='+netz);
  if(process.argv.includes('--browser')){manager.shutdown();const {pruefeLaufwahlBrowser}=await import('./api-agent-auswahl-browser-helfer.mjs');await pruefeLaufwahlBrowser({C,pool,W,K,P,fetcher:echtesFetch});}
 }finally{
  await mainWorker?.beende();manager?.shutdown();if(pool)await pool.end();
  await admin.query('DROP SCHEMA IF EXISTS '+schema+' CASCADE');await admin.end();
 }
+// P29-T2: nach gruenem Lauf und Aufraeumen beendete sich der Prozess nicht (Timer im Testprozess offen). Nur bei Erfolg erreicht,
+// Fehler werfen oben. Die Ursache des offenen Timers ist nicht untersucht.
+process.exit(0);

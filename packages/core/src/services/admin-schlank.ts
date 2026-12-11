@@ -62,6 +62,8 @@ export const PROFIL_SCHALTER_ZWECK: Readonly<Record<string, string>> = {
   verlauf_token_zaehlung: 'Eigene Token-Zaehlung aus dem Verlauf.',
   verlauf_alle_richtungen: 'Alle Richtungen des Main im Verlauf (Zustellungen, eigene Ausgaben).',
   api_verlauf_hauptverlauf: 'API-Agenten schreiben ihren Turn in den gemeinsamen Verlauf (Standard AUS bis Abnahme).',
+  anbindungen_freigaben: 'Account-weite Modellfreigaben: freigeschaltet gilt fuer alle Agenten (Standard AUS bis Abnahme).',
+  anbindungen_seite: 'Seite Anbindungen mit Container-Neustart und -Logs (Standard AUS bis Abnahme).',
   api_laufwahl_robust: 'API-Laufwahl: langer Stopp kein Fehler, gescheiterte Wahl sperrt den CLI-Weg nicht, Hinweis im Modell-Chip (Standard AUS bis Abnahme).',
   visum_nachrichten: 'Mit Visum Direktnachrichten (chat send/inbox_send) an jeden Agenten des Projekts; Arbeit bleibt freigabepflichtig (Standard AUS bis Abnahme).',
   anmelde_modell: 'chat(anmelden) uebernimmt das laufende Modell (Selbstauskunft model bzw. einziger frischer Wrapper) ins Profil (Standard AUS bis Abnahme).',

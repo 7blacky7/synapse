@@ -113,6 +113,8 @@ export const SCHALTER_WIRKUNG: Readonly<Record<string, string>> = {
   api_agenten_auswahl: 'Web-UI: ausdrueckliche Laufwahl CLI/API.',
   api_deepseek_direkt: 'DeepSeek-API als eigener Anbieter (api-deepseek.ts).',
   api_verlauf_hauptverlauf: 'API-Laufzeiten schreiben ihren Turn zusaetzlich in hauptagent_verlauf.',
+  anbindungen_freigaben: 'Account-weite Freigaben je Anbieter/Modell (anbindung-freigaben.ts); Einzelfreigabe je Agent nur noch Limit/Verbot.',
+  anbindungen_seite: 'Web-UI: Seite Anbindungen (Container, APIs, Modelle) und Routen fuer Container-Neustart/-Logs.',
   api_laufwahl_robust: 'API-Laufwahl robust: Stopp-Wartezeit, Fehlerphase sperrt keine CLI-Starts (api-wahl-sperre.ts).',
   api_runtime_koordinatoren: 'Koordinatoren duerfen API-Modelle nutzen; runtime_modellwechsel verweist auf die API-Laufwahl.',
   verbrauch: 'Token-/Kostenverbrauch der Abo-CLIs je Agent buchen und zeigen (agent-verbrauch.ts).',

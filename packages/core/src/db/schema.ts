@@ -78,6 +78,7 @@ import { AGENT_PROFIL_SCHALTER_ZIEL_SCHEMA_SQL } from './agent-profil-schalter-z
 import { API_AGENT_SCHLUESSEL_SCHEMA_SQL } from './api-agent-schluessel-schema.js';
 // P22-T179: Freigabe kostenpflichtiger API-Agenten je Identitaet (Schema 161).
 import { API_AGENT_FREIGABEN_SCHEMA_SQL } from './api-agent-freigaben-schema.js';
+import { ANBINDUNG_FREIGABEN_SCHEMA_SQL } from './anbindung-freigaben-schema.js';
 import { SPEICHER_AEHNLICHKEIT_SCHEMA_SQL } from './speicher-aehnlichkeit-schema.js';
 // P3-T16: wiederkehrende Plaene (Schema 163).
 import { PLAN_WIEDERKEHR_SCHEMA_SQL } from './plan-wiederkehr-schema.js';
@@ -3350,6 +3351,7 @@ ${WARTESCHLANGEN_ALTBESTAND_SCHEMA_SQL}
 ${WARTESCHLANGEN_ALTBESTAND_COEDIT_SCHEMA_SQL}
 ${API_AGENT_SCHLUESSEL_SCHEMA_SQL}
 ${API_AGENT_FREIGABEN_SCHEMA_SQL}
+${ANBINDUNG_FREIGABEN_SCHEMA_SQL}
 ${SPEICHER_AEHNLICHKEIT_SCHEMA_SQL}
 ${PLAN_WIEDERKEHR_SCHEMA_SQL}
 ${COEDIT_OHNE_GATE_SCHEMA_SQL}

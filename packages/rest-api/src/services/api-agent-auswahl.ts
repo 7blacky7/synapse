@@ -10,7 +10,7 @@ import {
   leseApiLaufSchalter, leseApiLaufEinstellungen, legeApiLaufAn, legeApiEingangAn, steuereApiLauf,
   ladeSteuerZiel, pruefeSteuerRecht, listWrapperStatus, enqueueSpecialistJob, waitForSpecialistJob, jobErfolgreich,
   runtimeProjektPfad, leseRuntimeAgentenGrenzen, erzeugeVerlaufUebergabe, aktuellerApiKey, ProfilVerwaltungFehler, offeneCliStarts,
-  leseApiLaufwahlRobust, API_LAUFWAHL_ROBUST_FUNKTION,
+  leseApiLaufwahlRobust, API_LAUFWAHL_ROBUST_FUNKTION, apiAnbindungStand,
   type SteuerAkteur, type ApiFreigabe,
 } from '@synapse/core';
 import { openRouterSchluessel, deepseekSchluessel, deepseekBasis } from './api-agent-transport.js';
@@ -57,17 +57,25 @@ export async function apiAuswahlStand(id: string, akteur: SteuerAkteur | null) {
   const agentSchalter = main ? null : await leseApiAgentenSchalter(project);
   const plaetze = await getPool().query<{ n: number }>(
     "SELECT count(*)::int AS n FROM api_agent_laeufe WHERE lease_token IS NOT NULL AND lease_bis>NOW() AND ($1::text IS NULL OR identity_id<>$1)",[z?.identity_id ?? null]);
+  // P30-T2: mit anbindungen_freigaben gilt die account-weite Freigabe fuer alle Agenten; die Einzelfreigabe ist nur Limit/Verbot.
+  // Der Stand liefert dann die WIRKSAMEN Listen im bisherigen Format (Chip und pruefeModell unveraendert).
+  const anbindung = await apiAnbindungStand(budget.erlaubte_modelle, modelle);
+  const nurLimit = anbindung.schalter.aktiv;
+  const wirksamesBudget = nurLimit ? { ...budget, erlaubte_modelle: anbindung.frei } : budget;
+  const wirksameFreigabe = nurLimit && !main && z && freigabe?.aktiv !== false
+    ? { ...(freigabe ?? { identity_id: z.identity_id, rest_usd: null }), aktiv: true, modelle: anbindung.frei }
+    : freigabe;
   const blocker = [
     ...(!lauf.aktiv ? ['api_lauf_aus'] : []),
     ...(!(main ? api.aktiv : api.api.aktiv && agentSchalter?.aktiv) ? ['funktion_aus'] : []),
     ...(!budget.gesetzt ? ['budget_fehlt'] : budget.erschoepft ? ['budget_erschoepft'] : []),
-    ...(!main && !freigabe?.aktiv ? ['api_freigabe_fehlt'] : []),
+    ...(!main && (nurLimit ? freigabe?.aktiv === false : !freigabe?.aktiv) ? [nurLimit ? 'api_agent_gesperrt' : 'api_freigabe_fehlt'] : []),
     ...(!main && freigabe?.rest_usd !== null && freigabe?.rest_usd !== undefined && freigabe.rest_usd <= 0 ? ['agent_budget_erschoepft'] : []),
     ...(plaetze.rows[0].n >= grenzen.api_laeufe_max.wert ? ['api_laufplaetze_belegt'] : []),
   ];
-  return { schalter, identity: z, modelle, budget, freigabe, anbieter, wahl, wahl_hinweis: wahlHinweis,
+  return { schalter, identity: z, modelle, budget: wirksamesBudget, freigabe: wirksameFreigabe, anbieter, wahl, wahl_hinweis: wahlHinweis,
     lauf_schalter: lauf, api_schalter: api, agent_schalter: agentSchalter, blocker,
-    debug: { plaetze: plaetze.rows[0].n, maximum: grenzen.api_laeufe_max, einstellungen_fehler: grenzen.letzter_fehler,
+    debug: { anbindung: { ...anbindung.schalter, quellen: anbindung.quellen }, plaetze: plaetze.rows[0].n, maximum: grenzen.api_laeufe_max, einstellungen_fehler: grenzen.letzter_fehler,
       laufwahl_robust: { funktion: API_LAUFWAHL_ROBUST_FUNKTION, ...robust },
       deepseek: { funktion: API_DEEPSEEK_FUNKTION, schalter: anbieter['deepseek-api'].schalter_aktiv, schalter_quelle: anbieter['deepseek-api'].schalter_quelle,
         key: anbieter['deepseek-api'].vorhanden ? 'vorhanden' : 'fehlt', key_quelle: anbieter['deepseek-api'].quelle, basis: deepseekBasis(), tarif_jetzt: deepseekTarif(),

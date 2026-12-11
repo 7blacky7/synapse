@@ -37,9 +37,11 @@ import {
   pruefeApiAgentenSchalter, pruefeAgentFreigabeTx, apiAgentenStand, setzeApiFreigabe, entferneApiFreigabe, pruefeApiFreigabeLeser,
 } from './api-agent-freigabe.js';
 import type { AusweisAkteur, W1bAkteur } from './agent-profil-vertrag.js';
+import { leseAnbindungSchalter, leseAnbindungZeilen, bewerteAnbindung, apiAnbindungStand } from './anbindung-freigaben.js';
 import { apiLaeufeStand, steuereApiLauf, setzeApiLaufEinstellungen, API_LAUF_EINSTELLUNG_NAMEN, API_LAUF_STEUERUNG } from './api-agent-lauf-dienst.js';
 import { rolleFuerAgent } from './agent-rollen.js';
 import { deepseekTarif } from './api-deepseek.js';
+import { budgetKoordinator, schreibeBudgetModelleAlsKoordinator } from './api-budget-koordinator.js';
 
 export const HAUPTAGENT_API_FUNKTION = 'hauptagent_api' as const;
 /** Provider der API-Modelle in model_registry (getrennt von den Abo-CLIs 'anthropic', User 88f80455 Punkt 2). */
@@ -304,13 +306,17 @@ export async function leseApiBudget(): Promise<ApiBudgetStand> {
   return budgetAus(z, await verbrauchImZeitraum(getPool(), beginn), beginn);
 }
 
-/** Nur der User. Modelle muessen API-Modelle mit bekanntem Preis sein. */
+/**
+ * User: ganzes Budget. P29-T2: Koordinator (api-budget-koordinator.ts) nur die Modellliste eines bestehenden Budgets.
+ * Modelle muessen API-Modelle mit bekanntem Preis sein.
+ */
 export async function setzeApiBudget(
   akteur: AusweisAkteur | null,
   e: { grenze_usd: unknown; zeitraum?: unknown; reset_tag?: unknown; erlaubte_modelle?: unknown; grund: unknown },
 ): Promise<ApiBudgetStand> {
-  if (!akteur || akteur.art !== 'user') fehler('recht_fehlt', { grund: 'API-Budget setzt nur der User' });
-  if (typeof e.grenze_usd !== 'number' || !Number.isFinite(e.grenze_usd) || e.grenze_usd <= 0) fehler('grenze_ungueltig', { grund: 'grenze_usd muss eine Zahl > 0 sein' });
+  const koordinator = akteur?.art === 'user' ? null : await budgetKoordinator(akteur);
+  if (akteur?.art !== 'user' && !koordinator) fehler('recht_fehlt', { grund: 'API-Budget setzt der User; die Modellliste auch der Koordinator' });
+  if (!koordinator && (typeof e.grenze_usd !== 'number' || !Number.isFinite(e.grenze_usd) || e.grenze_usd <= 0)) fehler('grenze_ungueltig', { grund: 'grenze_usd muss eine Zahl > 0 sein' });
   const zeitraum = e.zeitraum === undefined || e.zeitraum === null ? 'monat' : e.zeitraum;
   if (typeof zeitraum !== 'string' || !(API_ZEITRAEUME as readonly string[]).includes(zeitraum)) fehler('zeitraum_ungueltig', { erlaubt: [...API_ZEITRAEUME] });
   const resetTag = e.reset_tag === undefined || e.reset_tag === null ? 1 : e.reset_tag;
@@ -326,6 +332,10 @@ export async function setzeApiBudget(
     if (!preisBekannt(m)) fehler('preis_unbekannt', { modell: alias });
   }
   const grund = pflichtText(e.grund, 'grund_fehlt');
+  if (koordinator) {
+    await schreibeBudgetModelleAlsKoordinator(koordinator, gewaehlt, grund, e);
+    return leseApiBudget();
+  }
   await getPool().query(
     `INSERT INTO api_agent_budget (id, grenze_usd, zeitraum, reset_tag, erlaubte_modelle, grund, gesetzt_von, setter_identity_id, gesetzt_am)
      VALUES (1, $1, $2, $3, $4::text[], $5, 'user', NULL, NOW())
@@ -387,13 +397,17 @@ export async function reserviereApiAufruf(e: ApiReservierungEingabe): Promise<Ap
   const m = modelle.find(x => x.alias === e.modell);
   if (!m) fehler('modell_unbekannt', { modell: e.modell });
   if (!preisBekannt(m)) fehler('preis_unbekannt', { modell: e.modell });
+  // P30-T2: mit anbindungen_freigaben entscheidet die account-weite Freigabe, die Einzelfreigabe ist nur noch Limit/Verbot.
+  const anbindung = await leseAnbindungSchalter();
   const c = await getPool().connect();
   try {
     await c.query('BEGIN');
     const b = (await c.query<BudgetZeile>(
       'SELECT grenze_usd, zeitraum, reset_tag, erlaubte_modelle, grund, gesetzt_von, gesetzt_am FROM api_agent_budget WHERE id = 1 FOR UPDATE')).rows[0];
     if (!b) fehler('budget_fehlt', { grund: 'Ohne API-Budget keine kostenpflichtigen Aufrufe' });
-    if (!(b.erlaubte_modelle ?? []).includes(e.modell)) fehler('modell_nicht_erlaubt', { modell: e.modell, erlaubte_modelle: b.erlaubte_modelle ?? [] });
+    const imBudget = (b.erlaubte_modelle ?? []).includes(e.modell);
+    const freigabe = anbindung.aktiv ? bewerteAnbindung(await leseAnbindungZeilen(c), m.anbieter, e.modell, imBudget) : { frei: imBudget, quelle: 'standard' as const };
+    if (!freigabe.frei) fehler('modell_nicht_erlaubt', { modell: e.modell, erlaubte_modelle: b.erlaubte_modelle ?? [], ...(anbindung.aktiv ? { anbindung_quelle: freigabe.quelle } : {}) });
     const einst = await leseApiEinstellungen(c);
     const maxTokens = Math.min(e.max_tokens, einst.max_tokens_obergrenze.wert, m.output_limit ?? Number.MAX_SAFE_INTEGER);
     const eingabeTokens = Math.ceil(Math.max(0, e.eingabe_zeichen) / 3);
@@ -401,7 +415,7 @@ export async function reserviereApiAufruf(e: ApiReservierungEingabe): Promise<Ap
     await verfalleAbgelaufene(c);
     const beginn = apiZeitraumBeginn(b.zeitraum, b.reset_tag);
     // P22-T179: Freigabe dieses Agenten (Modell, eigene Grenze) unter derselben Sperre wie das globale Budget.
-    if (e.zugang === 'agent') await pruefeAgentFreigabeTx(c, { identity_id: e.identity_id, modell: e.modell, reserve_usd: reserve, beginn });
+    if (e.zugang === 'agent') await pruefeAgentFreigabeTx(c, { identity_id: e.identity_id, modell: e.modell, reserve_usd: reserve, beginn, nur_limit: anbindung.aktiv });
     const v = await verbrauchImZeitraum(c, beginn);
     const grenze = Number(b.grenze_usd);
     const verbraucht = rund(v.gebucht + v.offen + v.verfallen);
@@ -549,7 +563,7 @@ export async function apiRahmenFuerAgent(): Promise<Record<string, unknown>> {
   const [schalter, budget, einst] = await Promise.all([leseApiSchalter(), leseApiBudget(), leseApiEinstellungen()]);
   return {
     aktiv: schalter.aktiv, budget_gesetzt: budget.gesetzt, rest_usd: budget.rest_usd, zeitraum: budget.zeitraum, erschoepft: budget.erschoepft,
-    erlaubte_modelle: budget.erlaubte_modelle,
+    erlaubte_modelle: (await apiAnbindungStand(budget.erlaubte_modelle, await leseApiModelle())).frei,
     grenzen: { toolrunden_max: einst.toolrunden_max.wert, laufzeit_minuten: einst.laufzeit_minuten.wert, max_tokens_obergrenze: einst.max_tokens_obergrenze.wert },
   };
 }
@@ -616,7 +630,8 @@ export async function fuehreApiAgentAdminAus(
         if (modus !== 'setzen') fehler('modus_ungueltig', { erlaubt: ['status', 'setzen'] });
         return { success: true, action, schalter: await setzeApiSchalter(akteur, { aktiv: args.aktiv, grund: args.grund }) };
       case 'api_budget':
-        if (modus === 'status') { await pruefeLeser(akteur); return { success: true, action, budget: await leseApiBudget() }; }
+        // P29-T2: den Budgetstand liest auch der Koordinator, der die Modellliste setzen darf.
+        if (modus === 'status') { if (!(await budgetKoordinator(akteur))) await pruefeLeser(akteur); return { success: true, action, budget: await leseApiBudget() }; }
         if (modus === 'setzen') {
           return { success: true, action, budget: await setzeApiBudget(akteur, { grenze_usd: args.grenze_usd, zeitraum: args.api_zeitraum,
             reset_tag: args.reset_tag, erlaubte_modelle: args.erlaubte_modelle, grund: args.grund }) };

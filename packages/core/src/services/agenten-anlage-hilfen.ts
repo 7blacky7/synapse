@@ -214,7 +214,9 @@ export async function apiKoordinatorWeg(z: { identity_id: string; project: strin
     else if (feldVon(budget, 'erschoepft') === true) blocker.push('budget_erschoepft');
     const freigaben = feldVon(agenten, 'freigaben');
     const freigabe = Array.isArray(freigaben) ? freigaben.find((f) => feldVon(f, 'identity_id') === z.identity_id) : undefined;
-    if (feldVon(freigabe, 'aktiv') !== true) blocker.push('api_freigabe_fehlt');
+    // P30-T2: mit anbindungen_freigaben sperrt nur ein ausdrueckliches Verbot.
+    if ((await C.leseAnbindungSchalter()).aktiv) { if (feldVon(freigabe, 'aktiv') === false) blocker.push('api_agent_gesperrt'); }
+    else if (feldVon(freigabe, 'aktiv') !== true) blocker.push('api_freigabe_fehlt');
     debug.freigabe_modelle = feldVon(freigabe, 'modelle') ?? null;
   } catch (err) {
     debug.stand_fehler = err instanceof Error ? err.message.slice(0, 200) : String(err);

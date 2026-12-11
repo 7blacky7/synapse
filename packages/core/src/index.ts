@@ -932,6 +932,8 @@ export {
 } from './services/api-agent-freigabe.js';
 export type { ApiFreigabe } from './services/api-agent-freigabe.js';
 export { API_AGENT_FREIGABEN_SCHEMA_SQL } from './db/api-agent-freigaben-schema.js';
+export { ANBINDUNG_FREIGABEN_SCHEMA_SQL } from './db/anbindung-freigaben-schema.js';
+export * from './services/anbindung-freigaben.js';
 // P22-T183: API-Agenten-Lauf im API-Prozess (Laeufe, PG-Verlauf, Eingang, Turns, Lauf-Einstellwerte, Preisstand), Schema 164.
 export { API_AGENT_LAUF_SCHEMA_SQL } from './db/api-agent-lauf-schema.js';
 // P22-T176: Anthropic-API-Key aus der Web-UI (verschluesselt im Server-Tresor, Schalter hauptagent_api_key_webui), Schema 160.
@@ -975,7 +977,7 @@ export { AGENT_RUNTIME_AUFTRAEGE_SCHEMA_SQL } from './db/agent-runtime-auftraege
 export {
   RUNTIME_DAEMON_SCOPE_PRAEFIX, RUNTIME_PROJEKTE_WURZEL, runtimeDaemonScope, runtimeAusScope, runtimeProjektPfad, loeseRuntimeDaemonZugang,
   projekteDerRuntime, listeRuntimeProjekte, runtimeDaemonZugangStatus, bindeRuntimeDaemonZugang, widerrufeRuntimeDaemonZugang,
-  verwerfeRuntimeDaemonToken, wrapperRuntime, projekteMitRuntimeAgenten,
+  verwerfeRuntimeDaemonToken, wrapperRuntime, projekteMitRuntimeAgenten, WRAPPER_ZIEL_SQL,
 } from './services/runtime-daemon-zugang.js';
 export type { RuntimeDaemonBindung, RuntimeProjekt, RuntimeDaemonZugangStatus } from './services/runtime-daemon-zugang.js';
 // P22-T6 (W2c): dauerhafter Main-Lauf im Container (Spawn/Wake ueber specialist_jobs mit target_runtime) + Ausfuehrung der Runtime-Auftraege.

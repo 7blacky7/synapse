@@ -6,10 +6,11 @@ import { setzeRuntimeOrt } from '../services/agent-runtime/knoten-zugriff.js';
 import type { MainAgentSession, RuntimeName, RuntimeStreamEvent } from '../services/agent-runtime/types.js';
 import { countArtifacts, registerArtifactStream, unregisterArtifactStream } from '../services/agent-runtime/artifact-stream.js';
 import { agentApiRoutes, apiAuswahlAgentAkteur } from './agent-api.js';
-import { leseApiLaufWahl } from '@synapse/core';
+import { leseApiLaufWahl, leseWirksameApiLaufWahl } from '@synapse/core';
 import { beendeApiAuswahl, starteApiAuswahl } from '../services/api-agent-auswahl.js';
 import { apiLaufMainTurn, type ApiMainTurnInfo } from '../services/agent-runtime/dauerhafter-main.js';
 import { userInboxRoutes } from './user-inbox.js';
+import { anbindungenRoutes } from './anbindungen.js';
 import { quellenanmerkungenRoutes } from './quellenanmerkungen.js';
 import {
   leseHauptagentSchalter, setzeHauptagentSchalter, hauptagentStatus, listeRuntimeAuftraege, legeRuntimeAuftragAn, brecheRuntimeAuftragAb, w1bFehlerStatus,
@@ -205,7 +206,7 @@ async function userAkteur(request: FastifyRequest): Promise<{ art: 'user' } | nu
 
 async function guardInteractiveRuntimeRequest(request: FastifyRequest, reply: FastifyReply): Promise<void> {
   const pathname = request.url.split('?')[0];
-  if (!pathname.startsWith('/api/agent-runtimes') && !pathname.startsWith('/api/main-agent')) return;
+  if (!pathname.startsWith('/api/agent-runtimes') && !pathname.startsWith('/api/main-agent') && !pathname.startsWith('/api/anbindungen')) return;
   if (process.env.SYNAPSE_AUTH_DISABLED === '1') return;
   const token = requestToken(request);
   const principal = token ? await validateToken(token) : null;
@@ -217,6 +218,8 @@ async function guardInteractiveRuntimeRequest(request: FastifyRequest, reply: Fa
   // Die Fachfunktion prueft User/Main/Projektkoordinator, bestehende Kostenfreigabe-Routen bleiben unveraendert.
   if (/^\/api\/main-agent\/api\/laeufe\/(auswahl|starten|cli)$/.test(pathname)
     && await apiAuswahlAgentAkteur(request)) return;
+  // P30-T2: Anbindungen auch mit Agenten-Ausweis; core pruefeAnbindungRecht laesst nur Koordinator/Hauptagent durch.
+  if (pathname.startsWith('/api/anbindungen/') && await apiAuswahlAgentAkteur(request)) return;
   if (!runtimeTokenAllowed(principal.kind)) {
     await reply.code(403).send({ success: false, error: { code: 'service_token_forbidden', message: 'Service-/Daemon-/Wrapper-Tokens duerfen Agent-Runtimes nicht bedienen' } });
   }
@@ -232,6 +235,8 @@ export async function agentRuntimeRoutes(fastify: FastifyInstance): Promise<void
   // P22-T192: ausdruecklich nur interaktive User-Session, Guard oben gilt fuer alle Inbox-Routen.
   await userInboxRoutes(fastify);
   await quellenanmerkungenRoutes(fastify);
+  // P30-T2: Seite Anbindungen; ein Agenten-Ausweis geht vor der Sitzung, damit das Protokoll den Agenten nennt.
+  await anbindungenRoutes(fastify, { manager, akteur: async (request) => await apiAuswahlAgentAkteur(request) ?? await userAkteur(request), fehler: sendFachFehler });
 
   fastify.get('/api/agent-runtimes', async (_request, reply) => {
     try {
@@ -1443,9 +1448,12 @@ export async function agentRuntimeRoutes(fastify: FastifyInstance): Promise<void
         if (zugewiesen === 'claude' || zugewiesen === 'codex') runtime = zugewiesen;
         warteschlange = await warteschlangeAktiv();
       }
-      const apiWahl = istMain && session.identityId ? await leseApiLaufWahl(session.identityId) : null;
+      // P29-T2: gescheiterte Wahl wird bei api_laufwahl_robust aufgeloest; sonst nennt die Meldung Grund und Ausweg.
+      const apiWahl = istMain && session.identityId ? await leseWirksameApiLaufWahl(session.identityId) : null;
       if (apiWahl) {
-        if (apiWahl.phase!=='aktiv') throw new Error('api_wechsel_nicht_bereit');
+        if (apiWahl.phase!=='aktiv') throw new Error(apiWahl.phase==='fehler'
+          ? 'api_wechsel_nicht_bereit: Der letzte Wechsel auf ' + apiWahl.modell + ' ist gescheitert (' + (apiWahl.fehler ?? 'unbekannt') + '). Im Modell-Chip ein CLI-Modell oder dasselbe API-Modell erneut wählen.'
+          : 'api_wechsel_nicht_bereit: Der Wechsel auf ' + apiWahl.modell + ' läuft noch. Bitte kurz warten.');
         modell = apiWahl.modell;
         warteschlange = false;
       } else {

@@ -22,6 +22,7 @@ import { getPool } from '../db/client.js';
 import { HAUPTAGENT_PROJEKT } from './virtuelle-projekte.js';
 import { ProfilVerwaltungFehler, pflichtText } from './agent-profil-verwalter.js';
 import { leseProfilProduktSchalter } from './agent-profil-schalter.js';
+import { leseAnbindungSchalter } from './anbindung-freigaben.js';
 import { setzeHeartbeatKonfiguration } from './wrapper-status.js';
 import type { AusweisAkteur } from './agent-profil-vertrag.js';
 
@@ -192,17 +193,23 @@ async function verbrauchJeIdentitaet(db: Pick<PoolClient, 'query'>, beginn: stri
 /**
  * Gate in der Reservierungs-Transaktion (die globale Budgetzeile ist schon FOR UPDATE gesperrt, also sind Reservierungen serialisiert):
  * aktive Freigabe, Modell freigegeben, eigene Grenze. Wirft api_freigabe_fehlt | modell_nicht_freigegeben | agent_budget_erschoepft.
+ * P30-T2 nur_limit (Schalter anbindungen_freigaben EIN): ohne Zeile erlaubt, aktiv=false -> api_agent_gesperrt, Modellliste zaehlt nicht.
  */
 export async function pruefeAgentFreigabeTx(
-  c: Pick<PoolClient, 'query'>, e: { identity_id: string; modell: string; reserve_usd: number; beginn: string },
+  c: Pick<PoolClient, 'query'>, e: { identity_id: string; modell: string; reserve_usd: number; beginn: string; nur_limit?: boolean },
 ): Promise<{ grenze_usd: number | null; verbraucht_usd: number }> {
   const z = (await c.query<{ aktiv: boolean; modelle: string[]; grenze_usd: string | null }>(
     'SELECT aktiv, modelle, grenze_usd FROM api_agent_freigaben WHERE identity_id = $1 FOR SHARE', [e.identity_id])).rows[0];
-  if (!z || !z.aktiv) {
-    fehler('api_freigabe_fehlt', { identity_id: e.identity_id,
-      hinweis: 'Kostenpflichtige API nur mit Freigabe dieses Agenten (admin api_freigabe modus setzen: User oder Main mit user_auftrag).' });
+  if (e.nur_limit) {
+    if (!z) return { grenze_usd: null, verbraucht_usd: 0 };
+    if (!z.aktiv) fehler('api_agent_gesperrt', { identity_id: e.identity_id, hinweis: 'Dieser Agent ist fuer die kostenpflichtige API gesperrt (Freigabe aktiv=false).' });
+  } else {
+    if (!z || !z.aktiv) {
+      fehler('api_freigabe_fehlt', { identity_id: e.identity_id,
+        hinweis: 'Kostenpflichtige API nur mit Freigabe dieses Agenten (admin api_freigabe modus setzen: User oder Main mit user_auftrag).' });
+    }
+    if (!(z.modelle ?? []).includes(e.modell)) fehler('modell_nicht_freigegeben', { modell: e.modell, freigegeben: z.modelle ?? [] });
   }
-  if (!(z.modelle ?? []).includes(e.modell)) fehler('modell_nicht_freigegeben', { modell: e.modell, freigegeben: z.modelle ?? [] });
   const verbraucht = (await verbrauchJeIdentitaet(c, e.beginn, e.identity_id)).get(e.identity_id) ?? 0;
   const grenze = z.grenze_usd === null ? null : Number(z.grenze_usd);
   if (grenze !== null && verbraucht + e.reserve_usd > grenze) {
@@ -270,7 +277,8 @@ export async function apiRahmenFuerIdentitaet(identity_id: string, project: stri
   const [schalter, freigabe, api] = await Promise.all([leseApiAgentenSchalter(project), leseApiFreigabe(identity_id), leseApiFunktion()]);
   return {
     // aktiv fuer GENAU diesen Agenten (ersetzt das Main-aktiv = hauptagent UND api des allgemeinen Rahmens).
-    aktiv: api.aktiv && schalter.aktiv && !!freigabe?.aktiv,
+    // P30-T2: mit anbindungen_freigaben sperrt nur ein ausdrueckliches Verbot (aktiv=false).
+    aktiv: api.aktiv && schalter.aktiv && ((await leseAnbindungSchalter()).aktiv ? freigabe?.aktiv !== false : !!freigabe?.aktiv),
     zugang: 'agent', api_agenten: schalter.aktiv,
     freigabe: freigabe ? { aktiv: freigabe.aktiv, modelle: freigabe.modelle, grenze_usd: freigabe.grenze_usd, heartbeat: freigabe.heartbeat } : null,
   };
