@@ -130,7 +130,8 @@ export interface AgentRuntimeDriver {
    * dort gibt es nichts, woran ein Terminal haengen koennte.
    */
   readonly supportsTerminal?: boolean;
-  configure(input: { rootPath: string; image?: string; model?: string }): Promise<RuntimeStatus>;
+  /** nurUebernahme (P29-T2): nur einen schon passenden Container uebernehmen, nie entfernen oder neu anlegen. */
+  configure(input: { rootPath: string; image?: string; model?: string; nurUebernahme?: boolean }): Promise<RuntimeStatus>;
   setup(): Promise<RuntimeStatus>;
   start(): Promise<RuntimeStatus>;
   stop(): Promise<RuntimeStatus>;

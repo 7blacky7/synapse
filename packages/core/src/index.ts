@@ -7,6 +7,7 @@ export { erstelleEditorAbbild, leseEditorAbbild, leseEditorAbbildDatei } from '.
 export { EDITOR_PLAN_STROM_FUNKTION, EDITOR_PLAN_STROM_GRENZEN, editorPlanZustand, editorStromPlan, leseEditorPlanOffen, leseEditorPlanStrom, leseEditorPlanVerlauf, leseEditorPlanErgebnis, EDITOR_PLAN_LEINWAND_FUNKTION, leseEditorPlanAenderungen } from './services/editor-plan-strom.js';
 
 export * from './services/api-agent-auswahl.js';
+export { verwalterKoordinator, protokolliereRuntimeConfig, API_BUDGET_VERWALTER_PROJEKT } from './services/api-budget-koordinator.js';
 export { userChannelUngelesen, userChannelGelesen } from './services/channel-unread.js';
 export { leseUiProduktSchalter } from './services/agent-profil-admin.js';
 

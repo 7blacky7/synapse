@@ -27,6 +27,7 @@ import type {
 } from './types.js';
 
 import { agentRuntimeBasisRoot } from './runtime-root.js';
+import { pruefeContainerUebernahme, nurUebernahmeFehler } from './container-uebernahme.js';
 import { bilderFeld, neuerBildVerweisMerker, ohneBilddaten } from './werkzeug-bilder.js';
 
 const DEFAULT_IMAGE = 'node:22-bookworm-slim';
@@ -209,15 +210,22 @@ export class CodexRuntimeDriver implements AgentRuntimeDriver {
     return (await this.zugriff.aufloesen?.()) ?? this.zugriff.art;
   }
 
-  async configure(input: { rootPath: string; image?: string }): Promise<RuntimeStatus> {
+  async configure(input: { rootPath: string; image?: string; nurUebernahme?: boolean }): Promise<RuntimeStatus> {
     this.statusProbe.invalidate();
     // Die gesamte neue Konfiguration wird validiert, bevor die laufende Runtime
     // auch nur beruehrt wird. Ein Tippfehler darf keinen gesunden Container stoppen.
     const rootPath = validateRuntimeRoot(input.rootPath);
-    const image = validateRuntimeImage(input.image || DEFAULT_IMAGE);
+    let image = validateRuntimeImage(input.image || DEFAULT_IMAGE);
     const previous = await this.repository.get('codex');
+    if (input.nurUebernahme && !previous) throw nurUebernahmeFehler(['keine_konfiguration']);
     if (previous && (previous.rootPath !== rootPath || previous.image !== image)) {
-      await this.removeContainer(previous).catch(() => undefined);
+      // P29-T2: passt der vorhandene Container zum neuen Root, wird er uebernommen statt entfernt.
+      const u = await pruefeContainerUebernahme(this.zugriff, { containerName: previous.containerName, runtime: 'codex', rootPath,
+        binds: persistentRuntimeBinds(rootPath), vorherigesImage: previous.image, gewuenschtesImage: input.image })
+        .catch((error: unknown) => { if (input.nurUebernahme) throw error; return null; });
+      if (u?.passt) image = u.image;
+      else if (input.nurUebernahme) throw nurUebernahmeFehler(u?.abweichungen ?? []);
+      else await this.removeContainer(previous).catch(() => undefined);
     }
     await this.repository.configure('codex', rootPath, image);
     this.statusProbe.invalidate();

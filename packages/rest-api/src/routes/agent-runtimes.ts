@@ -6,7 +6,7 @@ import { setzeRuntimeOrt } from '../services/agent-runtime/knoten-zugriff.js';
 import type { MainAgentSession, RuntimeName, RuntimeStreamEvent } from '../services/agent-runtime/types.js';
 import { countArtifacts, registerArtifactStream, unregisterArtifactStream } from '../services/agent-runtime/artifact-stream.js';
 import { agentApiRoutes, apiAuswahlAgentAkteur } from './agent-api.js';
-import { leseApiLaufWahl, leseWirksameApiLaufWahl } from '@synapse/core';
+import { leseApiLaufWahl, leseWirksameApiLaufWahl, verwalterKoordinator, protokolliereRuntimeConfig } from '@synapse/core';
 import { beendeApiAuswahl, starteApiAuswahl } from '../services/api-agent-auswahl.js';
 import { apiLaufMainTurn, type ApiMainTurnInfo } from '../services/agent-runtime/dauerhafter-main.js';
 import { userInboxRoutes } from './user-inbox.js';
@@ -220,6 +220,8 @@ async function guardInteractiveRuntimeRequest(request: FastifyRequest, reply: Fa
     && await apiAuswahlAgentAkteur(request)) return;
   // P30-T2: Anbindungen auch mit Agenten-Ausweis; core pruefeAnbindungRecht laesst nur Koordinator/Hauptagent durch.
   if (pathname.startsWith('/api/anbindungen/') && await apiAuswahlAgentAkteur(request)) return;
+  // P29-T2: Runtime-Konfiguration auch mit Agenten-Ausweis; die Route laesst nur den Koordinator von synapse und nur die Uebernahme zu.
+  if (request.method === 'PUT' && /^\/api\/agent-runtimes\/(claude|codex)\/config$/.test(pathname) && await apiAuswahlAgentAkteur(request)) return;
   if (!runtimeTokenAllowed(principal.kind)) {
     await reply.code(403).send({ success: false, error: { code: 'service_token_forbidden', message: 'Service-/Daemon-/Wrapper-Tokens duerfen Agent-Runtimes nicht bedienen' } });
   }
@@ -266,13 +268,24 @@ export async function agentRuntimeRoutes(fastify: FastifyInstance): Promise<void
       return sendError(reply, new Error('rootPath ist erforderlich'), 400);
     }
     try {
+      // P29-T2: mit Agenten-Ausweis nur der Koordinator von synapse, nur rootPath, nur Uebernahme eines passenden Containers.
+      let koordinator: Awaited<ReturnType<typeof verwalterKoordinator>> = null;
+      if (request.headers['x-synapse-agent-token'] !== undefined) {
+        const akteur = await apiAuswahlAgentAkteur(request);
+        koordinator = akteur?.art === 'identity' ? await verwalterKoordinator(akteur.identity_id) : null;
+        if (!koordinator || request.body.image !== undefined || request.body.model !== undefined) {
+          return reply.status(403).send({ success: false, error: { code: 'recht_fehlt', message: 'Mit Ausweis darf nur der Koordinator von synapse einen passenden Container uebernehmen (nur rootPath)' } });
+        }
+      }
       const status = await manager.driver(request.params.runtime).configure({
         rootPath: request.body.rootPath,
         image: request.body.image,
         model: request.body.model,
+        ...(koordinator ? { nurUebernahme: true } : {}),
       });
+      if (koordinator) await protokolliereRuntimeConfig(koordinator, request.params.runtime, { rootPath: status.rootPath, image: status.image });
       // P22-T58: configure kann den Container entfernen (Image-/Root-Wechsel) - die Ueberwachung legt ihn dann nicht selbst neu an.
-      if (status.container.status !== 'running') await markiereRuntimeAngehalten(request.params.runtime, 'user:configure');
+      else if (status.container.status !== 'running') await markiereRuntimeAngehalten(request.params.runtime, 'user:configure');
       return { success: true, status };
     } catch (error) {
       return sendError(reply, error, 400);

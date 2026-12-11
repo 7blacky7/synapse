@@ -38,6 +38,7 @@ import type {
 
 const DEFAULT_IMAGE = 'node:22-bookworm-slim';
 import { agentRuntimeBasisRoot } from './runtime-root.js';
+import { pruefeContainerUebernahme, nurUebernahmeFehler } from './container-uebernahme.js';
 
 // EINE Quelle (runtime-root.ts) — /mnt/user war rootfs=RAM (Channel 19208).
 const DEFAULT_ROOT = agentRuntimeBasisRoot() + '/claude';
@@ -327,14 +328,20 @@ export class ClaudeRuntimeDriver implements AgentRuntimeDriver {
     return (await this.zugriff.aufloesen?.()) ?? this.zugriff.art;
   }
 
-  async configure(input: { rootPath: string; image?: string; model?: string }): Promise<RuntimeStatus> {
+  async configure(input: { rootPath: string; image?: string; model?: string; nurUebernahme?: boolean }): Promise<RuntimeStatus> {
     this.statusProbe.invalidate();
     const rootPath = validateRuntimeRoot(input.rootPath);
-    const image = validateRuntimeImage(input.image || DEFAULT_IMAGE);
+    let image = validateRuntimeImage(input.image || DEFAULT_IMAGE);
     const previous = await this.repository.get(this.runtime);
     const model = validateClaudeModel(input.model ?? previous?.model ?? DEFAULT_MODEL);
+    if (input.nurUebernahme && !previous) throw nurUebernahmeFehler(['keine_konfiguration']);
     if (previous && (previous.rootPath !== rootPath || previous.image !== image)) {
-      await this.removeContainer(previous);
+      // P29-T2: passt der vorhandene Container zum neuen Root, wird er uebernommen statt entfernt.
+      const u = await pruefeContainerUebernahme(this.zugriff, { containerName: previous.containerName, runtime: this.runtime, rootPath,
+        binds: persistentRuntimeBinds(rootPath), vorherigesImage: previous.image, gewuenschtesImage: input.image });
+      if (u.passt) image = u.image;
+      else if (input.nurUebernahme) throw nurUebernahmeFehler(u.abweichungen);
+      else await this.removeContainer(previous);
     }
     await this.repository.configure(this.runtime, rootPath, image, model);
     this.statusProbe.invalidate();

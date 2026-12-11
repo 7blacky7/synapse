@@ -15,12 +15,23 @@ export const API_BUDGET_VERWALTER_PROJEKT = 'synapse' as const;
 
 export interface BudgetKoordinator { identity_id: string; agent_id: string }
 
-export async function budgetKoordinator(akteur: AusweisAkteur | null): Promise<BudgetKoordinator | null> {
-  if (akteur?.art !== 'identitaet') return null;
+/** Aktive Koordinator-Identitaet des Verwalterprojekts, sonst null. */
+export async function verwalterKoordinator(identityId: string): Promise<BudgetKoordinator | null> {
   const r = await getPool().query<BudgetKoordinator>(
     "SELECT id::text AS identity_id, agent_id FROM agent_identitaeten WHERE id=$1 AND project=$2 AND status='aktiv' AND rolle='koordinator'",
-    [akteur.principal.identity_id, API_BUDGET_VERWALTER_PROJEKT]);
+    [identityId, API_BUDGET_VERWALTER_PROJEKT]);
   return r.rows[0] ?? null;
+}
+
+export async function budgetKoordinator(akteur: AusweisAkteur | null): Promise<BudgetKoordinator | null> {
+  return akteur?.art === 'identitaet' ? verwalterKoordinator(akteur.principal.identity_id) : null;
+}
+
+/** P29-T2: Protokoll, wenn der Koordinator eine Runtime-Konfiguration uebernommen hat. */
+export async function protokolliereRuntimeConfig(k: BudgetKoordinator, runtime: string, neu: { rootPath: string; image: string }): Promise<void> {
+  await getPool().query(
+    "INSERT INTO agent_identitaet_audit (identity_id, wer, aktion, neu, grund) VALUES ($1,$2,'runtime_config_uebernahme',$3::jsonb,$4)",
+    [k.identity_id, k.agent_id, JSON.stringify({ runtime, ...neu }), 'P29-T2: vorhandenen Runtime-Container uebernommen']);
 }
 
 export async function schreibeBudgetModelleAlsKoordinator(
