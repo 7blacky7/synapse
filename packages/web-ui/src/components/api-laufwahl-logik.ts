@@ -44,6 +44,7 @@ const KURZGRUND: Record<string, string> = {
   funktion_aus: 'Funktion api aus', api_lauf_aus: 'API-Lauf aus', budget_fehlt: 'kein Budget', budget_erschoepft: 'Budget erschöpft',
   api_freigabe_fehlt: 'keine Freigabe', agent_budget_erschoepft: 'Limit erreicht', api_laufplaetze_belegt: 'Laufplätze belegt',
   preis_fehlt: 'kein Preis', nicht_im_budget: 'nicht im Budget', deepseek_aus: 'DeepSeek aus', api_zugang_fehlt: 'kein Key', zugang_unbekannt: 'Zugang unbekannt',
+  nicht_freigeschaltet: 'nicht freigeschaltet', api_agent_gesperrt: 'Agent gesperrt',
 };
 
 /** Code, warum ein API-Modell nicht startbar ist; null = startbar (der Server prüft beim Start erneut). Klartext: kurzGrund/fehlerText. */
@@ -51,7 +52,8 @@ export function sperrCode(s: ApiAuswahlStand, m: ApiModell): string | null {
   const b = (s.blocker ?? [])[0];
   if (b) return b;
   if (m.eingabe == null || m.ausgabe == null || m.eingabe <= 0 || m.ausgabe <= 0) return 'preis_fehlt';
-  if (!s.budget?.erlaubte_modelle.includes(m.alias)) return 'nicht_im_budget';
+  // P30-T7: mit account-weiten Freigaben (Server liefert die wirksame Liste) heisst der Grund „nicht freigeschaltet“.
+  if (!s.budget?.erlaubte_modelle.includes(m.alias)) return (s.debug as { anbindung?: { aktiv?: boolean } } | null | undefined)?.anbindung?.aktiv ? 'nicht_freigeschaltet' : 'nicht_im_budget';
   if (s.identity && s.identity.rolle !== 'main' && !s.freigabe?.modelle.includes(m.alias)) return 'api_freigabe_fehlt';
   if (m.anbieter === 'deepseek-api' && !s.anbieter?.['deepseek-api']?.schalter_aktiv) return 'deepseek_aus';
   // P22-T279 Punkt 6: ohne Anbieter-Stand ist der Zugang unbekannt, nicht „fehlt“.
@@ -60,6 +62,16 @@ export function sperrCode(s: ApiAuswahlStand, m: ApiModell): string | null {
   if (!z.vorhanden) return 'api_zugang_fehlt';
   return null;
 }
+/** P30-T7: Antwort von GET /api/anbindungen/freigaben. */
+export type AnbindungKurz = { schalter: { aktiv: boolean }; freigaben: Array<{ anbieter: string; modell: string; frei: boolean }> };
+/** Ist dieses CLI-Modell account-weit gesperrt? Ohne Stand oder Schalter AUS: nein (der Server prüft beim Wechsel). */
+export function cliGesperrt(a: AnbindungKurz | null, runtime: string, modell: string): boolean {
+  if (!a?.schalter.aktiv) return false;
+  const schluessel = runtime === 'codex' && !modell.startsWith('codex/') ? 'codex/' + modell : modell;
+  const zeile = (name: string) => a.freigaben.find((z) => z.anbieter === runtime && z.modell === name);
+  return zeile('*')?.frei === false || zeile(schluessel)?.frei === false;
+}
+
 export const kurzGrund = (code: string): string => KURZGRUND[code] ?? code;
 /** Kurzer Grund für die Zeile im Chip; null = startbar. */
 export function sperrGrund(s: ApiAuswahlStand, m: ApiModell): string | null {
@@ -92,7 +104,7 @@ const HINWEIS: Record<string, string> = {
   api_wechsel_nicht_bereit: 'Der letzte Modellwechsel ist nicht abgeschlossen. Im Modell-Chip ein CLI-Modell oder dasselbe API-Modell erneut wählen.',
   api_lauf_nicht_bereit: 'Der API-Lauf ist angehalten oder hat einen Fehler. Im Modell-Chip das API-Modell erneut wählen oder auf ein CLI-Modell wechseln.',
   api_lauf_gewaehlt: 'Für diesen Agenten ist ein API-Modell gewählt. Erst im Modell-Chip ein CLI-Modell wählen.',
-  modell_nicht_erlaubt: 'Das Modell ist im globalen Budget nicht erlaubt (Einstellungen › API-Agenten › Budget).',
+  modell_nicht_erlaubt: 'Das Modell ist nicht freigeschaltet bzw. im globalen Budget nicht erlaubt (Anbindungen bzw. Einstellungen › API-Agenten › Budget).',
   modell_nicht_freigegeben: 'Das Modell ist für diesen Agenten nicht freigegeben (Einstellungen › API-Agenten › Freigaben je Agent).',
   api_agent_gesperrt: 'Dieser Agent ist für API-Modelle gesperrt (Einstellungen › API-Agenten › Freigaben je Agent).',
   preis_unbekannt: 'Für dieses Modell fehlt ein Preis in der Modell-Registry. Bitte ein anderes Modell wählen.',
@@ -103,6 +115,7 @@ const HINWEIS: Record<string, string> = {
   funktion_aus: 'Funktion api ist AUS (Schalter hauptagent_api; für Agenten zusätzlich api_agenten im Projekt) – Einstellungen › API-Agenten.',
   api_lauf_aus: 'Die API-Laufverwaltung ist AUS (Schalter api_agenten_lauf_intern).',
   preis_fehlt: 'Für dieses Modell fehlt ein Preis in der Modell-Registry.',
+  nicht_freigeschaltet: 'Das Modell ist nicht freigeschaltet. User oder Koordinator geben es account-weit unter Anbindungen frei.',
   nicht_im_budget: 'Das Modell ist im globalen Budget nicht erlaubt (Einstellungen › API-Agenten › Budget).',
   zugang_unbekannt: 'Der Zugang dieses Anbieters ist unbekannt (Stand nicht lesbar).',
   api_laufplaetze_belegt: 'Alle API-Laufplätze sind belegt.', deepseek_aus: 'DeepSeek ist AUS (Schalter api_deepseek_direkt).',

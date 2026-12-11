@@ -58,7 +58,8 @@ function PlattformAgentChatIdentitaet({ identityId, name, pollMs, sendeGesperrt 
       // die Roh-JSON-Zeilen weg 'werkzeug' erscheinen dann nicht mehr als eigene Nachricht.
       const karten = v.tool_karten?.aktiv === true;
       setToolKartenAn(karten);
-      setEintraege(v.eintraege.filter((e) => SICHTBAR.has(e.rolle) && !(karten && e.weg === 'werkzeug')
+      // P30-T7: Systemzeilen nur fuer den Modellwechsel zeigen (alle anderen bleiben ausgeblendet).
+      setEintraege(v.eintraege.filter((e) => (SICHTBAR.has(e.rolle) || (e.rolle === 'system' && e.weg === 'wechsel')) && !(karten && e.weg === 'werkzeug')
         && (e.text.trim() || (karten && (e.werkzeuge?.calls?.length ?? 0) > 0))));
       setHinweis(v.verfuegbar ? '' : 'Verlauf nicht verfuegbar' + (v.grund ? ' (' + v.grund + ')' : ''));
     } catch (error) {
@@ -117,7 +118,7 @@ function PlattformAgentChatIdentitaet({ identityId, name, pollMs, sendeGesperrt 
         {!eintraege.length && !offen.length && <p className="plattform-agent-chat-leer">{hinweis || 'Für ' + name + ' ist bisher kein Verlauf gespeichert. Neue Nachrichten und Antworten erscheinen hier.'}</p>}
         {eintraege.map((e) => (
           <article key={e.id} className={'plattform-agent-chat-msg ' + (e.rolle === 'user' || e.richtung === 'ein' ? 'ein' : 'aus')}>
-            <small>{e.rolle === 'agent' || e.richtung === 'aus' ? name : (e.absender?.agent_id || 'Du')} · {new Date(e.erstellt_am).toLocaleTimeString('de-DE')}{e.status === 'laeuft' ? ' · antwortet …' : ''}</small>
+            <small>{e.rolle === 'system' ? 'System' : e.rolle === 'agent' || e.richtung === 'aus' ? name : (e.absender?.agent_id || 'Du')} · {new Date(e.erstellt_am).toLocaleTimeString('de-DE')}{e.status === 'laeuft' ? ' · antwortet …' : ''}</small>
             {e.text.trim() ? <p>{e.text}</p> : null}
             {toolKartenAn && e.werkzeuge?.calls?.length ? <WerkzeugKarten calls={e.werkzeuge.calls} /> : null}
           </article>

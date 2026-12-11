@@ -108,6 +108,17 @@ try{
   await C.entferneApiFreigabe(USER,{identity_id:W.identity_id,grund:'Test P30 Ende'});
  });
 
+ await section('F P30-T7 gesperrte CLI-Modelle',async()=>{
+  await setze('codex','codex/x',false);
+  check(await err(()=>C.pruefeCliAnbindung('codex','x'))==='modell_nicht_erlaubt','F Codex-Modell ohne Praefix wird erkannt');
+  check(await err(()=>C.pruefeCliAnbindung(undefined,'codex/x'))==='modell_nicht_erlaubt','F Runtime aus dem Praefix');
+  check(await err(()=>C.pruefeCliAnbindung('claude','opus'))==='kein_fehler','F ohne Zeile frei');
+  await schalter('anbindungen_freigaben',false);
+  check(await err(()=>C.pruefeCliAnbindung('codex','x'))==='kein_fehler','F Schalter AUS = Bestand');
+  await schalter('anbindungen_freigaben',true);
+  await setze('codex','codex/x',null);
+ });
+
  await section('E Routen',async()=>{
   const {agentRuntimeRoutes}=await load('packages/rest-api/dist/routes/agent-runtimes.js');
   app=requireApi('fastify')({logger:false});await app.register(agentRuntimeRoutes);

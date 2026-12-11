@@ -335,6 +335,8 @@ export async function legeRuntimeAuftragAn(akteur: AusweisAkteur | null, e: Auft
   if (art === 'modellwechsel' && !gewuenscht.modell) fehler('gewuenscht_modell_fehlt');
   if (art === 'runtime_wechsel' && !gewuenscht.runtime) fehler('gewuenscht_runtime_fehlt');
   if (gewuenscht.failover && art !== 'runtime_wechsel') fehler('gewuenscht_ungueltig', { felder: ['failover'] });
+  // P30-T7: gesperrte CLI-Modelle auch fuer den Hauptagenten; ein automatisches Failover darf nie daran stehen bleiben.
+  if (gewuenscht.modell && !gewuenscht.failover) await (await import('./anbindung-freigaben.js')).pruefeCliAnbindung(gewuenscht.runtime, gewuenscht.modell);
   if (b.art === 'selbst') {
     // 60c03d56: uebergeordnete Kontrolle beim User -> stop nur der User. 5fc2cafa: Modell/Runtime nur im festgelegten Rahmen.
     if (art === 'stop') fehler('recht_fehlt', { grund: 'stop nur durch den User' });

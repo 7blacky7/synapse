@@ -7,7 +7,7 @@ import { useLaufHerkunft } from './LaufHerkunftMarke';
 import { findeLaufHerkunft } from './lauf-herkunft-logik';
 import { oeffneAusweisVerwaltung } from '../ausweis-deeplink';
 import {
-  API_BASIS, API_GRUPPEN, AUTO_AUFTRAG, AUTO_GRUND, anbieterName, externerLauf, fehlerText, kurzGrund, modellwechselFehler, uebernahmeFrage, laufZeile, neuerStartSchluessel, preisEtikett, preisTitel, sperrCode, sperrGrund,
+  API_BASIS, API_GRUPPEN, AUTO_AUFTRAG, AUTO_GRUND, anbieterName, externerLauf, fehlerText, kurzGrund, modellwechselFehler, uebernahmeFrage, laufZeile, neuerStartSchluessel, preisEtikett, preisTitel, sperrCode, sperrGrund, cliGesperrt, type AnbindungKurz,
   type ApiAuswahlStand, type ApiLauf, type ApiModell,
 } from './api-laufwahl-logik';
 import '../hauptagent-modell-chip.css';
@@ -86,6 +86,7 @@ export function HauptagentModellChip({ kompakt = true, status: anzeige, identity
   const [status, setStatus] = useState<StatusKurz | null>(null);
   const [api, setApi] = useState<ApiAuswahlStand | null>(null);
   const [lauf, setLauf] = useState<ApiLauf | null>(null);
+  const [anbindung, setAnbindung] = useState<AnbindungKurz | null>(null);
   const [offen, setOffen] = useState(false);
   const [pos, setPos] = useState<{ x: number; y: number } | null>(null);
   const [apiZiel, setApiZiel] = useState<ApiModell | null>(null);
@@ -108,11 +109,12 @@ export function HauptagentModellChip({ kompakt = true, status: anzeige, identity
 
   const laden = useCallback(async () => {
     const g = ++generation.current;
-    const [m, s, a, st] = await Promise.all([
+    const [m, s, a, st, an] = await Promise.all([
       istMain ? getMainAgentModelle().catch(() => null) : Promise.resolve(null),
       istMain ? anfrage<StatusKurz>('/api/main-agent/status').catch(() => null) : Promise.resolve(null),
       istMain ? anfrage<{ auftraege?: Auftrag[] }>('/api/main-agent/auftraege').catch(() => null) : Promise.resolve(null),
       anfrage<ApiAuswahlStand>(API_BASIS + '/auswahl?identity_id=' + encodeURIComponent(identityId)).catch(() => null),
+      anfrage<AnbindungKurz>('/api/anbindungen/freigaben').catch(() => null),
     ]);
     // P22-T289 Nachbesserung (User-Befund deepseek-umsetzer): ein API-Lauf (api_agent_laeufe) entsteht auch ohne Laufwahl, z. B. per
     // specialist spawn. Frueher wurde er nur mit Wahl gelesen -> Chip 'extern · nicht identifizierbar'. Quelle unveraendert GET api/laeufe?project.
@@ -126,6 +128,7 @@ export function HauptagentModellChip({ kompakt = true, status: anzeige, identity
     setModelle(m);
     setStatus(s);
     setApi(st);
+    setAnbindung(an);
     setLauf(l);
     // Neuester Wechsel-Auftrag: schlug er fehl (abgelehnt/fehlgeschlagen), zeigt der Chip den Grund, bis ein neuer Wechsel kommt oder quittiert wird.
     const wechsel = (a?.auftraege ?? []).filter((x) => x.art === 'modellwechsel' || x.art === 'runtime_wechsel')
@@ -346,12 +349,13 @@ export function HauptagentModellChip({ kompakt = true, status: anzeige, identity
           {istMain && r.bereit && modelle?.schalter.aktiv && !apiAktuell && <EffortLeiste r={r} />}
           {r.bereit && r.modelle.filter((m) => m.sichtbar || m.modell === r.user_wahl || gleich(m.modell, gewaehlt)).map((m) => {
             const aktiv = !apiAktuell && r.runtime === rt && gleich(m.modell, gewaehlt);
+            const gesperrt = cliGesperrt(anbindung, r.runtime, m.modell);
             return <div key={m.modell} className={'modell-zeile' + (aktiv ? ' aktiv' : '')}>
-              <button type="button" role="menuitem" className={aktiv ? 'aktiv' : ''} disabled={busy || aktiv} title={m.beschreibung ?? ''}
+              <button type="button" role="menuitem" className={aktiv ? 'aktiv' : ''} disabled={busy || aktiv || gesperrt} title={gesperrt ? 'Nicht freigeschaltet: User oder Koordinator geben das Modell unter Anbindungen frei.' : m.beschreibung ?? ''}
                 onClick={() => void waehleModell(r, m)}>
                 <span>{m.name}</span><code>{m.id}</code>
                 <em>{[m.modell === r.standard.modell ? 'Standard' : '', istMain && m.modell === r.user_wahl ? 'deine Wahl' : '',
-                  !apiAktuell && r.runtime === laufRt && gleich(m.modell, laeuft) ? 'läuft' : ''].filter(Boolean).join(' · ')}</em>
+                  !apiAktuell && r.runtime === laufRt && gleich(m.modell, laeuft) ? 'läuft' : '', gesperrt ? 'nicht freigeschaltet' : ''].filter(Boolean).join(' · ')}</em>
               </button>
             </div>;
           })}

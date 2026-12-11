@@ -68,6 +68,20 @@ export async function apiAnbindungStand(
   return { schalter, frei, quellen };
 }
 
+/** Modell-Schluessel einer CLI wie in der Modellwahl (codex: 'codex/<slug>'). */
+export function cliModellSchluessel(runtime: string, modell: string): string {
+  return runtime === 'codex' && !modell.startsWith('codex/') ? 'codex/' + modell : modell;
+}
+
+/** P30-T7: Wechsel auf ein gesperrtes CLI-Modell abweisen. Ohne runtime entscheidet das Praefix; Schalter AUS = keine Pruefung. */
+export async function pruefeCliAnbindung(runtime: unknown, modell: unknown): Promise<void> {
+  if (typeof modell !== 'string' || !modell) return;
+  const rt = typeof runtime === 'string' && runtime ? runtime : modell.startsWith('codex/') ? 'codex' : 'claude';
+  if (!(ANBINDUNG_CLI_ANBIETER as readonly string[]).includes(rt) || !(await leseAnbindungSchalter()).aktiv) return;
+  const b = bewerteAnbindung(await leseAnbindungZeilen(), rt, cliModellSchluessel(rt, modell), true);
+  if (!b.frei) fehler('modell_nicht_erlaubt', { modell, runtime: rt, anbindung_quelle: b.quelle, hinweis: 'Nicht freigeschaltet: User oder Koordinator geben es unter Anbindungen frei.' });
+}
+
 /** Verwaltungsprojekt: nur dessen Koordinator handelt account-weit. */
 export const ANBINDUNG_VERWALTUNGS_PROJEKT = 'synapse';
 

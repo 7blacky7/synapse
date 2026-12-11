@@ -27,6 +27,7 @@ import { leseProfilProduktSchalter } from './agent-profil-schalter.js';
 import { ProfilVerwaltungFehler } from './agent-profil-verwalter.js';
 import { enqueueSpecialistJob, waitForSpecialistJob, SPECIALIST_ZIEL_RUNTIMES } from './specialist-queue.js';
 import { runtimeProjektPfad } from './runtime-daemon-zugang.js';
+import { pruefeCliAnbindung } from './anbindung-freigaben.js';
 import { listWrapperStatus } from './wrapper-status.js';
 import { leseRuntimeAgentenGrenzen } from './runtime-agenten-grenzen.js';
 import { ladeSteuerZiel, pruefeSteuerRecht, jobErfolgreich, jobInhalt, wartenBisGestoppt, type SteuerAkteur } from './runtime-agenten-steuerung.js';
@@ -473,8 +474,16 @@ async function leseApiVorher(identity_id: string): Promise<ApiVorher | null> {
 export async function wechslePlattformAgentModell(e: ModellwechselEingabe, akteur: SteuerAkteur | null, opt: ModellwechselOptionen = {}): Promise<Record<string, unknown>> {
   const ziel: { z: { identity_id: string; project: string } | null } = { z: null };
   try {
+    // P30-T7: account-weit gesperrte CLI-Modelle gar nicht erst anfassen (laufender Agent bleibt unberuehrt).
+    await pruefeCliAnbindung(e.runtime, e.modell);
+    const vorher = typeof e.identity_id === 'string' ? await leseProfilStand(e.identity_id) : null;
     const r = await wechsleIntern(e, akteur, opt, ziel);
     if (r.success === false && r.error === 'externer_lauf_aktiv') await protokolliereAblehnung(ziel.z, akteur, 'externer_lauf_aktiv', { extern: r.extern ?? null }, e, opt);
+    // P30-T7: Systemhinweis im Chat des Agenten (Verlauf der Identitaet); Kennung und Verlauf bleiben. Wirft nie.
+    if (r.success === true && ziel.z) {
+      const { schreibeWechselZeile } = await import('./hauptagent-verlauf.js');
+      await schreibeWechselZeile(ziel.z.identity_id, { von: vorher?.modell_bestaetigt ?? null, nach: String(e.modell), anlass: 'Modellwahl', runtime: String(e.runtime), modell: String(e.modell) });
+    }
     return r;
   } catch (err) {
     const code = (err as { code?: unknown } | null)?.code;

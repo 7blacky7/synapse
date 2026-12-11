@@ -113,6 +113,15 @@ export async function anbindungenRoutes(fastify: FastifyInstance, deps: Anbindun
     } catch (error) { return deps.fehler(reply, error); }
   });
 
+  // P30-T7: leichte Sicht fuer den Modell-Chip (ohne CLI-Listen).
+  fastify.get('/api/anbindungen/freigaben', async (request, reply) => {
+    try {
+      await recht(request);
+      const schalter = await leseAnbindungSchalter();
+      return { success: true, schalter, freigaben: schalter.aktiv ? await leseAnbindungZeilen() : [] };
+    } catch (error) { return deps.fehler(reply, error); }
+  });
+
   fastify.put<{ Body: { anbieter?: unknown; modell?: unknown; frei?: unknown; grund?: unknown } }>('/api/anbindungen/freigaben', async (request, reply) => {
     try {
       const b = request.body ?? {};
