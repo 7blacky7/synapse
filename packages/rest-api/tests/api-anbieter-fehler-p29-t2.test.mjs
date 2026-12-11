@@ -30,8 +30,8 @@ const error=async f=>{try{await f();return 'kein_fehler';}catch(e){return e.code
 // Fake-Anthropic: Antwort je Schluessel ('ok' | '401' | 'ws400').
 const fake={anfragen:[],je:{[KEY_WEB]:'401',[KEY_ENV]:'ok'}};
 const server=createServer(async(req,res)=>{
- for await(const _ of req);
- const key=req.headers['x-api-key'];fake.anfragen.push({key,workspace:req.headers['anthropic-workspace-id']});
+ let roh='';for await(const c of req)roh+=c;let body=null;try{body=JSON.parse(roh);}catch{/* leer */}
+ const key=req.headers['x-api-key'];fake.anfragen.push({key,workspace:req.headers['anthropic-workspace-id'],body});
  const art=fake.je[key]??'401';
  if(art!=='ok'){
   const status=art==='ws400'?400:401;
@@ -102,7 +102,9 @@ try{
  // A: Web-UI-Key 401, Umgebungs-Key gueltig -> Antwort plus Hinweis im Chat.
  const a=await agent('p29-ausweich'),ra=await fahre(a);
  check(ra.neu.length===2&&ra.neu[0].key===KEY_WEB&&ra.neu[1].key===KEY_ENV,'A: erst Web-UI-Key, dann genau ein Versuch mit Umgebungs-Key',ra.neu.map(x=>x.key===KEY_WEB?'web':'env'));
- const ha=await zeilen(a.identity_id,'api_schluessel_ausweich');
+ // P29-T8: Prompt-Caching - System als Block mit cache_control (ephemeral).
+check(Array.isArray(ra.neu[0].body?.system)&&ra.neu[0].body.system[0].cache_control?.type==='ephemeral'&&typeof ra.neu[0].body.system[0].text==='string','P29-T8: System-Prompt mit cache_control ephemeral',ra.neu[0].body?.system);
+const ha=await zeilen(a.identity_id,'api_schluessel_ausweich');
  check(ha.length===1&&/Server-Umgebung/.test(ha[0])&&(await offen(a.identity_id))===0&&(await lauf(a.identity_id)).status==='bereit','A: Hinweis im Chat, Auftrag beantwortet, Lauf bereit',{ha,l:await lauf(a.identity_id)});
  check(ra.zustand.anthropic_key_ausweich.erfolgreich===1&&!JSON.stringify(ra.zustand).includes(KEY_ENV),'A: Debug zaehlt das Ausweichen ohne Key-Wert',ra.zustand.anthropic_key_ausweich);
 
@@ -130,10 +132,11 @@ try{
  check(leer.workspace_id_gesetzt===false&&leer.workspace_quelle===null,'D: leere Eingabe entfernt den Eintrag',leer.debug);
 
  // E: Notbremse SYNAPSE_API_KEY_AUSWEICHEN=0 -> nur der Web-UI-Key.
- process.env.SYNAPSE_API_KEY_AUSWEICHEN='0';
+ process.env.SYNAPSE_API_KEY_AUSWEICHEN='0';process.env.SYNAPSE_API_CACHE='0';
  const e=await agent('p29-bremse'),re=await fahre(e);
  check(re.neu.length===1&&re.neu[0].key===KEY_WEB,'E: ohne Ausweichen genau ein Aufruf',re.neu.length);
- delete process.env.SYNAPSE_API_KEY_AUSWEICHEN;
+ check(typeof re.neu[0].body?.system==='string'&&!JSON.stringify(re.neu[0].body).includes('cache_control'),'P29-T8: SYNAPSE_API_CACHE=0 -> kein cache_control',re.neu[0].body?.system);
+delete process.env.SYNAPSE_API_KEY_AUSWEICHEN;delete process.env.SYNAPSE_API_CACHE;
 
  // F: Uebergabezeile nennt Anbieter und Modell.
  await C.setzeProfilProduktSchalter({ebene:'global',funktion:'verlauf_uebergabe',aktiv:true,grund:'P29 Uebergabe EIN'},{system:'user'});

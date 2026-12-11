@@ -261,7 +261,8 @@ try{
    liste:async()=>[{name:'chat',description:'Chat',inputSchema:{type:'object',properties:{action:{type:'string'}}}}],
    aufruf:async(name,args)=>{aufrufe.push({name,args});return {content:[{type:'text',text:'{"agent_id":"t183-arbeit"}'}],isError:false};}});
   const defs=await werkzeuge.liste();
-  check(defs.length===1&&defs[0].name==='mcp__synapse__chat'&&defs[0].schema.properties.action,'P22-T183 WerkzeugeDirekt.liste: Praefix mcp__synapse__ wie der Worker',defs);
+  // P29-T8: dazu kommt das Hilfswerkzeug werkzeug_info der kompakten Liste.
+  check(defs.length===2&&defs[1].name==='mcp__synapse__werkzeug_info'&&defs[0].name==='mcp__synapse__chat'&&defs[0].schema.properties.action,'P22-T183 WerkzeugeDirekt.liste: Praefix mcp__synapse__ wie der Worker',defs);
   const adapter=new D.AnbieterDirekt({kontext:kontext(W,'subagent'),modell:'or-deepseek-chat',anbieter:'openrouter-api'});
   const liste=[{rolle:'user',inhalt:[{typ:'text',text:'Wer bin ich?'}]}];
   const r=await C.fuehreApiNachrichtAus({adapter,werkzeuge:defs,ausfuehrer:werkzeuge,

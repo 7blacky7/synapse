@@ -45,6 +45,7 @@ import { AnbieterDirekt, WerkzeugeDirekt, WERKZEUG_PRAEFIX } from './api-agent-d
 import type { rufeApiTransport } from './api-agent-transport.js';
 import { apiKeyAusweich } from './api-agent-transport.js';
 import { anthropicSchemaStand } from './api-anthropic-schema.js';
+import { kompaktStand, kompaktAktiv } from './api-werkzeug-kompakt.js';
 import type { apiLaufWerkzeugListe, apiLaufWerkzeugAufruf } from '../routes/mcp.js';
 
 type Db = NonNullable<Parameters<typeof leseApiLaufEinstellungen>[0]>;
@@ -396,6 +397,8 @@ export class LaufVerwaltung {
       // P29-T2: Ausweichen auf den Umgebungs-Schluessel seit Prozessstart (nie ein Key-Wert).
       anthropic_key_ausweich: { ...apiKeyAusweich, aktiv: process.env.SYNAPSE_API_KEY_AUSWEICHEN !== '0' },
       anthropic_schema_bereinigt: { ...anthropicSchemaStand },
+      // P29-T8: Groesse der Werkzeugliste vorher/nachher (Zeichen, ca. Tokens) und Aufrufe von werkzeug_info.
+      werkzeug_kompakt: { aktiv: kompaktAktiv(), ...kompaktStand, prompt_cache: process.env.SYNAPSE_API_CACHE !== '0' },
     };
   }
 

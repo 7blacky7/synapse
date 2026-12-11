@@ -166,6 +166,7 @@ async function rufeAnthropic(a: TransportAnfrage): Promise<TransportErgebnis> {
   const tools = anthropicWerkzeuge(a.anthropic ? a.anthropic.tools : (a.werkzeuge ?? []).map(w => ({ name: w.name, description: w.beschreibung, input_schema: w.schema })));
   const key = (await aktuellerApiKey()).key;
   const ersatz = ausweichApiKey(key);
+  const cacheAn = process.env.SYNAPSE_API_CACHE !== '0';
   let ersatzVersucht = false, hinweis: string | null = null;
   const kopfzeilen = await anthropicKopfzeilenAktuell();
   if (!key) throw new TransportFehler('api_zugang_fehlt', 503, 'Kein Anthropic-API-Key: weder in der Web-UI hinterlegt noch in der Umgebung der synapse-api (SYNAPSE_ANTHROPIC_API_KEY)');
@@ -179,7 +180,9 @@ async function rufeAnthropic(a: TransportAnfrage): Promise<TransportErgebnis> {
     try {
       const params = {
         model: reservierung.anbieter_modell, max_tokens: reservierung.max_tokens, messages,
-        ...(a.system ? { system: a.system } : {}), ...(tools.length ? { tools } : {}),
+        // P29-T8: Prompt-Caching (System + Werkzeuge vorn); gleiche Praefixe kosten ab dem zweiten Schritt nur den Lesepreis. SYNAPSE_API_CACHE=0 = aus.
+        ...(a.system ? { system: cacheAn ? [{ type: 'text', text: a.system, cache_control: { type: 'ephemeral' } }] : a.system } : {}),
+        ...(tools.length ? { tools: cacheAn && !a.system ? (tools as Array<Record<string, unknown>>).map((t, i) => (i === tools.length - 1 ? { ...t, cache_control: { type: 'ephemeral' } } : t)) : tools } : {}),
       } as unknown as Parameters<Anthropic['messages']['stream']>[0];
       const mitSchluessel = (apiKey: string) => {
         const optionen = { apiKey, defaultHeaders: kopfzeilen };

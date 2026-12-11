@@ -13,6 +13,7 @@ import {
 } from '@synapse/core';
 import { rufeApiTransport, TransportFehler, type TransportKontext } from './api-agent-transport.js';
 import { apiLaufWerkzeugListe, apiLaufWerkzeugAufruf, apiLaufZugang } from '../routes/mcp.js';
+import { kompaktAktiv, kompakteListe, infoAntwort, WERKZEUG_INFO_NAME } from './api-werkzeug-kompakt.js';
 
 export const WERKZEUG_PRAEFIX = 'mcp__synapse__';
 
@@ -53,6 +54,8 @@ interface McpInhalt { type?: string; text?: string; data?: string; mimeType?: st
 
 export class WerkzeugeDirekt implements ApiWerkzeugAusfuehrer {
   private readonly zugang: ReturnType<typeof apiLaufZugang>;
+  /** P29-T8: volle Gate-Liste der Sitzung (Quelle fuer werkzeug_info). */
+  private voll: ApiWerkzeugDef[] = [];
 
   constructor(private readonly o: {
     identity_id: string; main: boolean; ausweis: string;
@@ -65,11 +68,13 @@ export class WerkzeugeDirekt implements ApiWerkzeugAusfuehrer {
   /** Gefilterte tools/list derselben Gate-Liste (F3: keine neuen Rechte). */
   async liste(): Promise<ApiWerkzeugDef[]> {
     const tools = await (this.o.liste ?? apiLaufWerkzeugListe)(this.o.ausweis, this.zugang);
-    return tools.filter(t => typeof t.name === 'string' && t.name).map(t => ({
+    this.voll = tools.filter(t => typeof t.name === 'string' && t.name).map(t => ({
       name: WERKZEUG_PRAEFIX + t.name,
       beschreibung: t.description ?? '',
       schema: t.inputSchema && typeof t.inputSchema === 'object' ? t.inputSchema : { type: 'object', properties: {} },
     }));
+    // P29-T8: kompakte Liste (Notbremse SYNAPSE_API_WERKZEUG_KOMPAKT=0).
+    return kompaktAktiv() ? kompakteListe(this.voll, WERKZEUG_PRAEFIX) : this.voll;
   }
 
   async rufe(name: string, eingabe: Record<string, unknown>): Promise<{ inhalt: Array<ApiTextBlock | ApiBildBlock>; fehler: boolean }> {
@@ -79,6 +84,11 @@ export class WerkzeugeDirekt implements ApiWerkzeugAusfuehrer {
   /** P22-T287 Paket 0: rohes MCP-Ergebnis (content, structuredContent, isError) fuer den Ueberlauf im API-Lauf. */
   async rufeRoh(name: string, eingabe: Record<string, unknown>): Promise<{ content?: unknown; structuredContent?: unknown; isError?: unknown }> {
     const werkzeug = name.startsWith(WERKZEUG_PRAEFIX) ? name.slice(WERKZEUG_PRAEFIX.length) : name;
+    if (werkzeug === WERKZEUG_INFO_NAME) {
+      if (!this.voll.length) await this.liste();
+      const a = infoAntwort(this.voll, WERKZEUG_PRAEFIX, eingabe ?? {});
+      return { content: [{ type: 'text', text: a.text }], isError: a.fehler };
+    }
     return (await (this.o.aufruf ?? apiLaufWerkzeugAufruf)(werkzeug, eingabe ?? {}, this.o.ausweis, this.zugang) ?? {}) as { content?: unknown; structuredContent?: unknown; isError?: unknown };
   }
 
