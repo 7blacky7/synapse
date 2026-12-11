@@ -576,6 +576,8 @@ export interface AgentHeartbeatStand {
   schalter: { name: string; aktiv: boolean; quelle: string; letzter_fehler: string | null };
   gewuenscht: { aktiv: boolean; intervall_ms: number | null; quelle?: string } | null;
   tatsaechlich: { lauf: boolean; status?: string; aktiv?: boolean | null; intervall_ms?: number | null };
+  /** P29-T2: API-Lauf im synapse-api (ohne Wrapper), null = keiner. */
+  api_lauf?: { status: string; fehler: string | null } | null;
   hinweis: string | null; wrapper_nachgezogen?: boolean;
 }
 export async function getAgentHeartbeat(identityId: string): Promise<AgentHeartbeatStand> {

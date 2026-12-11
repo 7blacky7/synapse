@@ -13,6 +13,9 @@ import { leseArbeitsbereichSchalter, type ArbeitsbereichSchalter } from '../../a
 import { MeineInbox } from '../../components/MeineInbox';
 import { AnmerkungSammelkorb } from '../../components/QuellenAnmerkungen';
 import { InfrastructureView } from '../../components/InfrastructureView';
+// P30-T3: Seite Anbindungen (Container & APIs), Schalter anbindungen_seite, Standard AUS.
+import { AnbindungenView } from '../../views/anbindungen/AnbindungenView';
+import { ladeSeitenSchalter } from '../../api/anbindungen';
 import { ControlPlaneSettingsView } from '../../components/ControlPlaneSettingsView';
 import { AUSWEIS_OEFFNEN_EVENT, type AusweisZiel } from '../../ausweis-deeplink';
 import { KnowledgeView } from '../../components/KnowledgeView';
@@ -52,6 +55,8 @@ export default function SynapseWorkspace(props: Props) {
 function Arbeitsraum({ project: initialProject, onLogout }: Props) {
   const [theme, setTheme] = useState<Theme>('dark');
   const [area, setArea] = useState<Area>('main-agent');
+  const [anbindungenSeite, setAnbindungenSeite] = useState(false);
+  useEffect(() => { let aktiv = true; void ladeSeitenSchalter().then((an) => { if (aktiv) setAnbindungenSeite(an); }); return () => { aktiv = false; }; }, []);
   // P22-T68: Deep-Link zur Ausweis-Verwaltung (Agententeam, Channel-Chips): Projekt setzen und Einstellungen oeffnen.
   useEffect(() => {
     const oeffnen = (event: Event) => {
@@ -287,6 +292,7 @@ function Arbeitsraum({ project: initialProject, onLogout }: Props) {
     }
     if (area === 'agents') return <ProjectAgentTeamView project={selectedProject} />;
     if (area === 'workspaces') return <InfrastructureView project={selectedProject} />;
+    if (area === 'anbindungen') return <AnbindungenView />;
     if (area === 'user-memories' || area === 'personal-artifacts') {
       return <KnowledgeView section={area} onNavigate={setArea} />;
     }
@@ -380,6 +386,7 @@ function Arbeitsraum({ project: initialProject, onLogout }: Props) {
         <footer>
           <MeineInbox eingeklappt={eingeklappt} />
           <VerweisFensterProvider><AnmerkungSammelkorb project={selectedProject} /></VerweisFensterProvider>
+          {anbindungenSeite && <button type="button" className={area === 'anbindungen' ? 'active' : ''} title={eingeklappt ? 'Anbindungen' : undefined} onClick={() => setArea('anbindungen')}><span>⊕</span>Anbindungen</button>}
           <button type="button" className={area === 'settings' ? 'active' : ''} title={eingeklappt ? 'Einstellungen' : undefined} onClick={() => setArea('settings')}><span>⚙</span>Einstellungen</button>
           <div className="theme-row">
             <div><strong>Darstellung</strong><small>{theme === 'dark' ? 'Dunkel' : 'Hell'} · {settings.accentColor.toUpperCase()}</small></div>
@@ -394,7 +401,7 @@ function Arbeitsraum({ project: initialProject, onLogout }: Props) {
       <main className="control-main">
         <header className="mobile-bar">
           <button type="button" className="mobile-nav-toggle" onClick={() => setMobileNavOffen(true)} aria-label="Navigation öffnen" aria-controls="synapse-seitenleiste" aria-expanded={mobileNavOffen}>☰</button>
-          <div><strong>{area === 'settings' ? 'Einstellungen' : nav.flatMap((group) => group.items).find((item) => item.area === area)?.label ?? 'Synapse'}</strong><small>{selectedProject || 'Projekt wählen'}</small></div>
+          <div><strong>{area === 'settings' ? 'Einstellungen' : area === 'anbindungen' ? 'Anbindungen' : nav.flatMap((group) => group.items).find((item) => item.area === area)?.label ?? 'Synapse'}</strong><small>{selectedProject || 'Projekt wählen'}</small></div>
         </header>
         <div className="control-content">{renderArea()}</div>
         {arbeitsbereich && <MainAgentView theme={theme} project={selectedProject} showDashboard={area === 'main-agent'} nurKnopf={arbeitsbereich.aktiv} ueberHud={agentfenster?.aktiv === true} />}

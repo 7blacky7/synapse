@@ -17,7 +17,7 @@
  */
 import Anthropic from '@anthropic-ai/sdk';
 import {
-  reserviereApiAufruf, schliesseApiAufrufAb, leseApiModelle, aktuellerApiKey, anthropicKopfzeilen, istWorkspaceFehlt, API_WORKSPACE_HINWEIS,
+  reserviereApiAufruf, schliesseApiAufrufAb, leseApiModelle, aktuellerApiKey, ausweichApiKey, anthropicKopfzeilenAktuell, istWorkspaceFehlt, API_WORKSPACE_HINWEIS,
   API_ANBIETER, API_ANBIETER_OPENROUTER, API_ANBIETER_DEEPSEEK, API_DEEPSEEK_FUNKTION, leseDeepseekSchalter, nachAnthropic, vonAnthropic, stopAusAnthropic, nachOpenAi, werkzeugeNachOpenAi, antwortAusOpenAi,
   nutzungAusOpenAi,
   type ApiAnbieter, type ApiNachricht, type ApiWerkzeugDef, type ApiAnbieterAntwort, type ApiUsage, type ApiNutzung,
@@ -133,7 +133,16 @@ export interface TransportErgebnis {
   rest_usd: number;
   /** Tokens im Kontextfenster dieses Aufrufs (Eingabe inkl. Cache) - Grundlage der Kontextmessung je Lauf. */
   kontext_tokens: number | null;
+  /** P29-T2: Hinweis fuer den Chat, z. B. dass der Ersatzschluessel genutzt wurde. */
+  hinweis?: string;
 }
+
+/**
+ * P29-T2 (User-Freigabe ueber Koordinator 44447, beide Schluessel gehoeren dem User): lehnt Anthropic den Web-UI-Schluessel ab
+ * (401/403), genau EIN weiterer Versuch mit dem Schluessel aus der Server-Umgebung. Notbremse: SYNAPSE_API_KEY_AUSWEICHEN=0.
+ */
+export const KEY_AUSWEICH_HINWEIS = 'Der in der Web-UI hinterlegte Anthropic-Schlüssel wurde abgelehnt; genutzt wurde der Schlüssel aus der Server-Umgebung. Bitte unter Einstellungen › API-Agenten neu eintragen.';
+export const apiKeyAusweich = { versuche: 0, erfolgreich: 0, abgelehnt: 0, zuletzt: null as string | null };
 
 const n = (x: unknown): number => (typeof x === 'number' && Number.isFinite(x) ? x : 0);
 const kontextAus = (u: ApiNutzung | null): number | null => (u ? u.input + u.cache_read + u.cache_creation : null);
@@ -154,6 +163,9 @@ async function rufeAnthropic(a: TransportAnfrage): Promise<TransportErgebnis> {
   const messages = a.anthropic ? a.anthropic.messages : nachAnthropic(a.verlauf ?? []);
   const tools = a.anthropic ? a.anthropic.tools : (a.werkzeuge ?? []).map(w => ({ name: w.name, description: w.beschreibung, input_schema: w.schema }));
   const key = (await aktuellerApiKey()).key;
+  const ersatz = ausweichApiKey(key);
+  let ersatzVersucht = false, hinweis: string | null = null;
+  const kopfzeilen = await anthropicKopfzeilenAktuell();
   if (!key) throw new TransportFehler('api_zugang_fehlt', 503, 'Kein Anthropic-API-Key: weder in der Web-UI hinterlegt noch in der Umgebung der synapse-api (SYNAPSE_ANTHROPIC_API_KEY)');
   const k = a.kontext;
   let reservierung: Awaited<ReturnType<typeof reserviereApiAufruf>> | null = await reserviereApiAufruf({
@@ -163,23 +175,47 @@ async function rufeAnthropic(a: TransportAnfrage): Promise<TransportErgebnis> {
   try {
     let nachricht: Awaited<ReturnType<ReturnType<Anthropic['messages']['stream']>['finalMessage']>>;
     try {
-      const optionen = { apiKey: key, defaultHeaders: anthropicKopfzeilen() };
-      const client = a.anthropicFabrik ? a.anthropicFabrik(optionen) : new Anthropic(optionen);
       const params = {
         model: reservierung.anbieter_modell, max_tokens: reservierung.max_tokens, messages,
         ...(a.system ? { system: a.system } : {}), ...(tools.length ? { tools } : {}),
       } as unknown as Parameters<Anthropic['messages']['stream']>[0];
-      nachricht = await client.messages.stream(params, { signal: a.signal }).finalMessage();
+      const mitSchluessel = (apiKey: string) => {
+        const optionen = { apiKey, defaultHeaders: kopfzeilen };
+        const client = a.anthropicFabrik ? a.anthropicFabrik(optionen) : new Anthropic(optionen);
+        return client.messages.stream(params, { signal: a.signal }).finalMessage();
+      };
+      try {
+        nachricht = await mitSchluessel(key);
+      } catch (erster) {
+        const abgelehnt = erster instanceof Anthropic.APIError && (erster.status === 401 || erster.status === 403);
+        if (!abgelehnt || !ersatz) throw erster;
+        ersatzVersucht = true;
+        apiKeyAusweich.versuche += 1; apiKeyAusweich.zuletzt = new Date().toISOString();
+        try {
+          nachricht = await mitSchluessel(ersatz);
+        } catch (zweiter) {
+          apiKeyAusweich.abgelehnt += 1;
+          console.warn('[api-agent] Anthropic: Web-UI-Schluessel abgelehnt, Versuch mit Umgebungs-Schluessel gescheitert (HTTP ' + ((zweiter as { status?: unknown }).status ?? '?') + ')');
+          throw zweiter;
+        }
+        apiKeyAusweich.erfolgreich += 1;
+        hinweis = KEY_AUSWEICH_HINWEIS;
+        console.warn('[api-agent] Anthropic: Web-UI-Schluessel abgelehnt, Umgebungs-Schluessel genutzt');
+      }
     } catch (err) {
       // HTTP-Fehler der API (Status vorhanden) = nichts berechnet; Abbruch/Verbindung = unbekannt -> volle Reservierung.
       const status = err instanceof Anthropic.APIError && typeof err.status === 'number' ? err.status : null;
-      const text = err instanceof Error ? err.message.split(key).join('***').slice(0, 400) : 'unbekannt';
+      let text = err instanceof Error ? err.message.split(key).join('***') : 'unbekannt';
+      if (ersatz) text = text.split(ersatz).join('***');
+      text = text.slice(0, 400);
       await schliesseApiAufrufAb({ reservierung_id: reservierung.reservierung_id, agent_id: k.agent_id, usage: null,
         nichts_berechnet: status !== null, fehler: status !== null ? `HTTP ${status}: ${text}` : `ohne Antwort: ${text}` }).catch(() => undefined);
       reservierung = null;
-      if (status === 401 || status === 403) throw new TransportFehler('api_zugang_ungueltig', 502, 'Der Anthropic-API-Key wurde abgelehnt');
+      if (status === 401 || status === 403) throw new TransportFehler('api_zugang_ungueltig', 502, 'Der Anthropic-API-Key wurde abgelehnt'
+        + (ersatzVersucht ? ' (Web-UI-Schluessel und Umgebungs-Schluessel)' : ''));
       // P22-T179 Nachtrag: Key ohne Workspace und keine (passende) Workspace-ID -> klarer Code statt anfrage_abgelehnt.
-      if (status === 400 && istWorkspaceFehlt(text)) throw new TransportFehler('api_workspace_fehlt', 503, API_WORKSPACE_HINWEIS);
+      if (status === 400 && istWorkspaceFehlt(text)) throw new TransportFehler('api_workspace_fehlt', 503, API_WORKSPACE_HINWEIS
+        + (ersatzVersucht ? ' (Der Web-UI-Schluessel wurde abgelehnt; die Meldung gilt dem Umgebungs-Schluessel.)' : ''));
       if (status === 429 || status === 529 || (status !== null && status >= 500)) {
         throw new TransportFehler('ueberlastet', 503, `Anthropic HTTP ${status}`, undefined, retryAfter((err as { headers?: unknown }).headers));
       }
@@ -197,6 +233,7 @@ async function rufeAnthropic(a: TransportAnfrage): Promise<TransportErgebnis> {
     const nutzung: ApiNutzung | null = u ? { input: n(u.input_tokens), output: n(u.output_tokens), cache_read: n(u.cache_read_input_tokens), cache_creation: n(u.cache_creation_input_tokens) } : null;
     const stopDetails = (nachricht as unknown as { stop_details?: unknown }).stop_details ?? null;
     return {
+      ...(hinweis ? { hinweis } : {}),
       anbieter: API_ANBIETER,
       anthropic_nachricht: { id: nachricht.id, model: nachricht.model, content: nachricht.content, stop_reason: nachricht.stop_reason, stop_details: stopDetails, usage: nachricht.usage },
       antwort: {

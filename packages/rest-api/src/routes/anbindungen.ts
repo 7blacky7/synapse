@@ -14,7 +14,10 @@ import {
   ANBINDUNG_CLI_ANBIETER, ANBINDUNG_API_ANBIETER, ANBINDUNG_ALLE_MODELLE, ANBINDUNGEN_SEITE_FUNKTION,
   leseAnbindungSchalter, leseAnbindungZeilen, bewerteAnbindung, setzeAnbindungFreigabe, pruefeAnbindungRecht, type AnbindungAkteur,
   leseApiModelle, leseApiBudget, synapseModellId, getPool, WRAPPER_ZIEL_SQL, maskiereShellAntwort, ProfilVerwaltungFehler,
+  leseAbgleichStand, leseAbgleichSchalter, fuehreAbgleichAus, abgleichTakt, ANBINDUNGEN_ABGLEICH_FUNKTION, registriereWorker, workerPausiert, meldeWorkerArbeit,
+  leseAnbieterBudgets, leseBudgetSchalter, setzeAnbieterBudget,
 } from '@synapse/core';
+import { abgleichQuellen } from '../services/anbindung-abgleich-quellen.js';
 import type { getAgentRuntimeManager } from '../services/agent-runtime/manager.js';
 import { runtimeZugriff } from '../services/agent-runtime/container-zugriff.js';
 import { leseRuntimeOrt } from '../services/agent-runtime/knoten-zugriff.js';
@@ -68,6 +71,52 @@ export async function anbindungenRoutes(fastify: FastifyInstance, deps: Anbindun
     if (!s.aktiv) throw new ProfilVerwaltungFehler('funktion_aus', { funktion: ANBINDUNGEN_SEITE_FUNKTION, quelle: s.quelle });
   };
 
+  // P30-T4: stuendlich pruefen, ob der taegliche Abgleich faellig ist (Schalter AUS = nichts). Pausierbar als Worker anbindung_abgleich.
+  const quellen = abgleichQuellen({ manager });
+  const takt = async () => {
+    if (workerPausiert('anbindung_abgleich')) return { uebersprungen: 'pausiert' };
+    const ergebnis = await abgleichTakt(quellen);
+    if (ergebnis === 'gelaufen') meldeWorkerArbeit('anbindung_abgleich');
+    return { ergebnis };
+  };
+  registriereWorker({ name: 'anbindung_abgleich', beschreibung: 'Taeglicher Abgleich Modelle/Preise/Guthaben der Anbieter', durchlauf: takt });
+  const timer = setInterval(() => void takt().catch((error) => fastify.log.warn({ err: error }, 'anbindung_abgleich: Takt fehlgeschlagen')), 3_600_000);
+  timer.unref();
+  fastify.addHook('onClose', async () => clearInterval(timer));
+
+  // P30-T5: Budget je Anbieter.
+  fastify.get('/api/anbindungen/budgets', async (request, reply) => {
+    try {
+      await recht(request);
+      return { success: true, schalter: await leseBudgetSchalter(), budgets: await leseAnbieterBudgets() };
+    } catch (error) { return deps.fehler(reply, error); }
+  });
+
+  fastify.put<{ Body: { anbieter?: unknown; grenze_usd?: unknown; zeitraum?: unknown; grund?: unknown } }>('/api/anbindungen/budgets', async (request, reply) => {
+    try {
+      const b = request.body ?? {};
+      const gesetzt = await setzeAnbieterBudget(await deps.akteur(request), { anbieter: b.anbieter, grenze_usd: b.grenze_usd, zeitraum: b.zeitraum, grund: b.grund });
+      return { success: true, budget: gesetzt, schalter: await leseBudgetSchalter(), budgets: await leseAnbieterBudgets() };
+    } catch (error) { return deps.fehler(reply, error); }
+  });
+
+  fastify.get('/api/anbindungen/abgleich', async (request, reply) => {
+    try {
+      await recht(request);
+      return { success: true, ...(await leseAbgleichStand()) };
+    } catch (error) { return deps.fehler(reply, error); }
+  });
+
+  fastify.post('/api/anbindungen/abgleich', async (request, reply) => {
+    try {
+      const von = await recht(request);
+      const s = await leseAbgleichSchalter();
+      if (!s.aktiv) throw new ProfilVerwaltungFehler('funktion_aus', { funktion: ANBINDUNGEN_ABGLEICH_FUNKTION, quelle: s.quelle });
+      if (!(await fuehreAbgleichAus(quellen, von))) throw new ProfilVerwaltungFehler('abgleich_laeuft');
+      return { success: true, ...(await leseAbgleichStand()) };
+    } catch (error) { return deps.fehler(reply, error); }
+  });
+
   fastify.get('/api/anbindungen/modelle', async (request, reply) => {
     try {
       await recht(request);
@@ -118,7 +167,7 @@ export async function anbindungenRoutes(fastify: FastifyInstance, deps: Anbindun
     try {
       await recht(request);
       const schalter = await leseAnbindungSchalter();
-      return { success: true, schalter, freigaben: schalter.aktiv ? await leseAnbindungZeilen() : [] };
+      return { success: true, schalter, seite: await leseAnbindungSchalter(ANBINDUNGEN_SEITE_FUNKTION), freigaben: schalter.aktiv ? await leseAnbindungZeilen() : [] };
     } catch (error) { return deps.fehler(reply, error); }
   });
 

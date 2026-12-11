@@ -30,8 +30,10 @@ const TRESOR_ID = 'server-geheimnis:anthropic_api_key';
  */
 export const API_WORKSPACE_ENV = 'SYNAPSE_ANTHROPIC_WORKSPACE_ID' as const;
 export const API_WORKSPACE_HEADER = 'anthropic-workspace-id' as const;
-export const API_WORKSPACE_HINWEIS = 'Der Anthropic-Key ist keinem Workspace zugeordnet: SYNAPSE_ANTHROPIC_WORKSPACE_ID (Workspace-ID aus der Anthropic Console) '
-  + 'in der Umgebung der synapse-api setzen (secrets.env, wird beim Deploy uebernommen) oder einen Key verwenden, der einem Workspace zugeordnet ist.';
+export const API_WORKSPACE_HINWEIS = 'Der Anthropic-Key ist keinem Workspace zugeordnet: Workspace-ID (aus der Anthropic Console) unter Einstellungen › API-Agenten eintragen '
+  + 'oder als SYNAPSE_ANTHROPIC_WORKSPACE_ID in der Umgebung der synapse-api setzen, oder einen Key verwenden, der einem Workspace zugeordnet ist.';
+/** P29-T2: Form der Workspace-ID aus der Anthropic Console. */
+export const API_WORKSPACE_FORM = /^wrkspc_[A-Za-z0-9_-]{4,200}$/;
 
 export function anthropicWorkspaceId(env: NodeJS.ProcessEnv = process.env): string | null {
   const v = env[API_WORKSPACE_ENV]?.trim();
@@ -42,6 +44,42 @@ export function anthropicWorkspaceId(env: NodeJS.ProcessEnv = process.env): stri
 export function anthropicKopfzeilen(env: NodeJS.ProcessEnv = process.env): Record<string, string> {
   const id = anthropicWorkspaceId(env);
   return id ? { [API_WORKSPACE_HEADER]: id } : {};
+}
+
+/** P29-T2: wirksame Workspace-ID - Web-UI-Eintrag (Schalter hauptagent_api_key_webui EIN) vor Env. Lesefehler -> Env. */
+export async function aktuelleWorkspaceId(env: NodeJS.ProcessEnv = process.env): Promise<{ id: string | null; quelle: 'webui' | 'env' | null }> {
+  if ((await leseApiKeySchalter()).aktiv) {
+    try {
+      const r = await getPool().query<{ workspace_id: string }>('SELECT workspace_id FROM api_anthropic_workspace WHERE id = 1');
+      if (r.rows[0]) return { id: r.rows[0].workspace_id, quelle: 'webui' };
+    } catch { /* Tabelle fehlt noch: Env gilt */ }
+  }
+  const id = anthropicWorkspaceId(env);
+  return { id, quelle: id ? 'env' : null };
+}
+
+/** P29-T2: wie anthropicKopfzeilen, aber mit der wirksamen Workspace-ID (Web-UI oder Env). */
+export async function anthropicKopfzeilenAktuell(env: NodeJS.ProcessEnv = process.env): Promise<Record<string, string>> {
+  const { id } = await aktuelleWorkspaceId(env);
+  return id ? { [API_WORKSPACE_HEADER]: id } : {};
+}
+
+/** P29-T2: nur der User. Leere Eingabe entfernt den Web-UI-Eintrag (dann gilt wieder Env). */
+export async function setzeAnthropicWorkspace(akteur: AusweisAkteur | null, e: { workspace_id: unknown; grund: unknown }, env: NodeJS.ProcessEnv = process.env): Promise<ApiKeyStand> {
+  if (!akteur || akteur.art !== 'user') fehler('recht_fehlt', { grund: 'Die Workspace-ID setzt nur der User' });
+  const grund = pflichtText(e.grund, 'grund_fehlt');
+  const id = typeof e.workspace_id === 'string' ? e.workspace_id.trim() : '';
+  if (!id) {
+    await getPool().query('DELETE FROM api_anthropic_workspace WHERE id = 1');
+    return leseApiKeyStand(env);
+  }
+  if (!(await leseApiKeySchalter()).aktiv) fehler('funktion_aus', { funktion: API_KEY_WEBUI_FUNKTION });
+  if (!API_WORKSPACE_FORM.test(id)) fehler('workspace_id_ungueltig', { erwartet: "'wrkspc_' und danach nur Buchstaben, Ziffern, '-' und '_'" });
+  await getPool().query(
+    `INSERT INTO api_anthropic_workspace (id, workspace_id, grund, gesetzt_von, gesetzt_am) VALUES (1, $1, $2, 'user', NOW())
+     ON CONFLICT (id) DO UPDATE SET workspace_id=EXCLUDED.workspace_id, grund=EXCLUDED.grund, gesetzt_von=EXCLUDED.gesetzt_von, gesetzt_am=EXCLUDED.gesetzt_am`,
+    [id, grund]);
+  return leseApiKeyStand(env);
 }
 
 /** Eindeutige Anthropic-Meldung fuer einen Key ohne Workspace (HTTP 400 invalid_request_error). */
@@ -121,6 +159,13 @@ export async function aktuellerApiKey(env: NodeJS.ProcessEnv = process.env): Pro
   return { key: envKey, quelle: envKey ? 'env' : null, fehler: fehlerCode };
 }
 
+/** P29-T2: zweiter Versuch, wenn der wirksame (Web-UI-)Key abgelehnt wird: Env-Key, falls vorhanden und ein anderer. Notbremse SYNAPSE_API_KEY_AUSWEICHEN=0. */
+export function ausweichApiKey(wirksam: string | null, env: NodeJS.ProcessEnv = process.env): string | null {
+  if (env.SYNAPSE_API_KEY_AUSWEICHEN === '0') return null;
+  const ersatz = env[API_KEY_ENV]?.trim();
+  return ersatz && ersatz !== wirksam ? ersatz : null;
+}
+
 export interface ApiKeyStand {
   vorhanden: boolean;
   quelle: 'webui' | 'env' | null;
@@ -133,6 +178,8 @@ export interface ApiKeyStand {
   fehler: string | null;
   /** P22-T179 Nachtrag: Workspace-ID (Env SYNAPSE_ANTHROPIC_WORKSPACE_ID) gesetzt - nur ja/nein, nie der Wert. */
   workspace_id_gesetzt: boolean;
+  /** P29-T2: woher die wirksame Workspace-ID kommt. */
+  workspace_quelle: 'webui' | 'env' | null;
   /** Debugzeile (regel-neue-funktionen-mit-schalter-und-debug): woher der Key kommt und warum. Nie ein Key-Wert. */
   debug: string;
 }
@@ -150,6 +197,7 @@ export async function leseApiKeyStand(env: NodeJS.ProcessEnv = process.env): Pro
   const schalter = await leseApiKeySchalter();
   const gesetzt_am = a.quelle === 'webui' && z ? z.gesetzt_am.toISOString() : null;
   const wirksam4 = a.quelle === 'webui' ? z?.letzte4 ?? null : a.quelle === 'env' && envKey ? letzte4(envKey) : null;
+  const ws = await aktuelleWorkspaceId(env);
   return {
     vorhanden: !!a.key, quelle: a.quelle, gesetzt_am, letzte4: wirksam4,
     webui: { gespeichert: !!z, gesetzt_am: z ? z.gesetzt_am.toISOString() : null, letzte4: z?.letzte4 ?? null, lesbar: webuiLesbar },
@@ -157,10 +205,11 @@ export async function leseApiKeyStand(env: NodeJS.ProcessEnv = process.env): Pro
     schalter,
     tresor: { vorhanden: tresor.vorhanden, schluessel_id: tresor.schluessel_id, quelle: tresor.quelle },
     fehler: fehlerCode,
-    workspace_id_gesetzt: !!anthropicWorkspaceId(env),
+    workspace_id_gesetzt: !!ws.id,
+    workspace_quelle: ws.quelle,
     debug: 'quelle=' + (a.quelle ?? 'keine') + ' schalter=' + (schalter.aktiv ? 'EIN' : 'AUS') + '(' + schalter.quelle + ')'
       + ' webui_zeile=' + (z ? 'ja' : 'nein') + ' tresor=' + (tresor.vorhanden ? 'ja(' + tresor.schluessel_id + ')' : 'nein')
-      + ' env=' + (envKey ? 'ja' : 'nein') + (fehlerCode ? ' fehler=' + fehlerCode : '') + ' workspace=' + (anthropicWorkspaceId(env) ? 'ja' : 'nein'),
+      + ' env=' + (envKey ? 'ja' : 'nein') + (fehlerCode ? ' fehler=' + fehlerCode : '') + ' workspace=' + (ws.id ? 'ja(' + ws.quelle + ')' : 'nein'),
   };
 }
 

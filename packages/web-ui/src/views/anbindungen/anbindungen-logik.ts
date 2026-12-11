@@ -1,0 +1,125 @@
+/**
+ * P30-T3: reine Logik der Seite „Anbindungen“ (ohne React und DOM), Vertraege aus rest-api routes/anbindungen.ts.
+ * Fehlende Werte bleiben sichtbar fehlend („–“), nichts wird geschaetzt.
+ */
+export interface AnbindungContainer {
+  art: 'cli' | 'api'; runtime: string | null; name: string; ort: string; rechner: string | null; status: string; image: string | null;
+  gestartet_am: string | null; laufzeit_s: number | null; ram_bytes: number | null; ram_grenze_bytes: number | null; messung_grund: string | null;
+  agenten: number | null; clis: Array<{ runtime: string; name: string; anmeldung: string; version: string | null }>; aktionen: string[];
+}
+export interface AnbindungModell {
+  modell: string; name: string; kontext: number | null; preis_ein: number | null; preis_aus: number | null;
+  frei: boolean; quelle: string; eintrag: boolean | null; waehlbar: boolean; grund_code: string | null; abhilfe: string | null;
+}
+export interface AnbindungAnbieter {
+  id: string; art: 'cli' | 'api'; name: string; eintrag: boolean | null; anmeldung: string; grund_code: string | null; stand: string | null;
+  modelle: AnbindungModell[];
+}
+export interface ApiKosten { gesamt: { usd: number }; je_modell: Array<{ modell: string; usd: number }> }
+
+export function dauerText(sekunden: number | null): string {
+  if (sekunden === null || sekunden < 0) return '–';
+  const t = Math.floor(sekunden / 86400), h = Math.floor((sekunden % 86400) / 3600), m = Math.floor((sekunden % 3600) / 60);
+  if (t) return t + ' T ' + h + ' Std';
+  if (h) return h + ' Std ' + m + ' Min';
+  return m + ' Min';
+}
+
+const gb = (b: number): string => (b / 1073741824).toLocaleString('de-DE', { maximumFractionDigits: 1 });
+export function speicherText(belegt: number | null, grenze: number | null): string {
+  if (belegt === null) return '–';
+  return grenze ? gb(belegt) + ' / ' + gb(grenze) + ' GB' : gb(belegt) + ' GB';
+}
+export const speicherAnteil = (belegt: number | null, grenze: number | null): number | null =>
+  belegt === null || !grenze ? null : Math.min(100, Math.max(0, Math.round((belegt / grenze) * 100)));
+
+const STATUS: Record<string, string> = { running: 'läuft', stopped: 'gestoppt', created: 'angelegt', not_created: 'nicht eingerichtet', error: 'Fehler' };
+export const statusText = (s: string): string => STATUS[s] ?? s;
+export const anmeldungText = (s: string): string => (s === 'authenticated' ? 'angemeldet' : s === 'not_authenticated' ? 'nicht angemeldet' : 'nicht geprüft');
+export const rechnerText = (c: AnbindungContainer): string => (c.ort === 'knoten' ? 'Tray-Knoten ' + (c.rechner ?? 'unbekannt') : 'Server');
+export const startartText = (c: AnbindungContainer): string =>
+  c.art === 'api' ? 'Teil der Synapse-API' : c.ort === 'knoten' ? 'Docker über den Tray' : 'Docker auf dem Server';
+
+/** Ein CLI-Container, der noch nie eingerichtet wurde, ist kein Container. */
+export const eingerichtet = (c: AnbindungContainer): boolean => c.art === 'api' || c.status !== 'not_created';
+
+export function usdText(n: number | null): string {
+  return n === null ? '–' : n.toLocaleString('de-DE', { minimumFractionDigits: n > 0 && n < 1 ? 2 : 0, maximumFractionDigits: 2 }) + ' $';
+}
+export function kontextText(n: number | null): string {
+  if (!n) return '–';
+  return n >= 1_000_000 ? (n / 1_000_000).toLocaleString('de-DE', { maximumFractionDigits: 1 }) + ' Mio.' : Math.round(n / 1000) + ' Tsd.';
+}
+
+/** Verbrauch eines Anbieters = Summe seiner Modelle. */
+export function anbieterKosten(a: AnbindungAnbieter, kosten: ApiKosten | null): number | null {
+  if (!kosten) return null;
+  const aliase = new Set(a.modelle.map((m) => m.modell));
+  return kosten.je_modell.filter((z) => aliase.has(z.modell)).reduce((n, z) => n + z.usd, 0);
+}
+
+/** P30-T4: Antwort von GET /api/anbindungen/abgleich. */
+export interface AbgleichStand {
+  schalter: { aktiv: boolean }; zeitpunkt: string | null; naechster_ab: string | null; preise_fehler: string | null;
+  anbieter: Array<{ anbieter: string; status: string; fehler: string | null; neu: string[]; fehlen: string[]; guthaben_usd: number | null; hinweis: string | null }>;
+  aenderungen: Array<{ anbieter: string; modell: string; prozent: number }>;
+}
+export function zeitText(iso: string | null): string {
+  if (!iso) return 'noch nie';
+  return new Date(iso).toLocaleString('de-DE', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+}
+export function aenderungText(a: AbgleichStand | null, anbieter: string, modell: string): { text: string; richtung: 'hoch' | 'runter' | '' } {
+  if (!a?.zeitpunkt) return { text: '–', richtung: '' };
+  const z = a.aenderungen.find((x) => x.anbieter === anbieter && x.modell === modell);
+  if (!z) return { text: 'unverändert', richtung: '' };
+  const wert = Math.abs(z.prozent).toLocaleString('de-DE', { maximumFractionDigits: 1 });
+  return z.prozent > 0 ? { text: '▲ +' + wert + ' %', richtung: 'hoch' } : z.prozent < 0 ? { text: '▼ −' + wert + ' %', richtung: 'runter' } : { text: 'geändert', richtung: '' };
+}
+/** Was beim letzten Abgleich eines Anbieters auffiel; leer = nichts. */
+export function abgleichHinweise(a: AbgleichStand | null, anbieter: string): string[] {
+  const z = a?.anbieter.find((x) => x.anbieter === anbieter);
+  if (!z) return [];
+  return [
+    ...(z.status === 'fehler' ? ['Abgleich fehlgeschlagen: ' + (z.fehler ?? 'unbekannt')] : []),
+    ...(z.fehlen.length ? ['Beim Anbieter nicht mehr gelistet: ' + z.fehlen.join(', ')] : []),
+    ...(z.neu.length ? ['Neu beim Anbieter: ' + z.neu.slice(0, 4).join(', ') + (z.neu.length > 4 ? ' …' : '')] : []),
+  ];
+}
+
+/** P30-T5: Budget je Anbieter (GET /api/anbindungen/budgets). */
+export interface AnbieterBudget { anbieter: string; grenze_usd: number; zeitraum: string; verbraucht_usd: number; prozent: number; stufe: 'ok' | 'warnung' | 'kritisch' | 'gesperrt' }
+export interface BudgetStandAnbieter { schalter: { aktiv: boolean }; budgets: AnbieterBudget[] }
+export const zeitraumText = (z: string): string => (z === 'tag' ? 'Tag' : z === 'woche' ? 'Woche' : 'Monat');
+export function budgetZeileAnbieter(b: AnbieterBudget, wirksam: boolean): string {
+  const basis = usdText(b.verbraucht_usd) + ' von ' + usdText(b.grenze_usd) + ' je ' + zeitraumText(b.zeitraum) + ' (' + b.prozent.toLocaleString('de-DE', { maximumFractionDigits: 0 }) + ' %)';
+  if (!wirksam) return basis + ' · wirkt noch nicht';
+  return basis + (b.stufe === 'gesperrt' ? ' · gesperrt' : b.stufe === 'ok' ? ' · Sperre bei 100 %' : ' · Warnung');
+}
+/** Eingabe im Dialog: leer = entfernen, sonst Zahl ab 0,01 (Komma erlaubt); undefined = ungültig. */
+export function budgetEingabe(text: string): number | null | undefined {
+  const t = text.trim().replace(',', '.');
+  if (!t) return null;
+  const n = Number(t);
+  return Number.isFinite(n) && n >= 0.01 ? n : undefined;
+}
+
+/** Anzeige-Zustand eines Chips: mit Schalter die wirksame Freigabe, sonst der gespeicherte Eintrag (wirkt noch nicht). */
+export const chipAn = (m: AnbindungModell, wirksam: boolean): boolean => (wirksam ? m.frei : m.eintrag ?? m.frei);
+
+export function kennzahlen(container: AnbindungContainer[], anbieter: AnbindungAnbieter[]) {
+  const da = container.filter(eingerichtet);
+  return {
+    container: da.length,
+    laufen: da.filter((c) => c.status === 'running').length,
+    rechner: new Set(da.map((c) => (c.ort === 'knoten' ? c.rechner : 'server'))).size,
+    apis: anbieter.filter((a) => a.art === 'api' && a.anmeldung === 'authenticated').length,
+  };
+}
+
+const FEHLER: Record<string, string> = {
+  recht_fehlt: 'Dieses Konto darf das nicht ändern.',
+  funktion_aus: 'Die Funktion ist ausgeschaltet (Schalter anbindungen_seite).',
+  runtime_nur_lokal: 'Der Container läuft auf einem Tray-Knoten; Logs gibt es nur auf dem Server.',
+  nicht_konfiguriert: 'Der Container ist noch nicht eingerichtet.',
+};
+export const fehlerMeldung = (code: string, sonst: string): string => FEHLER[code] ?? sonst;

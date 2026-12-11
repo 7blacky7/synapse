@@ -760,7 +760,10 @@ export async function erzeugeVerlaufUebergabe(identity_id: string, ziel: { runti
     const pool = getPool();
     const { baueUebergabeText } = await import('./agent-verlauf.js');
     const t = await baueUebergabeText(identity_id, ziel, anlass, {
-      handoff_thought_id, von_modell: await aktuellesMainModell(identity_id), von_runtime: await zugewieseneMainRuntime().catch(() => null) });
+      handoff_thought_id, von_modell: await aktuellesMainModell(identity_id),
+      // P29-T2: die zugewiesene Main-Runtime gilt nur fuer den Hauptagenten; andere Agenten nehmen ihren eigenen Stand.
+      von_runtime: (await pool.query("SELECT 1 FROM agent_identitaeten WHERE id = $1 AND rolle = 'main'", [identity_id])).rows.length
+        ? await zugewieseneMainRuntime().catch(() => null) : undefined });
     const { text: inhalt, bloecke, summe, verwiesen, familie, budget, von, nach, vonRuntime, zielModell, vonEffort } = t;
     const effortText = ziel.effort ? `, Effort ${vonEffort ?? 'Standard'} -> ${ziel.effort}` : '';
     const thought = await addThought(HAUPTAGENT_PROJEKT, HAUPTAGENT_AGENT_NAME as ThoughtSource, inhalt, ['session-uebergabe', 'verlauf-uebergabe', 'anlass:' + anlass]);
@@ -770,7 +773,7 @@ export async function erzeugeVerlaufUebergabe(identity_id: string, ziel: { runti
        VALUES ($1,'system','intern','wechsel','fertig',$2,$3::jsonb,false,$4,$5)`,
       [identity_id, `Wechsel ${von} -> ${nach}${effortText}, Kontext uebergeben (${bloecke.length} Zuege, ~${summe} Tokens)`,
         JSON.stringify({ von, nach, ...(ziel.effort ? { effort_von: vonEffort, effort: ziel.effort } : {}), anlass, thought_id: thought.id, zuege: bloecke.length, tokens: summe, verfahren: familie, budget, verwiesen: verwiesen.length }),
-        ziel.runtime ?? vonRuntime, zielModell]);
+        ziel.runtime ?? (nach.startsWith('API · ') ? 'api' : vonRuntime), zielModell]);
     letzteUebergabe = { thought_id: thought.id, anlass, zuege: bloecke.length, tokens: summe, am: new Date().toISOString() };
     return { thought_id: thought.id, zuege: bloecke.length, tokens: summe };
   } catch (error) {

@@ -44,7 +44,7 @@ const KURZGRUND: Record<string, string> = {
   funktion_aus: 'Funktion api aus', api_lauf_aus: 'API-Lauf aus', budget_fehlt: 'kein Budget', budget_erschoepft: 'Budget erschöpft',
   api_freigabe_fehlt: 'keine Freigabe', agent_budget_erschoepft: 'Limit erreicht', api_laufplaetze_belegt: 'Laufplätze belegt',
   preis_fehlt: 'kein Preis', nicht_im_budget: 'nicht im Budget', deepseek_aus: 'DeepSeek aus', api_zugang_fehlt: 'kein Key', zugang_unbekannt: 'Zugang unbekannt',
-  nicht_freigeschaltet: 'nicht freigeschaltet', api_agent_gesperrt: 'Agent gesperrt',
+  nicht_freigeschaltet: 'nicht freigeschaltet', api_agent_gesperrt: 'Agent gesperrt', anbieter_budget_erschoepft: 'Anbieter-Budget erreicht',
 };
 
 /** Code, warum ein API-Modell nicht startbar ist; null = startbar (der Server prüft beim Start erneut). Klartext: kurzGrund/fehlerText. */
@@ -115,6 +115,7 @@ const HINWEIS: Record<string, string> = {
   funktion_aus: 'Funktion api ist AUS (Schalter hauptagent_api; für Agenten zusätzlich api_agenten im Projekt) – Einstellungen › API-Agenten.',
   api_lauf_aus: 'Die API-Laufverwaltung ist AUS (Schalter api_agenten_lauf_intern).',
   preis_fehlt: 'Für dieses Modell fehlt ein Preis in der Modell-Registry.',
+  anbieter_budget_erschoepft: 'Das Budget dieses Anbieters ist erreicht (Anbindungen › Anbieter-Budget). Ein Modell eines anderen Anbieters wählen.',
   nicht_freigeschaltet: 'Das Modell ist nicht freigeschaltet. User oder Koordinator geben es account-weit unter Anbindungen frei.',
   nicht_im_budget: 'Das Modell ist im globalen Budget nicht erlaubt (Einstellungen › API-Agenten › Budget).',
   zugang_unbekannt: 'Der Zugang dieses Anbieters ist unbekannt (Stand nicht lesbar).',

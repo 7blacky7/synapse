@@ -20,6 +20,8 @@ export class AnbieterDirekt implements ApiAnbieterAdapter {
   readonly name: string;
   /** Kontext-Tokens (Eingabe inkl. Cache) des letzten erfolgreichen Aufrufs; null = noch keiner. */
   letzterKontext: number | null = null;
+  /** P29-T2: Hinweis des Transports (z. B. Ersatzschluessel genutzt) fuer den Chat. */
+  hinweis: string | null = null;
 
   constructor(private readonly o: { kontext: TransportKontext; modell: string; anbieter: string; transport?: typeof rufeApiTransport }) {
     this.name = o.anbieter;
@@ -32,6 +34,7 @@ export class AnbieterDirekt implements ApiAnbieterAdapter {
         verlauf: a.verlauf, werkzeuge: a.werkzeuge, signal: a.signal,
       });
       if (e.kontext_tokens !== null) this.letzterKontext = e.kontext_tokens;
+      if (e.hinweis) this.hinweis = e.hinweis;
       return e.antwort;
     } catch (err) {
       if (err instanceof ApiAnbieterFehler) throw err;

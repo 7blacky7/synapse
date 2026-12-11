@@ -1,0 +1,80 @@
+/* P30-T3: Seite Anbindungen. Rahmen, Kopf, Kennzahlen und Knoepfe kommen aus workspace-mock.css; hier nur Eigenes, alles an .anbindungen-page. */
+.anbindungen-page .an-kopfknoepfe{display:flex;gap:8px;flex-wrap:wrap}
+.anbindungen-page button:disabled{opacity:.45;cursor:default}
+.anbindungen-page .an-hinweis{margin-top:10px;padding:10px 14px;border-left:2px solid var(--accent);background:var(--soft);color:var(--muted);font-size:11px;line-height:1.55}
+.anbindungen-page .an-hinweis.fehler{border-left-color:var(--danger);color:var(--danger)}
+.anbindungen-page .an-abschnitt{display:flex;align-items:baseline;justify-content:space-between;gap:16px;margin:22px 0 10px}
+.anbindungen-page .an-abschnitt h2{margin:0;font-family:"Syne",sans-serif;font-size:14px}
+.anbindungen-page .an-abschnitt p{margin:3px 0 0;color:var(--muted);font-size:11px}
+.anbindungen-page .an-raster{display:grid;grid-template-columns:repeat(auto-fill,minmax(340px,1fr));gap:10px}
+.anbindungen-page .an-container{display:flex;flex-direction:column;border:1px solid var(--border);background:var(--panel)}
+.anbindungen-page .an-container.ruht{opacity:.68}
+.anbindungen-page .an-container>header{display:flex;align-items:center;gap:10px;padding:12px 14px;border-bottom:1px solid var(--border2)}
+.anbindungen-page .an-container>header strong{font-size:13px}
+.anbindungen-page .an-container>header span{margin-left:auto;white-space:nowrap;padding:4px 6px;border:1px solid var(--border);color:var(--muted);font:700 8px "IBM Plex Mono",monospace;letter-spacing:.08em;text-transform:uppercase}
+.anbindungen-page .an-punkt{width:7px;height:7px;border-radius:50%;background:var(--faint);flex:0 0 auto}
+.anbindungen-page .an-punkt.an{background:var(--success)}
+.anbindungen-page .an-ort{padding:10px 14px;border-bottom:1px solid var(--border2);color:var(--muted);font-size:11px}
+.anbindungen-page .an-ort b{color:var(--text);font-weight:600}
+.anbindungen-page .an-werte{display:grid;grid-template-columns:repeat(3,1fr);margin:0;border-bottom:1px solid var(--border2)}
+.anbindungen-page .an-werte>div{padding:9px 14px;border-right:1px solid var(--border2)}
+.anbindungen-page .an-werte>div:last-child{border:0}
+.anbindungen-page .an-werte dt{color:var(--faint);font:700 8px "IBM Plex Mono",monospace;letter-spacing:.1em;text-transform:uppercase}
+.anbindungen-page .an-werte dd{margin:4px 0 0;font-size:12px;font-weight:700}
+.anbindungen-page .an-balken{display:block;height:4px;margin-top:6px;background:var(--border2)}
+.anbindungen-page .an-balken i{display:block;height:100%;background:var(--accent)}
+.anbindungen-page .an-clis{padding:6px 14px 10px}
+.anbindungen-page .an-clis>div{display:flex;align-items:center;gap:10px;padding:6px 0;border-bottom:1px dashed var(--border2);font-size:11px}
+.anbindungen-page .an-clis>div:last-child{border:0}
+.anbindungen-page .an-clis span{margin-left:auto;font:700 9px "IBM Plex Mono",monospace;text-transform:uppercase}
+.anbindungen-page .an-clis span.ok{color:var(--success)}
+.anbindungen-page .an-clis span.offen{color:var(--warning)}
+.anbindungen-page .an-container>footer{display:flex;align-items:center;gap:6px;margin-top:auto;padding:10px 14px;border-top:1px solid var(--border2)}
+.anbindungen-page .an-container>footer code{margin-left:auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--faint);font:8px "IBM Plex Mono",monospace}
+.anbindungen-page .an-leer{margin-top:10px;padding:32px;border:1px solid var(--border);background:var(--panel);text-align:center}
+.anbindungen-page .an-leer h3{margin:10px 0 6px;font-size:16px}
+.anbindungen-page .an-leer p{max-width:440px;margin:0 auto 16px;color:var(--muted);font-size:11px;line-height:1.6}
+.anbindungen-page .an-liste{border-top:1px solid var(--border)}
+.anbindungen-page .an-anbieter{display:grid;grid-template-columns:34px 200px minmax(0,1fr) 220px auto;gap:14px;align-items:center;padding:12px 14px;border:1px solid var(--border);border-top:0;background:var(--panel)}
+.anbindungen-page .an-anbieter.aus>*:not(.switch){opacity:.5}
+.anbindungen-page .an-kuerzel{display:grid;place-items:center;width:34px;height:34px;border:1px solid var(--border);background:var(--strong);color:var(--muted);font:700 9px "IBM Plex Mono",monospace}
+.anbindungen-page .an-anbieter strong{display:block;font-size:13px}
+.anbindungen-page .an-anbieter small{display:block;margin-top:2px;color:var(--muted);font-size:10px}
+.anbindungen-page .an-link{display:block;margin-top:5px;padding:0;border:0;background:none;color:var(--accent);font:700 9px "IBM Plex Mono",monospace;cursor:pointer;text-align:left}
+.anbindungen-page .an-chips{display:flex;flex-wrap:wrap;gap:6px}
+.anbindungen-page .an-chip{display:flex;align-items:center;gap:6px;height:26px;padding:0 9px;border:1px solid var(--border);background:var(--soft);color:var(--muted);font-size:11px;cursor:pointer}
+.anbindungen-page .an-chip.an{border-color:color-mix(in srgb,var(--success) 55%,var(--border));color:var(--text)}
+.anbindungen-page .an-chip.an::before{content:"";width:6px;height:6px;border-radius:50%;background:var(--success)}
+.anbindungen-page .an-chip:hover:not(:disabled){border-color:var(--accent)}
+.anbindungen-page .an-kosten span{color:var(--muted);font-size:11px}
+.anbindungen-page .an-kosten b{color:var(--text)}
+.anbindungen-page .an-preise{padding:4px 14px 10px 62px;border:1px solid var(--border);border-top:0;background:var(--soft)}
+.anbindungen-page .an-balken.warnung i,.anbindungen-page .an-balken.kritisch i{background:var(--warning)}
+.anbindungen-page .an-balken.gesperrt i{background:var(--danger)}
+.anbindungen-page .an-formular{display:flex;align-items:flex-end;gap:10px;flex-wrap:wrap}
+.anbindungen-page .an-formular label{display:grid;gap:4px;color:var(--muted);font:700 9px "IBM Plex Mono",monospace;text-transform:uppercase}
+.anbindungen-page .an-formular input,.anbindungen-page .an-formular select{height:32px;padding:0 10px;border:1px solid var(--border);background:var(--soft);color:var(--text);font-size:12px}
+.anbindungen-page .an-abgleich{display:flex;align-items:center;flex-wrap:wrap;gap:10px;padding:10px 14px;border:1px solid var(--border);border-top:0;background:var(--soft);color:var(--muted);font-size:11px}
+.anbindungen-page .an-abgleich b{color:var(--text)}
+.anbindungen-page .an-abgleich em{color:var(--warning);font-style:normal}
+.anbindungen-page .an-abgleich button{margin-left:auto}
+.anbindungen-page small.an-warnung,.anbindungen-page .an-hoch{color:var(--warning)}
+.anbindungen-page .an-runter{color:var(--success)}
+.anbindungen-page .an-preiszeile{display:grid;grid-template-columns:2fr 1fr 1fr 1fr 1.2fr .8fr;gap:10px;padding:7px 0;border-bottom:1px solid var(--border2);color:var(--muted);font-size:11px}
+.anbindungen-page .an-preiszeile.kopf{color:var(--faint);font:700 8px "IBM Plex Mono",monospace;letter-spacing:.1em;text-transform:uppercase}
+.anbindungen-page .an-preiszeile b{color:var(--text);font-weight:600}
+.anbindungen-page .an-preiszeile em{color:var(--success);font-style:normal}
+.anbindungen-page .an-preise p{margin:8px 0 0;color:var(--faint);font-size:9px}
+.anbindungen-page .an-schleier{position:fixed;inset:0;z-index:400;display:grid;place-items:center;padding:20px;background:#000a}
+.anbindungen-page .an-dialog{display:flex;flex-direction:column;width:min(720px,100%);max-height:86vh;border:1px solid var(--border);background:var(--panel)}
+.anbindungen-page .an-dialog.breit{width:min(1040px,100%)}
+.anbindungen-page .an-dialog>header{display:flex;align-items:center;justify-content:space-between;min-height:48px;padding:0 16px;border-bottom:1px solid var(--border)}
+.anbindungen-page .an-dialog>header strong{font-family:"Syne",sans-serif;font-size:13px}
+.anbindungen-page .an-dialog>header button{border:0;background:none;color:var(--muted);font-size:18px;cursor:pointer}
+.anbindungen-page .an-dialog-inhalt{overflow:auto;padding:16px}
+.anbindungen-page .an-dialog-inhalt>p{margin:0 0 12px;color:var(--muted);font-size:11px;line-height:1.6}
+.anbindungen-page .an-dialog pre{margin:0;white-space:pre-wrap;word-break:break-word;font:11px/1.55 "IBM Plex Mono",monospace}
+.anbindungen-page .an-apizeile{display:flex;align-items:center;gap:12px;padding:8px 0;border-bottom:1px solid var(--border2);font-size:12px}
+.anbindungen-page .an-apizeile small{margin-left:auto;color:var(--muted);font-size:10px}
+@media (max-width:1280px){.anbindungen-page .an-anbieter{grid-template-columns:34px 190px minmax(0,1fr) auto}.anbindungen-page .an-kosten{grid-column:2/4;grid-row:2}}
+@media (max-width:760px){.anbindungen-page .an-raster{grid-template-columns:1fr}.anbindungen-page .an-anbieter{grid-template-columns:34px minmax(0,1fr) auto}.anbindungen-page .an-chips,.anbindungen-page .an-kosten{grid-column:1/-1;grid-row:auto}.anbindungen-page .an-preise{padding-left:14px;overflow-x:auto}.anbindungen-page .an-preiszeile{min-width:520px}}

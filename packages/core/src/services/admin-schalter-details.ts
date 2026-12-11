@@ -114,6 +114,8 @@ export const SCHALTER_WIRKUNG: Readonly<Record<string, string>> = {
   api_deepseek_direkt: 'DeepSeek-API als eigener Anbieter (api-deepseek.ts).',
   api_verlauf_hauptverlauf: 'API-Laufzeiten schreiben ihren Turn zusaetzlich in hauptagent_verlauf.',
   anbindungen_freigaben: 'Account-weite Freigaben je Anbieter/Modell (anbindung-freigaben.ts); Einzelfreigabe je Agent nur noch Limit/Verbot.',
+  anbindungen_budget: 'Zusaetzliches Budget je API-Anbieter in der Reservierung; Warnungen und Preishinweise an die User-Inbox (anbindung-budget.ts).',
+  anbindungen_abgleich: 'Takt (hoechstens alle 24 h) und Knopf: Modelle/Preise/Guthaben je Anbieter abfragen und mit Verlauf speichern (anbindung-abgleich.ts).',
   anbindungen_seite: 'Web-UI: Seite Anbindungen (Container, APIs, Modelle) und Routen fuer Container-Neustart/-Logs.',
   api_laufwahl_robust: 'API-Laufwahl robust: Stopp-Wartezeit, Fehlerphase sperrt keine CLI-Starts (api-wahl-sperre.ts).',
   api_runtime_koordinatoren: 'Koordinatoren duerfen API-Modelle nutzen; runtime_modellwechsel verweist auf die API-Laufwahl.',

@@ -43,6 +43,7 @@ import { leseApiToolAusgabeGrenze, kuerzeApiWerkzeugInhalt, ueberlaufApiWerkzeug
   type ApiWerkzeugAusfuehrer } from '@synapse/core';
 import { AnbieterDirekt, WerkzeugeDirekt, WERKZEUG_PRAEFIX } from './api-agent-direkt.js';
 import type { rufeApiTransport } from './api-agent-transport.js';
+import { apiKeyAusweich } from './api-agent-transport.js';
 import type { apiLaufWerkzeugListe, apiLaufWerkzeugAufruf } from '../routes/mcp.js';
 
 type Db = NonNullable<Parameters<typeof leseApiLaufEinstellungen>[0]>;
@@ -155,6 +156,23 @@ interface Aktiv { abbruch: AbortController; start: number; lease: string; fertig
 interface Ausfuehrung {
   ergebnis: ApiNachrichtErgebnis; aufrufe: number; code: string | null; input: number; output: number;
   kontext: number | null; fenster: number | null; anteil: number | null;
+  hinweis?: string | null;
+}
+
+/** P29-T2: Fehler des Anbieters bzw. des Zugangs - sie werden im Chat beantwortet, statt Eingaenge still liegen zu lassen. */
+export const ANBIETER_FEHLER: ReadonlySet<string> = new Set(['api_zugang_ungueltig', 'api_zugang_fehlt', 'anbieter_guthaben_fehlt', 'api_workspace_fehlt', 'anfrage_abgelehnt']);
+
+/** Klartext fuer den Chat: was ist passiert und wie loesen. meldung ist vom Transport bereits ohne Schluessel. */
+export function anbieterFehlerText(code: string, anbieter: string, meldung?: string | null): string {
+  const name = ({ 'anthropic-api': 'Anthropic', 'openrouter-api': 'OpenRouter', 'deepseek-api': 'DeepSeek' } as Record<string, string>)[anbieter] ?? anbieter;
+  const ort = anbieter === 'anthropic-api' ? 'unter Einstellungen › API-Agenten neu eintragen' : 'Schlüssel in der Server-Umgebung prüfen';
+  if (code === 'ueberlastet' || code === 'anbieter_nicht_erreichbar') return `${name} ist gerade nicht erreichbar oder überlastet. Neuer Versuch in ${WIEDERHOL_SEKUNDEN} Sekunden.`;
+  const was = code === 'api_zugang_ungueltig' ? `${name} lehnt den Schlüssel ab – ${ort}.`
+    : code === 'api_zugang_fehlt' ? `Für ${name} ist kein Schlüssel hinterlegt – ${ort}.`
+    : code === 'anbieter_guthaben_fehlt' ? `Bei ${name} fehlt Guthaben.`
+    : code === 'api_workspace_fehlt' ? `${meldung?.includes('Web-UI-Schluessel') ? 'Der Web-UI-Schlüssel wurde abgelehnt, und der Schlüssel aus der Server-Umgebung passt nicht: ' : ''}Schlüssel nicht an Workspace gebunden – Workspace-ID unter Einstellungen › API-Agenten eintragen oder Workspace-Schlüssel anlegen.`
+    : `${name} hat die Anfrage abgelehnt: ${(meldung ?? code).slice(0, 200)}`;
+  return `${was} Deine Nachricht wurde nicht beantwortet; nach der Behebung bitte erneut senden.`;
 }
 
 export interface LaufVerwaltungOptionen {
@@ -374,6 +392,8 @@ export class LaufVerwaltung {
       ...this.stat, takt_ms: this.o.takt_ms ?? TAKT_MS,
       aktive: [...this.aktiv.entries()].map(([identity_id, a]) => ({ identity_id, seit_ms: jetzt - a.start })),
       sitzungen_im_speicher: this.sitzungen.size,
+      // P29-T2: Ausweichen auf den Umgebungs-Schluessel seit Prozessstart (nie ein Key-Wert).
+      anthropic_key_ausweich: { ...apiKeyAusweich, aktiv: process.env.SYNAPSE_API_KEY_AUSWEICHEN !== '0' },
     };
   }
 
@@ -601,7 +621,19 @@ export class LaufVerwaltung {
     });
     const fenster = m?.context_window ?? null;
     const kontext = direkt.letzterKontext;
-    return { ergebnis, aufrufe, code, input, output, kontext, fenster, anteil: kontext !== null && fenster ? kontext / fenster : null };
+    return { ergebnis, aufrufe, code, input, output, kontext, fenster, anteil: kontext !== null && fenster ? kontext / fenster : null, hinweis: direkt.hinweis };
+  }
+
+  /** P29-T2: Systemzeile im Chat des Agenten (weg 'lauf'; 'wechsel' traegt die Uebergabe). Wirft nie. */
+  private async chatHinweis(l: LaufZeile, inhalt: string, meta: Record<string, unknown>): Promise<void> {
+    try {
+      await this.db.query(
+        `INSERT INTO hauptagent_verlauf (identity_id, rolle, richtung, weg, status, text, meta, zaehlt, runtime, modell)
+         VALUES ($1,'system','intern','lauf','fertig',$2,$3::jsonb,false,$4,$5)`,
+        [l.identity_id, inhalt, JSON.stringify(meta), l.anbieter, l.modell]);
+    } catch (error) {
+      this.stat.hauptverlauf.letzter_fehler = String((error as Error)?.message ?? error).slice(0, 200);
+    }
   }
 
   /**
@@ -791,6 +823,20 @@ export class LaufVerwaltung {
       // Nicht begonnen (Fachfehler vor dem Anbieter, z. B. api_freigabe_fehlt, budget_erschoepft, funktion_aus): Eingaenge bleiben offen.
       const code = a.code ?? 'anbieter_fehler';
       const voruebergehend = VORUEBERGEHEND.has(code);
+      if (!ctx.mainChat && ANBIETER_FEHLER.has(code)) {
+        // P29-T2: sichtbar antworten; die Nachricht bleibt im Verlauf des Agenten, die naechste Nachricht versucht es erneut.
+        await this.db.query('UPDATE api_agent_eingang SET erledigt_am = NOW() WHERE id = ANY($1::bigint[])', [ids]);
+        await this.schliesseTurn(turnId, a, 'nicht_begonnen');
+        await this.chatHinweis(l, anbieterFehlerText(code, l.anbieter, a.ergebnis.meldung), { art: 'api_anbieter_fehler', code, eingaenge: ids.length });
+        await this.gibFrei(l, { status: 'bereit', fehler: code });
+        this.merke({ identity_id: l.identity_id, ende: 'nicht_begonnen', code, meldung: a.ergebnis.meldung?.slice(0, 300) ?? null, eingaenge: ids.length, beantwortet: true });
+        return;
+      }
+      if (!ctx.mainChat && voruebergehend) {
+        // Nur beim ersten Mal melden, nicht bei jedem Wiederholversuch.
+        const vorher = await this.db.query<{ f: string | null }>('SELECT letzter_fehler AS f FROM api_agent_laeufe WHERE identity_id = $1', [l.identity_id]);
+        if (vorher.rows[0]?.f !== code) await this.chatHinweis(l, anbieterFehlerText(code, l.anbieter), { art: 'api_anbieter_fehler', code, wiederholung: true });
+      }
       await verlauf.entferneLetzte();
       // P22-T286/K6: die live geschriebene Eingabezeile eines nicht begonnenen Turns wieder entfernen.
       if (ctx.verlaufAn && !ctx.mainChat) await this.loescheRef(l, eingangRef);
@@ -812,6 +858,11 @@ export class LaufVerwaltung {
 
     await this.db.query('UPDATE api_agent_eingang SET erledigt_am = NOW() WHERE id = ANY($1::bigint[])', [ids]);
     await this.schliesseTurn(turnId, a);
+    // P29-T2: Ersatzschluessel bzw. Abbruch mitten im Turn im Chat nennen.
+    if (a.hinweis) await this.chatHinweis(l, a.hinweis, { art: 'api_schluessel_ausweich' });
+    if (!ctx.mainChat && a.ergebnis.ende === 'anbieter_fehler' && a.code !== null && ANBIETER_FEHLER.has(a.code)) {
+      await this.chatHinweis(l, anbieterFehlerText(a.code, l.anbieter, a.ergebnis.meldung), { art: 'api_anbieter_fehler', code: a.code });
+    }
     // P22-T286/K1+K2: erst alle Schreibvorgaenge dieses Turns abwarten, dann die Messwerte nachtragen.
     if (ctx.verlaufAn && !ctx.mainChat) {
       await this.warteKette(l.identity_id);

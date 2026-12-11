@@ -11,6 +11,7 @@ export type Area =
   | 'user-memories'
   | 'personal-artifacts'
   | 'system'
+  | 'anbindungen'
   | 'settings';
 
 export interface ProjectViewModel {

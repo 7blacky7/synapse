@@ -1,0 +1,35 @@
+/** P30-T3: Zugriff auf /api/anbindungen/* (rest-api routes/anbindungen.ts) und die vorhandenen Kosten-/Key-Routen. */
+import { apiFetch } from './auth';
+import { fehlerMeldung, type AbgleichStand, type BudgetStandAnbieter, type AnbindungAnbieter, type AnbindungContainer, type ApiKosten } from '../views/anbindungen/anbindungen-logik';
+import type { ApiBudgetStand, ApiKeyStand } from '../components/api-budget-logik';
+
+async function json<T>(pfad: string, init?: RequestInit): Promise<T> {
+  const r = await apiFetch(pfad, init);
+  const d = await r.json().catch(() => null) as (T & { success?: boolean; error?: { code?: string; message?: string } }) | null;
+  if (!r.ok || !d || d.success === false) throw new Error(fehlerMeldung(d?.error?.code ?? '', d?.error?.message ?? 'HTTP ' + r.status));
+  return d;
+}
+const koerper = (method: string, body: unknown): RequestInit => ({ method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+
+export interface SchalterKurz { aktiv: boolean; quelle: string }
+export const ladeContainer = () => json<{ schalter: SchalterKurz; container: AnbindungContainer[] }>('/api/anbindungen/container');
+export const ladeModelle = () => json<{ schalter: SchalterKurz; anbieter: AnbindungAnbieter[] }>('/api/anbindungen/modelle');
+/** Schalter der Seite (Sidebar-Eintrag); Lesefehler = AUS. */
+export const ladeSeitenSchalter = (): Promise<boolean> =>
+  json<{ seite?: SchalterKurz }>('/api/anbindungen/freigaben').then((r) => r.seite?.aktiv === true).catch(() => false);
+export const setzeFreigabe = (anbieter: string, modell: string | null, frei: boolean | null) =>
+  json('/api/anbindungen/freigaben', koerper('PUT', { anbieter, modell, frei, grund: 'Seite Anbindungen' }));
+export const starteNeu = (runtime: string) => json('/api/anbindungen/container/' + encodeURIComponent(runtime) + '/neustart', { method: 'POST' });
+export const ladeLogs = (runtime: string) => json<{ text: string }>('/api/anbindungen/container/' + encodeURIComponent(runtime) + '/logs?tail=200');
+export const ladeKosten = () => {
+  const jetzt = new Date();
+  return json<ApiKosten>('/api/main-agent/api/kosten?seit=' + encodeURIComponent(new Date(jetzt.getFullYear(), jetzt.getMonth(), 1).toISOString()));
+};
+export const ladeAbgleich = () => json<AbgleichStand>('/api/anbindungen/abgleich');
+export const starteAbgleich = () => json<AbgleichStand>('/api/anbindungen/abgleich', { method: 'POST' });
+export const ladeBudgets = () => json<BudgetStandAnbieter>('/api/anbindungen/budgets');
+export const setzeBudget = (anbieter: string, grenze_usd: number | null, zeitraum: string) =>
+  json<BudgetStandAnbieter>('/api/anbindungen/budgets', koerper('PUT', { anbieter, grenze_usd, zeitraum, grund: 'Seite Anbindungen: Anbieter-Budget' }));
+export const ladeApiStand = () => json<{ budget: ApiBudgetStand; api_key: ApiKeyStand }>('/api/main-agent/api');
+export const sendeApiKey = (pfad: string, methode: string, body: Record<string, unknown>) =>
+  json(pfad, koerper(methode, { ...body, grund: 'Seite Anbindungen: API-Schluessel' }));

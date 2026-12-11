@@ -50,12 +50,14 @@ export function AgentHeartbeatRegler({ identityId }: { identityId: string }) {
     } finally { setBusy(false); }
   };
   const ist = stand?.tatsaechlich;
+  const api = stand?.api_lauf;
+  const apiText = api ? 'API-Lauf ' + (api.fehler ? 'Fehler' : api.status === 'pausiert' ? 'pausiert' : 'aktiv') : null;
   return <details className="agent-heartbeat-regler" data-heartbeat-identity={identityId}>
     <summary>Heartbeat <span>{stand ? '· Wunsch ' + (stand.gewuenscht ? (stand.gewuenscht.aktiv ? 'EIN' : 'AUS') : 'nur Lauf')
-      + ' · Ist ' + (!ist?.lauf ? 'kein Lauf' : ist.aktiv == null ? '?' : ist.aktiv ? 'EIN' : 'AUS') : busy ? '· lädt …' : '· Fehler'}</span></summary>
+      + ' · Ist ' + (apiText ?? (!ist?.lauf ? 'kein Lauf' : ist.aktiv == null ? '?' : ist.aktiv ? 'EIN' : 'AUS')) : busy ? '· lädt …' : '· Fehler'}</span></summary>
     <section className="agent-heartbeat-inhalt" aria-label="Heartbeat einstellen" aria-busy={busy}>
       <p><b>Gewünscht:</b> {stand?.gewuenscht ? wertText(stand.gewuenscht.aktiv, stand.gewuenscht.intervall_ms) : 'Nur im laufenden Wrapper; nicht für Neustarts gespeichert.'}</p>
-      <p><b>Tatsächlich:</b> {ist?.lauf ? wertText(ist.aktiv, ist.intervall_ms) + (ist.status ? ' · ' + ist.status : '') : stand ? 'Kein Lauf' : 'Noch nicht geladen'}</p>
+      <p><b>Tatsächlich:</b> {apiText ? apiText + (api?.fehler ? ' · ' + api.fehler : '') : ist?.lauf ? wertText(ist.aktiv, ist.intervall_ms) + (ist.status ? ' · ' + ist.status : '') : stand ? 'Kein Lauf' : 'Noch nicht geladen'}</p>
       {stand?.hinweis && <p role="status">{stand.hinweis}</p>}
       <label><input type="checkbox" checked={aktiv} disabled={gesperrt} onChange={(e) => setAktiv(e.target.checked)} /> Heartbeat ein</label>
       <label>Intervall in Sekunden <input type="number" min="5" max="86400" step="1" placeholder="adaptiv" value={takt}

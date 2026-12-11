@@ -38,6 +38,7 @@ import {
 } from './api-agent-freigabe.js';
 import type { AusweisAkteur, W1bAkteur } from './agent-profil-vertrag.js';
 import { leseAnbindungSchalter, leseAnbindungZeilen, bewerteAnbindung, apiAnbindungStand } from './anbindung-freigaben.js';
+import { leseBudgetSchalter, pruefeAnbieterBudgetTx } from './anbindung-budget.js';
 import { apiLaeufeStand, steuereApiLauf, setzeApiLaufEinstellungen, API_LAUF_EINSTELLUNG_NAMEN, API_LAUF_STEUERUNG } from './api-agent-lauf-dienst.js';
 import { rolleFuerAgent } from './agent-rollen.js';
 import { deepseekTarif } from './api-deepseek.js';
@@ -399,6 +400,7 @@ export async function reserviereApiAufruf(e: ApiReservierungEingabe): Promise<Ap
   if (!preisBekannt(m)) fehler('preis_unbekannt', { modell: e.modell });
   // P30-T2: mit anbindungen_freigaben entscheidet die account-weite Freigabe, die Einzelfreigabe ist nur noch Limit/Verbot.
   const anbindung = await leseAnbindungSchalter();
+  const anbieterBudget = await leseBudgetSchalter();
   const c = await getPool().connect();
   try {
     await c.query('BEGIN');
@@ -416,6 +418,8 @@ export async function reserviereApiAufruf(e: ApiReservierungEingabe): Promise<Ap
     const beginn = apiZeitraumBeginn(b.zeitraum, b.reset_tag);
     // P22-T179: Freigabe dieses Agenten (Modell, eigene Grenze) unter derselben Sperre wie das globale Budget.
     if (e.zugang === 'agent') await pruefeAgentFreigabeTx(c, { identity_id: e.identity_id, modell: e.modell, reserve_usd: reserve, beginn, nur_limit: anbindung.aktiv });
+    // P30-T5: zusaetzliches Budget je Anbieter (nur enger als das globale).
+    if (anbieterBudget.aktiv) await pruefeAnbieterBudgetTx(c, { anbieter: m.anbieter, reserve_usd: reserve });
     const v = await verbrauchImZeitraum(c, beginn);
     const grenze = Number(b.grenze_usd);
     const verbraucht = rund(v.gebucht + v.offen + v.verfallen);

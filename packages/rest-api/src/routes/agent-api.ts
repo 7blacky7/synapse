@@ -53,7 +53,7 @@ import {
   apiRahmenFuerAgent, apiAgentStatus, setzeApiSchalter, setzeApiBudget, entferneApiBudget, leseApiRueckfall, setzeApiRueckfall,
   setzeApiEinstellungen, apiKostenUebersicht, aktuellerApiKey, leseApiKeyStand, setzeApiKey, entferneApiKey, setzeApiKeySchalter,
   API_AGENT_ROLLEN, leseApiAgentenSchalter, apiAgentenStand, setzeApiFreigabe, entferneApiFreigabe, apiRahmenFuerIdentitaet,
-  anthropicKopfzeilen, istWorkspaceFehlt, apiLaeufeStand, steuereApiLauf, setzeApiLaufEinstellungen, aktualisiereOpenRouterPreise,
+  anthropicKopfzeilenAktuell, setzeAnthropicWorkspace, istWorkspaceFehlt, apiLaeufeStand, steuereApiLauf, setzeApiLaufEinstellungen, aktualisiereOpenRouterPreise,
 } from '@synapse/core';
 import { validateToken } from '../services/auth.js';
 // P22-T183 B3: Transport (Reservierung, Anbieteraufruf, Buchung, Fehlermapping) als Funktion, auch fuer den Lauf in der API.
@@ -266,6 +266,11 @@ export async function agentApiRoutes(fastify: FastifyInstance, verwaltungsAkteur
     reply.header('Cache-Control', 'no-store');
     try { return { success: true, api_key: await entferneApiKey(USER, { grund: request.body?.grund }) }; } catch (error) { return sendeFehler(reply, error); }
   });
+  // P29-T2: optionale Anthropic-Workspace-ID (leer = Eintrag entfernen).
+  fastify.put<{ Body: { workspace_id?: unknown; grund?: unknown } }>('/api/main-agent/api/key/workspace', async (request, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    try { return { success: true, api_key: await setzeAnthropicWorkspace(USER, { workspace_id: request.body?.workspace_id, grund: request.body?.grund }) }; } catch (error) { return sendeFehler(reply, error); }
+  });
   fastify.put<{ Body: { aktiv?: unknown; grund?: unknown } }>('/api/main-agent/api/key/schalter', async (request, reply) => {
     try {
       await setzeApiKeySchalter(USER, { aktiv: request.body?.aktiv, grund: request.body?.grund });
@@ -280,7 +285,7 @@ export async function agentApiRoutes(fastify: FastifyInstance, verwaltungsAkteur
       zugang = await aktuellerApiKey();
       if (!zugang.key) return { success: true, test: { ok: false, quelle: null, http_status: null, fehler: 'api_zugang_fehlt', dauer_ms: Date.now() - start } };
       // GET /v1/models (limit 1): prueft den Key ohne Token-Verbrauch.
-      const seite = await new Anthropic({ apiKey: zugang.key, maxRetries: 0, timeout: 15_000, defaultHeaders: anthropicKopfzeilen() }).models.list({ limit: 1 });
+      const seite = await new Anthropic({ apiKey: zugang.key, maxRetries: 0, timeout: 15_000, defaultHeaders: await anthropicKopfzeilenAktuell() }).models.list({ limit: 1 });
       return { success: true, test: { ok: true, quelle: zugang.quelle, http_status: 200, modelle: seite.data.length, dauer_ms: Date.now() - start } };
     } catch (err) {
       const status = err instanceof Anthropic.APIError && typeof err.status === 'number' ? err.status : null;

@@ -87,7 +87,8 @@ ok(knopf(baum, 'Key hinterlegen')?.props.disabled === true && !knopf(baum, 'Key 
 knopf(baum, 'Eingabe ausschalten').props.onClick();
 await new Promise((r) => setTimeout(r, 1));
 ok(gesendet.at(-1)?.[0] === '/api/main-agent/api/key/schalter' && gesendet.at(-1)?.[1] === 'PUT' && gesendet.at(-1)?.[2].aktiv === false, 'P22-T176 ApiKeyFeld.tsx: Schalter ueber PUT /api/main-agent/api/key/schalter', gesendet.at(-1));
-ok(/data-api-key-debug="">Debug: \{stand\.debug\}/.test(feldQuelle), 'P22-T176 ApiKeyFeld.tsx: Debugzeile (regel-neue-funktionen-mit-schalter-und-debug)');
+// P29-T2: die Debugzeile steht als Attribut am Feld (nicht mehr als sichtbarer Text).
+ok(/data-api-key-debug=\{stand\.debug\}/.test(feldQuelle), 'P22-T176 ApiKeyFeld.tsx: Debugzeile (regel-neue-funktionen-mit-schalter-und-debug)');
 ok(/if \(await senden\('\/api\/main-agent\/api\/key', 'PUT', \{ key: eingabe \}[^)]*\)\) setEingabe\(''\);/.test(feldQuelle), 'P22-T176 ApiKeyFeld.tsx: Feld wird nach erfolgreichem Speichern geleert');
 ok(!/localStorage|sessionStorage|console\.|process\.env/.test(feldQuelle), 'P22-T176 ApiKeyFeld.tsx: kein Browser-Speicher, kein Logging des Werts');
 const pfade = [...feldQuelle.matchAll(/'(\/api\/[^']+)'/g)].map((m) => m[1]);
@@ -97,7 +98,8 @@ ok(pfade.length >= 3 && pfade.every((p) => p.startsWith('/api/main-agent/api/key
 const panel = lies('packages/web-ui/src/components/ApiBudgetPanel.tsx');
 ok(/s\.api_key \? apiKeyStandZeile\(s\.api_key\) : apiKeyAnzeige\(s\.api_key_vorhanden\)/.test(panel), 'P22-T176 ApiBudgetPanel.tsx: Kopfzeile aus api_key, Rueckfall api_key_vorhanden (alter Server)');
 ok(/\{s\?\.api_key && <ApiKeyFeld stand=\{s\.api_key\} grundOk=\{grundOk\} busy=\{busy\} senden=\{senden\} \/>\}/.test(panel), 'P22-T176 ApiBudgetPanel.tsx: ApiKeyFeld eingebunden');
-ok(panel.indexOf('<b>Grund</b>') < panel.indexOf('data-api-key-vorhanden') && (panel.match(/<b>Grund<\/b>/g) ?? []).length === 1, 'P22-T176 ApiBudgetPanel.tsx: Grund steht einmal, oben');
+// Seit P22-T281 ist der Grund vorbelegt und klein am Seitenende aenderbar (nicht mehr oben).
+ok((panel.match(/const \[grund, setGrund\] = useState\('[^']{5,}'\)/g) ?? []).length === 1, 'P22-T176/T281 ApiBudgetPanel.tsx: genau ein Grund, vorbelegt');
 ok(/return true;\n {4}\} catch \(reason\) \{\n {6}setError\(reason instanceof Error \? reason\.message : String\(reason\)\);\n {6}return false;/.test(panel), 'P22-T176 ApiBudgetPanel.tsx senden: meldet Erfolg (Feld leeren nur nach Erfolg)');
 
 // ---------------------------------------------------------------- D gleiche Form an beiden Stellen

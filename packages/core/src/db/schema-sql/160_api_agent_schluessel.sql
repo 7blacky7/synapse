@@ -11,3 +11,11 @@ CREATE TABLE IF NOT EXISTS api_agent_schluessel (
   gesetzt_von TEXT NOT NULL,
   gesetzt_am TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+-- P29-T2: optionale Anthropic-Workspace-ID aus der Web-UI (kein Geheimnis, Vorrang vor Env SYNAPSE_ANTHROPIC_WORKSPACE_ID).
+CREATE TABLE IF NOT EXISTS api_anthropic_workspace (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  workspace_id TEXT NOT NULL,
+  grund TEXT NOT NULL,
+  gesetzt_von TEXT NOT NULL,
+  gesetzt_am TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);

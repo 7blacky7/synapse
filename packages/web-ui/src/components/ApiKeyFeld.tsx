@@ -17,6 +17,11 @@ export function ApiKeyFeld({ stand, grundOk, busy, senden }: {
   const [test, setTest] = useState('');
   const [pruefe, setPruefe] = useState(false);
   const s = stand.schalter;
+  const [workspace, setWorkspace] = useState('');
+
+  const workspaceSpeichern = async () => {
+    if (await senden('/api/main-agent/api/key/workspace', 'PUT', { workspace_id: workspace }, 'Workspace-ID gespeichert.')) setWorkspace('');
+  };
 
   const hinterlegen = async () => {
     if (await senden('/api/main-agent/api/key', 'PUT', { key: eingabe }, stand.webui.gespeichert ? 'API-Key ersetzt.' : 'API-Key hinterlegt.')) setEingabe('');
@@ -56,5 +61,15 @@ export function ApiKeyFeld({ stand, grundOk, busy, senden }: {
         {s.aktiv ? 'Eingabe ausschalten' : 'Eingabe einschalten'}</button>
     </div>
     {test && <small data-api-key-test="">{test}</small>}
+    {s.aktiv && stand.workspace_quelle !== undefined && <>
+      <small>Anthropic-Workspace-ID (optional, nur für Schlüssel ohne Workspace): {stand.workspace_quelle === 'webui' ? 'hier eingetragen' : stand.workspace_quelle === 'env' ? 'aus der Server-Umgebung' : 'nicht gesetzt'}.</small>
+      <div className="cp-aktionen">
+        <input type="text" autoComplete="off" spellCheck={false} aria-label="Anthropic-Workspace-ID" placeholder="wrkspc_…"
+          value={workspace} onChange={(event) => setWorkspace(event.target.value)} style={{ flex: '1 1 260px', minWidth: 0 }} />
+        <button type="button" disabled={busy || !grundOk || !/^wrkspc_[A-Za-z0-9_-]{4,200}$/.test(workspace.trim())} onClick={() => void workspaceSpeichern()}>Workspace-ID speichern</button>
+        {stand.workspace_quelle === 'webui' && <button type="button" disabled={busy || !grundOk}
+          onClick={() => void senden('/api/main-agent/api/key/workspace', 'PUT', { workspace_id: '' }, 'Workspace-ID entfernt.')}>Workspace-ID entfernen</button>}
+      </div>
+    </>}
   </div>;
 }

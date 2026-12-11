@@ -935,13 +935,17 @@ export type { ApiFreigabe } from './services/api-agent-freigabe.js';
 export { API_AGENT_FREIGABEN_SCHEMA_SQL } from './db/api-agent-freigaben-schema.js';
 export { ANBINDUNG_FREIGABEN_SCHEMA_SQL } from './db/anbindung-freigaben-schema.js';
 export * from './services/anbindung-freigaben.js';
+export * from './services/anbindung-abgleich.js';
+export * from './services/anbindung-budget.js';
+export { ANBINDUNG_BUDGET_SCHEMA_SQL } from './db/anbindung-budget-schema.js';
+export { ANBINDUNG_ABGLEICH_SCHEMA_SQL } from './db/anbindung-abgleich-schema.js';
 // P22-T183: API-Agenten-Lauf im API-Prozess (Laeufe, PG-Verlauf, Eingang, Turns, Lauf-Einstellwerte, Preisstand), Schema 164.
 export { API_AGENT_LAUF_SCHEMA_SQL } from './db/api-agent-lauf-schema.js';
 // P22-T176: Anthropic-API-Key aus der Web-UI (verschluesselt im Server-Tresor, Schalter hauptagent_api_key_webui), Schema 160.
 export {
   API_KEY_WEBUI_FUNKTION, API_KEY_ENV, API_KEY_FORM,
   // P22-T179 Nachtrag: optionale Workspace-ID als Header anthropic-workspace-id.
-  API_WORKSPACE_ENV, API_WORKSPACE_HEADER, API_WORKSPACE_HINWEIS, anthropicWorkspaceId, anthropicKopfzeilen, istWorkspaceFehlt, leseApiKeySchalter, setzeApiKeySchalter, aktuellerApiKey, leseApiKeyStand, setzeApiKey, entferneApiKey,
+  API_WORKSPACE_ENV, API_WORKSPACE_HEADER, API_WORKSPACE_HINWEIS, anthropicWorkspaceId, anthropicKopfzeilen, istWorkspaceFehlt, aktuelleWorkspaceId, anthropicKopfzeilenAktuell, setzeAnthropicWorkspace, API_WORKSPACE_FORM, ausweichApiKey, leseApiKeySchalter, setzeApiKeySchalter, aktuellerApiKey, leseApiKeyStand, setzeApiKey, entferneApiKey,
 } from './services/api-schluessel-dienst.js';
 export type { ApiKeySchalterStand, ApiKeyAufloesung, ApiKeyStand } from './services/api-schluessel-dienst.js';
 export { API_AGENT_SCHLUESSEL_SCHEMA_SQL } from './db/api-agent-schluessel-schema.js';

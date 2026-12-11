@@ -60,8 +60,12 @@ async function stand(z: Ziel): Promise<Record<string, unknown>> {
     : !schalter.aktiv ? 'Schalter ' + schalter.name + ' ist im Projekt ' + z.project + ' AUS - Heartbeat hier nicht einstellbar.'
     : w === 'wrapper' && !lauf ? 'Kein laufender Wrapper - der Heartbeat ist erst bei laufendem Agenten einstellbar.'
     : null;
+  // P29-T2: API-Laeufe haben keinen Wrapper - eigener Stand, damit die Leiste nicht "kein Lauf" zeigt.
+  const api = await getPool().query<{ status: string; letzter_fehler: string | null }>(
+    'SELECT status, letzter_fehler FROM api_agent_laeufe WHERE identity_id=$1', [z.id]).then((r) => r.rows[0], () => undefined);
+  const api_lauf = api && api.status !== 'gestoppt' ? { status: api.status, fehler: api.letzter_fehler } : null;
   return { identity_id: z.id, agent_id: z.agent_id, project: z.project, rolle: z.rolle, weg: w, verstellbar: !!w && schalter.aktiv && (w !== 'wrapper' || !!lauf),
-    schalter, gewuenscht, tatsaechlich, hinweis };
+    schalter, gewuenscht, tatsaechlich, api_lauf, hinweis };
 }
 
 /** Stand fuer das Chatfenster (lesen darf der User immer, auch bei Schalter AUS - Debug). */

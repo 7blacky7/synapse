@@ -1,0 +1,101 @@
+/**
+ * P30-T4: Anbieter-Abfragen fuer den taeglichen Abgleich (core anbindung-abgleich.ts). Nur lesende, kostenlose Aufrufe
+ * (Modellliste, Guthaben); kein Modellaufruf. Schluessel verlassen diese Funktion nie, Fehler nennen nur den HTTP-Status.
+ *   Anthropic  GET <basis>/v1/models            (keine Preise, kein Guthaben)
+ *   OpenRouter Katalog ohne Key, GET <basis>/credits
+ *   DeepSeek   GET <basis>/models, <basis>/user/balance (keine Preise)
+ *   CLI        Modellliste aus dem Runtime-Container (P22-T61); ein Abo-Kontingent in Prozent ist nicht abrufbar.
+ */
+import {
+  aktuellerApiKey, anthropicKopfzeilen, aktualisiereOpenRouterPreise, ladeOpenRouterKatalog, leseApiModelle, ANBINDUNG_CLI_ANBIETER,
+  type AbgleichAnbieter, type AbgleichQuellen,
+} from '@synapse/core';
+import { openRouterSchluessel, openRouterBasis, deepseekSchluessel, deepseekBasis } from './api-agent-transport.js';
+import type { getAgentRuntimeManager } from './agent-runtime/manager.js';
+
+const ZEITLIMIT_MS = 15_000;
+const NEU_MAX = 20;
+
+export interface AbgleichOptionen {
+  manager?: ReturnType<typeof getAgentRuntimeManager>;
+  /** Nur Tests: Ersatz fuer fetch (Netz 0). */
+  holen?: typeof fetch;
+}
+
+async function json(holen: typeof fetch, url: string, headers: Record<string, string>): Promise<Record<string, unknown>> {
+  const r = await holen(url, { headers: { Accept: 'application/json', ...headers }, signal: AbortSignal.timeout(ZEITLIMIT_MS) });
+  if (!r.ok) throw new Error('http_' + r.status);
+  return await r.json() as Record<string, unknown>;
+}
+const ids = (d: Record<string, unknown>): string[] => (Array.isArray(d.data) ? (d.data as Array<{ id?: unknown }>).flatMap((m) => (typeof m.id === 'string' ? [m.id] : [])) : []);
+const leer = (anbieter: string, art: 'cli' | 'api'): AbgleichAnbieter => ({ anbieter, art, status: 'ok', fehler: null, modelle_beim_anbieter: null, neu: [], fehlen: [], guthaben_usd: null, hinweis: null });
+const fehlschlag = (z: AbgleichAnbieter, e: unknown): AbgleichAnbieter => ({ ...z, status: 'fehler', fehler: (e instanceof Error ? e.message : String(e)).slice(0, 200) });
+
+function vergleiche(z: AbgleichAnbieter, dort: string[], registriert: string[], neueNennen: boolean): AbgleichAnbieter {
+  return { ...z, modelle_beim_anbieter: dort.length,
+    neu: neueNennen ? dort.filter((m) => !registriert.includes(m)).slice(0, NEU_MAX) : [],
+    // Anthropic fuehrt Aliase (ohne Datum) nicht in der Liste: ein Praefix-Treffer gilt als vorhanden.
+    fehlen: registriert.filter((m) => !dort.some((d) => d === m || d.startsWith(m + '-'))) };
+}
+
+export async function pruefeAnbieter(o: AbgleichOptionen = {}): Promise<AbgleichAnbieter[]> {
+  const holen = o.holen ?? fetch;
+  const registry = await leseApiModelle();
+  const registriert = (anbieter: string) => registry.filter((m) => m.anbieter === anbieter).map((m) => m.anbieter_modell);
+
+  const anthropic = async (): Promise<AbgleichAnbieter> => {
+    let z = { ...leer('anthropic-api', 'api'), hinweis: 'Keine Preis- und Guthabenschnittstelle; Preise aus der Registry.' };
+    try {
+      const { key } = await aktuellerApiKey();
+      if (!key) return { ...z, status: 'ohne_zugang' };
+      const basis = (process.env.ANTHROPIC_BASE_URL?.trim() || 'https://api.anthropic.com').replace(/\/+$/, '');
+      z = vergleiche(z, ids(await json(holen, basis + '/v1/models?limit=100', { 'x-api-key': key, 'anthropic-version': '2023-06-01', ...anthropicKopfzeilen() })), registriert('anthropic-api'), true) as typeof z;
+      return z;
+    } catch (e) { return fehlschlag(z, e); }
+  };
+
+  const openrouter = async (): Promise<AbgleichAnbieter> => {
+    let z = leer('openrouter-api', 'api');
+    try {
+      const katalog = await ladeOpenRouterKatalog({ holen });
+      z = vergleiche(z, [...katalog.keys()], registriert('openrouter-api'), false);
+      const { key } = openRouterSchluessel();
+      if (!key) return { ...z, status: 'ohne_zugang' };
+      const d = (await json(holen, openRouterBasis() + '/credits', { Authorization: 'Bearer ' + key })).data as { total_credits?: unknown; total_usage?: unknown } | undefined;
+      const guthaben = Number(d?.total_credits) - Number(d?.total_usage);
+      return { ...z, guthaben_usd: Number.isFinite(guthaben) ? Math.round(guthaben * 100) / 100 : null };
+    } catch (e) { return fehlschlag(z, e); }
+  };
+
+  const deepseek = async (): Promise<AbgleichAnbieter> => {
+    let z = { ...leer('deepseek-api', 'api'), hinweis: 'Keine Preisschnittstelle; Preise aus der Registry.' as string | null };
+    try {
+      const { key } = deepseekSchluessel();
+      if (!key) return { ...z, status: 'ohne_zugang' };
+      const kopf = { Authorization: 'Bearer ' + key };
+      z = vergleiche(z, ids(await json(holen, deepseekBasis() + '/models', kopf)), registriert('deepseek-api'), true) as typeof z;
+      const b = (await json(holen, deepseekBasis() + '/user/balance', kopf)).balance_infos as Array<{ currency?: string; total_balance?: unknown }> | undefined;
+      const usd = b?.find((x) => x.currency === 'USD');
+      const betrag = Number(usd?.total_balance);
+      return { ...z, guthaben_usd: usd && Number.isFinite(betrag) ? betrag : null,
+        hinweis: usd || !b?.length ? z.hinweis : 'Guthaben nur in ' + b.map((x) => x.currency).join(', ') + '.' };
+    } catch (e) { return fehlschlag(z, e); }
+  };
+
+  const cli = o.manager ? await Promise.all(ANBINDUNG_CLI_ANBIETER.map(async (rt): Promise<AbgleichAnbieter> => {
+    const z = { ...leer(rt, 'cli'), hinweis: 'Abo: kein Kontingent in Prozent abrufbar.' };
+    try {
+      const s = await o.manager!.driver(rt).status();
+      if (s.container.status !== 'running' || s.authentication.status !== 'authenticated') return { ...z, status: 'ohne_zugang' };
+      const liste = await o.manager!.driver(rt).modelle?.({ neu: true });
+      return { ...z, modelle_beim_anbieter: liste?.modelle.length ?? null, ...(liste?.modelle.length ? {} : { status: 'fehler' as const, fehler: liste?.grund ?? 'keine_modelle' }) };
+    } catch (e) { return fehlschlag(z, e); }
+  })) : [];
+
+  return [...cli, ...(await Promise.all([anthropic(), openrouter(), deepseek()]))];
+}
+
+export const abgleichQuellen = (o: AbgleichOptionen = {}): AbgleichQuellen => ({
+  preise: () => aktualisiereOpenRouterPreise({ holen: o.holen }),
+  anbieter: () => pruefeAnbieter(o),
+});

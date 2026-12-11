@@ -140,7 +140,8 @@ try{
  const b0=fake.anfragen[0].body;
  check(b0?.model==='deepseek-flash'&&b0.stream===false&&b0.thinking?.type==='enabled'&&b0.usage===undefined&&b0.max_tokens<=65536&&b0.tools?.[0]?.function?.name==='mcp__synapse__thought',
   'Anfrage im OpenAI-Format an deepseek-flash mit Werkzeugen',b0&&{model:b0.model,stream:b0.stream,max:b0.max_tokens});
- check(l.status==='fehler'&&l.letzter_fehler==='api_zugang_ungueltig'&&l.lease_token===null&&l.letzte_aktivitaet!==null,'Lauf: Status fehler, Code api_zugang_ungueltig, Lease frei, Heartbeat',l);
+ // P29-T2 (Koordinator 44445): Anbieterfehler wird im Chat beantwortet, der Lauf bleibt bereit.
+ check(l.status==='bereit'&&l.letzter_fehler==='api_zugang_ungueltig'&&l.lease_token===null&&l.letzte_aktivitaet!==null,'Lauf: Status bereit, Code api_zugang_ungueltig, Lease frei, Heartbeat',l);
  const turn=(await pool.query('SELECT ende,meldung FROM api_agent_turns WHERE identity_id=$1 ORDER BY id DESC LIMIT 1',[W.identity_id])).rows[0];
  check(turn.ende==='nicht_begonnen'&&turn.meldung.includes('HTTP 401')&&turn.meldung.includes('DeepSeek hat den API-Key abgelehnt')&&!turn.meldung.includes(KEY),'Turn: Anbieterfehler 401 mit Meldung, Key nicht im Text',turn);
  const res=(await pool.query('SELECT status,usd::float8 AS usd,fehler FROM api_agent_reservierungen WHERE identity_id=$1 ORDER BY erstellt_am',[W.identity_id])).rows;
@@ -148,7 +149,9 @@ try{
  // P3 a (Kanal 37424): Key-Endung der Anbietermeldung ('****t278') nirgends gespeichert.
  check(!/\*{4}t278/.test(turn.meldung)&&turn.meldung.includes('api key: *** is invalid')&&!/\*{4}t278/.test(res[0].fehler),'P3 a: Key-Endung aus Anbietermeldung entfernt (Turn, Reservierung)',{t:turn.meldung,r:res[0].fehler});
  check(T.maskiereAnbieterText('Your api key: ****c65c is invalid','x')==='Your api key: *** is invalid'&&T.maskiereAnbieterText('key sk-abcdef123 und ****9z9z','sk-abcdef123')==='key *** und ***','P3 a: maskiereAnbieterText (Key, Endung, sk-)');
- check((await pool.query('SELECT count(*)::int n FROM api_agent_eingang WHERE identity_id=$1 AND erledigt_am IS NULL',[W.identity_id])).rows[0].n===1,'Auftrag bleibt offen');
+ check((await pool.query('SELECT count(*)::int n FROM api_agent_eingang WHERE identity_id=$1 AND erledigt_am IS NULL',[W.identity_id])).rows[0].n===0,'P29-T2: Auftrag mit der Fehlermeldung beantwortet, nicht offen liegen gelassen');
+ const zeile=(await pool.query("SELECT text FROM hauptagent_verlauf WHERE identity_id=$1 AND weg='lauf' AND meta->>'art'='api_anbieter_fehler'",[W.identity_id])).rows;
+ check(zeile.length===1&&/DeepSeek lehnt den Schlüssel ab/.test(zeile[0].text)&&!zeile[0].text.includes(KEY),'P29-T2: genau eine Klartext-Zeile im Chat, ohne Key',zeile);
  const letzte=v.zustand().letzte[0];
  check(letzte.code==='api_zugang_ungueltig'&&String(letzte.meldung).includes('401'),'Debug zustand().letzte: Code und 401-Meldung',letzte);
  const ls=(await C.apiLaeufeStand(USER,P)).laeufe.find(x=>x.identity_id===W.identity_id);
@@ -169,6 +172,8 @@ try{
    usage:{prompt_tokens:1000,completion_tokens:50,prompt_cache_hit_tokens:800,prompt_cache_miss_tokens:200,total_tokens:1050}},
   {id:'r2',choices:[{index:0,message:{role:'assistant',content:'DEEPSEEK-T278-ANTWORT',reasoning_content:'DENKEN-2'},finish_reason:'stop'}],
    usage:{prompt_tokens:1200,completion_tokens:30,prompt_cache_hit_tokens:1000,prompt_cache_miss_tokens:200,total_tokens:1230}});
+ // P29-T2: der Auftrag gilt nach dem 401 als beantwortet - hier erneut senden.
+ await pool.query('UPDATE api_agent_eingang SET erledigt_am=NULL,faellig_ab=NOW() WHERE identity_id=$1',[W.identity_id]);
  await C.steuereApiLauf(USER,{identity_id:W.identity_id,aktion:'fortsetzen',grund:'T278 fortsetzen (Fake mit Antwort)'});
  await v.takt();await v.warteAufTurns();
  l=await lauf(W.identity_id);
@@ -352,11 +357,11 @@ try{
    await pool.query('UPDATE api_agent_eingang SET faellig_ab=NOW() WHERE identity_id=$1 AND erledigt_am IS NULL',[Z.identity_id]);
    for(let i=0;i<4;i++){await vz.takt();await vz.warteAufTurns();}
    const l402=await lauf(Z.identity_id),r402=await reserv();
-   check(fake.anfragen.length===vorher+2&&l402.status==='fehler'&&l402.letzter_fehler==='anbieter_guthaben_fehlt'&&r402.length===2
+   check(fake.anfragen.length===vorher+2&&l402.status==='bereit'&&l402.letzter_fehler==='anbieter_guthaben_fehlt'&&r402.length===2
     &&r402[1].status==='freigegeben'&&r402[1].usd===0&&r402[1].fehler.startsWith('HTTP 402'),
-    '402: Guthaben fehlt -> Status fehler, 0 USD, keine Wiederholung',{n:fake.anfragen.length-vorher,l402,r402});
+    '402: Guthaben fehlt -> im Chat beantwortet, 0 USD, keine Wiederholung',{n:fake.anfragen.length-vorher,l402,r402});
    check((await pool.query('SELECT count(*)::int n FROM agent_verbrauch WHERE identity_id=$1',[Z.identity_id])).rows[0].n===0
-    &&(await pool.query('SELECT count(*)::int n FROM api_agent_eingang WHERE identity_id=$1 AND erledigt_am IS NULL',[Z.identity_id])).rows[0].n===1,'402/429: nichts gebucht, Auftrag bleibt offen');
+    &&(await pool.query('SELECT count(*)::int n FROM api_agent_eingang WHERE identity_id=$1 AND erledigt_am IS NULL',[Z.identity_id])).rows[0].n===0,'402/429: nichts gebucht, P29-T2: Auftrag nach 402 beantwortet');
   }finally{await vz.beende();fake.modus='ok';}
  }
  check(netz===0,'kein Netz ausser lokalem Fake',netz);

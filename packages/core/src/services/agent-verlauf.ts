@@ -69,6 +69,11 @@ async function identitaetsStand(identity_id: string): Promise<IdentitaetsStand |
  * Uebergabe-Text einer Identitaet. o.von_modell/o.von_runtime: Werte des Aufrufers (Main: aktuellesMainModell/zugewieseneMainRuntime),
  * sonst aus Identitaet und Wrapper-Status. Wirft bei DB-Fehlern (Aufrufer fangen).
  */
+async function apiAnbieterName(alias: string): Promise<string | null> {
+  const r = await getPool().query<{ provider: string }>('SELECT provider FROM model_registry WHERE alias = $1', [alias]).catch(() => null);
+  return ({ 'anthropic-api': 'Anthropic', 'openrouter-api': 'OpenRouter', 'deepseek-api': 'DeepSeek' } as Record<string, string>)[r?.rows[0]?.provider ?? ''] ?? null;
+}
+
 export async function baueUebergabeText(identity_id: string, ziel: { runtime?: string | null; modell?: string | null; effort?: string | null },
   anlass: string, o: { handoff_thought_id?: string | null; von_modell?: string | null; von_runtime?: string | null } = {}): Promise<UebergabeTeile> {
   const pool = getPool();
@@ -138,7 +143,9 @@ export async function baueUebergabeText(identity_id: string, ziel: { runtime?: s
     '- Letzte Anliegen: ' + (ausloeser.slice(0, 10).map((x) => `[${x.id}] ${x.text.split('\n').find((z) => z.trim())?.trim() ?? ''}`).join(' | ') || 'keine'),
   ].join('\n');
   const von = `${vonRuntime ?? '?'}/${vonModell ?? '?'}`;
-  const nach = `${ziel.runtime ?? vonRuntime ?? '?'}/${zielModell}`;
+  // P29-T2: ein API-Modell laeuft ueber keinen CLI-Weg - nicht mit der bisherigen Runtime beschriften.
+  const apiName = !ziel.runtime && ziel.modell ? await apiAnbieterName(ziel.modell) : null;
+  const nach = apiName ? `API · ${apiName} · ${zielModell}` : `${ziel.runtime ?? vonRuntime ?? '?'}/${zielModell}`;
   // P22-T65: Effort-Aenderung sichtbar ('Effort X -> Y'); X = gespeicherte Stufe des bisherigen Modells bzw. Standard.
   const vonEffort = ziel.effort && vonModell
     ? (await pool.query<{ e: string | null }>(`SELECT startrezept->'effort_je_modell'->>$2 AS e FROM agent_identitaeten WHERE id = $1`,
