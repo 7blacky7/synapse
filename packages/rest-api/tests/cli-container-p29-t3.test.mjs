@@ -64,6 +64,36 @@ test('daemonHost im gemeinsamen Container: beide Runtimes melden sich als synaps
   assert.throws(() => H.daemonHost({ SYNAPSE_RUNTIME_NAME: 'codex', SYNAPSE_RUNTIME_HOST: 'x' }), /ungueltig/);
 });
 
+test('Schema: UNIQUE(container_name) wird durch normalen Index ersetzt (beide Runtime-Zeilen auf synapse-runtime-cli)', async () => {
+  const { RUNTIME_KNOTEN_SCHEMA_SQL: sql } = await lade('packages/core/dist/db/runtime-knoten-schema.js');
+  assert.match(sql, /DROP CONSTRAINT IF EXISTS agent_runtime_instances_container_name_key/);
+  assert.match(sql, /CREATE INDEX IF NOT EXISTS idx_agent_runtime_instances_container_name ON agent_runtime_instances \(container_name\)/);
+  assert.ok(!/CREATE UNIQUE INDEX[^;]*container_name/.test(sql), 'kein neuer Unique-Index auf container_name');
+});
+
+test('Testdatenbank: beide Runtime-Zeilen duerfen synapse-runtime-cli tragen (Schema idempotent, danach ROLLBACK)', { skip: !/synapse_test/.test(process.env.DATABASE_URL ?? '') && 'keine Testdatenbank' }, async () => {
+  const core = await lade('packages/core/dist/index.js');
+  const pool = core.getPool();
+  const client = await pool.connect();
+  try {
+    await client.query(core.RUNTIME_KNOTEN_SCHEMA_SQL);
+    await client.query(core.RUNTIME_KNOTEN_SCHEMA_SQL);
+    await client.query('BEGIN');
+    for (const rt of ['claude', 'codex']) {
+      await client.query(
+        "INSERT INTO agent_runtime_instances (runtime, driver, role, root_path, image, container_name) VALUES ($1,$1,'main','/r/cli','synapse-agent-runtime:t','synapse-runtime-cli') ON CONFLICT (runtime) DO UPDATE SET container_name='synapse-runtime-cli'", [rt]);
+    }
+    const n = await client.query("SELECT count(*)::int AS n FROM agent_runtime_instances WHERE container_name='synapse-runtime-cli'");
+    assert.equal(n.rows[0].n, 2);
+    const idx = await client.query("SELECT indexdef FROM pg_indexes WHERE schemaname=current_schema() AND tablename='agent_runtime_instances' AND indexdef ILIKE '%(container_name)%'");
+    assert.ok(idx.rows.length >= 1 && idx.rows.every((r) => !/UNIQUE/i.test(r.indexdef)), 'container_name nur noch normaler Index');
+  } finally {
+    await client.query('ROLLBACK').catch(() => {});
+    client.release();
+    await pool.end().catch(() => {});
+  }
+});
+
 test('Schalter: Env-Notbremse und Katalog', async () => {
   const C = await lade('packages/core/dist/index.js');
   process.env.SYNAPSE_CLI_CONTAINER_GEMEINSAM = '0';
