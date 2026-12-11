@@ -942,6 +942,9 @@ export * from './services/anbindung-router.js';
 export { ANBINDUNG_ROUTER_SCHEMA_SQL } from './db/anbindung-router-schema.js';
 export * from './services/agent-meldungen.js';
 export { AGENT_MELDUNGEN_SCHEMA_SQL } from './db/agent-meldungen-schema.js';
+export * from './services/api-venice.js';
+export { VENICE_SCHEMA_SQL } from './db/venice-schema.js';
+export { API_ANBIETER_VENICE } from './services/api-agent-dienst.js';
 export { ANBINDUNG_ABGLEICH_SCHEMA_SQL } from './db/anbindung-abgleich-schema.js';
 // P22-T183: API-Agenten-Lauf im API-Prozess (Laeufe, PG-Verlauf, Eingang, Turns, Lauf-Einstellwerte, Preisstand), Schema 164.
 export { API_AGENT_LAUF_SCHEMA_SQL } from './db/api-agent-lauf-schema.js';

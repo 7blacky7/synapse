@@ -22,7 +22,7 @@ interface Stand {
   kosten: ApiKosten | null; budget: ApiBudgetStand | null; apiKey: ApiKeyStand | null; abgleich: AbgleichStand | null; anbieterBudgets: BudgetStandAnbieter | null;
 }
 
-const KUERZEL: Record<string, string> = { claude: 'CC', codex: 'CX', 'anthropic-api': 'AN', 'openrouter-api': 'OR', 'deepseek-api': 'DS' };
+const KUERZEL: Record<string, string> = { claude: 'CC', codex: 'CX', 'anthropic-api': 'AN', 'openrouter-api': 'OR', 'deepseek-api': 'DS', 'venice-api': 'VN' };
 const text = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
 export function AnbindungenView() {
@@ -204,7 +204,7 @@ export function AnbindungenView() {
             <AgentRuntimeControl runtime="codex" compact />
           </>}
           {dialog.art === 'api' && <>
-            <p>Der Anthropic-Schlüssel wird hier hinterlegt und verschlüsselt auf dem Server gespeichert. OpenRouter und DeepSeek lesen ihren Schlüssel aus der Server-Umgebung (SYNAPSE_OPENROUTER_API_KEY, SYNAPSE_DEEPSEEK_API_KEY).</p>
+            <p>Der Anthropic-Schlüssel wird hier hinterlegt und verschlüsselt auf dem Server gespeichert. OpenRouter, DeepSeek und Venice lesen ihren Schlüssel aus der Server-Umgebung (SYNAPSE_OPENROUTER_API_KEY, SYNAPSE_DEEPSEEK_API_KEY, SYNAPSE_VENICE_API_KEY).</p>
             {gruppe('api').map((a) => <div key={a.id} className="an-apizeile"><span className="an-kuerzel">{KUERZEL[a.id]}</span><strong>{a.name}</strong><small>{a.anmeldung === 'authenticated' ? 'angebunden' : 'kein Schlüssel'}</small></div>)}
             {stand.apiKey && <ApiKeyFeld stand={stand.apiKey} grundOk busy={busy} senden={(pfad, methode, body, erfolg) => tue(() => sendeApiKey(pfad, methode, body), erfolg)} />}
             {meldung && <p role="status">{meldung}</p>}

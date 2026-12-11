@@ -124,7 +124,7 @@ try{
   app=requireApi('fastify')({logger:false});await app.register(agentRuntimeRoutes);
   const m=(await app.inject({method:'GET',url:'/api/anbindungen/modelle'})).json();
   const an=m.anbieter?.find(a=>a.id==='anthropic-api'),sonnet=an?.modelle.find(x=>x.modell==='api-sonnet');
-  check(m.success&&m.anbieter.length===5&&m.schalter.aktiv===true,'E modelle: fuenf Anbieter, Schalterstand',m);
+  check(m.success&&m.anbieter.length===6&&m.anbieter.some(x=>x.id==='venice-api')&&m.schalter.aktiv===true,'E modelle: sechs Anbieter (P29-T10 Venice), Schalterstand',m);
   check(sonnet?.frei===true&&sonnet.quelle==='modell'&&sonnet.preis_ein===2,'E modelle: Freigabe mit Quelle und Preis',sonnet);
   check(sonnet?.grund_code==='api_zugang_fehlt'&&typeof sonnet.abhilfe==='string','E modelle: Sperrgrund mit Abhilfe',sonnet);
   const put=await app.inject({method:'PUT',url:'/api/anbindungen/freigaben',payload:{anbieter:'anthropic-api',modell:'api-sonnet',frei:false,grund:'Test P30 Route'}});

@@ -83,6 +83,7 @@ import { ANBINDUNG_ABGLEICH_SCHEMA_SQL } from './anbindung-abgleich-schema.js';
 import { ANBINDUNG_BUDGET_SCHEMA_SQL } from './anbindung-budget-schema.js';
 import { ANBINDUNG_ROUTER_SCHEMA_SQL } from './anbindung-router-schema.js';
 import { AGENT_MELDUNGEN_SCHEMA_SQL } from './agent-meldungen-schema.js';
+import { VENICE_SCHEMA_SQL } from './venice-schema.js';
 import { SPEICHER_AEHNLICHKEIT_SCHEMA_SQL } from './speicher-aehnlichkeit-schema.js';
 // P3-T16: wiederkehrende Plaene (Schema 163).
 import { PLAN_WIEDERKEHR_SCHEMA_SQL } from './plan-wiederkehr-schema.js';
@@ -3360,6 +3361,7 @@ ${ANBINDUNG_ABGLEICH_SCHEMA_SQL}
 ${ANBINDUNG_BUDGET_SCHEMA_SQL}
 ${ANBINDUNG_ROUTER_SCHEMA_SQL}
 ${AGENT_MELDUNGEN_SCHEMA_SQL}
+${VENICE_SCHEMA_SQL}
 ${SPEICHER_AEHNLICHKEIT_SCHEMA_SQL}
 ${PLAN_WIEDERKEHR_SCHEMA_SQL}
 ${COEDIT_OHNE_GATE_SCHEMA_SQL}

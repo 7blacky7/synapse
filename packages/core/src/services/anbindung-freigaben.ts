@@ -20,7 +20,7 @@ export const ANBINDUNGEN_FREIGABEN_FUNKTION = 'anbindungen_freigaben' as const;
 /** Seite „Anbindungen“ samt Container-Aktionen (Neustart, Logs), global, Standard AUS. */
 export const ANBINDUNGEN_SEITE_FUNKTION = 'anbindungen_seite' as const;
 export const ANBINDUNG_CLI_ANBIETER = ['claude', 'codex'] as const;
-export const ANBINDUNG_API_ANBIETER = ['anthropic-api', 'openrouter-api', 'deepseek-api'] as const;
+export const ANBINDUNG_API_ANBIETER = ['anthropic-api', 'openrouter-api', 'deepseek-api', 'venice-api'] as const;
 export const ANBINDUNG_ALLE_MODELLE = '*';
 
 export interface AnbindungZeile { anbieter: string; modell: string; frei: boolean; grund: string; gesetzt_von: string; gesetzt_am: string }

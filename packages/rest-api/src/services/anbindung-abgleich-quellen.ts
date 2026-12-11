@@ -8,9 +8,10 @@
  */
 import {
   aktuellerApiKey, anthropicKopfzeilen, aktualisiereOpenRouterPreise, ladeOpenRouterKatalog, leseApiModelle, ANBINDUNG_CLI_ANBIETER,
+  ladeVeniceModelle, aktualisiereVenicePreise,
   type AbgleichAnbieter, type AbgleichQuellen,
 } from '@synapse/core';
-import { openRouterSchluessel, openRouterBasis, deepseekSchluessel, deepseekBasis } from './api-agent-transport.js';
+import { openRouterSchluessel, openRouterBasis, deepseekSchluessel, deepseekBasis, veniceSchluessel, veniceBasis } from './api-agent-transport.js';
 import type { getAgentRuntimeManager } from './agent-runtime/manager.js';
 
 const ZEITLIMIT_MS = 15_000;
@@ -87,6 +88,22 @@ export async function pruefeAnbieter(o: AbgleichOptionen = {}): Promise<Abgleich
     } catch (e) { return fehlschlag(z, e); }
   };
 
+  // P29-T10: Venice - Textmodelle aus GET /models (neu/fehlen wie bei den anderen), Guthaben aus GET /api_keys/rate_limits (balances.USD), falls vorhanden.
+  const venice = async (): Promise<AbgleichAnbieter> => {
+    let z = { ...leer('venice-api', 'api'), hinweis: 'Preise je Modell aus GET /models (model_spec.pricing).' as string | null };
+    try {
+      const { key } = veniceSchluessel();
+      if (!key) return { ...z, status: 'ohne_zugang' };
+      const modelle = await ladeVeniceModelle({ basis: veniceBasis(), key, holen });
+      z = vergleiche(z, modelle.map((m) => m.id), registriert('venice-api'), true) as typeof z;
+      const b = await json(holen, veniceBasis() + '/api_keys/rate_limits', { Authorization: 'Bearer ' + key })
+        .then((r) => r.data as { balances?: { USD?: unknown } } | undefined).catch(() => undefined);
+      const usd = Number(b?.balances?.USD);
+      return { ...z, guthaben_usd: b?.balances && Number.isFinite(usd) ? Math.round(usd * 100) / 100 : null,
+        hinweis: b?.balances ? z.hinweis : 'Guthaben nicht abrufbar (kein Wert in GET /api_keys/rate_limits); Preise je Modell aus GET /models.' };
+    } catch (e) { return fehlschlag(z, e); }
+  };
+
   const cli = o.manager ? await Promise.all(ANBINDUNG_CLI_ANBIETER.map(async (rt): Promise<AbgleichAnbieter> => {
     const z = { ...leer(rt, 'cli'), hinweis: 'Abo: kein Kontingent in Prozent abrufbar.' };
     try {
@@ -97,10 +114,16 @@ export async function pruefeAnbieter(o: AbgleichOptionen = {}): Promise<Abgleich
     } catch (e) { return fehlschlag(z, e); }
   })) : [];
 
-  return [...cli, ...(await Promise.all([anthropic(), openrouter(), deepseek()]))];
+  return [...cli, ...(await Promise.all([anthropic(), openrouter(), deepseek(), venice()]))];
 }
 
 export const abgleichQuellen = (o: AbgleichOptionen = {}): AbgleichQuellen => ({
-  preise: () => aktualisiereOpenRouterPreise({ holen: o.holen }),
+  preise: async () => {
+    const r = await aktualisiereOpenRouterPreise({ holen: o.holen });
+    // P29-T10: Venice-Preise nur mit Key (ohne Key kein Netzaufruf); ein Fehler dort bricht den Lauf nicht ab (letzter guter Preis bleibt).
+    const { key } = veniceSchluessel();
+    if (key) await aktualisiereVenicePreise({ basis: veniceBasis(), key, holen: o.holen }).catch(() => undefined);
+    return r;
+  },
   anbieter: () => pruefeAnbieter(o),
 });

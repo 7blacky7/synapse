@@ -13,8 +13,8 @@ import {
   leseApiLaufwahlRobust, API_LAUFWAHL_ROBUST_FUNKTION, apiAnbindungStand,
   type SteuerAkteur, type ApiFreigabe,
 } from '@synapse/core';
-import { openRouterSchluessel, deepseekSchluessel, deepseekBasis } from './api-agent-transport.js';
-import { leseDeepseekSchalter, deepseekTarif, API_DEEPSEEK_FUNKTION, DEEPSEEK_SPITZE_UTC } from '@synapse/core';
+import { openRouterSchluessel, deepseekSchluessel, deepseekBasis, veniceSchluessel } from './api-agent-transport.js';
+import { leseDeepseekSchalter, deepseekTarif, API_DEEPSEEK_FUNKTION, DEEPSEEK_SPITZE_UTC, leseVeniceSchalter, API_VENICE_FUNKTION } from '@synapse/core';
 
 function fehler(code: string, details?: Record<string, unknown>): never { throw new ProfilVerwaltungFehler(code, details); }
 async function ziel(id: string, akteur: SteuerAkteur | null) {
@@ -28,10 +28,13 @@ async function ziel(id: string, akteur: SteuerAkteur | null) {
 export async function apiAnbieterStand(project: string | null = null) {
   const a = await aktuellerApiKey(), o = openRouterSchluessel(), d = deepseekSchluessel();
   const ds = await leseDeepseekSchalter(project);
+  const v = veniceSchluessel(), vs = await leseVeniceSchalter(project);
   return { 'anthropic-api': { vorhanden: !!a.key, quelle: a.quelle },
     'openrouter-api': { vorhanden: !!o.key, quelle: o.quelle },
     // P22-T278: Key-Status (vorhanden/fehlt, nur Env-Name) getrennt vom Schalter; der Key selbst geht nie an die UI.
-    'deepseek-api': { vorhanden: !!d.key, quelle: d.quelle, schalter_aktiv: ds.aktiv, schalter_quelle: ds.quelle } };
+    'deepseek-api': { vorhanden: !!d.key, quelle: d.quelle, schalter_aktiv: ds.aktiv, schalter_quelle: ds.quelle },
+    // P29-T10: Venice - Key-Status (nur Env-Name) und Schalter api_venice_direkt, der Key selbst geht nie an die UI.
+    'venice-api': { vorhanden: !!v.key, quelle: v.quelle, schalter_aktiv: vs.aktiv, schalter_quelle: vs.quelle } };
 }
 type FreigabeStand = ApiFreigabe & { rest_usd: number | null; api_agenten_aktiv: boolean };
 export async function apiAuswahlStand(id: string, akteur: SteuerAkteur | null) {
@@ -91,7 +94,8 @@ function pruefeModell(s: Awaited<ReturnType<typeof apiAuswahlStand>>, alias: str
   if (!s.budget?.erlaubte_modelle.includes(alias)) fehler('modell_nicht_erlaubt');
   if (s.identity?.rolle !== 'main' && s.identity && !s.freigabe?.modelle.includes(alias)) fehler('modell_nicht_freigegeben');
   if (m.anbieter === 'deepseek-api' && !s.anbieter?.['deepseek-api']?.schalter_aktiv) fehler('deepseek_aus',{funktion:API_DEEPSEEK_FUNKTION});
-  if (!s.anbieter?.[m.anbieter as 'anthropic-api'|'openrouter-api'|'deepseek-api']?.vorhanden) fehler('api_zugang_fehlt',{anbieter:m.anbieter});
+  if (m.anbieter === 'venice-api' && !s.anbieter?.['venice-api']?.schalter_aktiv) fehler('venice_aus',{funktion:API_VENICE_FUNKTION});
+  if (!s.anbieter?.[m.anbieter as 'anthropic-api'|'openrouter-api'|'deepseek-api'|'venice-api']?.vorhanden) fehler('api_zugang_fehlt',{anbieter:m.anbieter});
   return m;
 }
 async function keineOffenenStarts(db: import('pg').PoolClient, id: string, project: string, name: string) {

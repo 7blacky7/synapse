@@ -35,7 +35,7 @@ export interface AnbindungenDeps {
   fehler: (reply: FastifyReply, error: unknown) => unknown;
 }
 
-const API_NAMEN: Record<string, string> = { 'anthropic-api': 'Anthropic API', 'openrouter-api': 'OpenRouter', 'deepseek-api': 'DeepSeek' };
+const API_NAMEN: Record<string, string> = { 'anthropic-api': 'Anthropic API', 'openrouter-api': 'OpenRouter', 'deepseek-api': 'DeepSeek', 'venice-api': 'Venice' };
 export const ABHILFE: Record<string, string> = {
   gesperrt: 'Auf der Seite Anbindungen freischalten.',
   nicht_freigeschaltet: 'Auf der Seite Anbindungen freischalten.',
@@ -44,6 +44,7 @@ export const ABHILFE: Record<string, string> = {
   budget_fehlt: 'API-Budget setzen.',
   budget_erschoepft: 'API-Budget ist fuer den Zeitraum verbraucht.',
   deepseek_aus: 'Produkt-Schalter api_deepseek_direkt einschalten.',
+  venice_aus: 'Produkt-Schalter api_venice_direkt einschalten.',
   nicht_konfiguriert: 'Runtime einrichten.',
   cli_nicht_installiert: 'Runtime einrichten (CLI fehlt im Container).',
   nicht_angemeldet: 'Im Login-Terminal mit dem Abo anmelden.',
@@ -220,7 +221,7 @@ export async function anbindungenRoutes(fastify: FastifyInstance, deps: Anbindun
           modelle: apiModelle.filter((m) => m.anbieter === anbieter).map((m) => {
             const f = bewerte(anbieter, m.alias, budget.erlaubte_modelle.includes(m.alias));
             const grund = !f.frei ? 'nicht_freigeschaltet' : !(m.eingabe && m.ausgabe) ? 'preis_unbekannt' : !z.vorhanden ? 'api_zugang_fehlt'
-              : anbieter === 'deepseek-api' && !z.schalter_aktiv ? 'deepseek_aus' : !budget.gesetzt ? 'budget_fehlt' : budget.erschoepft ? 'budget_erschoepft' : null;
+              : anbieter === 'deepseek-api' && !z.schalter_aktiv ? 'deepseek_aus' : anbieter === 'venice-api' && !z.schalter_aktiv ? 'venice_aus' : !budget.gesetzt ? 'budget_fehlt' : budget.erschoepft ? 'budget_erschoepft' : null;
             return { modell: m.alias, name: m.anbieter_modell, kontext: m.context_window, preis_ein: m.eingabe, preis_aus: m.ausgabe, ...f, ...zeile(grund) };
           }),
         };

@@ -51,8 +51,10 @@ export const API_ANBIETER = 'anthropic-api' as const;
 export const API_ANBIETER_OPENROUTER = 'openrouter-api' as const;
 /** P22-T278: DeepSeek direkt (OpenAI-Format, eigener Key). Registry-Preise = Spitzentarif, Nebenzeit halber Preis (api-deepseek.ts). */
 export const API_ANBIETER_DEEPSEEK = 'deepseek-api' as const;
+/** P29-T10: Venice.ai (OpenAI-Format, eigener Key; Preise je Modell aus GET /models, api-venice.ts). */
+export const API_ANBIETER_VENICE = 'venice-api' as const;
 /** P22-T183: alle Provider mit Budget, Freigabe und Reservierung (model_registry.provider). */
-export const API_ANBIETER_ALLE = [API_ANBIETER, API_ANBIETER_OPENROUTER, API_ANBIETER_DEEPSEEK] as const;
+export const API_ANBIETER_ALLE = [API_ANBIETER, API_ANBIETER_OPENROUTER, API_ANBIETER_DEEPSEEK, API_ANBIETER_VENICE] as const;
 export type ApiAnbieter = typeof API_ANBIETER_ALLE[number];
 export const API_ZEITRAEUME = ['tag', 'woche', 'monat'] as const;
 export type ApiZeitraum = typeof API_ZEITRAEUME[number];
@@ -515,7 +517,7 @@ export async function schliesseApiAufrufAb(e: ApiAbschlussEingabe): Promise<ApiA
         e.stop_reason ? String(e.stop_reason).slice(0, 64) : null, e.fehler ? e.fehler.slice(0, 500) : null]);
     await bucheAgentVerbrauch({
       project: r.project ?? HAUPTAGENT_PROJEKT, identity_id: r.identity_id, agent_id: e.agent_id,
-      runtime: modell?.anbieter === API_ANBIETER_OPENROUTER ? 'openrouter-api' : modell?.anbieter === API_ANBIETER_DEEPSEEK ? 'deepseek-api' : 'claude-api', zugang: 'api',
+      runtime: modell?.anbieter === API_ANBIETER_OPENROUTER ? 'openrouter-api' : modell?.anbieter === API_ANBIETER_DEEPSEEK ? 'deepseek-api' : modell?.anbieter === API_ANBIETER_VENICE ? 'venice-api' : 'claude-api', zugang: 'api',
       modell: r.anbieter_modell, input_tokens: tok(u.input_tokens), output_tokens: tok(u.output_tokens),
       cache_read_tokens: tok(u.cache_read_input_tokens), cache_creation_tokens: tok(u.cache_creation_input_tokens),
       usd, usd_quelle: quelle, quelle: 'api_worker', referenz: 'api-reservierung:' + r.id,

@@ -19,7 +19,7 @@ import Anthropic from '@anthropic-ai/sdk';
 import { anthropicWerkzeuge } from './api-anthropic-schema.js';
 import {
   reserviereApiAufruf, schliesseApiAufrufAb, leseApiModelle, aktuellerApiKey, ausweichApiKey, anthropicKopfzeilenAktuell, istWorkspaceFehlt, API_WORKSPACE_HINWEIS,
-  API_ANBIETER, API_ANBIETER_OPENROUTER, API_ANBIETER_DEEPSEEK, API_DEEPSEEK_FUNKTION, leseDeepseekSchalter, nachAnthropic, vonAnthropic, stopAusAnthropic, nachOpenAi, werkzeugeNachOpenAi, antwortAusOpenAi,
+  API_ANBIETER, API_ANBIETER_OPENROUTER, API_ANBIETER_DEEPSEEK, API_DEEPSEEK_FUNKTION, leseDeepseekSchalter, API_ANBIETER_VENICE, API_VENICE_FUNKTION, leseVeniceSchalter, nachAnthropic, vonAnthropic, stopAusAnthropic, nachOpenAi, werkzeugeNachOpenAi, antwortAusOpenAi,
   nutzungAusOpenAi,
   type ApiAnbieter, type ApiNachricht, type ApiWerkzeugDef, type ApiAnbieterAntwort, type ApiUsage, type ApiNutzung,
 } from '@synapse/core';
@@ -107,6 +107,24 @@ export function deepseekBasis(env: NodeJS.ProcessEnv = process.env): string {
   return (env[DEEPSEEK_BASIS_ENV]?.trim() || DEEPSEEK_BASIS).replace(/\/+$/, '');
 }
 
+/** P29-T10: Venice.ai - Key nur aus der Server-Umgebung (SYNAPSE_VENICE_API_KEY bevorzugt, sonst VENICE_API_KEY), Basis-URL der API (NICHT venice.ai,
+ *  das ist die Web-App). Nach aussen nur die Quelle, nie der Wert. */
+export const VENICE_KEY_ENV = 'SYNAPSE_VENICE_API_KEY' as const;
+export const VENICE_KEY_RUECKFALL_ENV = 'VENICE_API_KEY' as const;
+export const VENICE_BASIS_ENV = 'SYNAPSE_VENICE_BASE_URL' as const;
+const VENICE_BASIS = 'https://api.venice.ai/api/v1';
+
+export function veniceSchluessel(env: NodeJS.ProcessEnv = process.env): { key: string | null; quelle: typeof VENICE_KEY_ENV | typeof VENICE_KEY_RUECKFALL_ENV | null } {
+  const k = env[VENICE_KEY_ENV]?.trim();
+  if (k) return { key: k, quelle: VENICE_KEY_ENV };
+  const r = env[VENICE_KEY_RUECKFALL_ENV]?.trim();
+  return r ? { key: r, quelle: VENICE_KEY_RUECKFALL_ENV } : { key: null, quelle: null };
+}
+
+export function veniceBasis(env: NodeJS.ProcessEnv = process.env): string {
+  return (env[VENICE_BASIS_ENV]?.trim() || VENICE_BASIS).replace(/\/+$/, '');
+}
+
 export interface TransportAnfrage {
   kontext: TransportKontext;
   /** Registry-Alias (api-sonnet, or-deepseek-chat, ...) */
@@ -157,6 +175,7 @@ export async function rufeApiTransport(a: TransportAnfrage): Promise<TransportEr
   const anbieter: ApiAnbieter = modellZeile?.anbieter ?? API_ANBIETER;
   if (anbieter === API_ANBIETER_OPENROUTER) return rufeOpenRouter(a);
   if (anbieter === API_ANBIETER_DEEPSEEK) return rufeDeepSeek(a);
+  if (anbieter === API_ANBIETER_VENICE) return rufeVenice(a);
   return rufeAnthropic(a);
 }
 
@@ -316,6 +335,29 @@ async function rufeDeepSeek(a: TransportAnfrage): Promise<TransportErgebnis> {
     // D-Befund 08.11.2026: ohne Parameter kam im echten Lauf keine Gedankenkette; daher wie in der Doku ausdruecklich einschalten.
     kopf: {}, zusatz: { stream: false, thinking: { type: 'enabled' } }, reasoning_zurueck: true,
     key_abgelehnt: (status, meldung) => `DeepSeek hat den API-Key abgelehnt (HTTP ${status}${meldung ? ': ' + meldung : ''})`,
+  });
+}
+
+/**
+ * P29-T10: Venice.ai. Schalter api_venice_direkt (Standard AUS) -> Key (nur Env SYNAPSE_VENICE_API_KEY) -> gemeinsamer OpenAI-Format-Ablauf.
+ * Venice setzt sonst einen eigenen System-Prompt vor jede Anfrage: venice_parameters.include_venice_system_prompt = false, damit nur der
+ * Synapse-Prompt gilt. Kosten aus usage x Registry-Preis (Venice meldet keine Kosten). Websuche/Anbieterwerkzeuge werden nie eingeschaltet.
+ * 401/403 = api_zugang_ungueltig (Lauf: Status fehler, KEINE Wiederholung), 402 = Guthaben fehlt.
+ */
+async function rufeVenice(a: TransportAnfrage): Promise<TransportErgebnis> {
+  if (a.anthropic) {
+    throw new TransportFehler('anbieter_nur_api_lauf', 400, 'Venice-Modelle laufen nur als API-Lauf in der synapse-api (P29-T10), nicht ueber den Worker im Runtime-Container');
+  }
+  const schalter = await leseVeniceSchalter(a.kontext.project);
+  if (!schalter.aktiv) {
+    throw new TransportFehler('funktion_aus', 503, `Venice direkt ist AUS (Produkt-Schalter ${API_VENICE_FUNKTION}, Quelle ${schalter.quelle})`);
+  }
+  const { key } = veniceSchluessel();
+  if (!key) throw new TransportFehler('api_zugang_fehlt', 503, `Kein Venice-Key in der Umgebung der synapse-api (${VENICE_KEY_ENV}, Rueckfall ${VENICE_KEY_RUECKFALL_ENV})`);
+  return rufeOpenAiFormat(a, {
+    anbieter: API_ANBIETER_VENICE, name: 'Venice', key, url: `${veniceBasis()}/chat/completions`,
+    kopf: {}, zusatz: { stream: false, venice_parameters: { include_venice_system_prompt: false } }, reasoning_zurueck: false,
+    key_abgelehnt: (status, meldung) => `Venice hat den API-Key abgelehnt (HTTP ${status}${meldung ? ': ' + meldung : ''})`,
   });
 }
 

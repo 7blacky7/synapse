@@ -31,8 +31,9 @@ export const API_GRUPPEN: ReadonlyArray<{ anbieter: string; titel: string }> = [
   { anbieter: 'anthropic-api', titel: 'API · Claude' },
   { anbieter: 'openrouter-api', titel: 'API · OpenRouter' },
   { anbieter: 'deepseek-api', titel: 'API · DeepSeek' },
+  { anbieter: 'venice-api', titel: 'API · Venice' },
 ];
-const ANBIETER_NAME: Record<string, string> = { 'anthropic-api': 'Claude', 'openrouter-api': 'OpenRouter', 'deepseek-api': 'DeepSeek' };
+const ANBIETER_NAME: Record<string, string> = { 'anthropic-api': 'Claude', 'openrouter-api': 'OpenRouter', 'deepseek-api': 'DeepSeek', 'venice-api': 'Venice' };
 export const anbieterName = (a: string): string => ANBIETER_NAME[a] ?? a;
 
 /** Automatischer Grund und erster Auftrag des API-Wechsels aus dem Chip (der Server verlangt beide, das Formular entfällt). */
@@ -43,7 +44,7 @@ export const neuerStartSchluessel = (): string => Array.from(crypto.getRandomVal
 const KURZGRUND: Record<string, string> = {
   funktion_aus: 'Funktion api aus', api_lauf_aus: 'API-Lauf aus', budget_fehlt: 'kein Budget', budget_erschoepft: 'Budget erschöpft',
   api_freigabe_fehlt: 'keine Freigabe', agent_budget_erschoepft: 'Limit erreicht', api_laufplaetze_belegt: 'Laufplätze belegt',
-  preis_fehlt: 'kein Preis', nicht_im_budget: 'nicht im Budget', deepseek_aus: 'DeepSeek aus', api_zugang_fehlt: 'kein Key', zugang_unbekannt: 'Zugang unbekannt',
+  preis_fehlt: 'kein Preis', nicht_im_budget: 'nicht im Budget', deepseek_aus: 'DeepSeek aus', venice_aus: 'Venice aus', api_zugang_fehlt: 'kein Key', zugang_unbekannt: 'Zugang unbekannt',
   nicht_freigeschaltet: 'nicht freigeschaltet', api_agent_gesperrt: 'Agent gesperrt', anbieter_budget_erschoepft: 'Anbieter-Budget erreicht',
 };
 
@@ -56,6 +57,7 @@ export function sperrCode(s: ApiAuswahlStand, m: ApiModell): string | null {
   if (!s.budget?.erlaubte_modelle.includes(m.alias)) return (s.debug as { anbindung?: { aktiv?: boolean } } | null | undefined)?.anbindung?.aktiv ? 'nicht_freigeschaltet' : 'nicht_im_budget';
   if (s.identity && s.identity.rolle !== 'main' && !s.freigabe?.modelle.includes(m.alias)) return 'api_freigabe_fehlt';
   if (m.anbieter === 'deepseek-api' && !s.anbieter?.['deepseek-api']?.schalter_aktiv) return 'deepseek_aus';
+  if (m.anbieter === 'venice-api' && !s.anbieter?.['venice-api']?.schalter_aktiv) return 'venice_aus';
   // P22-T279 Punkt 6: ohne Anbieter-Stand ist der Zugang unbekannt, nicht „fehlt“.
   const z = s.anbieter?.[m.anbieter];
   if (!z) return 'zugang_unbekannt';
@@ -119,7 +121,7 @@ const HINWEIS: Record<string, string> = {
   nicht_freigeschaltet: 'Das Modell ist nicht freigeschaltet. User oder Koordinator geben es account-weit unter Anbindungen frei.',
   nicht_im_budget: 'Das Modell ist im globalen Budget nicht erlaubt (Einstellungen › API-Agenten › Budget).',
   zugang_unbekannt: 'Der Zugang dieses Anbieters ist unbekannt (Stand nicht lesbar).',
-  api_laufplaetze_belegt: 'Alle API-Laufplätze sind belegt.', deepseek_aus: 'DeepSeek ist AUS (Schalter api_deepseek_direkt).',
+  api_laufplaetze_belegt: 'Alle API-Laufplätze sind belegt.', deepseek_aus: 'DeepSeek ist AUS (Schalter api_deepseek_direkt).', venice_aus: 'Venice ist AUS (Schalter api_venice_direkt).',
   api_zugang_fehlt: 'Für diesen Anbieter ist kein API-Key hinterlegt.', api_zugang_ungueltig: 'Der Anbieter lehnt den API-Key ab (HTTP 401/403).',
   anbieter_guthaben_fehlt: 'Beim Anbieter fehlt Guthaben (HTTP 402).',
   cli_laeuft: 'Der Agent läuft gerade als CLI. Ein API-Modell im Modell-Chip wählen, um kontrolliert zu wechseln.',

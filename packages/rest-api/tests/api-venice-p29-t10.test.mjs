@@ -1,0 +1,117 @@
+/**
+ * P29-T10 (User 11.12.2026): Venice.ai als API-Anbieter 'venice-api' - Modellliste/Preise aus GET /models, Transport im OpenAI-Format,
+ * Schalter api_venice_direkt, Fehlerwege. Kein echter Anbieteraufruf (fetch ist ersetzt).
+ *   pnpm -C packages/core build && pnpm -C packages/rest-api build && node packages/rest-api/tests/api-venice-p29-t10.test.mjs   (DATABASE_URL = synapse_test:5433)
+ * Nur synapse_test, eigenes privates Schema.
+ */
+import assert from 'node:assert/strict';
+import {randomUUID} from 'node:crypto';
+import {createRequire} from 'node:module';
+import {dirname,resolve,join} from 'node:path';
+import {fileURLToPath,pathToFileURL} from 'node:url';
+
+const repo=resolve(dirname(fileURLToPath(import.meta.url)),'../../..');
+const load=(...p)=>import(pathToFileURL(join(repo,...p)).href);
+const require=createRequire(join(repo,'packages/core/package.json'));
+const url=new URL(process.env.SYNAPSE_DATABASE_URL||process.env.DATABASE_URL||'http://invalid');
+assert.equal(url.port,'5433');assert.equal(url.pathname,'/synapse_test');
+for(const k of ['SYNAPSE_DATABASE_URL','SYNAPSE_AGENT_TOKEN','SYNAPSE_HAUPTAGENT','SYNAPSE_HAUPTAGENT_API','SYNAPSE_ANTHROPIC_API_KEY','ANTHROPIC_API_KEY','SYNAPSE_VENICE_API_KEY','VENICE_API_KEY','SYNAPSE_VENICE_BASE_URL'])delete process.env[k];
+Object.assign(process.env,{SYNAPSE_SHELL_JOB:'1',SYNAPSE_SKIP_EMBEDDINGS:'1',PARSER_LOOP_DISABLED:'1',SYNAPSE_INTERN_TOOL:'0',SYNAPSE_AGENT_BEZUG_MODUS:'beide',SYNAPSE_W1B_GATE_TTL_MS:'0',
+ QDRANT_URL:'http://127.0.0.1:1',OLLAMA_URL:'http://127.0.0.1:1',EMBEDDING_BASE_URL:'http://127.0.0.1:1'});
+const {Pool}=require('pg'),admin=new Pool({connectionString:url.href});
+const schema='p29_t10_'+process.pid+'_'+randomUUID().slice(0,8);
+const P='p29-t10-projekt';
+const failures=[];let pool,checks=0;
+function check(ok,label,info){checks++;if(ok)return;failures.push(label);console.error('FAIL '+label+(info!==undefined?' | DEBUG tatsaechlich: '+JSON.stringify(info).slice(0,600):''));}
+async function section(name,fn){try{await fn();console.log('ABSCHNITT '+name+' durchlaufen');}catch(e){failures.push(name);console.error('FAIL Abschnitt '+name+': '+e.stack);}}
+const err=async f=>{try{await f();return 'kein_fehler';}catch(e){return e.code??e.message;}};
+const antwort=(status,body)=>new Response(JSON.stringify(body),{status,headers:{'content-type':'application/json'}});
+
+try{
+ await admin.query('CREATE SCHEMA '+schema);
+ for(const {tablename}of(await admin.query("SELECT tablename FROM pg_tables WHERE schemaname='public' ORDER BY tablename")).rows){
+  const q='"'+tablename.replaceAll('"','""')+'"';
+  await admin.query('CREATE TABLE '+schema+'.'+q+' (LIKE public.'+q+' INCLUDING ALL)');
+ }
+ const serials=await admin.query("SELECT table_name,column_name FROM information_schema.columns WHERE table_schema=$1 AND column_default LIKE 'nextval(%' ORDER BY 1,2",[schema]);
+ for(const [i,r]of serials.rows.entries()){
+  const quote=s=>'"'+s.replaceAll('"','""')+'"',sequence=schema+'.private_serial_'+i;
+  await admin.query('CREATE SEQUENCE '+sequence);
+  await admin.query('ALTER TABLE '+schema+'.'+quote(r.table_name)+' ALTER COLUMN '+quote(r.column_name)+" SET DEFAULT nextval('"+sequence+"'::regclass)");
+ }
+ url.searchParams.set('options','-c search_path='+schema+',public');process.env.DATABASE_URL=url.href;
+ const C=await load('packages/core/dist/index.js');pool=C.getPool();
+ for(const file of ['agent-identitaet-schema','agent-bezug-schema','agent-profil-schema','agent-ausweis-schema','agent-ausweis-nr-schema','agent-runtime-auftraege-schema',
+  'agent-verbrauch-schema','agent-api-budget-schema','api-agent-freigaben-schema','api-agent-lauf-schema','venice-schema']){
+  const module=await load('packages/core/dist/db/'+file+'.js');
+  await pool.query(Object.values(module).find(v=>typeof v==='string'));
+ }
+ await pool.query('CREATE SEQUENCE IF NOT EXISTS agent_ausweis_nr');
+ const USER={art:'user'};
+ const schalter=(funktion,aktiv,ebene='global',project)=>C.setzeProfilProduktSchalter({ebene,...(project?{project}:{}),funktion,aktiv,grund:'Test P29-T10 '+funktion},{system:'user'});
+ const katalog=(modelle)=>({data:modelle});
+ const M=(id,typ,ein,aus,ctx)=>({id,type:typ,model_spec:{pricing:ein===null?undefined:{input:{usd:ein,diem:ein},output:{usd:aus,diem:aus}},availableContextTokens:ctx}});
+
+ await section('A Seed, Konstanten und reine Auswertung',async()=>{
+  check(C.API_ANBIETER_VENICE==='venice-api'&&C.API_ANBIETER_ALLE.includes('venice-api')&&C.ANBINDUNG_API_ANBIETER.includes('venice-api'),'A Anbieter in allen Listen');
+  check(C.NUR_AUSDRUECKLICH.includes('api_venice_direkt'),'A Schalter nur ausdruecklich');
+  const reg=(await pool.query("SELECT alias,pricing_input_usd_per_mtok AS p FROM model_registry WHERE provider='venice-api' ORDER BY alias")).rows;
+  check(reg.length===2&&reg.every(z=>z.p===null),'A zwei Startmodelle ohne Preis',reg);
+  const l=C.veniceModelleAus(katalog([M('a','text',0.7,2.8,32000),M('b','image',1,1,0),M('c','text',null,null,8000),{id:5}]));
+  check(l.map(x=>x.id).join()==='a,c'&&l[0].eingabe===0.7&&l[0].ausgabe===2.8&&l[0].kontext===32000&&l[1].eingabe===null,'A nur Textmodelle, Preise je 1 Mio.',l);
+  check(await err(()=>C.veniceModelleAus({}))==='katalog_format'||(()=>{try{C.veniceModelleAus({});return false}catch(e){return e.message==='katalog_format'}})(),'A falsches Format wird gemeldet');
+  const alt=await pool.query("SELECT pg_get_constraintdef(oid) AS d FROM pg_constraint WHERE conrelid='api_agent_laeufe'::regclass AND conname='api_agent_laeufe_anbieter_check'");
+  check(/venice-api/.test(alt.rows[0]?.d??''),'A Laeufe-CHECK kennt venice-api',alt.rows);
+ });
+
+ await section('B Preisabgleich',async()=>{
+  const aufrufe=[];
+  const holen=async(u,i)=>{aufrufe.push([String(u),i?.headers?.Authorization??null]);return antwort(200,katalog([M('zai-org-glm-5','text',0.7,2.8,128000),M('venice-uncensored-1-2','text',null,null,32000),M('anderes-modell','text',1,2,8000)]));};
+  const r=await C.aktualisiereVenicePreise({basis:'https://venice.test/api/v1/',key:'k',holen});
+  check(aufrufe.length===1&&aufrufe[0][0]==='https://venice.test/api/v1/models?type=text'&&aufrufe[0][1]==='Bearer k','B GET /models?type=text mit Bearer',aufrufe);
+  const je=a=>r.zeilen.find(z=>z.alias===a);
+  check(je('vn-glm-5').status==='aktualisiert'&&je('vn-glm-5').eingabe===0.7&&je('vn-uncensored').status==='ohne_preis','B aktualisiert bzw. ohne Preis',r.zeilen);
+  const z=(await pool.query("SELECT pricing_input_usd_per_mtok::float AS i,pricing_output_usd_per_mtok::float AS o,context_window FROM model_registry WHERE alias='vn-glm-5'")).rows[0];
+  check(z.i===0.7&&z.o===2.8&&z.context_window===128000,'B Registry aktualisiert',z);
+  check((await pool.query("SELECT 1 FROM api_modell_preisstand WHERE alias='vn-glm-5' AND quelle='venice-katalog:models'")).rows.length===1,'B Preisstand mit Quelle');
+  check((await pool.query("SELECT 1 FROM model_registry WHERE full_id='anderes-modell'")).rows.length===0,'B keine stille Anlage');
+  const kaputt=await C.aktualisiereVenicePreise({basis:'https://venice.test/api/v1',key:'k',holen:async()=>antwort(500,{})});
+  check(kaputt.zeilen.every(x=>x.status==='fehler')&&kaputt.katalog.fehler==='katalog_http_500','B Fehler wird gemeldet',kaputt.katalog);
+  const nach=(await pool.query("SELECT pricing_input_usd_per_mtok::float AS i FROM model_registry WHERE alias='vn-glm-5'")).rows[0];
+  check(nach.i===0.7,'B letzter guter Preis bleibt');
+ });
+
+ await section('C Transport',async()=>{
+  await schalter('alle',true);await schalter('api_agenten',true,'projekt',P);
+  await C.setzeApiSchalter(USER,{aktiv:true,grund:'Test P29-T10 API'});
+  await C.setzeApiBudget(USER,{grenze_usd:100,zeitraum:'tag',erlaubte_modelle:['vn-glm-5'],grund:'Test P29-T10 Budget'});
+  const W=await C.W12_DIENSTE.ausweis.agentVorbereiten({project:P,name:'p29-t10-arbeit',rolle:'subagent',grund:'Test P29-T10'},USER);
+  await C.setzeApiFreigabe(USER,{identity_id:W.identity_id,modelle:['vn-glm-5'],grund:'Test P29-T10 Freigabe'});
+  const T=await load('packages/rest-api/dist/services/api-agent-transport.js');
+  check(T.veniceBasis()==='https://api.venice.ai/api/v1'&&T.veniceSchluessel().key===null,'C Basis und Key-Standard');
+  const aufruf=holen=>T.rufeApiTransport({kontext:{identity_id:W.identity_id,agent_id:W.agent_id,project:P,zugang:'agent'},modell:'vn-glm-5',max_tokens:200,
+   verlauf:[{rolle:'user',inhalt:[{typ:'text',text:'Hallo'}]}],werkzeuge:[],holen});
+  const ok=async()=>antwort(200,{choices:[{message:{role:'assistant',content:'ok'},finish_reason:'stop'}],usage:{prompt_tokens:1000,completion_tokens:500}});
+  check(await err(()=>aufruf(ok))==='funktion_aus','C Schalter AUS = funktion_aus');
+  await schalter('api_venice_direkt',true);
+  check(await err(()=>aufruf(ok))==='api_zugang_fehlt','C ohne Key = api_zugang_fehlt');
+  process.env.SYNAPSE_VENICE_API_KEY='vn-test-key-123456';
+  const gesehen=[];
+  const e=await aufruf(async(u,i)=>{gesehen.push([String(u),i.headers.Authorization,JSON.parse(i.body)]);return ok();});
+  const [u,auth,body]=gesehen[0]??[];
+  check(u==='https://api.venice.ai/api/v1/chat/completions'&&auth==='Bearer vn-test-key-123456','C URL und Bearer',gesehen[0]?.slice(0,2));
+  check(body?.model==='zai-org-glm-5'&&body.venice_parameters?.include_venice_system_prompt===false,'C Modell-ID und eigener Systemprompt',body);
+  check(e.anbieter==='venice-api'&&Math.abs(e.kosten.usd-0.0021)<1e-9,'C Anbieter und Kosten aus usage x Registry',e.kosten);
+  check(await err(()=>aufruf(async()=>antwort(401,{error:{message:'invalid key vn-test-key-123456'}})))==='api_zugang_ungueltig','C 401 = api_zugang_ungueltig');
+  try{await aufruf(async()=>antwort(401,{error:{message:'invalid key vn-test-key-123456'}}));}catch(x){check(!String(x.message).includes('vn-test-key-123456'),'C Key steht nie in der Meldung',x.message);}
+  check(await err(()=>aufruf(async()=>antwort(402,{error:{message:'x'}})))==='anbieter_guthaben_fehlt','C 402 = Guthaben fehlt');
+  check(await err(()=>aufruf(async()=>antwort(429,{error:{message:'x'}})))==='ueberlastet','C 429 = ueberlastet');
+  delete process.env.SYNAPSE_VENICE_API_KEY;
+ });
+}catch(e){failures.push('Aufbau');console.error(e.stack);}
+finally{
+ await pool?.end().catch(()=>{});
+ await admin.query('DROP SCHEMA IF EXISTS '+schema+' CASCADE').catch(()=>{});await admin.end();
+}
+console.log(`P29-T10: ${checks-failures.length}/${checks}`+(failures.length?' | FEHLER: '+failures.join('; '):''));
+process.exit(failures.length?1:0);
