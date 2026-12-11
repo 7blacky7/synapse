@@ -7,6 +7,7 @@
  *   POST /api/anbindungen/container/:runtime/neustart  nur mit Produkt-Schalter anbindungen_seite
  *   GET  /api/anbindungen/container/:runtime/logs      nur mit Produkt-Schalter anbindungen_seite, Ausgabe maskiert
  *   GET|PUT /api/anbindungen/router/:identity_id       P30-T8: Auto-Router eines Agenten (Rechte wie die Agentensteuerung)
+ *   GET /api/anbindungen/meldungen, POST …/:id/erledigt, PUT /api/anbindungen/waechter   P30-T9: Ablehnungen und Stillstand
  * RECHTE: User, Koordinator von synapse, Hauptagent ohne API-Freigaben (core pruefeAnbindungRecht).
  * DEBUG: Schalter mit Quelle in jeder Antwort; fehlende Werte stehen als null mit Grund da, nie geraten.
  */
@@ -18,6 +19,7 @@ import {
   leseAbgleichStand, leseAbgleichSchalter, fuehreAbgleichAus, abgleichTakt, ANBINDUNGEN_ABGLEICH_FUNKTION, registriereWorker, workerPausiert, meldeWorkerArbeit,
   leseAnbieterBudgets, leseBudgetSchalter, setzeAnbieterBudget,
   leseRouter, setzeRouter, routerTakt,
+  waechterTakt, leseMeldungen, erledigeMeldung, setzeStillstandMinuten,
 } from '@synapse/core';
 import { routerDienste } from '../services/anbindung-router-wechsel.js';
 import { abgleichQuellen } from '../services/anbindung-abgleich-quellen.js';
@@ -109,6 +111,36 @@ export async function anbindungenRoutes(fastify: FastifyInstance, deps: Anbindun
     try {
       const b = request.body ?? {};
       return { success: true, router: await setzeRouter(await deps.akteur(request), { identity_id: request.params.identity_id, aktiv: b.aktiv, kette: b.kette, regeln: b.regeln }) };
+    } catch (error) { return deps.fehler(reply, error); }
+  });
+
+  // P30-T9: Ablehnungen/Stillstand - jede Minute pruefen (Schalter AUS = nichts). Pausierbar als Worker anbindung_waechter.
+  const waechterLauf = async () => {
+    if (workerPausiert('anbindung_waechter')) return { uebersprungen: 'pausiert' };
+    const neu = await waechterTakt();
+    if (neu.length) meldeWorkerArbeit('anbindung_waechter');
+    return { neu };
+  };
+  registriereWorker({ name: 'anbindung_waechter', beschreibung: 'Ablehnungen und Stillstand an den Koordinator melden', durchlauf: waechterLauf });
+  const waechterTimer = setInterval(() => void waechterLauf().catch((error) => fastify.log.warn({ err: error }, 'anbindung_waechter: Takt fehlgeschlagen')), 60_000);
+  waechterTimer.unref();
+  fastify.addHook('onClose', async () => clearInterval(waechterTimer));
+
+  fastify.get<{ Querystring: { identity_id?: string } }>('/api/anbindungen/meldungen', async (request, reply) => {
+    try {
+      return { success: true, ...(await leseMeldungen(await deps.akteur(request), { identity_id: request.query.identity_id ?? null })) };
+    } catch (error) { return deps.fehler(reply, error); }
+  });
+
+  fastify.post<{ Params: { id: string } }>('/api/anbindungen/meldungen/:id/erledigt', async (request, reply) => {
+    try {
+      return { success: true, ...(await erledigeMeldung(await deps.akteur(request), request.params.id)) };
+    } catch (error) { return deps.fehler(reply, error); }
+  });
+
+  fastify.put<{ Body: { stillstand_minuten?: unknown } }>('/api/anbindungen/waechter', async (request, reply) => {
+    try {
+      return { success: true, stillstand_minuten: await setzeStillstandMinuten(await deps.akteur(request), request.body?.stillstand_minuten) };
     } catch (error) { return deps.fehler(reply, error); }
   });
 

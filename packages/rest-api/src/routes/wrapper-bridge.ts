@@ -53,6 +53,7 @@ import {
   bucheAgentVerbrauch,
   importiereSitzungsEintraege,
   meldeRuntimeKontingent,
+  meldeAblehnung,
 } from '@synapse/core';
 import { abonniere, stromSicht, stromGesundheit } from '../services/wrapper-stream.js';
 
@@ -750,6 +751,20 @@ export async function wrapperBridgeRoutes(fastify: FastifyInstance): Promise<voi
     try {
       const r = await meldeRuntimeKontingent({ runtime, status, resets_at: request.body?.resets_at, art: alsText(request.body?.art), project, agent });
       return { success: true, project, agent, ...r };
+    } catch (error) {
+      zaehler.fehler += 1;
+      return reply.status(500).send({ success: false, error: { message: String(error) } });
+    }
+  });
+
+  /** P30-T9: POST .../ablehnung — der Wrapper meldet eine abgelehnte Anfrage seines Agenten (Body {grund, anfrage?}). */
+  fastify.post<{ Params: { name: string; specName: string }; Body: { grund?: unknown; anfrage?: unknown } }>(`${BASIS}/ablehnung`, async (request, reply) => {
+    const { name: project, specName: agent } = request.params;
+    const grund = alsText(request.body?.grund);
+    if (!grund) return reply.status(400).send({ success: false, error: { code: 'grund_fehlt', message: 'grund erforderlich' } });
+    try {
+      const m = await meldeAblehnung({ project, agent, grund, anfrage: request.body?.anfrage, quelle: 'wrapper' });
+      return { success: true, project, agent, gemeldet: !!m, ...(m ?? {}) };
     } catch (error) {
       zaehler.fehler += 1;
       return reply.status(500).send({ success: false, error: { message: String(error) } });

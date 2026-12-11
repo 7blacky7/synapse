@@ -313,6 +313,8 @@ export interface WrapperTransport {
   bucheVerbrauch(runtime: string, eintraege: VerbrauchEintrag[]): Promise<VerbrauchErgebnis>
   /** P22-T58: Wechsel des Abo-Kontingents melden (nur Zustandswechsel). Wirft bei Transportfehlern. */
   meldeKontingent?(runtime: string, meldung: KontingentMeldung): Promise<void>
+  /** P30-T9: abgelehnte Anfrage des Agenten melden (Koordinator-Impuls, Aufgabe blockieren). */
+  meldeAblehnung?(meldung: { grund: string; anfrage: string | null }): Promise<void>
   /** P22-T194: container only, server derives provenance and checks default-OFF flag. */
   leseCacheModFreigabe?(): Promise<{ aktiv: boolean; quelle?: string; [key: string]: unknown }>
   meldeCacheWaechterMod?(meldung: import('../cache-waechter-stream.js').CacheStreamMeldung): Promise<{ angenommen: boolean; grund: string | null }>

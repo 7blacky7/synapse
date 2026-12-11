@@ -10,6 +10,7 @@ import { LaufHerkunftMarke } from './LaufHerkunftMarke';
 import { AgentHeartbeatRegler } from './AgentHeartbeatRegler';
 import { HauptagentModellChip } from './HauptagentModellChip';
 import { AutoRouterTab, useAutoRouter } from './AutoRouterTab';
+import { MeldungsLeiste, MeldungsMarke } from './AgentMeldungen';
 import { ausweisStapelId, useAusweisFenster } from './AusweisFenster';
 import { AgentFensterOrt, entferneFenster, fensterEbene, hauptbereichUrsprung, holeNachVorne, meldeFensterIdentitaet, offenesFensterFuer, useAgentFensterStapel } from './agentfenster-stapel';
 import './project-coordinator-dock.css';
@@ -126,7 +127,7 @@ export function AgentFenster(p: AgentFensterProps) {
           + (p.ueberHud ? ' ueber-hud' : '') + (p.identityId ? '' : ' ohne-identitaet') + (zeigtRouter ? ' zeigt-router' : '')}
         tabIndex={-1} style={{ transform: 'translate(' + p.x + 'px,' + p.y + 'px)', zIndex: ebene }}>
         <header className="conversation-head coordinator-info-kopf" onPointerDown={startZiehen} onPointerMove={ziehen} onPointerUp={stopZiehen} onPointerCancel={stopZiehen}>
-          <div className="agent-identity"><span aria-hidden="true">{p.kuerzel}</span><div><strong>{p.name}<AgentTaskMarke project={p.project} identityId={p.identityId ?? undefined} name={markenName} /><LaufHerkunftMarke project={p.project} identityId={p.identityId ?? undefined} name={markenName} /></strong><small title={p.zeileTitel}>{p.zeile}</small></div></div>
+          <div className="agent-identity"><span aria-hidden="true">{p.kuerzel}</span><div><strong>{p.name}<AgentTaskMarke project={p.project} identityId={p.identityId ?? undefined} name={markenName} /><LaufHerkunftMarke project={p.project} identityId={p.identityId ?? undefined} name={markenName} /><MeldungsMarke identityId={p.identityId} /></strong><small title={p.zeileTitel}>{p.zeile}</small></div></div>
           {p.onAusweis && <button type="button" className="agentfenster-ausweis" title="Kennung dieses Agenten öffnen (Felder, Channels)" onClick={p.onAusweis}>Kennung</button>}
           <button type="button" title={p.schliessenTitel} onClick={p.onSchliessen}>{p.schliessenText}</button>
           {p.identityId && <HauptagentModellChip key={'modell:' + p.identityId} identityId={p.identityId} project={p.project} name={markenName} ort={p.ort ?? null} />}
@@ -139,6 +140,8 @@ export function AgentFenster(p: AgentFensterProps) {
         {p.identityId ? <>
           {/* P22-T280: Steuerleiste wie die Hauptagent-Steuerung (Heartbeat), nicht im Kopf. */}
           <div className="koordinator-steuerung"><AgentHeartbeatRegler key={p.identityId} identityId={p.identityId} /></div>
+          {/* P30-T9: offene Ablehnungen/Stillstaende dieses Agenten (Schalter anbindungen_waechter). */}
+          <MeldungsLeiste identityId={p.identityId} />
           {!chatAktiv && <div role="status" className="coordinator-chat-hinweis">
             {!stand ? 'Chatstatus wird geladen …' : stand.letzter_fehler
               ? 'Chatstatus nicht abrufbar: ' + stand.letzter_fehler

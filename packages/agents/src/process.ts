@@ -322,6 +322,7 @@ class ProcessManager extends EventEmitter {
       let outputTokens = 0
       let lastEventTs = Date.now()
       let eventCount = 0
+      let ablehnungGemeldet = false
 
       // Sliding timeout: resets on every event (120s without ANY event = stuck)
       let timeoutId = setTimeout(onTimeout, timeoutMs)
@@ -369,6 +370,14 @@ class ProcessManager extends EventEmitter {
           // Aelteres Textformat "Claude AI usage limit reached|<epoch>" ohne strukturiertes Event.
           const reset = /\|(\d{9,13})/.exec(event.result)
           this.emit('kontingent', agent.agentName, { status: 'rejected', resetsAt: reset ? Number(reset[1]) : null, rateLimitType: 'usage_limit_text' })
+        }
+
+        // P30-T9: Ablehnung (Claude stop_reason refusal; Codex-Sperrmeldung als ablehnung_event) hoechstens einmal je Turn melden.
+        // KEIN Modellsprung: der Wrapper meldet nur, die API benachrichtigt den Koordinator.
+        const roh = event as unknown as { type: string; stop_reason?: unknown; message?: { stop_reason?: unknown }; ablehnung?: { grund?: unknown } }
+        if (!ablehnungGemeldet && (roh.type === 'ablehnung_event' || roh.stop_reason === 'refusal' || roh.message?.stop_reason === 'refusal')) {
+          ablehnungGemeldet = true
+          this.emit('ablehnung', agent.agentName, { grund: typeof roh.ablehnung?.grund === 'string' ? roh.ablehnung.grund : 'refusal', anfrage: message.slice(0, 500) })
         }
 
         if (event.type === 'assistant' && event.message?.content) {

@@ -220,6 +220,14 @@ export function codexLimitAus(text: string, jetzt = Date.now()): { resetsAt: num
   return { resetsAt: sek > 0 ? Math.round(jetzt / 1000) + sek : null };
 }
 
+/**
+ * P30-T9: Codex meldet eine Sperre der Anfrage nur als Fehlertext (z. B. "flagged for potentially high-risk", "violates our usage
+ * policies"). Liefert den gekuerzten Text oder null. Ein Antworttext, der nur ablehnt, wird NICHT erkannt (der Stillstands-Waechter greift).
+ */
+export function codexAblehnungAus(text: string): string | null {
+  return /flagged for|usage polic|content polic|violat\w* (?:our|the) (?:usage )?polic|safety (?:system|filter)|cyber_policy/i.test(text) ? text.replace(/\s+/g, ' ').slice(0, 300) : null;
+}
+
 function emit(obj: Record<string, unknown>): void {
   process.stdout.write(JSON.stringify(obj) + '\n');
 }
@@ -329,6 +337,9 @@ async function main(): Promise<void> {
     await appendFile(jsonlPath, zeilen.map((z) => JSON.stringify(z)).join('\n') + '\n').catch(() => undefined);
     for (const t of r.texte) emit({ type: 'assistant', session_id: sessionId, message: { content: [{ type: 'text', text: t }] } });
     // P22-T58: Kontingent im Claude-Format (rate_limit_event) an den Wrapper; der Wrapper meldet nur Zustandswechsel.
+    // P30-T9: gesperrte Anfrage (Sicherheitsfilter) als ablehnung_event; der Wrapper meldet sie an die API, ohne Modellsprung.
+    const abgelehnt = r.fehler ? codexAblehnungAus(r.fehler) : null;
+    if (abgelehnt) emit({ type: 'ablehnung_event', session_id: sessionId, ablehnung: { grund: abgelehnt } });
     const limit = r.fehler ? codexLimitAus(r.fehler) : null;
     if (limit) emit({ type: 'rate_limit_event', session_id: sessionId, rate_limit_info: { status: 'rejected', resetsAt: limit.resetsAt, rateLimitType: 'codex_usage_limit' } });
     else if (!r.fehler) emit({ type: 'rate_limit_event', session_id: sessionId, rate_limit_info: { status: 'allowed', rateLimitType: 'codex_usage_limit' } });

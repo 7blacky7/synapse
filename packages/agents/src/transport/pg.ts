@@ -24,6 +24,7 @@ import {
   getNewInboxMessages,
   bucheAgentVerbrauch,
   meldeRuntimeKontingent,
+  meldeAblehnung as meldeAblehnungKern,
   importiereSitzungsEintraege,
 } from '@synapse/core'
 
@@ -306,6 +307,13 @@ export class PgTransport implements WrapperTransport {
   async meldeVerlauf(runtime: string, eintraege: SitzungsEintrag[]): Promise<{ aufgenommen: number; grund: string | null }> {
     return this.buch.messe('verlauf', async () =>
       importiereSitzungsEintraege(process.env.SYNAPSE_AGENT_IDENTITY_ID || null, eintraege, { runtime }))
+  }
+
+  /** P30-T9: Ablehnung direkt ueber core meldeAblehnung (Schalter anbindungen_waechter entscheidet). */
+  async meldeAblehnung(meldung: { grund: string; anfrage: string | null }): Promise<void> {
+    await this.buch.messe('kontingent', async () => {
+      await meldeAblehnungKern({ project: this.umgebung.projekt, agent: this.umgebung.agentName, grund: meldung.grund, anfrage: meldung.anfrage, quelle: 'wrapper' })
+    })
   }
 
   /** P22-T58: wie der api-Weg, direkt ueber die Lesestelle der Runtime-Ueberwachung. */

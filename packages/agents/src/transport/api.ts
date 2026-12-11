@@ -601,6 +601,11 @@ export class ApiTransport implements WrapperTransport {
     return { aufgenommen: typeof daten.aufgenommen === 'number' ? daten.aufgenommen : 0, grund: typeof daten.grund === 'string' ? daten.grund : null }
   }
 
+  /** P30-T9: Ablehnung ueber POST .../ablehnung (Zaehlerschluessel 'kontingent': gleiche Meldeklasse). */
+  async meldeAblehnung(meldung: { grund: string; anfrage: string | null }): Promise<void> {
+    await this.rufPflicht<Record<string, unknown>>('kontingent', '/ablehnung', { methode: 'POST', koerper: meldung })
+  }
+
   /** P22-T58: Abo-Kontingent ueber POST .../kontingent; die Runtime-Ueberwachung der API entscheidet ueber den Wechsel. */
   async meldeKontingent(runtime: string, meldung: KontingentMeldung): Promise<void> {
     await this.rufPflicht<Record<string, unknown>>('kontingent', '/kontingent', {

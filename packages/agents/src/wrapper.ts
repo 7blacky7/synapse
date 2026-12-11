@@ -595,6 +595,17 @@ async function meldeVerlauf(zeilen: readonly string[]): Promise<void> {
  * Zustandswechsel gehen raus: rejected, und allowed erst nach einem rejected, nicht jedes 'allowed' eines Turns. Die Runtime-
  * Ueberwachung der API entscheidet daraus ueber den Wechsel aller Agenten (Kette) und die Rueckkehr nach der Reset-Zeit.
  */
+/** P30-T9: Ablehnung melden; Fehler bleiben im Log (die API-Seite ist je Anlass idempotent). */
+async function meldeAblehnung(info: { grund?: string; anfrage?: string }): Promise<void> {
+  if (!PROJECT_NAME || !transport.meldeAblehnung) return
+  try {
+    await transport.meldeAblehnung({ grund: info.grund ?? 'refusal', anfrage: info.anfrage ?? null })
+    log('ablehnung gemeldet: %s', info.grund ?? 'refusal')
+  } catch (err) {
+    log('ablehnung: Melden fehlgeschlagen: %s', err instanceof Error ? err.message : String(err))
+  }
+}
+
 let letzterKontingentStatus = 'allowed'
 async function meldeKontingent(info: Record<string, unknown> | undefined): Promise<void> {
   const status = typeof info?.status === 'string' ? info.status : null
@@ -1759,6 +1770,12 @@ function setupProcessManagerEvents() {
   processManager.on('kontingent', (agentName: string, info: Record<string, unknown> | undefined) => {
     if (agentName !== AGENT_NAME) return
     void meldeKontingent(info)
+  })
+
+  // P30-T9: abgelehnte Anfrage an die API melden (Koordinator-Impuls, Aufgabe blockieren). Kein Modellsprung.
+  processManager.on('ablehnung', (agentName: string, info: { grund?: string; anfrage?: string }) => {
+    if (agentName !== AGENT_NAME) return
+    void meldeAblehnung(info)
   })
 
   processManager.on('error', (agentName: string, err: Error) => {
