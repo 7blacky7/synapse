@@ -16,6 +16,7 @@
  * Der Key steht nie in einer Antwort oder Meldung (Text wird maskiert); die Debugzeile nennt nur die Key-Quelle.
  */
 import Anthropic from '@anthropic-ai/sdk';
+import { anthropicWerkzeuge } from './api-anthropic-schema.js';
 import {
   reserviereApiAufruf, schliesseApiAufrufAb, leseApiModelle, aktuellerApiKey, ausweichApiKey, anthropicKopfzeilenAktuell, istWorkspaceFehlt, API_WORKSPACE_HINWEIS,
   API_ANBIETER, API_ANBIETER_OPENROUTER, API_ANBIETER_DEEPSEEK, API_DEEPSEEK_FUNKTION, leseDeepseekSchalter, nachAnthropic, vonAnthropic, stopAusAnthropic, nachOpenAi, werkzeugeNachOpenAi, antwortAusOpenAi,
@@ -161,7 +162,8 @@ export async function rufeApiTransport(a: TransportAnfrage): Promise<TransportEr
 
 async function rufeAnthropic(a: TransportAnfrage): Promise<TransportErgebnis> {
   const messages = a.anthropic ? a.anthropic.messages : nachAnthropic(a.verlauf ?? []);
-  const tools = a.anthropic ? a.anthropic.tools : (a.werkzeuge ?? []).map(w => ({ name: w.name, description: w.beschreibung, input_schema: w.schema }));
+  // P29-T2: Anthropic erlaubt keine Kombinatoren auf oberster Ebene des input_schema (nur dieser Anbieter).
+  const tools = anthropicWerkzeuge(a.anthropic ? a.anthropic.tools : (a.werkzeuge ?? []).map(w => ({ name: w.name, description: w.beschreibung, input_schema: w.schema })));
   const key = (await aktuellerApiKey()).key;
   const ersatz = ausweichApiKey(key);
   let ersatzVersucht = false, hinweis: string | null = null;

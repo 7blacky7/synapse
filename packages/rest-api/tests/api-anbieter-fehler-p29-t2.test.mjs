@@ -141,6 +141,22 @@ try{
  const w=(await pool.query("SELECT text,meta FROM hauptagent_verlauf WHERE identity_id=$1 AND weg='wechsel' ORDER BY id DESC LIMIT 1",[a.identity_id])).rows[0];
  const alles=JSON.stringify({u,w});
  check(alles.includes('API · Anthropic · api-haiku')&&!alles.includes('codex/api-haiku'),'F: Uebergabe "API · Anthropic · api-haiku"',w);
+
+ // G (Koordinator 44459): Anbieter-Budget erschoepft -> CLI-Rueckfall; Grenzname aus dem Zeitraum des Anbieter-Budgets.
+ await pool.query((await import('node:fs')).readFileSync(join(repo,'packages/core/src/db/schema-sql/187_anbindung_budget.sql'),'utf8'));
+ await pool.query("INSERT INTO anbindung_budgets (anbieter,grenze_usd,zeitraum,grund,gesetzt_von) VALUES ('anthropic-api',1,'woche','P29 Anbieter-Budget','user')");
+ const g=await C.W12_DIENSTE.ausweis.agentVorbereiten({project:P,name:'p29-anbieterbudget',rolle:'subagent',grund:'P29 Testidentitaet'},USER);
+ await C.legeApiLaufAn({identity_id:g.identity_id,project:P,agent_id:g.agent_id,rolle:'subagent',modell:'api-haiku',anbieter:'anthropic-api',gestartet_von:'test-p29'});
+ await C.legeApiEingangAn({identity_id:g.identity_id,text:'P29 Auftrag fuer den Rueckfall',quelle:'auftrag',absender:'user'});
+ const spawns=[];
+ v=new L.LaufVerwaltung({db:pool,ausweis:async()=>g.token,liste:async()=>[],
+  aufruf:async name=>({content:[{type:'text',text:name==='thought'?JSON.stringify({success:true,id:randomUUID()}):'ok'}]}),
+  transport:async()=>{throw Object.assign(new Error('anbieter_budget_erschoepft'),{code:'anbieter_budget_erschoepft'});},
+  rueckfall:async x=>{spawns.push(x);return {success:true,ort:'container',runtime:'claude',identity_id:g.identity_id};}});
+ await v.takt();await v.warteAufTurns();await v.beende();
+ const lg=await lauf(g.identity_id);
+ check(spawns.length===1&&spawns[0].task.includes('P29 Auftrag fuer den Rueckfall')&&spawns[0].task.includes('Anbieter-Budgets anthropic-api'),'G: genau ein Container-Agent mit offenem Auftrag',{n:spawns.length,task:spawns[0]?.task?.slice(0,200)});
+ check(lg.status==='gestoppt'&&/^rueckfall_container: .*Wochenlimit erschoepft \(anbieter_budget_erschoepft\)/.test(lg.letzter_fehler??'')&&(await offen(g.identity_id))===0,'G: Lauf gestoppt mit Marke, Wochenlimit, Eingang uebergeben',lg);
 }catch(e){failures.push(mask(e.message));console.error('FAIL Abbruch: '+mask(e.stack));}
 finally{
  await v?.beende().catch(()=>{});

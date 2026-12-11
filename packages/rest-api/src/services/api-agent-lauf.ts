@@ -37,13 +37,14 @@ import {
   type ApiLaufEinstellungen, type ApiNachricht, type ApiVerlaufSpeicher, type ApiWerkzeugAufruf, type ApiWerkzeugErgebnis, type ApiWerkzeugDef,
   type ApiAnbieterAdapter, type ApiNachrichtErgebnis,
 } from '@synapse/core';
-import { spawneRueckfallImContainer, leseApiRueckfall, pruefeRueckfallModell, rueckfallLimitName } from '@synapse/core';
+import { spawneRueckfallImContainer, leseApiRueckfall, pruefeRueckfallModell, rueckfallLimitName, RUECKFALL_LIMIT_NAMEN, leseAnbieterBudgets } from '@synapse/core';
 // P22-T287 Paket 0: Werkzeugergebnisse je Aufruf begrenzen (Schalter api_tool_ausgabe, Standard AUS): Ueberlauf mit Weiterlese-ID, Kuerzen nur Rueckfall.
 import { leseApiToolAusgabeGrenze, kuerzeApiWerkzeugInhalt, ueberlaufApiWerkzeugErgebnis, TOOL_ANTWORT_WEITERLESEN, meldeWerkzeugGekuerzt, API_TOOL_AUSGABE_EREIGNIS,
   type ApiWerkzeugAusfuehrer } from '@synapse/core';
 import { AnbieterDirekt, WerkzeugeDirekt, WERKZEUG_PRAEFIX } from './api-agent-direkt.js';
 import type { rufeApiTransport } from './api-agent-transport.js';
 import { apiKeyAusweich } from './api-agent-transport.js';
+import { anthropicSchemaStand } from './api-anthropic-schema.js';
 import type { apiLaufWerkzeugListe, apiLaufWerkzeugAufruf } from '../routes/mcp.js';
 
 type Db = NonNullable<Parameters<typeof leseApiLaufEinstellungen>[0]>;
@@ -55,8 +56,8 @@ const VORUEBERGEHEND = new Set(['ueberlastet', 'anbieter_nicht_erreichbar']);
 const ANMELDUNG_MAX_ZEICHEN = 20_000;
 const ANTWORT_MAX_ZEICHEN = 20_000;
 const LETZTE_MAX = 20;
-/** Tageslimit global (budget_erschoepft) bzw. je Agent (agent_budget_erschoepft, Freigabe-Grenze) -> Rueckfall auf Container. */
-export const RUECKFALL_CODES: ReadonlySet<string> = new Set(['budget_erschoepft', 'agent_budget_erschoepft']);
+/** Limit global (budget_erschoepft), je Agent (agent_budget_erschoepft, Freigabe-Grenze) bzw. je Anbieter (anbieter_budget_erschoepft, P30-T5) -> Rueckfall auf Container. */
+export const RUECKFALL_CODES: ReadonlySet<string> = new Set(['budget_erschoepft', 'agent_budget_erschoepft', 'anbieter_budget_erschoepft']);
 export const RUECKFALL_MARKE = 'rueckfall_container:' as const;
 /** Herkunft des Main-Modellwechsels nach erreichtem Tageslimit (keine User-Wahl); der Main-Chat wartet auf ihn (dauerhafter-main.ts). */
 export const RUECKFALL_AUFTRAG_VON = 'api-tageslimit' as const;
@@ -394,6 +395,7 @@ export class LaufVerwaltung {
       sitzungen_im_speicher: this.sitzungen.size,
       // P29-T2: Ausweichen auf den Umgebungs-Schluessel seit Prozessstart (nie ein Key-Wert).
       anthropic_key_ausweich: { ...apiKeyAusweich, aktiv: process.env.SYNAPSE_API_KEY_AUSWEICHEN !== '0' },
+      anthropic_schema_bereinigt: { ...anthropicSchemaStand },
     };
   }
 
@@ -670,7 +672,11 @@ export class LaufVerwaltung {
     }
     const offenText = offen.length ? eingangText(offen) : '(keine offenen Eingaenge)';
     // P22-T278 P3 c (Kanal 37424): Grenze nach Budget-Zeitraum (Tages-/Wochen-/Monatslimit) statt immer 'Tageslimit'.
-    const limit = await rueckfallLimitName();
+    // P29-T2: das Anbieter-Budget hat einen eigenen Zeitraum, nicht den des globalen Budgets.
+    const jeAnbieter = code === 'anbieter_budget_erschoepft';
+    const limit = jeAnbieter
+      ? RUECKFALL_LIMIT_NAMEN[(await leseAnbieterBudgets().catch(() => [])).find(b => b.anbieter === l.anbieter)?.zeitraum ?? ''] ?? 'Budgetlimit'
+      : await rueckfallLimitName();
     // P22-T278 P2-1: Main-Chatnachrichten stellt der wartende Chat-Turn selbst dem Container-Main zu (genau einmal); die Uebergabe
     // nennt sie nur zur Information, sonst fuehrte der neue Main sie ein zweites Mal aus.
     const chatOffen = l.rolle === 'main' ? offen.filter(z => z.quelle === 'main_chat').length : 0;
@@ -707,7 +713,7 @@ export class LaufVerwaltung {
     // P22-T278 C (User 08.11.2026, Kanal 37397/37398) + User ae449129: ALLE API-Anbieter (anthropic-api, openrouter-api, deepseek-api)
     // fallen auf die einstellbare Kette zurueck (Standard haiku -> codex/gpt-6.1-terra -> nur wenn terra nicht verfuegbar
     // codex/gpt-6.1-luna; Codex-Effort Standard low).
-    const auftragText = `Du setzt die Arbeit deines API-Laufs fort (${limit} des API-Budgets erschoepft). Lies zuerst deine Uebergabe`
+    const auftragText = `Du setzt die Arbeit deines API-Laufs fort (${limit} des ${jeAnbieter ? 'Anbieter-Budgets ' + l.anbieter : 'API-Budgets'} erschoepft). Lies zuerst deine Uebergabe`
       + `${thoughtId ? ': thought(action:"get", id:"' + thoughtId + '")' : ' (thought mit Tag session-uebergabe)'}.\n\nOffene Eingaenge:\n${offenText}`;
     const spawne = (m: string, effort: string | null): Promise<Record<string, unknown>> => (this.o.rueckfall ?? spawneRueckfallImContainer)({
       project: l.project, name: l.agent_id, model: m, expertise: 'Fortsetzung des API-Laufs', task: auftragText, ...(effort ? { effort } : {}),
