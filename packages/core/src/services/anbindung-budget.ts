@@ -106,6 +106,41 @@ export async function setzeAnbieterBudget(
   return { anbieter, grenze_usd: grenze, gesetzt_von: von };
 }
 
+// P30-T11: Warnung, wenn das Guthaben beim Anbieter (Abgleich) unter die Schwelle faellt; einmal je Anbieter und Tag. Schalter anbindungen_budget.
+export const GUTHABEN_SCHWELLE_STANDARD_USD = 5;
+
+export async function leseGuthabenSchwelle(): Promise<number> {
+  const r = await getPool().query<{ wert: number }>("SELECT wert FROM anbindung_waechter_einstellung WHERE name = 'guthaben_schwelle_usd'");
+  return r.rows[0]?.wert ?? GUTHABEN_SCHWELLE_STANDARD_USD;
+}
+
+/** Nur User oder Koordinator von synapse (Geld). 0 schaltet die Warnung faktisch ab. */
+export async function setzeGuthabenSchwelle(akteur: AnbindungAkteur | null, usd: unknown): Promise<number> {
+  await pruefeAnbindungRecht(akteur, true);
+  if (typeof usd !== 'number' || !Number.isInteger(usd) || usd < 0 || usd > 100_000) fehler('schwelle_ungueltig', { erlaubt: 'ganze Zahl 0 bis 100000 (USD)' });
+  await getPool().query("INSERT INTO anbindung_waechter_einstellung (name, wert) VALUES ('guthaben_schwelle_usd', $1) ON CONFLICT (name) DO UPDATE SET wert = EXCLUDED.wert", [usd]);
+  return usd;
+}
+
+/** Rein: Anbieter mit abgerufenem Guthaben unter der Schwelle (kein Guthaben abgerufen = keine Aussage). */
+export function guthabenUnterSchwelle<T extends { anbieter: string; guthaben_usd: number | null }>(liste: readonly T[], schwelle: number): T[] {
+  return schwelle > 0 ? liste.filter((z) => z.guthaben_usd !== null && z.guthaben_usd < schwelle) : [];
+}
+
+/** Meldungen an die User-Inbox; liefert die Anbieter, fuer die gemeldet wurde. Schalter AUS = nichts. */
+export async function meldeGuthaben(
+  liste: ReadonlyArray<{ anbieter: string; guthaben_usd: number | null }>, melde?: Melder, jetzt: Date = new Date(),
+): Promise<string[]> {
+  if (!(await leseBudgetSchalter()).aktiv) return [];
+  const schwelle = await leseGuthabenSchwelle();
+  const gemeldet: string[] = [];
+  for (const z of guthabenUnterSchwelle(liste, schwelle)) {
+    const text = `Guthaben bei ${z.anbieter} niedrig: ${z.guthaben_usd} $ (Warnschwelle ${schwelle} $). Bitte beim Anbieter aufladen.`;
+    if (await meldeEinmal(`guthaben:${z.anbieter}:${jetzt.toISOString().slice(0, 10)}`, text, melde)) gemeldet.push(z.anbieter);
+  }
+  return gemeldet;
+}
+
 /** Ein Hinweis je Abgleich mit allen Preisaenderungen ab der Schwelle. Schalter AUS = nichts. */
 export async function meldePreisAenderungen(
   abgleich_id: string, aenderungen: ReadonlyArray<{ anbieter: string; modell: string; prozent: number }>, melde?: Melder,

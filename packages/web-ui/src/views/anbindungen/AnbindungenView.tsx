@@ -9,10 +9,10 @@ import { Switch } from '../../components/gemeinsam/Switch';
 import { AgentRuntimeControl } from '../../components/CodexRuntimeControl';
 import { ApiKeyFeld } from '../../components/ApiKeyFeld';
 import type { ApiBudgetStand, ApiKeyStand } from '../../components/api-budget-logik';
-import { ladeAbgleich, ladeApiStand, ladeContainer, ladeKosten, ladeLogs, ladeModelle, sendeApiKey, setzeFreigabe, starteAbgleich, starteNeu, ladeBudgets, setzeBudget } from '../../api/anbindungen';
+import { ladeAbgleich, ladeApiStand, ladeContainer, ladeKosten, ladeLogs, ladeModelle, sendeApiKey, setzeFreigabe, starteAbgleich, starteNeu, ladeBudgets, setzeBudget, setzeSchwelle } from '../../api/anbindungen';
 import {
   anbieterKosten, anmeldungText, chipAn, dauerText, eingerichtet, kennzahlen, kontextText, rechnerText, speicherAnteil, speicherText,
-  startartText, statusText, usdText, abgleichHinweise, aenderungText, zeitText, budgetEingabe, budgetZeileAnbieter, type AbgleichStand, type BudgetStandAnbieter, type AnbindungAnbieter, type AnbindungContainer, type AnbindungModell, type ApiKosten,
+  startartText, statusText, usdText, abgleichHinweise, guthabenText, schwelleEingabe, aenderungText, zeitText, budgetEingabe, budgetZeileAnbieter, type AbgleichStand, type BudgetStandAnbieter, type AnbindungAnbieter, type AnbindungContainer, type AnbindungModell, type ApiKosten,
 } from './anbindungen-logik';
 import './anbindungen.css';
 
@@ -100,7 +100,6 @@ export function AnbindungenView() {
   const zeile = (a: AnbindungAnbieter) => {
     const an = a.eintrag !== false;
     const verbraucht = a.art === 'api' ? anbieterKosten(a, stand.kosten) : null;
-    const guthaben = stand.abgleich?.anbieter.find((x) => x.anbieter === a.id)?.guthaben_usd ?? null;
     const eigenes = stand.anbieterBudgets?.budgets.find((x) => x.anbieter === a.id) ?? null;
     const wirksam = stand.anbieterBudgets?.schalter.aktiv === true;
     return <div key={a.id}>
@@ -118,7 +117,7 @@ export function AnbindungenView() {
         </div>
         <div className="an-kosten">
           {a.art === 'cli' ? <><span>Im Abo</span><small>keine Einzelabrechnung</small></>
-            : <><span><b>{usdText(verbraucht)}</b> diesen Monat</span><small>{stand.budget?.gesetzt ? 'Budget ' + usdText(stand.budget.grenze_usd) + ' je ' + (stand.budget.zeitraum === 'tag' ? 'Tag' : stand.budget.zeitraum === 'woche' ? 'Woche' : 'Monat') + ' (alle APIs)' : 'kein Budget: keine kostenpflichtigen Aufrufe'}</small>{guthaben !== null && <small>Guthaben beim Anbieter {usdText(guthaben)}</small>}
+            : <><span><b>{usdText(verbraucht)}</b> diesen Monat</span><small>{stand.budget?.gesetzt ? 'Budget ' + usdText(stand.budget.grenze_usd) + ' je ' + (stand.budget.zeitraum === 'tag' ? 'Tag' : stand.budget.zeitraum === 'woche' ? 'Woche' : 'Monat') + ' (alle APIs)' : 'kein Budget: keine kostenpflichtigen Aufrufe'}</small>{guthabenText(stand.abgleich, a.id) && <small className={guthabenText(stand.abgleich, a.id)?.warnung ? 'an-warnung' : undefined}>{guthabenText(stand.abgleich, a.id)?.text}</small>}
               {eigenes && <><span className={'an-balken ' + eigenes.stufe}><i style={{ width: Math.min(100, eigenes.prozent) + '%' }} /></span><small>{budgetZeileAnbieter(eigenes, wirksam)}</small></>}
               {stand.anbieterBudgets && <button type="button" className="an-link" onClick={() => setDialog({ art: 'budget', anbieter: a.id, name: a.name, betrag: eigenes ? String(eigenes.grenze_usd).replace('.', ',') : '', zeitraum: eigenes?.zeitraum ?? 'monat' })}>{eigenes ? 'Anbieter-Budget ändern' : '+ Anbieter-Budget'}</button>}</>}
           {abgleichHinweise(stand.abgleich, a.id).map((h) => <small key={h} className="an-warnung">{h}</small>)}
@@ -150,6 +149,11 @@ export function AnbindungenView() {
       {stand.abgleich.aenderungen.length > 0 && <em>{stand.abgleich.aenderungen.length} Preisänderung{stand.abgleich.aenderungen.length > 1 ? 'en' : ''} – bitte prüfen</em>}
       {stand.abgleich.preise_fehler && <em>Preisabruf fehlgeschlagen: {stand.abgleich.preise_fehler}</em>}
       <button type="button" className="secondary-action" disabled={busy || !stand.abgleich.schalter.aktiv} onClick={() => void tue(starteAbgleich, 'Abgleich abgeschlossen.')}>Jetzt abgleichen</button>
+      {stand.abgleich.guthaben_schwelle_usd !== undefined && <label className="an-schwelle" title="Unter diesem Guthaben beim Anbieter kommt ein Hinweis in die Inbox (0 = aus). Wirkt mit dem Schalter anbindungen_budget.">Guthaben-Warnung unter
+        <input type="number" min={0} max={100000} step={1} inputMode="numeric" key={stand.abgleich.guthaben_schwelle_usd} defaultValue={stand.abgleich.guthaben_schwelle_usd} disabled={busy}
+          aria-label="Warnschwelle fürs Anbieter-Guthaben in Dollar"
+          onBlur={(e) => { const n = schwelleEingabe(e.target.value); if (n !== undefined && n !== stand.abgleich?.guthaben_schwelle_usd) void tue(() => setzeSchwelle(n), 'Warnschwelle gespeichert.'); else if (n === undefined) e.target.value = String(stand.abgleich?.guthaben_schwelle_usd ?? 0); }} /> $
+        {stand.anbieterBudgets?.schalter.aktiv !== true && <small>wirkt erst mit Schalter anbindungen_budget</small>}</label>}
     </div>}
     {fehler && <div className="an-hinweis fehler" role="status">Stand nicht aktuell: {fehler}</div>}
     {meldung && <div className="an-hinweis" role="status">{meldung}</div>}

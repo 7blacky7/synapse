@@ -27,6 +27,7 @@ export const ladeKosten = () => {
 };
 export const ladeAbgleich = () => json<AbgleichStand>('/api/anbindungen/abgleich');
 export const starteAbgleich = () => json<AbgleichStand>('/api/anbindungen/abgleich', { method: 'POST' });
+export const setzeSchwelle = (usd: number) => json('/api/anbindungen/guthaben-schwelle', koerper('PUT', { guthaben_schwelle_usd: usd }));
 export const ladeBudgets = () => json<BudgetStandAnbieter>('/api/anbindungen/budgets');
 export const setzeBudget = (anbieter: string, grenze_usd: number | null, zeitraum: string) =>
   json<BudgetStandAnbieter>('/api/anbindungen/budgets', koerper('PUT', { anbieter, grenze_usd, zeitraum, grund: 'Seite Anbindungen: Anbieter-Budget' }));

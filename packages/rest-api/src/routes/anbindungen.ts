@@ -17,7 +17,7 @@ import {
   leseAnbindungSchalter, leseAnbindungZeilen, bewerteAnbindung, setzeAnbindungFreigabe, pruefeAnbindungRecht, type AnbindungAkteur,
   leseApiModelle, leseApiBudget, synapseModellId, getPool, WRAPPER_ZIEL_SQL, maskiereShellAntwort, ProfilVerwaltungFehler,
   leseAbgleichStand, leseAbgleichSchalter, fuehreAbgleichAus, abgleichTakt, ANBINDUNGEN_ABGLEICH_FUNKTION, registriereWorker, workerPausiert, meldeWorkerArbeit,
-  leseAnbieterBudgets, leseBudgetSchalter, setzeAnbieterBudget,
+  leseAnbieterBudgets, leseBudgetSchalter, setzeAnbieterBudget, leseGuthabenSchwelle, setzeGuthabenSchwelle,
   leseRouter, setzeRouter, routerTakt,
   waechterTakt, leseMeldungen, erledigeMeldung, setzeStillstandMinuten,
 } from '@synapse/core';
@@ -163,7 +163,14 @@ export async function anbindungenRoutes(fastify: FastifyInstance, deps: Anbindun
   fastify.get('/api/anbindungen/abgleich', async (request, reply) => {
     try {
       await recht(request);
-      return { success: true, ...(await leseAbgleichStand()) };
+      return { success: true, ...(await leseAbgleichStand()), guthaben_schwelle_usd: await leseGuthabenSchwelle() };
+    } catch (error) { return deps.fehler(reply, error); }
+  });
+
+  // P30-T11: Warnschwelle fuers Anbieter-Guthaben (ganze USD, 0 = keine Warnung).
+  fastify.put<{ Body: { guthaben_schwelle_usd?: unknown } }>('/api/anbindungen/guthaben-schwelle', async (request, reply) => {
+    try {
+      return { success: true, guthaben_schwelle_usd: await setzeGuthabenSchwelle(await deps.akteur(request), request.body?.guthaben_schwelle_usd) };
     } catch (error) { return deps.fehler(reply, error); }
   });
 

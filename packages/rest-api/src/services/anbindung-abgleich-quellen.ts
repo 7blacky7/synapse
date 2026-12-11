@@ -44,7 +44,7 @@ export async function pruefeAnbieter(o: AbgleichOptionen = {}): Promise<Abgleich
   const registriert = (anbieter: string) => registry.filter((m) => m.anbieter === anbieter).map((m) => m.anbieter_modell);
 
   const anthropic = async (): Promise<AbgleichAnbieter> => {
-    let z = { ...leer('anthropic-api', 'api'), hinweis: 'Keine Preis- und Guthabenschnittstelle; Preise aus der Registry.' };
+    let z = { ...leer('anthropic-api', 'api'), hinweis: 'Guthaben nicht abrufbar (mit normalem Schlüssel gibt es keinen Kontostand) – siehe Konsole; Preise aus der Registry.' };
     try {
       const { key } = await aktuellerApiKey();
       if (!key) return { ...z, status: 'ohne_zugang' };
@@ -63,7 +63,12 @@ export async function pruefeAnbieter(o: AbgleichOptionen = {}): Promise<Abgleich
       if (!key) return { ...z, status: 'ohne_zugang' };
       const d = (await json(holen, openRouterBasis() + '/credits', { Authorization: 'Bearer ' + key })).data as { total_credits?: unknown; total_usage?: unknown } | undefined;
       const guthaben = Number(d?.total_credits) - Number(d?.total_usage);
-      return { ...z, guthaben_usd: Number.isFinite(guthaben) ? Math.round(guthaben * 100) / 100 : null };
+      // P30-T11: Limit des Schluessels (GET /key), falls gesetzt; Fehler dabei sind kein Abgleichfehler.
+      const k = await json(holen, openRouterBasis() + '/key', { Authorization: 'Bearer ' + key }).then((r) => r.data as { limit?: unknown; usage?: unknown } | undefined).catch(() => undefined);
+      const limit = k?.limit === null || k?.limit === undefined ? NaN : Number(k.limit);
+      const rest = Number.isFinite(limit) ? Math.round((limit - Number(k?.usage ?? 0)) * 100) / 100 : null;
+      return { ...z, guthaben_usd: Number.isFinite(guthaben) ? Math.round(guthaben * 100) / 100 : null,
+        hinweis: rest !== null ? 'Schlüssel-Limit: noch ' + rest + ' $ von ' + limit + ' $' : null };
     } catch (e) { return fehlschlag(z, e); }
   };
 

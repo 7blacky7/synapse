@@ -1,6 +1,8 @@
 /* P30-T3: Seite Anbindungen. Rahmen, Kopf, Kennzahlen und Knoepfe kommen aus workspace-mock.css; hier nur Eigenes, alles an .anbindungen-page. */
 .anbindungen-page .an-kopfknoepfe{display:flex;gap:8px;flex-wrap:wrap}
 .anbindungen-page button:disabled{opacity:.45;cursor:default}
+.anbindungen-page .an-schwelle{display:inline-flex;align-items:center;gap:6px;color:var(--muted);font:11px "IBM Plex Mono",monospace}
+.anbindungen-page .an-schwelle input{width:72px;padding:4px 6px;border:1px solid var(--border);border-radius:0;background:var(--panel);color:var(--text);font:inherit}
 .anbindungen-page .an-hinweis{margin-top:10px;padding:10px 14px;border-left:2px solid var(--accent);background:var(--soft);color:var(--muted);font-size:11px;line-height:1.55}
 .anbindungen-page .an-hinweis.fehler{border-left-color:var(--danger);color:var(--danger)}
 .anbindungen-page .an-abschnitt{display:flex;align-items:baseline;justify-content:space-between;gap:16px;margin:22px 0 10px}

@@ -70,6 +70,9 @@ export async function fuehreAbgleichAus(quellen: AbgleichQuellen, ausloeser: str
       // P30-T5: Hinweis an den User bei Preisaenderung ueber der Schwelle (Schalter anbindungen_budget). Wirft nie.
       await leseAbgleichStand().then(async (s) => (await import('./anbindung-budget.js')).meldePreisAenderungen(id, s.aenderungen))
         .catch((e) => console.error('[anbindung-abgleich] Preishinweis fehlgeschlagen:', kurz(e)));
+      // P30-T11: Warnung bei niedrigem Anbieter-Guthaben (Schalter anbindungen_budget). Wirft nie.
+      await import('./anbindung-budget.js').then((m) => m.meldeGuthaben(anbieter))
+        .catch((e) => console.error('[anbindung-abgleich] Guthabenwarnung fehlgeschlagen:', kurz(e)));
       return { id, anbieter, preise_fehler };
     } catch (e) {
       await c.query('ROLLBACK').catch(() => undefined);

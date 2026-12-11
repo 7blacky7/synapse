@@ -63,6 +63,31 @@ export interface AbgleichStand {
   schalter: { aktiv: boolean }; zeitpunkt: string | null; naechster_ab: string | null; preise_fehler: string | null;
   anbieter: Array<{ anbieter: string; status: string; fehler: string | null; neu: string[]; fehlen: string[]; guthaben_usd: number | null; hinweis: string | null }>;
   aenderungen: Array<{ anbieter: string; modell: string; prozent: number }>;
+  /** P30-T11: Warnschwelle fuers Anbieter-Guthaben in USD. */
+  guthaben_schwelle_usd?: number;
+}
+
+/** P30-T11: Eingabe der Warnschwelle: ganze Dollar 0 bis 100000 (Komma/Punkt-Nachkommastellen sind ungueltig); undefined = ungueltig. */
+export function schwelleEingabe(text: string): number | undefined {
+  const t = text.trim();
+  if (!/^\d{1,6}$/.test(t)) return undefined;
+  const n = Number(t);
+  return n <= 100_000 ? n : undefined;
+}
+
+/** P30-T11: Guthaben-Zeile je API-Anbieter; null = nichts zeigen (noch kein Abgleich). Anthropic hat keinen abrufbaren Kontostand. */
+export function guthabenText(a: AbgleichStand | null, anbieter: string): { text: string; warnung: boolean } | null {
+  if (!a?.zeitpunkt) return null;
+  const z = a.anbieter.find((x) => x.anbieter === anbieter);
+  if (!z) return null;
+  const zusatz = z.hinweis && anbieter === 'openrouter-api' ? ' · ' + z.hinweis : '';
+  if (z.guthaben_usd !== null) {
+    const unter = a.guthaben_schwelle_usd !== undefined && a.guthaben_schwelle_usd > 0 && z.guthaben_usd < a.guthaben_schwelle_usd;
+    return { text: 'Guthaben beim Anbieter ' + usdText(z.guthaben_usd) + (unter ? ' – unter der Warnschwelle (' + usdText(a.guthaben_schwelle_usd ?? 0) + ')' : '') + zusatz, warnung: unter };
+  }
+  if (anbieter === 'anthropic-api') return { text: 'Guthaben nicht abrufbar – siehe Konsole des Anbieters', warnung: false };
+  if (z.status === 'ohne_zugang') return { text: 'Guthaben: kein Schlüssel hinterlegt', warnung: false };
+  return z.status === 'ok' ? { text: 'Guthaben beim Anbieter nicht abgerufen' + zusatz, warnung: false } : null;
 }
 export function zeitText(iso: string | null): string {
   if (!iso) return 'noch nie';
