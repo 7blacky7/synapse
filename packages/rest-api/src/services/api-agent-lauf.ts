@@ -543,7 +543,8 @@ export class LaufVerwaltung {
       this.sitzungen.set(l.identity_id, s0);
       return s0;
     }
-    const startBlock = verlaufAn && (await this.istNeueSitzung(l)) ? await baueStartkontext(l.identity_id).catch(() => null) : null;
+    // P29-T8 (User 11.12.2026): beginnt die Sitzung mit einer Uebergabe, kommt NUR diese (plus Anmeldung) in den Kontext - nicht noch die letzten Zuege des Altverlaufs.
+    const startBlock = verlaufAn && (await this.istNeueSitzung(l)) && !(await this.beginntMitUebergabe(l)) ? await baueStartkontext(l.identity_id).catch(() => null) : null;
     let system = l.system_prompt ?? '';
     try {
       const anm = await ausfuehrer.rufe(WERKZEUG_PRAEFIX + 'chat', { action: 'anmelden', agent_kennung: ausweis });
@@ -578,6 +579,15 @@ export class LaufVerwaltung {
         `SELECT count(*)::int AS n FROM api_agent_verlauf WHERE identity_id = $1 AND sitzung = $2
            AND NOT COALESCE((inhalt->'meta'->>'uebergabe')::boolean, false)`, [l.identity_id, l.sitzung]);
       return (r.rows[0]?.n ?? 0) === 0;
+    } catch { return false; }
+  }
+
+  /** P29-T8: enthaelt die Sitzung eine als Uebergabe markierte Nachricht (Neustart mit Uebergabe)? */
+  private async beginntMitUebergabe(l: LaufZeile): Promise<boolean> {
+    try {
+      const r = await this.db.query(
+        `SELECT 1 FROM api_agent_verlauf WHERE identity_id = $1 AND sitzung = $2 AND COALESCE((inhalt->'meta'->>'uebergabe')::boolean, false) LIMIT 1`, [l.identity_id, l.sitzung]);
+      return r.rows.length > 0;
     } catch { return false; }
   }
 
