@@ -145,3 +145,21 @@ test('PG failure after move preserves bytes; explicit orphan recovery restores b
  await assert.rejects(fs.stat(join(root,ctx.ziel_ref,'assets','recovery/to.png')),e=>e.code==='ENOENT');
  assert.equal(await bytes(v.asset_id,'1'),'recover');
 });
+
+// P22-T348 (10.12.2026): 230 Loeschauftraege hingen dauerhaft an mutation_laeuft, weil ein frueherer Fehlversuch
+// (status 'fehler', nie prepared) dieselbe event_id belegte. Ein neuer Versuch muss durchgehen, Schalter 0 = Altverhalten.
+test('P22-T348 gescheiterte Mutation (fehler) ist mit derselben event_id wiederholbar',async()=>{
+ const v=await put('t348/weg.png','t348'),kaputt=new AssetSpeicher({konfiguration:cfg});
+ kaputt.mutierePfad=async()=>{throw new Error('Eine andere Veröffentlichung hält die Bereichssperre.');};
+ const e=input(v);
+ await assert.rejects(manifest(db,kaputt).mutieren(ctx,'loeschen',e),/Bereichssperre/);
+ assert.equal((await db.query('SELECT status FROM asset_mutationen WHERE event_id=$1',[e.event_id])).rows[0].status,'fehler');
+ process.env.SYNAPSE_ASSET_MUTATION_FEHLER_RETRY='0';
+ try{await assert.rejects(manifest().mutieren(ctx,'loeschen',e),err=>err.code==='mutation_laeuft');}
+ finally{delete process.env.SYNAPSE_ASSET_MUTATION_FEHLER_RETRY;}
+ const deleted=await manifest().mutieren(ctx,'loeschen',e);
+ assert.ok(deleted.deleted_at);assert.equal(deleted.revision,'2');
+ const rows=(await db.query('SELECT status FROM asset_mutationen WHERE event_id=$1',[e.event_id])).rows;
+ assert.equal(rows.length,1);assert.equal(rows[0].status,'fertig');
+ assert.deepEqual(await manifest().mutieren(ctx,'loeschen',e),deleted);
+});

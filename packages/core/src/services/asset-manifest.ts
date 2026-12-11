@@ -11,6 +11,8 @@ import type {AssetUploadKontext,AssetUploadDb} from './asset-upload.js';
 
 type Zeile=Record<string,unknown>;
 export type AssetMutationArt='verschieben'|'loeschen'|'wiederherstellen';
+/** P22-T348: gescheiterte, nie vorbereitete Mutation (status 'fehler') mit derselben event_id erneut erlauben (Standard EIN). */
+const fehlerWiederholbar=():boolean=>process.env.SYNAPSE_ASSET_MUTATION_FEHLER_RETRY!=='0';
 export interface AssetMutationEingang {event_id:string;asset_id:string;basis_revision:string;alter_pfad?:string;pfad?:string;restore_window_ms?:number;}
 const REV=/^(0|[1-9][0-9]*)$/;
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -131,7 +133,7 @@ export class AssetManifestKern {
       if(prior){
         if(prior.art!==art||json(prior.auftrag)!==json(input)&&json(Object.entries(prior.auftrag as Zeile).sort())!==json(Object.entries(input).sort()))return fail('idempotency_konflikt',409,'Event-ID gehört anderem Auftrag.');
         if(prior.status==='fertig')return prior.ergebnis;
-        return fail('mutation_laeuft',409,'Mutation läuft oder benötigt bestätigte Recovery.');
+        if(!(prior.status==='fehler'&&fehlerWiederholbar()))return fail('mutation_laeuft',409,'Mutation läuft oder benötigt bestätigte Recovery.');
       }
       const {AssetKonfliktKern}=await import('./asset-konflikte.js');
       const konflikt=await new AssetKonfliktKern({db:this.db,konfiguration:this.cfg,speicher:this.speicher}).sichereRename(ctx,{...input,alter_pfad:input.alter_pfad!,pfad:input.pfad!});
@@ -143,9 +145,19 @@ export class AssetManifestKern {
       if(prior){
         if(prior.art!==art||json(prior.auftrag)!==json(input)&&json(Object.entries(prior.auftrag as Zeile).sort())!==json(Object.entries(input).sort()))return fail('idempotency_konflikt',409,'Event-ID gehört anderem Auftrag.');
         if(prior.status==='fertig')return {prior};
-        return fail('mutation_laeuft',409,'Mutation läuft oder benötigt bestätigte Recovery.');
+        // P22-T348 (10.12.2026): 'fehler' setzt mutieren() nur, solange NICHTS vorbereitet war (prepared=false, kein
+        // Speicher-/Katalogeingriff). Ein solcher Fehlversuch darf die event_id nicht fuer immer blockieren: 230 Loeschauftraege
+        // aus der Bereichssperren-Zeit (26.-31.10.) scheiterten danach dauerhaft an mutation_laeuft. Neuer Versuch derselben
+        // Zeile unter derselben Advisory-Sperre. Schalter SYNAPSE_ASSET_MUTATION_FEHLER_RETRY=0 = Altverhalten.
+        if(!(prior.status==='fehler'&&fehlerWiederholbar()))return fail('mutation_laeuft',409,'Mutation läuft oder benötigt bestätigte Recovery.');
       }
-      const old=await this.aktuell(ctx,input,art,db,true),id=randomUUID();
+      const old=await this.aktuell(ctx,input,art,db,true);
+      if(prior){
+        await db.query("UPDATE asset_mutationen SET status='offen',asset_id=$2,auftrag=$3::jsonb,vorherige_datei=$4::jsonb,fs_operation=NULL,ergebnis=NULL,lease_bis=clock_timestamp()+$5*interval '1 millisecond' WHERE id=$1 AND status='fehler'",
+          [prior.id,e.asset_id,json(input),json(old),this.cfg.speicher.timeoutMs]);
+        return {id:String(prior.id),old};
+      }
+      const id=randomUUID();
       await db.query("INSERT INTO asset_mutationen(id,project,host_id,event_id,asset_id,art,auftrag,vorherige_datei,lease_bis) VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb,clock_timestamp()+$9*interval '1 millisecond')",
         [id,ctx.ziel_ref,ctx.host_id,e.event_id,e.asset_id,art,json(input),json(old),this.cfg.speicher.timeoutMs]);
       return {id,old};
