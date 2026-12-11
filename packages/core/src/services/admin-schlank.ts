@@ -65,6 +65,7 @@ export const PROFIL_SCHALTER_ZWECK: Readonly<Record<string, string>> = {
   anbindungen_freigaben: 'Account-weite Modellfreigaben: freigeschaltet gilt fuer alle Agenten (Standard AUS bis Abnahme).',
   anbindungen_seite: 'Seite Anbindungen mit Container-Neustart und -Logs (Standard AUS bis Abnahme).',
   api_venice_direkt: 'Venice.ai als API-Anbieter (Standard AUS).',
+  wechsel_uebergabe_agent: 'Modellwechsel: laufender Agent schreibt zuerst seine Uebergabe (Standard AUS).',
   anbindungen_waechter: 'Meldet Ablehnungen und Stillstand und blockiert die abgelehnte Aufgabe (Standard AUS).',
   anbindungen_router: 'Auto-Router je Agent: wechselt das Modell nach Regeln selbststaendig (Standard AUS).',
   anbindungen_budget: 'Budget je API-Anbieter: Warnung 80/90 %, Sperre bei 100 %, Meldung an den User (Standard AUS).',

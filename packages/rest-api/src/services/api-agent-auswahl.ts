@@ -9,12 +9,12 @@ import {
   leseApiModelle, leseApiBudget, leseApiSchalter, apiAgentenStand, leseApiAgentenSchalter,
   leseApiLaufSchalter, leseApiLaufEinstellungen, legeApiLaufAn, legeApiEingangAn, steuereApiLauf,
   ladeSteuerZiel, pruefeSteuerRecht, listWrapperStatus, enqueueSpecialistJob, waitForSpecialistJob, jobErfolgreich,
-  runtimeProjektPfad, leseRuntimeAgentenGrenzen, erzeugeVerlaufUebergabe, aktuellerApiKey, ProfilVerwaltungFehler, offeneCliStarts,
+  runtimeProjektPfad, leseRuntimeAgentenGrenzen, erzeugeVerlaufUebergabe, fordereAgentUebergabeAn, aktuellerApiKey, ProfilVerwaltungFehler, offeneCliStarts,
   leseApiLaufwahlRobust, API_LAUFWAHL_ROBUST_FUNKTION, apiAnbindungStand,
   type SteuerAkteur, type ApiFreigabe,
 } from '@synapse/core';
-import { openRouterSchluessel, deepseekSchluessel, deepseekBasis, veniceSchluessel } from './api-agent-transport.js';
-import { leseDeepseekSchalter, deepseekTarif, API_DEEPSEEK_FUNKTION, DEEPSEEK_SPITZE_UTC, leseVeniceSchalter, API_VENICE_FUNKTION } from '@synapse/core';
+import { openRouterSchluessel, deepseekSchluessel, deepseekBasis } from './api-agent-transport.js';
+import { leseDeepseekSchalter, deepseekTarif, API_DEEPSEEK_FUNKTION, DEEPSEEK_SPITZE_UTC, leseVeniceSchalter, API_VENICE_FUNKTION, aktuellerVeniceKey } from '@synapse/core';
 
 function fehler(code: string, details?: Record<string, unknown>): never { throw new ProfilVerwaltungFehler(code, details); }
 async function ziel(id: string, akteur: SteuerAkteur | null) {
@@ -28,7 +28,7 @@ async function ziel(id: string, akteur: SteuerAkteur | null) {
 export async function apiAnbieterStand(project: string | null = null) {
   const a = await aktuellerApiKey(), o = openRouterSchluessel(), d = deepseekSchluessel();
   const ds = await leseDeepseekSchalter(project);
-  const v = veniceSchluessel(), vs = await leseVeniceSchalter(project);
+  const v = await aktuellerVeniceKey(), vs = await leseVeniceSchalter(project);
   return { 'anthropic-api': { vorhanden: !!a.key, quelle: a.quelle },
     'openrouter-api': { vorhanden: !!o.key, quelle: o.quelle },
     // P22-T278: Key-Status (vorhanden/fehlt, nur Env-Name) getrennt vom Schalter; der Key selbst geht nie an die UI.
@@ -129,6 +129,8 @@ export async function starteApiAuswahl(e: { identity_id?: unknown; modell?: unkn
   const z = s.identity!;
   const wer = await pruefeSteuerRecht(akteur,z.project);
   const w: ApiLaufWahl = { laufart:'api', modell, anbieter:m.anbieter, phase:'wechsel', grund, wer, am:new Date().toISOString(), ...(schluessel ? {idempotenz_schluessel:schluessel,auftrag_hash} : {}) };
+  // P29-T8 Stufe 6b (Schalter wechsel_uebergabe_agent, Std AUS): der laufende Agent schreibt zuerst seine Uebergabe (Frist 120 s), BEVOR der Lauf pausiert wird.
+  const agentUe = await fordereAgentUebergabeAn(z.identity_id, { anlass: 'Modellwechsel zu ' + modell });
   // A: serialisiert mit allen CLI-Starts; ein alter offener Start muss erst fertig sein.
   await mitApiWahlSperre([z.identity_id],async db=>{
     await keineOffenenStarts(db,z.identity_id,z.project,z.agent_id);
@@ -143,7 +145,9 @@ export async function starteApiAuswahl(e: { identity_id?: unknown; modell?: unkn
   });
   try {
     // Handoff sichern, bevor der bisherige Prozess beendet wird.
-    const uebergabe = await erzeugeVerlaufUebergabe(z.identity_id,{modell,runtime:null},'runtime_wechsel',null);
+    // Agenten-Uebergabe (Stufe 6b) ersetzt die Uebergabe aus dem Altverlauf; sonst (Schalter AUS, Frist abgelaufen, kein Zustellweg) Bestand.
+    const agentUebergabe = agentUe.status === 'geschrieben' && agentUe.thought_id ? { thought_id: agentUe.thought_id } : null;
+    const uebergabe = agentUebergabe ?? await erzeugeVerlaufUebergabe(z.identity_id,{modell,runtime:null},'runtime_wechsel',null);
     const wrapper = (await listWrapperStatus(z.project)).filter(a=>a.identityId===z.identity_id && ['running','idle'].includes(a.status ?? ''));
     const grenzen = await leseRuntimeAgentenGrenzen();
     // P22-T333 F1 (Schalter api_laufwahl_robust): ein Stopp, der laenger als job_warte_ms dauert (gemessen 48,9 s), ist kein Fehler;
@@ -183,11 +187,11 @@ export async function starteApiAuswahl(e: { identity_id?: unknown; modell?: unkn
       const lauf = await legeApiLaufAn({identity_id:z.identity_id,project:z.project,agent_id:z.agent_id,rolle:z.rolle,
         modell,anbieter:m.anbieter,system_prompt:'Du bist '+z.agent_id+' ('+z.rolle+') im Projekt '+z.project+'. Nutze deine Synapse-Werkzeuge und beachte die Regeln deiner Anmeldung.',gestartet_von:wer},db);
       await db.query("UPDATE api_agent_laeufe SET status='bereit',letzter_fehler=NULL WHERE identity_id=$1",[z.identity_id]);
-      const eingang = await legeApiEingangAn({identity_id:z.identity_id,text:(uebergabe ? 'Laufwechsel: Lies zuerst deine Übergabe thought '+uebergabe.thought_id+'.\n\n' : '')+auftrag,quelle:'auftrag',absender:wer},db);
+      const eingang = await legeApiEingangAn({identity_id:z.identity_id,text:(uebergabe ? (agentUebergabe ? 'Laufwechsel (Agenten-Uebergabe): Lies zuerst deine Übergabe thought ' : 'Laufwechsel: Lies zuerst deine Übergabe thought ')+uebergabe.thought_id+'.\n\n' : '')+auftrag,quelle:'auftrag',absender:wer},db);
       await schreibeApiLaufWahl(db,z.identity_id,{...w,phase:'aktiv',eingang_id:eingang.id});
       await db.query("INSERT INTO agent_identitaet_audit(identity_id,wer,aktion,neu,grund) VALUES($1,$2,'api_laufwahl',$3::jsonb,$4)",
         [z.identity_id,wer,JSON.stringify({modell,anbieter:m.anbieter,kosten_bestaetigt:true,eingang_id:eingang.id}),grund]);
-      return {identity_id:z.identity_id,lauf, eingang,wahl:{...w,phase:'aktiv'},hinweis:'Auftrag eingereiht; Kosten werden erst nach dem Turn gemessen.',
+      return {identity_id:z.identity_id,lauf, eingang,wahl:{...w,phase:'aktiv'},hinweis:'Auftrag eingereiht; Kosten werden erst nach dem Turn gemessen.', debug_uebergabe:agentUe,
         ...(robust.aktiv ? {debug_stopp:{schalter:API_LAUFWAHL_ROBUST_FUNKTION,stopps,frist_ms:stoppFristMs}} : {})};
     });
   } catch(error) {

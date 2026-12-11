@@ -587,7 +587,10 @@ export class LaufVerwaltung {
     try {
       const r = await this.db.query(
         `SELECT 1 FROM api_agent_verlauf WHERE identity_id = $1 AND sitzung = $2 AND COALESCE((inhalt->'meta'->>'uebergabe')::boolean, false) LIMIT 1`, [l.identity_id, l.sitzung]);
-      return r.rows.length > 0;
+      if (r.rows.length > 0) return true;
+      // P29-T8 Stufe 6b: Wechsel mit Agenten-Uebergabe (Auftrag im Eingang) - kein Altverlauf-Startkontext.
+      const w = await this.db.query("SELECT 1 FROM api_agent_eingang WHERE identity_id = $1 AND erledigt_am IS NULL AND text LIKE 'Laufwechsel (Agenten-Uebergabe)%' LIMIT 1", [l.identity_id]);
+      return w.rows.length > 0;
     } catch { return false; }
   }
 

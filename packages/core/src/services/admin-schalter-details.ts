@@ -120,6 +120,7 @@ export const SCHALTER_WIRKUNG: Readonly<Record<string, string>> = {
   api_venice_direkt: 'Venice.ai als API-Anbieter (venice-api, OpenAI-Format, Preise aus GET /models; api-venice.ts). AUS = Modelle sichtbar, aber nicht startbar.',
   anbindungen_waechter: 'Ablehnungen und Stillstand: Meldung an Koordinator, Channel und User, Aufgabe blockieren (agent-meldungen.ts).',
   anbindungen_router: 'Auto-Router je Agent: Takt und Tab im Agentenfenster; wechselt Modelle nach Kontingent, Preis, Budget (anbindung-router.ts).',
+  wechsel_uebergabe_agent: 'Modellwechsel: der laufende Agent schreibt zuerst seine Uebergabe (thought, Tag uebergabe), Frist 120 s; der neue Lauf bekommt nur Uebergabe + Anmeldung (agent-uebergabe-anforderung.ts).',
   api_laufwahl_robust: 'API-Laufwahl robust: Stopp-Wartezeit, Fehlerphase sperrt keine CLI-Starts (api-wahl-sperre.ts).',
   api_runtime_koordinatoren: 'Koordinatoren duerfen API-Modelle nutzen; runtime_modellwechsel verweist auf die API-Laufwahl.',
   verbrauch: 'Token-/Kostenverbrauch der Abo-CLIs je Agent buchen und zeigen (agent-verbrauch.ts).',
