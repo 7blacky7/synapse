@@ -152,7 +152,27 @@ export class AssetTransferQueue {
    for(const job of this.state.auftraege){normalisiereSpeicherPfad(job.pfad);if(!UUID.test(job.id)||job.upload!==undefined&&!UUID.test(job.upload)||!['upload','download','loeschen'].includes(job.art))throw new Error('Ungültiger persistierter Transferauftrag.');}
   }catch(e){if(!missing(e))throw e;this.state={version:1,scope,auftraege:[],bekannt:Object.create(null),marker:Object.create(null)};await this.save();}
  }
+ // P22-T338 (10.12.2026): save() serialisierte bei JEDEM Auftragsschritt den ganzen Zustand (~1 MB, 1000+ Auftraege) und
+ // rief zweimal fsync auf -> 51 % CPU + 9 % GC im Profil (thought f5900f2f). Haeufige Schritte (Chunk-Offset, Statbeobachtung,
+ // Retry/Fehler, Einreihen, Abschluss) gehen jetzt ueber saveBald(): Dirty-Flag, hoechstens 1 Schreibvorgang je Intervall.
+ // An Absturz-Grenzen (Upload-Sitzung angelegt, Asset bekannt/finalisiert, Checkpoint, Restore, Stop) bleibt save() sofort.
+ // Schalter SYNAPSE_ASSET_ZUSTAND_SPEICHER_MS (Standard 1000; 0 = altes Verhalten, jeder Schritt sofort).
+ private saveTimer?:NodeJS.Timeout;private saveOffen=false;
+ private readonly speicherIntervallMs=(()=>{const v=Number(process.env.SYNAPSE_ASSET_ZUSTAND_SPEICHER_MS??1000);return Number.isFinite(v)&&v>=0?v:1000;})();
+ /** P22-T338: Anzahl tatsaechlicher Schreibvorgaenge (je einer = 2 fsync) seit Start - Test/Diagnose. */
+ speicherVorgaenge=0;
+ private async saveBald(){
+  if(this.speicherIntervallMs<=0)return this.save();
+  this.saveOffen=true;
+  if(!this.saveTimer){
+   this.saveTimer=setTimeout(()=>{this.saveTimer=undefined;if(this.saveOffen)void this.save().catch(e=>console.error('[asset-transfer] Zustand speichern fehlgeschlagen:',(e as Error).message));},this.speicherIntervallMs);
+   this.saveTimer.unref?.();
+  }
+ }
+ /** P22-T338: offenen gebuendelten Stand sofort schreiben (Stop, Tests). */
+ async speichernFalls(){if(this.saveTimer){clearTimeout(this.saveTimer);this.saveTimer=undefined;}if(this.saveOffen)await this.save();}
  private async save(){
+  this.saveOffen=false;this.speicherVorgaenge++;
   const tmp=this.file+'.'+randomUUID()+'.tmp',fd=await fs.open(tmp,'wx',0o600);
   try{await fd.writeFile(JSON.stringify(this.state));await fd.sync();}finally{await fd.close();}
   await fs.rename(tmp,this.file);
@@ -261,9 +281,26 @@ export class AssetTransferQueue {
   await this.ready;const target=await this.local(pfad);
   return hasheStabil(target,{maxDateiBytes:this.optionen.maxDateiBytes,chunkBytes:this.optionen.chunkBytes,signal:this.abort.signal});
  }
+ /**
+  * P22-T338 (2): true, wenn die Datei seit dem letzten Stand unveraendert ist (nur lstat, kein Kopf-Lesen, kein Hash):
+  * gleiche Signatur wie ein offener Upload-Auftrag oder wie das zuletzt bestaetigte Asset (bekannt.signatur).
+  * Vorher reihte jeder Abgleich-Durchlauf JEDES Asset neu ein (Hash der ganzen Datei, Backoff auf 0) -> Dauerlast.
+  * Schalter SYNAPSE_ASSET_SIGNATUR_SKIP=0 = Altverhalten.
+  */
+ async unveraendert(pfad:string):Promise<boolean>{
+  if(process.env.SYNAPSE_ASSET_SIGNATUR_SKIP==='0')return false;
+  await this.ready;const rel=normalisiereSpeicherPfad(pfad);
+  const existing=this.state.auftraege.find(j=>j.pfad===rel&&j.art!=='download');
+  const known=this.state.bekannt[rel] as (AssetSyncMeta&{signatur?:string})|undefined;
+  const vergleich=existing?(existing.art==='upload'&&!existing.gesperrt?existing.signatur:undefined):(known&&!known.deleted_at?known.signatur:undefined);
+  if(!vergleich)return false;
+  try{const st=await fs.lstat(await this.local(rel),{bigint:true});return !st.isSymbolicLink()&&signature(st)===vergleich;}catch{return false;}
+ }
  async ereignis(pfad:string,typ:'add'|'change'|'unlink'){
   await this.ready;const rel=normalisiereSpeicherPfad(pfad);
   if(this.optionen.richtung==='share_to_pc')return;
+  // P22-T338 (2): unveraenderte Datei -> kein neuer Auftrag, Backoff eines offenen Auftrags bleibt stehen.
+  if(typ!=='unlink'&&await this.unveraendert(rel))return;
   await this.locked(async()=>{
    const known=this.state.bekannt[rel];
    if(typ==='unlink'&&!known)return; // A missing source or incomplete scan is never a remote delete.
@@ -278,7 +315,7 @@ export class AssetTransferQueue {
      existing.art=typ==='unlink'?'loeschen':'upload';existing.gesperrt=false;existing.geparkt=false;delete existing.geparkt_seit;existing.versuche=0;existing.naechster=0;
     }
    else this.state.auftraege.push({id:randomUUID(),art:typ==='unlink'?'loeschen':'upload',pfad:rel,basis:known?.revision??'0',versuche:0,naechster:0});
-   await this.save();
+   await this.saveBald();
   });
  }
  async herunterladen(meta:AssetSyncMeta){
@@ -298,20 +335,22 @@ export class AssetTransferQueue {
    if(prior){prior.meta=meta;prior.gesperrt=false;prior.geparkt=false;delete prior.geparkt_seit;prior.versuche=0;prior.naechster=0;}
    else if(this.optionen.tombstoneZustellung&&meta.deleted_at)this.state.auftraege.unshift({id:randomUUID(),art:'download',pfad,meta,versuche:0,naechster:0});
    else this.state.auftraege.push({id:randomUUID(),art:'download',pfad,meta,versuche:0,naechster:0});
-   await this.save();
+   await this.saveBald();
   });
  }
  private async upload(j:Auftrag){
   if(this.optionen.richtung==='share_to_pc')return;
     const detected=this.scope.bereich==='reverse'?await this.reverseKandidat(j.pfad):await pruefeLokalesAsset(this.scope.root,this.scope.ziel_ref,j.pfad,this.optionen);
     if(!detected)return;
-    if(j.signatur!==detected.signatur){j.signatur=detected.signatur;j.beobachtet_ms=Date.now();await this.save();error('datei_geaendert',408,'Erste stabile Statbeobachtung; Hash erst im nächsten Retry.');}
+    if(j.signatur!==detected.signatur){j.signatur=detected.signatur;j.beobachtet_ms=Date.now();await this.saveBald();error('datei_geaendert',408,'Erste stabile Statbeobachtung; Hash erst im nächsten Retry.');}
     if(j.beobachtet_ms!==undefined&&Date.now()-j.beobachtet_ms<this.optionen.retryMs)error('datei_geaendert',408,'Stabilitätsintervall noch nicht abgelaufen.');
     // RV6/K2: Reverse spart den Hash vor dem Upload, wenn genau diese Statsignatur schon stabil gehasht wurde (Kontrollhash nach dem Upload bleibt).
     const h=this.scope.bereich==='reverse'&&j.sha256&&j.groesse!==undefined&&j.hash_signatur===detected.signatur
      ?{sha256:j.sha256,groesse:j.groesse,signatur:detected.signatur}:await this.hash(j.pfad),known=this.state.bekannt[j.pfad];
   const marker=this.state.marker[j.pfad];
-  if((known?.sha256===h.sha256&&!known.deleted_at)||(marker?.sha256===h.sha256)){return;}
+  // P22-T338 (2): Signatur am bestaetigten Asset merken, damit der naechste Durchlauf ohne Hash erkennt: unveraendert.
+  if(known&&known.sha256===h.sha256&&!known.deleted_at){(known as AssetSyncMeta&{signatur?:string}).signatur=h.signatur;return;}
+  if(marker?.sha256===h.sha256){return;}
   if(j.sha256&&j.sha256!==h.sha256){j.upload=undefined;j.id=randomUUID();if(this.scope.bereich==='reverse')delete j.ziel;}
   Object.assign(j,h);if(this.scope.bereich==='reverse')j.hash_signatur=h.signatur;j.basis??=known?.revision??'0';await this.save();
   let upload:Sitzung;
@@ -341,7 +380,7 @@ export class AssetTransferQueue {
   const target=await this.local(j.pfad),fd=await fs.open(target,constants.O_RDONLY|constants.O_NOFOLLOW);
   try{
    if(signature(await fd.stat({bigint:true}))!==h.signatur)error('datei_geaendert',408,'Datei vor Upload verändert.');
-   let offset=upload!.offset;j.bytes_erledigt=offset;await this.save();
+   let offset=upload!.offset;j.bytes_erledigt=offset;await this.saveBald();
    while(offset<h.groesse){
     const length=Math.min(this.optionen.chunkBytes,h.groesse-offset),start=offset;
     let res:Response;
@@ -370,14 +409,15 @@ export class AssetTransferQueue {
     }
     const next=(await res.json() as {upload:Sitzung}).upload.offset;
     if(next!==offset+length)error('offset_ungueltig',409,'Server bestätigt anderen Chunk.');
-    offset=next;j.bytes_erledigt=offset;await this.save();
+    // P22-T338: Chunk-Fortschritt gebuendelt; nach Absturz gilt ohnehin der Serveroffset (GET Sitzung oben).
+    offset=next;j.bytes_erledigt=offset;await this.saveBald();
    }
    const fresh=await this.hash(j.pfad);
    if(fresh.signatur!==h.signatur||fresh.sha256!==h.sha256)error('datei_geaendert',408,'Datei während Upload geändert.');
   }finally{await fd.close();}
   const final=(await this.api.json<{upload:Sitzung}>(this.uploads(j)+'/'+encodeURIComponent(j.upload!)+'/finalisieren',{},'POST',this.abort.signal)).upload;
   if(!final.asset_id||!final.revision||final.status!=='finalisiert')error('revision_offen',409,'Finalisierung nicht bestätigt.');
-  this.state.bekannt[j.pfad]={asset_id:final.asset_id,pfad:j.pfad,revision:final.revision,sha256:h.sha256,groesse:h.groesse,storage_kind:this.scope.bereich==='reverse'?'binaries':'assets',deleted_at:null};
+  this.state.bekannt[j.pfad]={asset_id:final.asset_id,pfad:j.pfad,revision:final.revision,sha256:h.sha256,groesse:h.groesse,storage_kind:this.scope.bereich==='reverse'?'binaries':'assets',deleted_at:null,signatur:h.signatur} as AssetSyncMeta;
   // P22-T240: Downloads aelterer Revisionen desselben Assets sind durch die eigene neue Revision erledigt.
   this.state.auftraege=this.state.auftraege.filter(x=>!(x!==j&&x.art==='download'&&x.pfad===j.pfad&&aelter(x.meta,this.state.bekannt[j.pfad])));
   if(final.konflikt){
@@ -492,7 +532,7 @@ export class AssetTransferQueue {
     try{
      if(this.paused||this.stopped)continue;
      if(job.art==='upload')await this.upload(job);else if(job.art==='download')await this.download(job);else await this.loeschen(job);
-     this.state.auftraege=this.state.auftraege.filter(j=>j!==job);await this.save();
+     this.state.auftraege=this.state.auftraege.filter(j=>j!==job);await this.saveBald();
      this.erledigt++;this.letzterErfolgMs=Date.now();
     }catch(e){
      const err=e as Error;job.fehler=err.message;job.fehler_code=e instanceof AssetApiFehler?e.code:undefined;job.versuche++;
@@ -501,7 +541,10 @@ export class AssetTransferQueue {
      }
      this.fehlschlaege++;this.letzterFehler=String(err.message??err).slice(0,200);
      job.gesperrt=e instanceof AssetApiFehler&&!e.wiederholbar&&!['finalisierung_laeuft','transfer_laeuft','revision_offen'].includes(e.code);
-     job.naechster=Date.now()+Math.min(this.optionen.retryMs*Math.pow(2,Math.min(job.versuche-1,6)),this.optionen.retryMs*64);
+     // P22-T338 Fix B: Backoff waechst weiter (bis 2^12) bis zur Obergrenze SYNAPSE_ASSET_MAX_BACKOFF_MS (Standard 10 min,
+     // nie unter der alten Grenze retryMs*64). Vorher kreisten Fehlauftraege mit bis zu 2558 Versuchen im Minutentakt.
+     const maxBackoff=Math.max(this.optionen.retryMs*64,Number(process.env.SYNAPSE_ASSET_MAX_BACKOFF_MS)||600_000);
+     job.naechster=Date.now()+Math.min(this.optionen.retryMs*Math.pow(2,Math.min(job.versuche-1,12)),maxBackoff);
      // P22-T240: Obergrenze statt Endlosschleife: Download/Loeschen nach maxVersuche parken (sichtbar, kein Cursor-Block),
      // danach nur noch alle parkRetryMs ein Versuch. Ein neues Delta fuer den Pfad oder die eigene neue Revision hebt das Parken auf.
      const max=this.optionen.maxVersuche??ASSET_PARK_MAX_VERSUCHE;
@@ -510,7 +553,7 @@ export class AssetTransferQueue {
        console.error('[asset-transfer] '+this.scope.ziel_ref+': '+job.art+' '+job.pfad+' nach '+job.versuche+' Versuchen geparkt: '+err.message);}
       job.naechster=Date.now()+(this.optionen.parkRetryMs??ASSET_PARK_RETRY_MS);
      }
-     await this.save();
+     await this.saveBald();
     }finally{release();}
    }
   });}finally{this.draining=false;}
@@ -573,5 +616,5 @@ export class AssetTransferQueue {
   this.wake=setInterval(()=>{void this.abarbeiten().catch(e=>console.error('[asset-transfer] Zustand nicht verfügbar:',(e as Error).message));},this.optionen.retryMs);
   this.wake.unref();void this.abarbeiten().catch(e=>console.error('[asset-transfer] Start fehlgeschlagen:',(e as Error).message));
  }
- async stop(){this.stopped=true;if(this.wake)clearInterval(this.wake);this.abort.abort();await Promise.allSettled([...this.tombstoneAktiv.values()]);await this.serial;}
+ async stop(){this.stopped=true;if(this.wake)clearInterval(this.wake);this.abort.abort();await Promise.allSettled([...this.tombstoneAktiv.values()]);await this.serial;await this.speichernFalls();}
 }

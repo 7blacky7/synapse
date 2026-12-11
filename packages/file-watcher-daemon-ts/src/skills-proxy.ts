@@ -24,7 +24,8 @@
  */
 
 import type { FastifyInstance } from 'fastify';
-import { loadConfig, DEFAULT_SYNAPSE_API_URL } from './config.js';
+import * as fs from 'node:fs';
+import { loadConfig, configFilePath, DEFAULT_SYNAPSE_API_URL } from './config.js';
 
 export const SKILLS_LESEN = ['search', 'list', 'get_section', 'get_full'] as const;
 export const SKILLS_SCHREIBEN = ['add_section', 'update_section', 'delete_section', 'delete_skill', 'replace_skill'] as const;
@@ -44,8 +45,28 @@ interface ApiZugang {
   token: string | null;
 }
 
+// P22-T338 (10.12.2026): leseApiZugang lief bei JEDER API-Anfrage des Daemons (pcApiZugang) und las dabei config.json per
+// readFileSync + JSON.parse (~8 % CPU im Profil, thought 3f57068c). Jetzt: Ergebnis merken, neu lesen nur bei geaenderter
+// mtime/Groesse (ein statSync je Aufruf). Ein neuer Token vom Tray wirkt also sofort. loadConfig bleibt unveraendert.
+// Schalter SYNAPSE_API_ZUGANG_CACHE=0 = Altverhalten.
+let zugangCache: { stempel: string; wert: ApiZugang } | null = null;
+let zugangLadevorgaenge = 0;
+/** P22-T338: Anzahl tatsaechlicher config.json-Lesevorgaenge fuer den API-Zugang (Test/Diagnose). */
+export function apiZugangLadevorgaenge(): number { return zugangLadevorgaenge; }
+
 /** Auch fuer intern-bruecke.ts (P15-T12): derselbe Zugang, kein eigener Token. */
 export function leseApiZugang(): ApiZugang {
+  if (process.env.SYNAPSE_API_ZUGANG_CACHE === '0') return leseApiZugangFrisch();
+  let stempel = '-';
+  try { const st = fs.statSync(configFilePath()); stempel = `${st.mtimeMs}:${st.size}`; } catch { /* fehlt -> Defaults */ }
+  if (zugangCache && zugangCache.stempel === stempel) return { ...zugangCache.wert };
+  const wert = leseApiZugangFrisch();
+  zugangCache = { stempel, wert };
+  return { ...wert };
+}
+
+function leseApiZugangFrisch(): ApiZugang {
+  zugangLadevorgaenge++;
   let url = DEFAULT_SYNAPSE_API_URL;
   let token: string | null = null;
   try {

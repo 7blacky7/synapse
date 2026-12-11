@@ -143,6 +143,8 @@ export class DaemonAssetSync {
     if(entry.isSymbolicLink()||shouldIgnore(ig,p))continue;
     if(entry.isDirectory())await walk(p);
     else if(entry.isFile()){
+     // P22-T338 (2): unveraenderte Datei (lstat-Signatur) nicht erneut pruefen/einreihen.
+     if(await b.queue!.unveraendert(p))continue;
      const detected=await b.queue!.kandidat(p);
      if(detected)await b.queue!.ereignis(p,'change');
     }
@@ -203,7 +205,10 @@ export class DaemonAssetSync {
    checkpoint=cursor;stand=stand!;
   }
   await q.checkpoint(checkpoint,stand);
-  await this.lokaleAssets(b);await q.abarbeiten();
+  // P22-T338 (3): zweiter lokaler Durchlauf nur, wenn der Share-Abgleich etwas geaendert hat (anderer Stand).
+  // Schalter SYNAPSE_ASSET_ZWEITER_DURCHLAUF=immer = Altverhalten.
+  if(process.env.SYNAPSE_ASSET_ZWEITER_DURCHLAUF==='immer'||stand!==state.stand)await this.lokaleAssets(b);
+  await q.abarbeiten();
   return stand;
  }
  async status(name:string){const b=this.bindings.get(name);return b?{modus:b.mode,...(b.queue?await b.queue.status():{}),...(b.letzteMeldung?{pc_stand_meldung:b.letzteMeldung}:{}),
