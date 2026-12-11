@@ -11,7 +11,7 @@ import type { ContainerBeobachtung, ProbeDiagnose } from '@synapse/core';
 import { RuntimeProbeError, type ProbeMessung } from './probe.js';
 // P24-T23: Container ueber RuntimeContainerZugriff (lokal = bisheriger Docker-Weg, Knoten = work_jobs); ein Docker-Client wird umhuellt.
 import { alsZugriff, type RuntimeContainerZugriff } from './container-zugriff.js';
-import { istAgentRuntimeImage, AGENT_RUNTIME_IMAGE_LABEL } from './runtime-container-spez.js';
+import { istAgentRuntimeImage, AGENT_RUNTIME_IMAGE_LABEL, CLI_CONTAINER_NAME } from './runtime-container-spez.js';
 import type { RuntimeConfiguration } from './types.js';
 
 export interface BeobachtungsOptionen {
@@ -80,7 +80,7 @@ export async function beobachteRuntimeContainer(
   const teilzeiten = () => ({ exec_erstellt: mess.exec_erstellt ?? null, stream_offen: mess.stream_offen ?? null, supervisor_bereit: mess.supervisor_bereit ?? null,
     kind_ende: mess.kind_ende ?? null, erste_ausgabe: mess.erste_ausgabe ?? null, ende: mess.ende ?? null });
   try {
-    r = await z.execCapture(config.containerName, ['synapse-runtime', 'status'], o.env, o.probe_timeout_ms, mess);
+    r = await z.execCapture(config.containerName, ['synapse-runtime', 'status', ...(config.containerName === CLI_CONTAINER_NAME ? ['--runtime', config.runtime] : [])], o.env, o.probe_timeout_ms, mess);
   } catch (error) {
     return { ...stand, container: 'laeuft', prozess: 'haengt', fehler: kurz(error), probe_diagnose: { ...klassifiziereProbeFehler(error, Date.now() - t0), teilzeiten: teilzeiten() } };
   }

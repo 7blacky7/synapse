@@ -75,9 +75,18 @@ async function fuehreAus(argv: string[]): Promise<unknown> {
 
   if (bereich === 'status') {
     const k = leseRuntimeKonfig();
-    const datei = path.join(k.stateDir.wert, RUNTIME_STATUS_DATEI);
-    try { return { quelle: 'daemon', datei, ...JSON.parse(fs.readFileSync(datei, 'utf8')) }; }
-    catch { return { quelle: 'live', hinweis: `${datei} fehlt – Runtime-Daemon laeuft nicht oder hat noch keinen Status geschrieben`, clis: CLI_NAMEN.map((c) => inventar(layout, c)) }; }
+    const lies = (verz: string): unknown => {
+      const datei = path.join(verz, RUNTIME_STATUS_DATEI);
+      try { return { quelle: 'daemon', datei, ...JSON.parse(fs.readFileSync(datei, 'utf8')) }; }
+      catch { return { quelle: 'live', hinweis: `${datei} fehlt – Runtime-Daemon laeuft nicht oder hat noch keinen Status geschrieben`, clis: CLI_NAMEN.map((c) => inventar(layout, c)) }; }
+    };
+    // P29-T3: im gemeinsamen CLI-Container schreibt jeder Daemon in <state>/<runtime>/status.json (runtime-multi.ts kindEnv).
+    const rt = typeof optionen.runtime === 'string' ? optionen.runtime : null;
+    if (rt !== null && !/^[a-z]{2,16}$/.test(rt)) throw new Bedienfehler('--runtime ungueltig');
+    const namen = (process.env.SYNAPSE_RUNTIME_NAMES ?? '').split(',').map((s) => s.trim()).filter((s) => /^[a-z]{2,16}$/.test(s));
+    if (rt !== null) return lies(path.join(k.stateDir.wert, rt));
+    if (namen.length > 1) return { quelle: 'multi', runtimes: Object.fromEntries(namen.map((n) => [n, lies(path.join(k.stateDir.wert, n))])) };
+    return lies(k.stateDir.wert);
   }
   if (bereich !== 'cli') throw new Bedienfehler('Befehl: status | cli <list|install|use|update|rollback|aufraeumen|verlauf> ...');
 

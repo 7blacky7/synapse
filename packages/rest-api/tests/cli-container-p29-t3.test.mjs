@@ -57,6 +57,45 @@ test('Launcher: Namenliste, Fehler, Backoff', () => {
   assert.deepEqual([1, 2, 3, 6, 10].map(M.neustartWartezeitMs), [2000, 4000, 8000, 60000, 60000]);
 });
 
+test('Launcher: eigene Umgebung je Kind (state, run, clis) nur bei mehreren Namen', () => {
+  const basis = { SYNAPSE_RUNTIME_NAMES: 'claude,codex', SYNAPSE_RUNTIME_HOST: 'synapse-runtime-cli' };
+  const c = M.kindEnv(basis, 'claude', true);
+  const x = M.kindEnv(basis, 'codex', true);
+  assert.equal(c.SYNAPSE_RUNTIME_NAME, 'claude');
+  assert.equal(c.SYNAPSE_RUNTIME_STATE_DIR, '/state/executor/claude');
+  assert.equal(x.SYNAPSE_RUNTIME_STATE_DIR, '/state/executor/codex');
+  assert.equal(c.SYNAPSE_RUNTIME_RUN_DIR, '/tmp/synapse-runtime/claude');
+  assert.equal(x.SYNAPSE_RUNTIME_RUN_DIR, '/tmp/synapse-runtime/codex');
+  assert.notEqual(c.SYNAPSE_RUNTIME_RUN_DIR, x.SYNAPSE_RUNTIME_RUN_DIR, 'getrennte daemon.pid');
+  assert.equal(c.SYNAPSE_RUNTIME_CLIS, 'claude');
+  assert.equal(x.SYNAPSE_RUNTIME_CLIS, 'codex');
+  assert.equal(c.SYNAPSE_RUNTIME_HOST, 'synapse-runtime-cli');
+  const einzel = M.kindEnv({}, 'codex', false);
+  assert.equal(einzel.SYNAPSE_RUNTIME_STATE_DIR, undefined, 'Einzelbetrieb unveraendert');
+  assert.equal(einzel.SYNAPSE_RUNTIME_RUN_DIR, undefined);
+  assert.equal(einzel.SYNAPSE_RUNTIME_CLIS, undefined);
+  const eigenBasis = M.kindEnv({ SYNAPSE_RUNTIME_STATE_DIR: '/s', SYNAPSE_RUNTIME_RUN_DIR: '/r' }, 'claude', true);
+  assert.equal(eigenBasis.SYNAPSE_RUNTIME_STATE_DIR, '/s/claude');
+  assert.equal(eigenBasis.SYNAPSE_RUNTIME_RUN_DIR, '/r/claude');
+});
+
+test('synapse-runtime status --runtime liest je Runtime die eigene status.json; ohne --runtime im Multi-Container beide', async () => {
+  const { mkdtempSync, mkdirSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { spawnSync } = await import('node:child_process');
+  const wurzelTmp = mkdtempSync(join(tmpdir(), 'p29t3-'));
+  for (const rt of ['claude', 'codex']) { mkdirSync(join(wurzelTmp, rt), { recursive: true }); writeFileSync(join(wurzelTmp, rt, 'status.json'), JSON.stringify({ schema: 1, erzeugt_am: '2026-12-11T00:00:00Z', marke: rt })); }
+  const cli = join(wurzel, 'packages/file-watcher-daemon-ts/dist/runtime-cli.js');
+  const lauf = (args, extra = {}) => JSON.parse(spawnSync(process.execPath, [cli, 'status', ...args], { env: { ...process.env, SYNAPSE_RUNTIME_STATE_DIR: wurzelTmp, ...extra }, encoding: 'utf8' }).stdout);
+  assert.equal(lauf(['--runtime', 'claude']).ergebnis.marke, 'claude');
+  assert.equal(lauf(['--runtime', 'codex']).ergebnis.marke, 'codex');
+  const beide = lauf([], { SYNAPSE_RUNTIME_NAMES: 'claude,codex' }).ergebnis;
+  assert.equal(beide.quelle, 'multi');
+  assert.equal(beide.runtimes.claude.marke, 'claude');
+  assert.equal(beide.runtimes.codex.marke, 'codex');
+  assert.equal(lauf(['--runtime', '../x']).success, false);
+});
+
 test('daemonHost im gemeinsamen Container: beide Runtimes melden sich als synapse-runtime-cli', () => {
   const host = 'synapse-runtime-cli';
   assert.equal(H.daemonHost({ SYNAPSE_RUNTIME_NAME: 'claude', SYNAPSE_RUNTIME_HOST: host }), host);

@@ -25,6 +25,21 @@ export function neustartWartezeitMs(fehlversuche: number): number {
   return Math.min(60_000, 2_000 * 2 ** Math.max(0, fehlversuche - 1));
 }
 
+/**
+ * Eigene Umgebung je Kind im gemeinsamen Container (mehrere Namen): eigener State-Pfad (status.json), eigener Run-Pfad (daemon.pid:
+ * Single-Instance-Schutz je Daemon, sonst beendet sich der zweite Daemon mit exit 0) und nur die eigene CLI (SYNAPSE_RUNTIME_CLIS:
+ * kein gleichzeitiges Bundle-Kopieren/Autoupdate beider Daemons). Bei genau einem Namen bleibt alles unveraendert.
+ */
+export function kindEnv(env: NodeJS.ProcessEnv, name: string, mehrere: boolean): NodeJS.ProcessEnv {
+  const basis: NodeJS.ProcessEnv = { ...env, SYNAPSE_RUNTIME_NAME: name };
+  if (!mehrere) return basis;
+  const state = (env.SYNAPSE_RUNTIME_STATE_DIR ?? '').trim() || '/state/executor';
+  const run = (env.SYNAPSE_RUNTIME_RUN_DIR ?? '').trim() || '/tmp/synapse-runtime';
+  const eigen: NodeJS.ProcessEnv = { SYNAPSE_RUNTIME_STATE_DIR: state + '/' + name, SYNAPSE_RUNTIME_RUN_DIR: run + '/' + name };
+  if (name === 'claude' || name === 'codex') eigen.SYNAPSE_RUNTIME_CLIS = name;
+  return { ...basis, ...eigen };
+}
+
 export function starteMulti(env: NodeJS.ProcessEnv = process.env, log: (z: string) => void = (z) => console.log(z)): { beende: () => void } {
   const namen = runtimeNamenAusEnv(env);
   if (namen.length === 0) throw new Error('runtime-multi: weder SYNAPSE_RUNTIME_NAMES noch SYNAPSE_RUNTIME_NAME gesetzt.');
@@ -36,7 +51,7 @@ export function starteMulti(env: NodeJS.ProcessEnv = process.env, log: (z: strin
 
   const start = (name: string): void => {
     const t0 = Date.now();
-    const kind = spawn(process.execPath, [haupt], { env: { ...env, SYNAPSE_RUNTIME_NAME: name }, stdio: 'inherit' });
+    const kind = spawn(process.execPath, [haupt], { env: kindEnv(env, name, namen.length > 1), stdio: 'inherit' });
     kinder.set(name, kind);
     log(`[runtime-multi] ${name} gestartet (pid ${kind.pid})`);
     kind.on('exit', (code, signal) => {
