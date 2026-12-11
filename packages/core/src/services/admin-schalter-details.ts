@@ -117,6 +117,7 @@ export const SCHALTER_WIRKUNG: Readonly<Record<string, string>> = {
   anbindungen_budget: 'Zusaetzliches Budget je API-Anbieter in der Reservierung; Warnungen und Preishinweise an die User-Inbox (anbindung-budget.ts).',
   anbindungen_abgleich: 'Takt (hoechstens alle 24 h) und Knopf: Modelle/Preise/Guthaben je Anbieter abfragen und mit Verlauf speichern (anbindung-abgleich.ts).',
   anbindungen_seite: 'Web-UI: Seite Anbindungen (Container, APIs, Modelle) und Routen fuer Container-Neustart/-Logs.',
+  anbindungen_router: 'Auto-Router je Agent: Takt und Tab im Agentenfenster; wechselt Modelle nach Kontingent, Preis, Budget (anbindung-router.ts).',
   api_laufwahl_robust: 'API-Laufwahl robust: Stopp-Wartezeit, Fehlerphase sperrt keine CLI-Starts (api-wahl-sperre.ts).',
   api_runtime_koordinatoren: 'Koordinatoren duerfen API-Modelle nutzen; runtime_modellwechsel verweist auf die API-Laufwahl.',
   verbrauch: 'Token-/Kostenverbrauch der Abo-CLIs je Agent buchen und zeigen (agent-verbrauch.ts).',

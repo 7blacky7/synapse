@@ -9,6 +9,7 @@ import { AgentTaskMarke } from './AgentTaskMarke';
 import { LaufHerkunftMarke } from './LaufHerkunftMarke';
 import { AgentHeartbeatRegler } from './AgentHeartbeatRegler';
 import { HauptagentModellChip } from './HauptagentModellChip';
+import { AutoRouterTab, useAutoRouter } from './AutoRouterTab';
 import { ausweisStapelId, useAusweisFenster } from './AusweisFenster';
 import { AgentFensterOrt, entferneFenster, fensterEbene, hauptbereichUrsprung, holeNachVorne, meldeFensterIdentitaet, offenesFensterFuer, useAgentFensterStapel } from './agentfenster-stapel';
 import './project-coordinator-dock.css';
@@ -94,6 +95,10 @@ export function AgentFenster(p: AgentFensterProps) {
   const chatGeladen = !!p.identityId && stand?.chatGeladen === true;
   const markenName = p.markenName || p.name;
   const zug = useRef<{ id: number; x: number; y: number; ox: number; oy: number } | null>(null);
+  // P30-T8: Reiter „Auto-Router“ nur mit Schalter anbindungen_router und Recht; sonst Fenster wie bisher.
+  const router = useAutoRouter(p.identityId);
+  const [reiter, setReiter] = useState<'chat' | 'router'>('chat');
+  const zeigtRouter = reiter === 'router' && !!router.stand;
   const aktiviere = () => holeNachVorne(p.stapelId);
   // P22-T289 Nachbesserung: EIN Fenster je Identitaet (agentfenster-stapel.ts offenesFensterFuer).
   useEffect(() => meldeFensterIdentitaet(p.stapelId, p.identityId), [p.stapelId, p.identityId]);
@@ -118,7 +123,7 @@ export function AgentFenster(p: AgentFensterProps) {
         data-fenster-ebene={ebene} data-agentfenster={p.ueberHud ? 'hud' : 'aus'} data-agentfenster-ebene={ebene}
         onPointerDown={aktiviere} onFocus={aktiviere}
         className={'main-assistant-window coordinator-info-window koordinator-dock-fenster floating-agent-window' + (chatGeladen ? ' mit-chat' : '')
-          + (p.ueberHud ? ' ueber-hud' : '') + (p.identityId ? '' : ' ohne-identitaet')}
+          + (p.ueberHud ? ' ueber-hud' : '') + (p.identityId ? '' : ' ohne-identitaet') + (zeigtRouter ? ' zeigt-router' : '')}
         tabIndex={-1} style={{ transform: 'translate(' + p.x + 'px,' + p.y + 'px)', zIndex: ebene }}>
         <header className="conversation-head coordinator-info-kopf" onPointerDown={startZiehen} onPointerMove={ziehen} onPointerUp={stopZiehen} onPointerCancel={stopZiehen}>
           <div className="agent-identity"><span aria-hidden="true">{p.kuerzel}</span><div><strong>{p.name}<AgentTaskMarke project={p.project} identityId={p.identityId ?? undefined} name={markenName} /><LaufHerkunftMarke project={p.project} identityId={p.identityId ?? undefined} name={markenName} /></strong><small title={p.zeileTitel}>{p.zeile}</small></div></div>
@@ -126,6 +131,11 @@ export function AgentFenster(p: AgentFensterProps) {
           <button type="button" title={p.schliessenTitel} onClick={p.onSchliessen}>{p.schliessenText}</button>
           {p.identityId && <HauptagentModellChip key={'modell:' + p.identityId} identityId={p.identityId} project={p.project} name={markenName} ort={p.ort ?? null} />}
         </header>
+        {p.identityId && router.stand && <div className="agentfenster-reiter" role="tablist">
+          <button type="button" role="tab" aria-selected={!zeigtRouter} onClick={() => setReiter('chat')}>Chat</button>
+          <button type="button" role="tab" aria-selected={zeigtRouter} onClick={() => setReiter('router')}>Auto-Router{router.stand.aktiv && <em>● an</em>}</button>
+        </div>}
+        {p.identityId && zeigtRouter && router.stand && <AutoRouterTab key={'router:' + p.identityId} identityId={p.identityId} name={p.name} stand={router.stand} onStand={router.setStand} />}
         {p.identityId ? <>
           {/* P22-T280: Steuerleiste wie die Hauptagent-Steuerung (Heartbeat), nicht im Kopf. */}
           <div className="koordinator-steuerung"><AgentHeartbeatRegler key={p.identityId} identityId={p.identityId} /></div>

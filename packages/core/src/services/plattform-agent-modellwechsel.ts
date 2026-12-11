@@ -427,6 +427,8 @@ export function spawnSperreNachStop(altPid: number | null, zeilen: Array<{ statu
 
 /** P22-T326 Fix 2: Schritt vor der Ausfuehrung (REST: API-Lauf beenden ueber beendeApiAuswahl); quelle fuer das Ablehnungs-Audit. */
 export interface ModellwechselOptionen { vorAusfuehrung?: () => Promise<Record<string, unknown>>; quelle?: string;
+  /** P30-T8: Anlass im Chat-Hinweis (Auto-Router); Standard 'Modellwahl'. */
+  anlass?: string;
   /** P22-T326 API-Rueckfall: startet nach gescheitertem Container-Start den vorherigen API-Lauf neu (REST: starteApiAuswahl). */
   nachFehlschlag?: (vorher: ApiVorher) => Promise<Record<string, unknown>> }
 
@@ -482,7 +484,7 @@ export async function wechslePlattformAgentModell(e: ModellwechselEingabe, akteu
     // P30-T7: Systemhinweis im Chat des Agenten (Verlauf der Identitaet); Kennung und Verlauf bleiben. Wirft nie.
     if (r.success === true && ziel.z) {
       const { schreibeWechselZeile } = await import('./hauptagent-verlauf.js');
-      await schreibeWechselZeile(ziel.z.identity_id, { von: vorher?.modell_bestaetigt ?? null, nach: String(e.modell), anlass: 'Modellwahl', runtime: String(e.runtime), modell: String(e.modell) });
+      await schreibeWechselZeile(ziel.z.identity_id, { von: vorher?.modell_bestaetigt ?? null, nach: String(e.modell), anlass: opt.anlass ?? 'Modellwahl', runtime: String(e.runtime), modell: String(e.modell) });
     }
     return r;
   } catch (err) {

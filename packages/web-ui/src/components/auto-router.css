@@ -1,0 +1,35 @@
+/* P30-T8: Reiter und Inhalt des Auto-Routers im Agentenfenster; Farben aus workspace-mock.css, eckig, Mono-Labels. */
+.agentfenster-reiter{display:flex;gap:2px;padding:0 12px;border-bottom:1px solid var(--border2)}
+.agentfenster-reiter button{padding:8px 10px;border:0;border-bottom:2px solid transparent;border-radius:0;background:none;color:var(--muted);font:700 9px "IBM Plex Mono",monospace;letter-spacing:.08em;text-transform:uppercase;cursor:pointer}
+.agentfenster-reiter button[aria-selected="true"]{border-bottom-color:var(--accent);color:var(--text)}
+.agentfenster-reiter em{margin-left:6px;color:var(--success);font-style:normal}
+.main-assistant-window.coordinator-info-window.koordinator-dock-fenster.zeigt-router{width:min(560px,calc(100vw - 32px));height:min(70vh,640px);display:flex;flex-direction:column;overflow:hidden}
+/* Chat bleibt gemountet (Entwurf), nur ausgeblendet. */
+.koordinator-dock-fenster.zeigt-router>:not(header):not(.agentfenster-reiter):not(.auto-router){display:none!important}
+.auto-router{flex:1;min-height:0;overflow:auto;padding:14px;color:var(--text);font-size:11px}
+.auto-router h4{margin:18px 0 4px;font-family:"Syne",sans-serif;font-size:13px}
+.auto-router p{margin:0 0 8px;color:var(--muted)}
+.auto-router small{display:block;color:var(--muted);font:10px/1.5 "IBM Plex Mono",monospace}
+.auto-router .ar-kopf{display:flex;align-items:center;gap:12px}
+.auto-router .ar-kopf strong{font-size:13px}
+.auto-router .ar-schalter{flex:0 0 auto;width:34px;height:18px;padding:2px;border:1px solid var(--border);border-radius:0;background:var(--soft);cursor:pointer}
+.auto-router .ar-schalter span{display:block;width:12px;height:12px;background:var(--faint)}
+.auto-router .ar-schalter.an{border-color:var(--accent)}
+.auto-router .ar-schalter.an span{margin-left:auto;background:var(--accent)}
+.auto-router .ar-zeile{display:flex;align-items:center;gap:10px;margin-bottom:4px;padding:8px 10px;border:1px solid var(--border);background:var(--panel)}
+.auto-router .ar-zeile>div{min-width:0}
+.auto-router .ar-zeile b{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.auto-router .ar-nr{color:var(--faint);font:700 10px "IBM Plex Mono",monospace}
+.auto-router .ar-knoepfe{display:flex;align-items:center;gap:4px;margin-left:auto}
+.auto-router .ar-knoepfe em{margin-right:6px;color:var(--success);font:700 8px "IBM Plex Mono",monospace;font-style:normal;letter-spacing:.08em;text-transform:uppercase}
+.auto-router .ar-knoepfe button{min-width:24px;padding:3px 6px;border:1px solid var(--border);border-radius:0;background:none;color:var(--text);cursor:pointer}
+.auto-router button:disabled{opacity:.45;cursor:default}
+.auto-router select,.auto-router .ar-zahl{padding:6px 8px;border:1px solid var(--border);border-radius:0;background:var(--panel);color:var(--text);font:inherit}
+.auto-router select{width:100%;margin-top:4px}
+.auto-router .ar-zahl{width:64px;padding:2px 6px}
+.auto-router .ar-regel{display:flex;align-items:center;gap:8px;padding:5px 0;cursor:pointer}
+.auto-router .ar-hinweis,.auto-router .ar-fehler{margin-top:10px;padding:8px 12px;border-left:2px solid var(--accent);background:var(--soft);color:var(--muted);line-height:1.55}
+.auto-router .ar-fehler{border-left-color:var(--danger);color:var(--danger)}
+.auto-router .ar-eintrag{display:flex;gap:10px;padding:6px 0;border-bottom:1px solid var(--border2)}
+.auto-router .ar-eintrag small{flex:0 0 96px}
+.auto-router .ar-eintrag.fehlgeschlagen span{color:var(--danger)}

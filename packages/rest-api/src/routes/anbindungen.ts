@@ -6,6 +6,7 @@
  *   GET  /api/anbindungen/container                    je Runtime-Container Ort, Laufzeit, RAM, Image, Anmeldung; dazu synapse-api
  *   POST /api/anbindungen/container/:runtime/neustart  nur mit Produkt-Schalter anbindungen_seite
  *   GET  /api/anbindungen/container/:runtime/logs      nur mit Produkt-Schalter anbindungen_seite, Ausgabe maskiert
+ *   GET|PUT /api/anbindungen/router/:identity_id       P30-T8: Auto-Router eines Agenten (Rechte wie die Agentensteuerung)
  * RECHTE: User, Koordinator von synapse, Hauptagent ohne API-Freigaben (core pruefeAnbindungRecht).
  * DEBUG: Schalter mit Quelle in jeder Antwort; fehlende Werte stehen als null mit Grund da, nie geraten.
  */
@@ -16,7 +17,9 @@ import {
   leseApiModelle, leseApiBudget, synapseModellId, getPool, WRAPPER_ZIEL_SQL, maskiereShellAntwort, ProfilVerwaltungFehler,
   leseAbgleichStand, leseAbgleichSchalter, fuehreAbgleichAus, abgleichTakt, ANBINDUNGEN_ABGLEICH_FUNKTION, registriereWorker, workerPausiert, meldeWorkerArbeit,
   leseAnbieterBudgets, leseBudgetSchalter, setzeAnbieterBudget,
+  leseRouter, setzeRouter, routerTakt,
 } from '@synapse/core';
+import { routerDienste } from '../services/anbindung-router-wechsel.js';
 import { abgleichQuellen } from '../services/anbindung-abgleich-quellen.js';
 import type { getAgentRuntimeManager } from '../services/agent-runtime/manager.js';
 import { runtimeZugriff } from '../services/agent-runtime/container-zugriff.js';
@@ -83,6 +86,31 @@ export async function anbindungenRoutes(fastify: FastifyInstance, deps: Anbindun
   const timer = setInterval(() => void takt().catch((error) => fastify.log.warn({ err: error }, 'anbindung_abgleich: Takt fehlgeschlagen')), 3_600_000);
   timer.unref();
   fastify.addHook('onClose', async () => clearInterval(timer));
+
+  // P30-T8: Auto-Router - jede Minute pruefen (Schalter AUS = nichts). Pausierbar als Worker anbindung_router.
+  const routerLauf = async () => {
+    if (workerPausiert('anbindung_router')) return { uebersprungen: 'pausiert' };
+    const ergebnisse = await routerTakt(routerDienste);
+    if (ergebnisse.some((e) => e.ergebnis === 'gewechselt')) meldeWorkerArbeit('anbindung_router');
+    return { ergebnisse };
+  };
+  registriereWorker({ name: 'anbindung_router', beschreibung: 'Auto-Router: Modellwechsel je Agent nach Kontingent, Preis und Budget', durchlauf: routerLauf });
+  const routerTimer = setInterval(() => void routerLauf().catch((error) => fastify.log.warn({ err: error }, 'anbindung_router: Takt fehlgeschlagen')), 60_000);
+  routerTimer.unref();
+  fastify.addHook('onClose', async () => clearInterval(routerTimer));
+
+  fastify.get<{ Params: { identity_id: string } }>('/api/anbindungen/router/:identity_id', async (request, reply) => {
+    try {
+      return { success: true, router: await leseRouter(await deps.akteur(request), request.params.identity_id) };
+    } catch (error) { return deps.fehler(reply, error); }
+  });
+
+  fastify.put<{ Params: { identity_id: string }; Body: { aktiv?: unknown; kette?: unknown; regeln?: unknown } }>('/api/anbindungen/router/:identity_id', async (request, reply) => {
+    try {
+      const b = request.body ?? {};
+      return { success: true, router: await setzeRouter(await deps.akteur(request), { identity_id: request.params.identity_id, aktiv: b.aktiv, kette: b.kette, regeln: b.regeln }) };
+    } catch (error) { return deps.fehler(reply, error); }
+  });
 
   // P30-T5: Budget je Anbieter.
   fastify.get('/api/anbindungen/budgets', async (request, reply) => {
