@@ -323,7 +323,7 @@ export type { WrapperStopZugriff, WrapperStopOptionen } from './services/wrapper
 export { sperreDbZugriff, dbZugriffGesperrt } from './db/client.js';
 export { pgWatcherDatenweg } from './watcher/datenweg.js';
 export type { WatcherDatenweg, PgFsZeile, PgFsLoeschZeile, PgFsSeiten } from './watcher/datenweg.js';
-export { setzeIgnoreRegelQuelle, ladeIgnoreRegelZeilen } from './watcher/ignore.js';
+export { setzeIgnoreRegelQuelle, ladeIgnoreRegelZeilen, ignoreLadevorgaenge, verwirfIgnoreCache } from './watcher/ignore.js';
 export type { IgnoreRegelZeile } from './watcher/ignore.js';
 export { speichereDateiInhalt, indexiereDateiInhalt } from './services/code.js';
 export { indexiereExtrahiertesDokument } from './services/documents.js';

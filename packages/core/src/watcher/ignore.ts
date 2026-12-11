@@ -145,6 +145,60 @@ const SPERR_AUSNAHMEN = ['!.env.example', '!.env.sample', '!.env.template', '!/p
  * ploetzlich gar nichts ignoriert wird.
  */
 export function loadGitignore(projectPath: string, project?: string): Ignore {
+  // P22-T347 (10.12.2026): EINE gemeinsame Quelle. Asset-Sync & Co. riefen diese Funktion PRO PFAD
+  // auf; jedes Mal Dateien lesen, Instanz bauen, loggen -> 62 GB daemon.log in 477 Rotationen
+  // (92 % '.gitignore geladen'). Jetzt: Instanz je (projectPath, project) wiederverwenden und nur
+  // neu bauen, wenn sich .gitignore/.synapseignore (mtime/Groesse) oder die DB-Regeln geaendert haben.
+  // Schalter: SYNAPSE_IGNORE_CACHE=0 baut wie frueher jedes Mal neu (nur zur Fehlersuche).
+  if (process.env.SYNAPSE_IGNORE_CACHE === '0') return baueIgnoreInstanz(projectPath, project);
+  const schluessel = `${projectPath}\u0000${project ?? ''}`;
+  const signatur = ignoreSignatur(projectPath, project);
+  const vorhanden = ignoreCache.get(schluessel);
+  if (vorhanden && vorhanden.signatur === signatur) return vorhanden.ig;
+  const ig = baueIgnoreInstanz(projectPath, project);
+  ignoreCache.set(schluessel, { signatur, ig });
+  return ig;
+}
+
+interface IgnoreCacheEintrag { signatur: string; ig: Ignore }
+const ignoreCache = new Map<string, IgnoreCacheEintrag>();
+let ignoreLadeZaehler = 0;
+
+function dateiStempel(datei: string): string {
+  try {
+    const st = fs.statSync(datei);
+    return `${st.mtimeMs}:${st.size}`;
+  } catch {
+    return '-';
+  }
+}
+
+/** Alles, wovon das Ergebnis von baueIgnoreInstanz abhaengt. Billig: zwei stat-Aufrufe, kein Lesen. */
+function ignoreSignatur(projectPath: string, project?: string): string {
+  const db = gepufferteIgnoreRegeln(project);
+  return [
+    dateiStempel(path.join(projectPath, '.gitignore')),
+    dateiStempel(path.join(projectPath, '.synapseignore')),
+    db === null ? 'null' : db.join('\n'),
+  ].join('\u0001');
+}
+
+/** P22-T347: Anzahl tatsaechlicher (Neu-)Ladevorgaenge seit Prozessstart (Test/Diagnose). */
+export function ignoreLadevorgaenge(): number {
+  return ignoreLadeZaehler;
+}
+
+/** P22-T347: gemeinsamen Ignore-Zwischenspeicher leeren (Tests, Pflege-Tool). */
+export function verwirfIgnoreCache(): void {
+  ignoreCache.clear();
+}
+
+/**
+ * Baut die Instanz wirklich (Dateien lesen, loggen). NUR ueber loadGitignore aufrufen –
+ * ein direkter Aufruf je Pfad war die Ursache von P22-T347.
+ */
+function baueIgnoreInstanz(projectPath: string, project?: string): Ignore {
+  ignoreLadeZaehler++;
   const ig = ignore();
 
   // Standard-Ignores hinzufuegen

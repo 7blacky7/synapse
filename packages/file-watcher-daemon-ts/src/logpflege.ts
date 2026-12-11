@@ -11,6 +11,8 @@
  *   - Geloescht werden nur ROTIERTE Dateien, deren JUENGSTER Eintrag mindestens AUFBEWAHRUNG_TAGE alt
  *     ist (mtime der Rotation = Zeitpunkt der letzten Zeile). Im laufenden Log wird nie etwas verworfen.
  *   - Aufbewahrung mindestens 30 Tage; SYNAPSE_LOG_AUFBEWAHRUNG_TAGE kann sie nur verlaengern.
+ *   - P22-T347: harte Gesamt-Obergrenze (SYNAPSE_LOG_GESAMT_MAX_MB, Standard 1024, 0 = aus) hat Vorrang
+ *     vor den 30 Tagen: darueber werden die aeltesten Rotationen geloescht.
  *
  * ROTATION: faellig, wenn das Log die Groessengrenze erreicht (SYNAPSE_LOG_MAX_MB, Standard 100) oder sein
  *   Inhalt an einem frueheren Kalendertag begann (taeglich). Verfahren copytruncate: Kopie nach
@@ -44,6 +46,8 @@ export interface LogpflegeOptionen {
   zustandsdatei?: string;
   maxBytes?: number;
   aufbewahrungTage?: number;
+  /** P22-T347: Obergrenze aller Logs inkl. Rotationen (Standard SYNAPSE_LOG_GESAMT_MAX_MB bzw. 1 GB; 0 = aus). */
+  maxGesamtBytes?: number;
   jetzt?: () => Date;
   /** true = nichts aendern, nur melden, was geschaehe. */
   nurAnzeigen?: boolean;
@@ -51,7 +55,7 @@ export interface LogpflegeOptionen {
 
 export interface LogpflegeErgebnis {
   rotiert: Array<{ datei: string; ziel: string; bytes: number; grund: 'groesse' | 'tag' }>;
-  geloescht: Array<{ datei: string; bytes: number; juengster_eintrag: string }>;
+  geloescht: Array<{ datei: string; bytes: number; juengster_eintrag: string; grund?: 'aufbewahrung' | 'gesamtgrenze' }>;
   uebersprungen: Array<{ datei: string; grund: string }>;
 }
 
@@ -210,6 +214,51 @@ export function logpflegeLauf(opt: LogpflegeOptionen = {}): LogpflegeErgebnis {
         }
       }
       ergebnis.geloescht.push({ datei: voll, bytes: rst.size, juengster_eintrag: rst.mtime.toISOString() });
+    }
+  }
+
+  // 3. P22-T347 (10.12.2026): harte Gesamt-Obergrenze, VORRANG vor der Aufbewahrung. Anlass: 477
+  //    Rotationen = 62 GB, Systemplatte voll, Daemon tot. Liegen laufende Logs + Rotationen ueber der
+  //    Grenze, werden die AELTESTEN Rotationen geloescht, bis die Summe wieder darunter liegt.
+  //    Laufende Logs werden nie angefasst. Schalter SYNAPSE_LOG_GESAMT_MAX_MB (Standard 1024, 0 = aus).
+  const gesamtMb = opt.maxGesamtBytes !== undefined
+    ? opt.maxGesamtBytes / (1024 * 1024)
+    : (process.env.SYNAPSE_LOG_GESAMT_MAX_MB !== undefined ? Number(process.env.SYNAPSE_LOG_GESAMT_MAX_MB) : 1024);
+  if (Number.isFinite(gesamtMb) && gesamtMb > 0) {
+    const grenze = gesamtMb * 1024 * 1024;
+    const schonWeg = new Set(ergebnis.geloescht.map((g) => g.datei));
+    let summe = 0;
+    const rotationen: Array<{ voll: string; bytes: number; mtimeMs: number; mtime: Date }> = [];
+    for (const datei of dateien) {
+      if (!imBereich(wurzel, datei)) continue;
+      try { summe += fs.statSync(datei).size; } catch { /* fehlt */ }
+      const verzeichnis = path.dirname(datei);
+      const muster = rotationsMuster(path.basename(datei));
+      let namen: string[] = [];
+      try { namen = fs.readdirSync(verzeichnis); } catch { /* fehlt */ }
+      for (const name of namen) {
+        if (!muster.test(name)) continue;
+        const voll = path.join(verzeichnis, name);
+        if (schonWeg.has(voll) || !imBereich(wurzel, voll)) continue;
+        try {
+          const rst = fs.lstatSync(voll);
+          if (!rst.isFile()) continue;
+          summe += rst.size;
+          rotationen.push({ voll, bytes: rst.size, mtimeMs: rst.mtimeMs, mtime: rst.mtime });
+        } catch { /* weg */ }
+      }
+    }
+    rotationen.sort((x, y) => x.mtimeMs - y.mtimeMs);
+    for (const r of rotationen) {
+      if (summe <= grenze) break;
+      if (!opt.nurAnzeigen) {
+        try { fs.unlinkSync(r.voll); } catch (err) {
+          ergebnis.uebersprungen.push({ datei: r.voll, grund: `Loeschen fehlgeschlagen: ${(err as Error).message}` });
+          continue;
+        }
+      }
+      summe -= r.bytes;
+      ergebnis.geloescht.push({ datei: r.voll, bytes: r.bytes, juengster_eintrag: r.mtime.toISOString(), grund: 'gesamtgrenze' });
     }
   }
 
