@@ -48,7 +48,9 @@ export function imageErlaubt(image: unknown): image is string {
 export function nameErlaubt(name: unknown): name is string {
   return typeof name === 'string' && /^synapse-runtime-[a-z0-9][a-z0-9-]{0,40}$/.test(name);
 }
-const runtimeErlaubt = (r: unknown): r is 'claude' | 'codex' => r === 'claude' || r === 'codex';
+// P29-T3: 'cli' = gemeinsamer Container synapse-runtime-cli (Claude+Codex, ein HOME unter <root>/cli).
+type KnotenRuntime = 'claude' | 'codex' | 'cli';
+const runtimeErlaubt = (r: unknown): r is KnotenRuntime => r === 'claude' || r === 'codex' || r === 'cli';
 
 let letzterStand: Record<string, unknown> | null = null;
 
@@ -96,8 +98,8 @@ export const dockerCli: DockerAufruf = (args, o = {}) => new Promise((resolve) =
 });
 
 /** Lokale Binds des Containers; die API kennt nur ihre logische Root (Label synapse.runtime-root). */
-export function lokaleRoot(runtime: 'claude' | 'codex'): string { return RUNTIME_KNOTEN_ROOT + '/' + runtime; }
-export function lokaleBinds(runtime: 'claude' | 'codex'): string[] {
+export function lokaleRoot(runtime: KnotenRuntime): string { return RUNTIME_KNOTEN_ROOT + '/' + runtime; }
+export function lokaleBinds(runtime: KnotenRuntime): string[] {
   const r = lokaleRoot(runtime);
   return [r + '/home:/root', r + '/projects:/projects', r + '/state:/state', r + '/attachments:/attachments'];
 }
@@ -114,7 +116,7 @@ export function fuerApi(info: Record<string, unknown>): Record<string, unknown> 
 }
 
 export interface AnlegeParameter {
-  runtime: 'claude' | 'codex'; name: string; image: string; logische_root: string;
+  runtime: KnotenRuntime; name: string; image: string; logische_root: string;
   memory_mb: number; cpu: number; pids: number; tmpfs_mb: number; cli_behalten: number;
 }
 
@@ -125,8 +127,10 @@ export function anlegeArgs(p: AnlegeParameter): string[] {
   const pids = Math.max(64, Math.min(MAX_PIDS, Math.trunc(p.pids) || 256));
   const tmpfs = Math.max(64, Math.min(MAX_TMPFS, Math.trunc(p.tmpfs_mb) || 256));
   const env = ['HOME=/root', 'SSL_CERT_FILE=/root/.local/share/ca-certificates.crt',
-    ...(p.runtime === 'claude' ? ['CLAUDE_CONFIG_DIR=/root/.claude', 'NODE_EXTRA_CA_CERTS=/root/.local/share/ca-certificates.crt'] : ['CODEX_HOME=/root/.codex']),
-    'SYNAPSE_DAEMON_PROFIL=runtime', 'SYNAPSE_RUNTIME_NAME=' + p.runtime, 'SYNAPSE_RUNTIME_CLI_AUTOUPDATE=0',
+    ...(p.runtime === 'cli'
+      ? ['CLAUDE_CONFIG_DIR=/root/.claude', 'NODE_EXTRA_CA_CERTS=/root/.local/share/ca-certificates.crt', 'CODEX_HOME=/root/.codex', 'SYNAPSE_RUNTIME_NAMES=claude,codex', 'SYNAPSE_RUNTIME_HOST=' + p.name]
+      : p.runtime === 'claude' ? ['CLAUDE_CONFIG_DIR=/root/.claude', 'NODE_EXTRA_CA_CERTS=/root/.local/share/ca-certificates.crt'] : ['CODEX_HOME=/root/.codex']),
+    'SYNAPSE_DAEMON_PROFIL=runtime', ...(p.runtime === 'cli' ? [] : ['SYNAPSE_RUNTIME_NAME=' + p.runtime]), 'SYNAPSE_RUNTIME_CLI_AUTOUPDATE=0',
     'SYNAPSE_RUNTIME_CLI_BEHALTEN=' + String(Math.max(0, Math.min(50, Math.trunc(p.cli_behalten) || 0)))];
   const labels = { 'synapse.agent-runtime': 'true', 'synapse.runtime': p.runtime, 'synapse.agent-role': 'main',
     'synapse.runtime-root': p.logische_root, 'synapse.runtime-image': 'agent-runtime', [KNOTEN_LABEL]: '1' };
@@ -137,7 +141,9 @@ export function anlegeArgs(p: AnlegeParameter): string[] {
     ...lokaleBinds(p.runtime).flatMap((b) => ['-v', b]),
     ...env.flatMap((e) => ['-e', e]),
     ...Object.entries(labels).flatMap(([k, v]) => ['--label', `${k}=${v}`]),
-    p.image];
+    p.image,
+    // P29-T3: gemeinsamer Container startet den Launcher statt runtime-main.
+    ...(p.runtime === 'cli' ? ['node', '/opt/synapse/current/dist/runtime-multi.js'] : [])];
 }
 
 /** Haken AUS: laufende eigene Container (Label synapse.runtime-knoten=1) stoppen. */

@@ -13,7 +13,8 @@ import { bilderFeld, neuerBildVerweisMerker } from './werkzeug-bilder.js';
 import { leseHauptagentSchalter, hauptagentIdentitaetsId, ausweisFuerStart, HAUPTAGENT_PROJEKT } from '@synapse/core';
 import { dauerhafterMainTurn } from './dauerhafter-main.js';
 import { altwegStartkontext } from './altweg-startkontext.js';
-import { istAgentRuntimeImage, leseRuntimeContainerGrenzen, runtimeContainerSpez, pruefeRuntimeServerFreigabe } from './runtime-container-spez.js';
+import { istAgentRuntimeImage, leseRuntimeContainerGrenzen, runtimeContainerSpez, pruefeRuntimeServerFreigabe, CLI_CONTAINER_NAME } from './runtime-container-spez.js';
+import { leseCliContainerSchalter } from '@synapse/core';
 import { beobachteRuntimeContainer, fuehreCliUpdateImContainerAus } from './runtime-beobachtung.js';
 import { leseCliModelleImContainer, type CliModellListe } from './cli-modelle.js';
 import { StatusStabilisierer } from './status-stabil.js';
@@ -861,7 +862,10 @@ export class ClaudeRuntimeDriver implements AgentRuntimeDriver {
       await this.zugriff.pruefeRootPersistenz(config.image, root);
       if (istAgentRuntimeImage(config.image)) {
         // P22-T58 (Nachtrag 5045840e): Agent-Runtime-Image wie U4 anlegen – sonst liefe im Container kein Daemon.
-        const neu = await this.zugriff.legeAn(runtimeContainerSpez(this.runtime,
+        // P29-T3: gemeinsamer CLI-Container (container_name der Runtime-Zeile = synapse-runtime-cli) nur bei Schalter cli_container_gemeinsam AN.
+        const gemeinsam = config.containerName === CLI_CONTAINER_NAME;
+        if (gemeinsam && !(await leseCliContainerSchalter()).aktiv) throw new Error('cli_container_gemeinsam AUS: gemeinsamer CLI-Container wird nicht angelegt (Rollback: container_name zurueck auf synapse-runtime-<rt>)');
+        const neu = await this.zugriff.legeAn(runtimeContainerSpez(gemeinsam ? 'cli' : this.runtime,
           { containerName: config.containerName, image: config.image, root, binds: persistentRuntimeBinds(root) }, await leseRuntimeContainerGrenzen()));
         return { name: config.containerName, id: neu.id };
       }
@@ -902,7 +906,7 @@ export class ClaudeRuntimeDriver implements AgentRuntimeDriver {
     const expectedBinds = persistentRuntimeBinds(validateRuntimeRoot(config.rootPath)).sort();
     const actualBinds = [...(info.HostConfig?.Binds ?? [])].sort();
     const owned = labels['synapse.agent-runtime'] === 'true'
-      && labels['synapse.runtime'] === this.runtime
+      && labels['synapse.runtime'] === (config.containerName === CLI_CONTAINER_NAME ? 'cli' : this.runtime)
       && labels['synapse.agent-role'] === 'main'
       && labels['synapse.runtime-root'] === config.rootPath
       // P22-T4 U4: der auf synapse-agent-runtime umgestellte Container (gleiche Labels/Binds, Label

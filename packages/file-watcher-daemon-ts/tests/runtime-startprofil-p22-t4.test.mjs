@@ -83,7 +83,12 @@ test('daemonHost: PC = os.hostname, Runtime = synapse-runtime-<name>, unbekannt 
   assert.equal(daemonHost({}), os.hostname());
   assert.equal(daemonHost({ SYNAPSE_RUNTIME_NAME: 'claude' }), 'synapse-runtime-claude');
   assert.equal(daemonHost({ SYNAPSE_RUNTIME_NAME: 'codex' }), 'synapse-runtime-codex');
-  assert.throws(() => daemonHost({ SYNAPSE_RUNTIME_NAME: 'gemini' }), /unbekannt/);
+  assert.throws(() => daemonHost({ SYNAPSE_RUNTIME_NAME: 'grok' }), /unbekannt/);
+  // P29-T3: gemeinsamer CLI-Container - Host-Override, gemini erlaubt
+  assert.equal(daemonHost({ SYNAPSE_RUNTIME_NAME: 'gemini' }), 'synapse-runtime-gemini');
+  assert.equal(daemonHost({ SYNAPSE_RUNTIME_NAME: 'codex', SYNAPSE_RUNTIME_HOST: 'synapse-runtime-cli' }), 'synapse-runtime-cli');
+  assert.equal(daemonHost({ SYNAPSE_RUNTIME_HOST: 'synapse-runtime-cli' }), os.hostname(), 'ohne Runtime-Name gilt der PC-Host');
+  assert.throws(() => daemonHost({ SYNAPSE_RUNTIME_NAME: 'codex', SYNAPSE_RUNTIME_HOST: 'evil' }), /ungueltig/);
   const r = spawnSync(process.execPath, ['-e', `import(${JSON.stringify(pathToFileURL(join(dist, 'daemon-jobs-api.js')).href)}).then(m=>console.log(m.DAEMON_API_ID))`],
     { env: { ...process.env, SYNAPSE_RUNTIME_NAME: 'codex' }, encoding: 'utf8' });
   assert.match(r.stdout.trim(), /^daemon-synapse-runtime-codex-\d+$/);

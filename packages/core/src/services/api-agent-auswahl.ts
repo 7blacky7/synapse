@@ -47,6 +47,8 @@ export { mitApiWahlSperre, versucheApiWahlSperre, apiBelegteIdentitaeten, OHNE_A
 // P22-T333: Schalter api_laufwahl_robust und die gemeinsame Sperr-Entscheidung.
 export { API_LAUFWAHL_ROBUST_FUNKTION, leseApiLaufwahlRobust, sperrendeApiWahlen } from './api-wahl-sperre.js';
 // P29-T8 Stufe 6b: Uebergabe des laufenden Agenten vor dem Wechsel (ueber dieses Barrel auch aus core/index.ts exportiert).
+// P29-T3: Schalter gemeinsamer CLI-Container (ueber dieses Barrel auch aus core/index.ts exportiert).
+export { CLI_CONTAINER_FUNKTION, leseCliContainerSchalter } from './cli-container-schalter.js';
 export { WECHSEL_UEBERGABE_FUNKTION, WECHSEL_UEBERGABE_FRIST_MS, WECHSEL_UEBERGABE_MARKE, leseWechselUebergabeSchalter, fordereAgentUebergabeAn, uebergabeAuftragText, type AgentUebergabeErgebnis } from './agent-uebergabe-anforderung.js';
 export async function schreibeApiLaufWahl(db: PoolClient, id: string, w: ApiLaufWahl | null): Promise<void> {
   await db.query(`UPDATE agent_identitaeten SET startrezept = CASE WHEN $2::jsonb IS NULL

@@ -78,6 +78,14 @@ RUN node /opt/synapse/app/dist/runtime-cli.js cli install claude "${CLAUDE_VERSI
       --basis /opt/synapse/cli-bundle --launcher-dir /tmp/kein-launcher --akteur image-build \
  && node /opt/synapse/app/dist/runtime-cli.js cli list --basis /opt/synapse/cli-bundle --launcher-dir /tmp/kein-launcher \
       > /opt/synapse/cli-bundle/inhalt.json
+# P29-T3: Gemini-CLI (aktuelle stabile Version, Build-Arg) fuer den gemeinsamen CLI-Container. cli-versionen.ts kennt
+# gemini noch nicht (Standard-CLI-Liste der Daemons bliebe sonst nicht unveraendert): Installation fest im Image,
+# Update = Image-Neubau. Anmeldung liegt im persistenten HOME (~/.gemini).
+ARG GEMINI_VERSION=latest
+RUN mkdir -p /opt/synapse/gemini-cli && cd /opt/synapse/gemini-cli \
+ && printf '{"name":"synapse-gemini-cli","private":true}\n' > package.json \
+ && CI=1 pnpm add --ignore-workspace --store-dir /tmp/pnpm-store "@google/gemini-cli@${GEMINI_VERSION}" \
+ && rm -rf /tmp/pnpm-store
 
 # ---------------------------------------------------------------------------
 # 3) Laufzeit-Image
@@ -93,6 +101,8 @@ ENV COREPACK_HOME=/opt/corepack COREPACK_ENABLE_DOWNLOAD_PROMPT=0
 RUN corepack enable && corepack prepare pnpm@${PNPM_VERSION} --activate
 COPY --from=build /out/app /opt/synapse/${SYNAPSE_REVISION}
 COPY --from=cli-bundle /opt/synapse/cli-bundle /opt/synapse/cli-bundle
+COPY --from=cli-bundle /opt/synapse/gemini-cli /opt/synapse/gemini-cli
+RUN ln -s /opt/synapse/gemini-cli/node_modules/.bin/gemini /usr/local/bin/gemini
 # P22-T194 (t223-Nachbesserung): managed-settings.json ruft nur den policyHelper auf. Ohne verwalteten Start
 # (runtime_synapse_mods AUS, Standard) gibt er eine leere managed Policy aus und die CLI startet wie bisher.
 # SYNAPSE_RUNTIME_MOD_POLICY=1 unten ist nur die Faehigkeit dieses Images, kein Schalter.
@@ -101,6 +111,7 @@ RUN ln -s /opt/synapse/${SYNAPSE_REVISION} /opt/synapse/current \
  && printf '%s\n' "${SYNAPSE_REVISION}" > /opt/synapse/REVISION \
  && ln -s /opt/synapse/current/dist/runtime-cli.js /usr/local/bin/synapse-runtime \
  && ln -s /opt/synapse/current/dist/runtime-main.js /usr/local/bin/synapse-runtime-daemon \
+ && ln -s /opt/synapse/current/dist/runtime-multi.js /usr/local/bin/synapse-runtime-multi \
  && ln -s /opt/synapse/current/node_modules/@synapse/agents/dist/runtime-mod-policy-helper.js /usr/local/bin/synapse-runtime-mod-policy
 ENV HOME=/root \
     PATH=/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \

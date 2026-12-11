@@ -188,6 +188,8 @@ export const RUNTIME_UEBERWACHUNG_EINSTELLUNGEN = {
   wiederbelebung_minuten: { art: 'zahl', standard: 10, min: 0, max: 1440 },
   ereignisse_tage: { art: 'zahl', standard: 30, min: 1, max: 365 },
   container_memory_mb: { art: 'zahl', standard: 2048, min: 512, max: 65536 },
+  // P29-T3: gemeinsames Speicherlimit des Containers synapse-runtime-cli (Schalter cli_container_gemeinsam) statt 2 x container_memory_mb.
+  container_memory_mb_cli: { art: 'zahl', standard: 4096, min: 512, max: 65536 },
   container_pids_limit: { art: 'zahl', standard: 256, min: 64, max: 4096 },
   container_tmpfs_mb: { art: 'zahl', standard: 256, min: 64, max: 4096 },
   cli_behalten: { art: 'zahl', standard: 4, min: 0, max: 50 },

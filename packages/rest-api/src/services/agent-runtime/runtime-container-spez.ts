@@ -58,21 +58,40 @@ export function istAgentRuntimeImage(image: string | null | undefined): boolean 
 }
 
 export type RuntimeContainerGrenzen = Pick<RuntimeUeberwachungWerte,
-  'container_memory_mb' | 'container_pids_limit' | 'container_tmpfs_mb' | 'cli_behalten'>;
+  'container_memory_mb' | 'container_pids_limit' | 'container_tmpfs_mb' | 'cli_behalten'> & { container_memory_mb_cli?: number };
 
 export async function leseRuntimeContainerGrenzen(): Promise<RuntimeContainerGrenzen> {
   return leseRuntimeUeberwachungWerte();
 }
 
+/** P29-T3 (Variante A): Namen der Runtimes im gemeinsamen CLI-Container (ein Daemon-Prozess je Name, ein HOME). */
+// Gemini: nur CLI im Image, noch kein Runtime-Treiber/Scope -> kein Daemon-Prozess.
+export const CLI_CONTAINER_RUNTIMES = ['claude', 'codex'] as const;
+export const CLI_CONTAINER_NAME = 'synapse-runtime-cli';
+export const CLI_CONTAINER_LAUNCHER = '/opt/synapse/current/dist/runtime-multi.js';
+
+/**
+ * P29-T3: 'cli' = EIN Container fuer Claude+Codex+Gemini (Schalter cli_container_gemeinsam). Gemeinsames, einstellbares
+ * Speicherlimit: c.memoryMb (Einstellwert container_memory_mb_cli) statt je Runtime ein festes Limit. Alle Anmeldungen liegen
+ * im selben persistenten HOME (.claude, .codex, .gemini); die Daemons melden sich ueber SYNAPSE_RUNTIME_HOST als ein Host.
+ */
 export function runtimeContainerSpez(
-  runtime: 'claude' | 'codex',
-  c: { containerName: string; image: string; root: string; binds: string[] },
+  runtime: 'claude' | 'codex' | 'cli',
+  c: { containerName: string; image: string; root: string; binds: string[]; memoryMb?: number },
   g: RuntimeContainerGrenzen,
 ): Docker.ContainerCreateOptions {
-  const speicher = g.container_memory_mb * 1024 * 1024;
+  const speicher = (runtime === 'cli' ? (c.memoryMb && c.memoryMb > 0 ? c.memoryMb : (g.container_memory_mb_cli ?? g.container_memory_mb)) : g.container_memory_mb) * 1024 * 1024;
+  const cliEnv = runtime === 'cli'
+    ? ['CLAUDE_CONFIG_DIR=/root/.claude', 'NODE_EXTRA_CA_CERTS=/root/.local/share/ca-certificates.crt', 'CODEX_HOME=/root/.codex',
+      'SYNAPSE_RUNTIME_NAMES=' + CLI_CONTAINER_RUNTIMES.join(','), 'SYNAPSE_RUNTIME_HOST=' + c.containerName]
+    : runtime === 'claude'
+      ? ['CLAUDE_CONFIG_DIR=/root/.claude', 'NODE_EXTRA_CA_CERTS=/root/.local/share/ca-certificates.crt']
+      : ['CODEX_HOME=/root/.codex'];
   return {
     name: c.containerName,
     Image: c.image,
+    // P29-T3: das Image startet runtime-main (ein Daemon); der gemeinsame Container startet den Launcher (ein Daemon je Runtime).
+    ...(runtime === 'cli' ? { Cmd: ['node', CLI_CONTAINER_LAUNCHER] } : {}),
     Labels: {
       'synapse.agent-runtime': 'true',
       'synapse.runtime': runtime,
@@ -83,11 +102,10 @@ export function runtimeContainerSpez(
     Env: [
       'HOME=/root',
       'SSL_CERT_FILE=/root/.local/share/ca-certificates.crt',
-      ...(runtime === 'claude'
-        ? ['CLAUDE_CONFIG_DIR=/root/.claude', 'NODE_EXTRA_CA_CERTS=/root/.local/share/ca-certificates.crt']
-        : ['CODEX_HOME=/root/.codex']),
+      ...cliEnv,
       'SYNAPSE_DAEMON_PROFIL=runtime',
-      'SYNAPSE_RUNTIME_NAME=' + runtime,
+      // Im gemeinsamen Container setzt der Launcher (runtime-multi) SYNAPSE_RUNTIME_NAME je Daemon-Prozess.
+      ...(runtime === 'cli' ? [] : ['SYNAPSE_RUNTIME_NAME=' + runtime]),
       // F5 (User 9faa5c9f): das CLI-Update entscheidet die API (fuehreCliUpdatesAus), nicht der Daemon im Container.
       'SYNAPSE_RUNTIME_CLI_AUTOUPDATE=0',
       'SYNAPSE_RUNTIME_CLI_BEHALTEN=' + String(g.cli_behalten),
