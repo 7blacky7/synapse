@@ -145,9 +145,9 @@ function istDaemonToken(row: AuthTokenRow): boolean {
   return row.kind === 'service' && (row.scope === 'daemon' || (typeof row.scope === 'string' && row.scope.startsWith('daemon:')));
 }
 
-type Pruefer = (request: FastifyRequest, reply: FastifyReply, host: unknown, daemonId: unknown) => Promise<{ host: string; daemonId: string } | null>;
+type Pruefer = (request: FastifyRequest, reply: FastifyReply, host: unknown, daemonId: unknown) => Promise<{ host: string; daemonId: string; tokenHash?: string } | null>;
 /** P22-T5: runtime gesetzt = Runtime-Daemon (Container); host = gebundener Container-Hostname wie beim PC. */
-type DaemonPrincipal = { host: string; daemonId: string; runtime?: RuntimeDaemonBindung };
+type DaemonPrincipal = { host: string; daemonId: string; tokenHash?: string; runtime?: RuntimeDaemonBindung };
 type PrueferMitRuntime = (request: FastifyRequest, reply: FastifyReply, host: unknown, daemonId: unknown) => Promise<DaemonPrincipal | null>;
 
 /**
@@ -225,7 +225,7 @@ function erstellePruefer(o: DaemonJobsRoutesOptionen, mitRuntime = false): Pruef
       reply.code(400).send({ success: false, error: 'daemon_id_ungueltig', message: 'daemon_id muss daemon-<host>-<pid> sein.' });
       return null;
     }
-    return { host: eigen, daemonId };
+    return { host: eigen, daemonId, tokenHash: row.token_hash };
   };
 }
 
@@ -257,7 +257,7 @@ export async function daemonJobsRoutes(fastify: FastifyInstance, optionen: Daemo
     message: 'Diese Daemon-Route ist fuer den Runtime-Daemon noch nicht freigegeben.' });
 
   // ── Shell ────────────────────────────────────────────────────────────────
-  fastify.get<{ Querystring: { host?: string; daemon_id?: string; projekte?: string; frei?: string; warte?: string } }>(
+  fastify.get<{ Querystring: { host?: string; daemon_id?: string; projekte?: string; frei?: string; warte?: string; teilprojekt_vertrag?: string } }>(
     '/api/daemon/shell/jobs',
     async (request, reply) => {
       const d = await pruefeDaemon(request, reply, request.query.host, request.query.daemon_id);
@@ -268,6 +268,7 @@ export async function daemonJobsRoutes(fastify: FastifyInstance, optionen: Daemo
       const abruf = await holeShellJobsFuerDaemon({
         daemonId: d.daemonId,
         host: d.host,
+        teilprojektTokenHash: request.query.teilprojekt_vertrag === '1' ? d.tokenHash : undefined,
         projekte: leseProjektListe(request.query.projekte),
         frei: Number.isFinite(frei) ? frei : 1,
         warteMs: warteMsAus(request.query.warte),

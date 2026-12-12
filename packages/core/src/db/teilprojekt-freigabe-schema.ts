@@ -15,4 +15,6 @@ CREATE TABLE IF NOT EXISTS teilprojekt_freigaben (
 );
 CREATE INDEX IF NOT EXISTS idx_teilprojekt_freigaben_ablauf ON teilprojekt_freigaben(gueltig_bis);
 CREATE INDEX IF NOT EXISTS idx_teilprojekt_freigaben_token ON teilprojekt_freigaben(daemon_token_hash);
+-- Die Kennzeichnung bleibt nach Ablauf oder Entzug bestehen. Der Job fällt nie in die normale Shell zurück.
+ALTER TABLE shell_jobs ADD COLUMN IF NOT EXISTS teilprojekt_freigabe_id UUID;
 `;

@@ -19,6 +19,8 @@
 
 import { aktuelleAgentIdentityId, loeseAgentZiel, aktuellerAgentAufruf } from './agent-bezug.js';
 import { randomUUID } from 'node:crypto';
+import type { PoolClient } from 'pg';
+import { bindeTeilprojektFreigabeAnJob, TeilprojektFreigabeFehler, type TeilprojektAkteur } from './teilprojekt-freigabe.js';
 import { leseProfilProduktSchalter } from './agent-profil-schalter.js';
 import { shellJobAnzeige, shellHistoryAnzeige, type ShellJobAnzeige } from './shell-job-anzeige.js';
 import {pruefeShellEinreihung,type ShellJobSicherung}from'./shell-einreihung-sicherung.js';
@@ -40,8 +42,12 @@ import {logStromSchalter,pruefeLogStromName,gleicheLogStromAbschlussAn} from './
 // P22-T243 (+P22-T208): volle Ausgabe in Teilen, gedeckelte Abrufe (Schalter shell_ausgabe_voll).
 import {shellAusgabeSchalter,speichereShellAusgabeText,schliesseShellAusgabeAb,istShellAusgabeMeta,leseShellAusgabeBereich,sucheShellAusgabe,shellAusgabeAnzeige,type ShellAusgabeAbschlussMeta,type ShellLogBereich,type ShellLogSuche,type ShellLogSucheOptionen} from './shell-ausgabe.js';
 
+export const TEILPROJEKT_JOB_BEFEHL = 'synapse-teilprojekt holen';
+
 export interface EnqueueArgs {
   log_strom?: string;
+  /** Nur aus geprüftem Serverkontext, nie aus ungeprüften Tool-Argumenten. */
+  teilprojekt?: { freigabeId: string; akteur: TeilprojektAkteur };
   bestaetigt?:ShellBestaetigung|null;
   /** P10-T73: Rueckfrage-Bestaetigung des aufrufenden Agenten (Pruefung beim Daemon). */
   bestaetigung?:ShellBestaetigungEingabe;
@@ -68,6 +74,7 @@ export interface ShellJobRow {
   id: string;
   project: string;
   target_hostname?: string | null;
+  teilprojekt_freigabe_id?: string | null;
   agent_id: string | null;
   owner_identity_id?: string | null;
   cancelled_by_identity_id?: string | null;
@@ -218,9 +225,13 @@ export async function enqueueShellJob(
   args: EnqueueArgs,
 ): Promise<{ id: string; stream_id: string; attached?: boolean; attached_to?: string | null; reused?: boolean; message?: string; hostname?: string }> {
   const pool = getPool();
+  const teilprojekt = args.teilprojekt;
+  if (teilprojekt && (args.target !== 'local' || !args.hostname || args.workspace != null || args.command !== TEILPROJEKT_JOB_BEFEHL)) {
+    throw new TeilprojektFreigabeFehler('freigabe_verboten', 403, 'Der Teilprojekt-Auftrag braucht einen expliziten lokalen Zielhost.');
+  }
   const ziel = await daemonProjektZiel(args.project, {
     hostname: args.hostname,
-    heartbeatPruefen: args.heartbeatPruefen,
+    heartbeatPruefen: teilprojekt ? true : args.heartbeatPruefen,
     actorIdentityId: aktuelleAgentIdentityId(args.project, args.agent_id),
   });
   const zielAntwort = ziel ? { hostname: ziel.hostname } : {};
@@ -241,7 +252,7 @@ export async function enqueueShellJob(
   const demaskierung=demaskRoh ? {...demaskRoh,...(aktuelleAgentIdentityId(args.project,args.agent_id) ? {actor_identity_id:aktuelleAgentIdentityId(args.project,args.agent_id)} : {})} : undefined;
   const sicherung=await pruefeShellEinreihung({...args,...(demaskierung?{demaskierung}:{})});
   const anfrage=sicherung.sicherung?await maskiereShellVorSpeichern(args.project,sicherung.sicherung):null;
-  const teilbar = !logStrom && sicherung.wiederverwendbar && args.force !== true && istTeilbar(args.command);
+  const teilbar = !teilprojekt && !logStrom && sicherung.wiederverwendbar && args.force !== true && istTeilbar(args.command);
   const execKey = teilbar
     ? execKeyFuer({
         project: args.project,
@@ -370,24 +381,45 @@ export async function enqueueShellJob(
     // Dann gibt es nichts mehr anzuhaengen: normal einreihen (unten, ohne Key).
   }
 
-  const res = await pool.query<{ id: string }>(
-    `INSERT INTO shell_jobs (project, command, cwd_relative, timeout_ms, tail_lines, stream_id, agent_id, sicherung, owner_identity_id, log_strom, target_hostname)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, $11)
+  const eintragen = (db: Pick<PoolClient, 'query'>) => db.query<{ id: string }>(
+    `INSERT INTO shell_jobs (project, command, cwd_relative, timeout_ms, tail_lines, stream_id, agent_id, sicherung, owner_identity_id, log_strom, target_hostname, teilprojekt_freigabe_id)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, $11, $12)
      RETURNING id`,
     [
       args.project,
       args.command,
       args.cwd_relative ?? null,
-      // timeout_ms ist seit SH-1 die HARTE OBERGRENZE des Jobs, nicht mehr die
-      // Frist bis zur Antwort. Der Default steigt deshalb von 30 s auf 3 h.
+      // timeout_ms ist seit SH-1 die HARTE OBERGRENZE des Jobs.
       args.timeout_ms ?? HARD_LIMIT_MS,
       args.tail_lines ?? 5,
       streamId,
       args.agent_id ?? null,
-      anfrage?JSON.stringify(anfrage):null, aktuelleAgentIdentityId(args.project, args.agent_id), logStrom, ziel?.hostname ?? null,
+      anfrage ? JSON.stringify(anfrage) : null,
+      aktuelleAgentIdentityId(args.project, args.agent_id),
+      logStrom,
+      ziel?.hostname ?? null,
+      teilprojekt?.freigabeId ?? null,
     ],
   );
-  return { id: res.rows[0].id, stream_id: streamId, ...zielAntwort };
+  if (!teilprojekt) {
+    const res = await eintragen(pool);
+    return { id: res.rows[0].id, stream_id: streamId, ...zielAntwort };
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const res = await eintragen(client);
+    const id = res.rows[0].id;
+    await bindeTeilprojektFreigabeAnJob(client, { ...teilprojekt, jobId: id });
+    await client.query('COMMIT');
+    return { id, stream_id: streamId, ...zielAntwort };
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    throw error;
+  } finally {
+    client.release();
+  }
 }
 
 /**
@@ -400,6 +432,7 @@ export async function claimPendingShellJob(
   project: string,
   daemonId: string,
   hostname?: string,
+  teilprojektTokenHash?: string,
 ): Promise<ShellJobRow | null> {
   const pool = getPool();
   const client = await pool.connect();
@@ -423,13 +456,18 @@ export async function claimPendingShellJob(
        )
        SELECT j.* FROM shell_jobs j CROSS JOIN ausfuehrer a
        WHERE j.project = $1 AND j.status = 'pending'
+         AND (j.teilprojekt_freigabe_id IS NULL OR ($4::text IS NOT NULL AND j.cancelled_at IS NULL AND EXISTS (
+           SELECT 1 FROM teilprojekt_freigaben f
+            WHERE f.id = j.teilprojekt_freigabe_id AND f.shell_job_id = j.id
+              AND f.zielhost = a.hostname AND f.daemon_token_hash = $4
+              AND f.gueltig_bis > statement_timestamp())))
          AND ((j.target_hostname = a.hostname AND EXISTS (SELECT 1 FROM lokale_hosts WHERE hostname=a.hostname))
            OR (j.target_hostname IS NULL AND NOT $3::boolean
              AND (($2::text IS NULL AND NOT EXISTS (SELECT 1 FROM lokale_hosts)) OR a.hostname=(SELECT hostname FROM einziger_host))))
        ORDER BY j.created_at ASC
        LIMIT 1
        FOR UPDATE OF j SKIP LOCKED`,
-      [project, hostname ?? null, accountsErzwungen()],
+      [project, hostname ?? null, accountsErzwungen(), teilprojektTokenHash ?? null],
     );
     if (res.rows.length === 0) {
       await client.query('ROLLBACK');

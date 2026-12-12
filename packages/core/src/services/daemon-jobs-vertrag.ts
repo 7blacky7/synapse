@@ -146,6 +146,8 @@ export async function projekteDesHosts(projekte: string[], host: string): Promis
 
 export interface DaemonAbrufOptionen {
   daemonId: string;
+  /** Ausschließlich vom authentifizierten PC-Abruf, wenn er den Teilprojekt-Vertrag unterstützt. */
+  teilprojektTokenHash?: string;
   host: string;
   projekte: string[];
   warteMs: number;
@@ -207,7 +209,7 @@ export async function holeShellJobsFuerDaemon(o: DaemonAbrufOptionen & { frei: n
         weiter = false;
         for (const projekt of projekte) {
           if (jobs.length >= frei || o.istGeschlossen()) break;
-          const job = await claimPendingShellJob(projekt, o.daemonId, o.host);
+          const job = await claimPendingShellJob(projekt, o.daemonId, o.host, o.teilprojektTokenHash);
           if (job) { jobs.push(job); weiter = true; }
         }
       }

@@ -9,7 +9,7 @@ import {
 
 type Db = Pick<PoolClient, 'query'>;
 type Ausweis = Pick<BestaetigterAufrufKontext, 'identity_id' | 'context_epoch' | 'project'>;
-interface GepruefterAkteur { ausweis: Ausweis; accountId: string }
+export interface TeilprojektAkteur { ausweis: Ausweis; accountId: string }
 interface GeprueftesZiel { projekt: string; hostname: string }
 interface GepruefterDaemon { hostname: string; daemonId: string; tokenHash: string }
 interface Quellenachweis { quellprojekt: string; heimatprojekt: string; identity_id: string; account_id: string }
@@ -20,8 +20,8 @@ const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 
 export class TeilprojektFreigabeFehler extends Error {
   constructor(readonly code: 'freigabe_verboten' | 'freigabe_ziel_nicht_eindeutig' | 'teilprojekt_leer' | 'pfad_nicht_freigegeben',
-    readonly httpStatus: number) {
-    super(code);
+    readonly httpStatus: number, message = code as string) {
+    super(message);
     this.name = 'TeilprojektFreigabeFehler';
   }
 }
@@ -36,7 +36,7 @@ function bestandBeiAltemKontobetrieb() {
 
 /** Nur ein bestätigter Ausweis im Quellprojekt und ein zuvor geprüftes Shell-Ziel dürfen hierher gelangen. */
 export async function erstelleTeilprojektFreigabe(o: {
-  quellprojekt: string; ziel: GeprueftesZiel; akteur: GepruefterAkteur; auswahl: TeilprojektAuswahl;
+  quellprojekt: string; ziel: GeprueftesZiel; akteur: TeilprojektAkteur; auswahl: TeilprojektAuswahl;
 }, pruefeQuellzugang: PruefeQuellzugang, db: Db = getPool()) {
   const {quellprojekt, ziel, akteur, auswahl} = o;
   const {ausweis, accountId} = akteur;
@@ -77,7 +77,7 @@ export async function erstelleTeilprojektFreigabe(o: {
 
 /** Im selben DB-Client und derselben Transaktion wie das Einreihen des frischen Shell-Jobs aufrufen. */
 export async function bindeTeilprojektFreigabeAnJob(db: Db, o: {
-  freigabeId: string; jobId: string; akteur: GepruefterAkteur;
+  freigabeId: string; jobId: string; akteur: TeilprojektAkteur;
 }): Promise<void> {
   const {freigabeId, jobId, akteur: {ausweis, accountId}} = o;
   pruefeId(freigabeId);
@@ -85,7 +85,7 @@ export async function bindeTeilprojektFreigabeAnJob(db: Db, o: {
   const r = await db.query(`
     UPDATE teilprojekt_freigaben f SET shell_job_id = j.id
       FROM shell_jobs j, agent_identitaeten i, auth_accounts a
-     WHERE f.id = $1 AND j.id = $2 AND f.shell_job_id IS NULL
+     WHERE f.id = $1 AND j.id = $2 AND j.teilprojekt_freigabe_id = f.id AND f.shell_job_id IS NULL
        AND f.identity_id = $3 AND f.context_epoch = $4 AND f.account_id = $5
        AND i.id = f.identity_id AND i.context_epoch = f.context_epoch AND i.status = 'aktiv' AND i.project = $6
        AND a.id = f.account_id AND NOT a.gesperrt AND COALESCE(i.account_id, $7::uuid) = a.id
@@ -104,7 +104,7 @@ async function leseGebundeneAuswahl(
   const {rows} = await db.query<GebundeneAuswahl>(`
     SELECT f.id, f.quellprojekt, i.project AS heimatprojekt, f.identity_id, f.account_id, f.eintraege
       FROM teilprojekt_freigaben f
-      JOIN shell_jobs j ON j.id = f.shell_job_id
+      JOIN shell_jobs j ON j.id = f.shell_job_id AND j.teilprojekt_freigabe_id = f.id
       JOIN agent_identitaeten i ON i.id = f.identity_id
       JOIN auth_accounts a ON a.id = f.account_id
       JOIN auth_tokens t ON t.token_hash = f.daemon_token_hash

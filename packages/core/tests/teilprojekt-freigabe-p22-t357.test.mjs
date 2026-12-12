@@ -3,6 +3,8 @@ import {after, before, test} from 'node:test';
 import {randomUUID} from 'node:crypto';
 import {createRequire} from 'node:module';
 import {readFile} from 'node:fs/promises';
+import {mitLesePool} from '../dist/db/client.js';
+import {claimPendingShellJob, enqueueShellJob, TEILPROJEKT_JOB_BEFEHL} from '../dist/services/shell-queue.js';
 import {TEILPROJEKT_FREIGABE_SCHEMA_SQL} from '../dist/db/teilprojekt-freigabe-schema.js';
 import {
   bindeTeilprojektFreigabeAnJob, erstelleTeilprojektFreigabe,
@@ -32,7 +34,10 @@ before(async () => {
     CREATE TEMP TABLE agent_identitaeten (id text PRIMARY KEY, project text, status text, context_epoch int, account_id uuid);
     CREATE TEMP TABLE daemon_restore_host_bindings (token_hash text PRIMARY KEY, hostname text);
     CREATE TEMP TABLE projects (name text, enabled boolean, hostname text, path text);
-    CREATE TEMP TABLE shell_jobs (id uuid PRIMARY KEY, project text, status text, target_hostname text, claimed_by text, cancelled_at timestamptz);
+    CREATE TEMP TABLE shell_jobs (LIKE public.shell_jobs INCLUDING ALL);
+    CREATE TEMP TABLE daemon_host_heartbeats (project text, hostname text, last_seen timestamptz);
+    CREATE TEMP TABLE daemon_heartbeats (project text, hostname text, last_seen timestamptz);
+    INSERT INTO daemon_host_heartbeats VALUES ('ausfuehrung','mac-test',clock_timestamp());
     CREATE TEMP TABLE code_files (project text, file_path text, content text, deleted_at timestamptz, PRIMARY KEY(project, file_path));
     CREATE TEMP TABLE asset_files (project text, file_path text, deleted_at timestamptz, PRIMARY KEY(project, file_path));
   `);
@@ -55,9 +60,10 @@ before(async () => {
 
 after(async () => db.end());
 
-async function job(hostname = daemon.hostname) {
+async function job(hostname = daemon.hostname, freigabeId = null) {
   const id = randomUUID();
-  await db.query("INSERT INTO shell_jobs (id,project,status,target_hostname) VALUES ($1,'ausfuehrung','pending',$2)", [id, hostname]);
+  await db.query("INSERT INTO shell_jobs (id,project,command,status,target_hostname,teilprojekt_freigabe_id) VALUES ($1,'ausfuehrung','fixture','pending',$2,$3)",
+    [id, hostname, freigabeId]);
   return id;
 }
 
@@ -77,17 +83,18 @@ test('Freigabe setzt Quellrecht und eindeutigen Ziel-Token voraus', async () => 
 
 test('Nur derselbe Ausweis kann an einen passenden frischen Job binden', async () => {
   const {freigabe_id: freigabeId} = await erstelleTeilprojektFreigabe(eingabe, quellzugang, db);
-  const jobId = await job();
-  const andererHost = await job('fremd');
+  const jobId = await job(daemon.hostname, freigabeId);
+  const andererHost = await job('fremd', freigabeId);
   await assert.rejects(bindeTeilprojektFreigabeAnJob(db, {freigabeId, jobId, akteur: andererAkteur}), {code: 'freigabe_verboten'});
   await assert.rejects(bindeTeilprojektFreigabeAnJob(db, {freigabeId, jobId: andererHost, akteur}), {code: 'freigabe_verboten'});
   await bindeTeilprojektFreigabeAnJob(db, {freigabeId, jobId, akteur});
-  await assert.rejects(bindeTeilprojektFreigabeAnJob(db, {freigabeId, jobId: await job(), akteur}), {code: 'freigabe_verboten'});
+  await assert.rejects(bindeTeilprojektFreigabeAnJob(db, {freigabeId, jobId: await job(daemon.hostname, freigabeId), akteur}),
+    {code: 'freigabe_verboten'});
 });
 
 test('Abruf gilt für aktiven Claim, gebundenen Token und gespeicherten Pfad', async () => {
   const {freigabe_id: freigabeId} = await erstelleTeilprojektFreigabe(eingabe, quellzugang, db);
-  const jobId = await job();
+  const jobId = await job(daemon.hostname, freigabeId);
   await bindeTeilprojektFreigabeAnJob(db, {freigabeId, jobId, akteur});
   const manifest = (wer = daemon, id = jobId, zugang = quellzugang) => leseTeilprojektManifestFuerJob(id, wer, zugang, db);
   await assert.rejects(manifest(), {code: 'freigabe_verboten'});
@@ -101,4 +108,36 @@ test('Abruf gilt für aktiven Claim, gebundenen Token und gespeicherten Pfad', a
   await assert.rejects(leseTeilprojektBytesFuerJob(jobId, 'fremd.ts', daemon, quellzugang, db), {code: 'pfad_nicht_freigegeben'});
   await db.query('UPDATE teilprojekt_freigaben SET gueltig_bis = clock_timestamp() WHERE id=$1', [freigabeId]);
   await assert.rejects(manifest(), {code: 'freigabe_verboten'});
+});
+
+test('Shell-Einreihung bindet atomar, Claim benötigt Token und Freigabe', async () => {
+  await db.query("UPDATE shell_jobs SET status='done' WHERE status='pending'");
+  const verbindung = {
+    query: (...args) => db.query(...args),
+    connect: async () => ({query: (...args) => db.query(...args), release() {}}),
+  };
+  await mitLesePool(verbindung, async () => {
+    const args = {project: eingabe.ziel.projekt, hostname: daemon.hostname, target: 'local', command: TEILPROJEKT_JOB_BEFEHL};
+    const anzahl = async () => (await db.query('SELECT count(*)::int AS n FROM shell_jobs')).rows[0].n;
+    const vorher = await anzahl();
+    await assert.rejects(enqueueShellJob({...args, teilprojekt: {freigabeId: randomUUID(), akteur}}), {code: 'freigabe_verboten'});
+    assert.equal(await anzahl(), vorher, 'fehlgeschlagene Bindung hinterlässt keinen Job');
+
+    const {freigabe_id: freigabeId} = await erstelleTeilprojektFreigabe(eingabe, quellzugang, db);
+    const {id} = await enqueueShellJob({...args, teilprojekt: {freigabeId, akteur}});
+    assert.equal((await db.query('SELECT shell_job_id FROM teilprojekt_freigaben WHERE id=$1', [freigabeId])).rows[0].shell_job_id, id);
+
+    const claim = token => claimPendingShellJob(args.project, daemon.daemonId, daemon.hostname, token);
+    assert.equal(await claim(undefined), null, 'Alt-Daemon ohne Teilprojekt-Vertrag');
+    assert.equal(await claim('anderer-token'), null, 'anderer Token auf demselben Host');
+    assert.equal((await claim(daemon.tokenHash))?.id, id);
+
+    const {freigabe_id: verfallen} = await erstelleTeilprojektFreigabe(eingabe, quellzugang, db);
+    await enqueueShellJob({...args, teilprojekt: {freigabeId: verfallen, akteur}});
+    await db.query('DELETE FROM teilprojekt_freigaben WHERE id=$1', [verfallen]);
+    assert.equal(await claim(daemon.tokenHash), null, 'entzogene Freigabe fällt nicht in die normale Queue zurück');
+
+    const normal = await enqueueShellJob({...args, command: 'echo fixture', force: true});
+    assert.equal((await claim(undefined))?.id, normal.id, 'gewöhnlicher Job bleibt für Alt-Daemons verfügbar');
+  });
 });
