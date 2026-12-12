@@ -115,6 +115,7 @@ export const SCHALTER_WIRKUNG: Readonly<Record<string, string>> = {
   api_verlauf_hauptverlauf: 'API-Laufzeiten schreiben ihren Turn zusaetzlich in hauptagent_verlauf.',
   anbindungen_freigaben: 'Account-weite Freigaben je Anbieter/Modell (anbindung-freigaben.ts); Einzelfreigabe je Agent nur noch Limit/Verbot.',
   anbindungen_budget: 'Zusaetzliches Budget je API-Anbieter in der Reservierung; Warnungen und Preishinweise an die User-Inbox (anbindung-budget.ts).',
+  blender_bruecke: 'Blender-Bruecke Stufe 0 (blender-bruecke.ts): info/vorschau/export auf .blend/.fbx/.glb u. a. im Container synapse-blender, ohne Netz, mit Zeit- und Groessenlimit; Ausgaben als Asset unter _blender/. AUS = keine Ausfuehrung.',
   anbindungen_container_ansicht: 'Web-UI: neuer Dialog Container hinzufuegen (ein gemeinsamer Container mit mehreren CLIs, Aktionsleiste je Zustand); AUS = bisherige Ansicht (CodexRuntimeControl je CLI).',
 
   anbindungen_abgleich: 'Takt (hoechstens alle 24 h) und Knopf: Modelle/Preise/Guthaben je Anbieter abfragen und mit Verlauf speichern (anbindung-abgleich.ts).',

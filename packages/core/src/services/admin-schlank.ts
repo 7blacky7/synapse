@@ -64,6 +64,7 @@ export const PROFIL_SCHALTER_ZWECK: Readonly<Record<string, string>> = {
   api_verlauf_hauptverlauf: 'API-Agenten schreiben ihren Turn in den gemeinsamen Verlauf (Standard AUS bis Abnahme).',
   anbindungen_freigaben: 'Account-weite Modellfreigaben: freigeschaltet gilt fuer alle Agenten (Standard AUS bis Abnahme).',
   anbindungen_seite: 'Seite Anbindungen mit Container-Neustart und -Logs (Standard AUS bis Abnahme).',
+  blender_bruecke: 'Blender-Bruecke: feste Operationen info/vorschau/export auf Projekt-Assets im Container (Standard AUS, nur ausdruecklich).',
   anbindungen_container_ansicht: 'Neuer Dialog Container hinzufuegen: ein gemeinsamer Container mit mehreren CLIs, klare Aktionen je Zustand (Standard AUS, alte Ansicht bleibt).',
   api_venice_direkt: 'Venice.ai als API-Anbieter (Standard AUS).',
   cli_katalog: 'CLI-Katalog: weitere Coding-Agent-CLIs je Container installieren (Standard AUS).',
