@@ -84,8 +84,8 @@ test('Shell und Spezialisten eines doppelt gebundenen Projekts bleiben beim Ziel
     assert.equal(await isDaemonAliveForProject(project, hostA), true);
     assert.equal(await isDaemonAliveForProject(project, hostB), false);
     await pool.query(
-      `INSERT INTO agent_identitaeten (id, project, agent_id, rolle, status, start_ort, start_ziel, start_ort_quelle)
-       VALUES ($1,$2,$3,'subagent','aktiv','daemon',$4,'specialist_jobs:claim')`,
+      `INSERT INTO agent_identitaeten (id, project, agent_id, name, rolle, status, start_ort, start_ziel, start_ort_quelle)
+       VALUES ($1,$2,$3,$3,'subagent','aktiv','daemon',$4,'specialist_jobs:claim')`,
       [identitaet, project, 'test-agent', hostB],
     );
     const actor = { art: 'identity', identity_id: identitaet, project, agent_id: 'test-agent' };
