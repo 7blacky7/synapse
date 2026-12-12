@@ -573,8 +573,11 @@ export async function getFunctions(
   const conditions: string[] = ['cs.project = $1', "cs.symbol_type = 'function'"];
 
   if (filePath) {
+    // Teilpfade im schmalen Dateikatalog auflösen, damit der Symbolindex exakte Pfade erhält.
     params.push(`%${filePath}%`);
-    conditions.push(`cs.file_path LIKE $${params.length}`);
+    conditions.push(`cs.file_path = ANY(ARRAY(
+      SELECT pf.file_path FROM code_files pf WHERE pf.project = $1 AND pf.file_path LIKE $${params.length}
+    ))`);
   }
   if (name) {
     params.push(`%${name}%`);
@@ -601,8 +604,8 @@ export async function getFunctions(
        parent.name AS parent_name,
        COUNT(cr.id) AS usage_count
      FROM code_symbols cs
-     LEFT JOIN code_symbols parent ON parent.id = cs.parent_symbol
-     LEFT JOIN code_references cr ON cr.symbol_id = cs.id
+     LEFT JOIN code_symbols parent ON parent.id = cs.parent_symbol AND parent.project = cs.project
+     LEFT JOIN code_references cr ON cr.symbol_id = cs.id AND cr.project = cs.project
      WHERE ${where}
      GROUP BY cs.id, cs.file_path, cs.name, cs.line_start, cs.line_end,
               cs.params, cs.return_type, cs.is_exported, parent.name
@@ -1579,8 +1582,12 @@ export async function fullTextSearchCode(
   // ein vollstaendiger Pfad — dieselbe Semantik wie bei functions/symbols/calls.
   let pfadFilter = '';
   if (filePath) {
+    // Bei einer Pfadsuche nur die passenden Dateien für die Volltextprüfung laden.
     params.push(`%${filePath}%`);
-    pfadFilter = `AND file_path LIKE $${params.length}`;
+    pfadFilter = `AND file_path = ANY(ARRAY(
+      SELECT pf.file_path FROM code_files pf
+      WHERE pf.project = $1 AND NOT pf.ignored AND pf.file_path LIKE $${params.length}
+    ))`;
   }
   params.push(limit);
 

@@ -326,15 +326,19 @@ async function runWrapperMode(apiKey: string): Promise<void> {
 
     // Auto-Handoff-Check: bei Korridor → mcp__synapse__thought trigger_respawn aufrufen
     // (P14 — KEIN direkter Marker-Write mehr im WRAPPER_MODE)
-    const ctxPct = ((totalInput + totalOutput) / model.contextWindow) * 100;
-    if (!handoffWarned && totalInput + totalOutput >= handoffTokens) {
+    const genutzteTokens = totalInput + totalOutput;
+    if (!handoffWarned && genutzteTokens >= handoffTokens) {
       handoffWarned = true;
+      const kontextfenster = model.contextWindow;
+      const handoffStand = typeof kontextfenster === 'number' && kontextfenster > 0
+        ? `Context ${Math.round((genutzteTokens / kontextfenster) * 100)}%`
+        : `${genutzteTokens} Tokens`;
       try {
         await bridge.dispatch('thought', {
           action: 'add',
           project: env.projectName,
           source: env.agentName,
-          content: `AUTO-HANDOFF: Context ${Math.round(ctxPct)}% erreicht (Korridor ab ${handoffTokens} Tokens)`,
+          content: `AUTO-HANDOFF: ${handoffStand} erreicht (Korridor ab ${handoffTokens} Tokens)`,
           tags: ['auto-handoff'],
           trigger_respawn: true,
         });
