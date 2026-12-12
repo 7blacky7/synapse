@@ -666,8 +666,12 @@ type apiServiceTokenResponse struct {
 // hiermit ohne Vorwissen selbst verbinden.
 func apiHoleServiceToken(code, label string) (apiServiceTokenResponse, error) {
 	var r apiServiceTokenResponse
-	body := map[string]string{"code": code, "label": label}
-	_, err := apiRequestBody(http.MethodPost, "/api/auth/service-token", body, &r)
+	hostname, err := os.Hostname()
+	if err != nil || hostname == "" {
+		return r, fmt.Errorf("Lokaler Rechnername für die Daemon-Bindung nicht ermittelbar")
+	}
+	body := map[string]string{"code": code, "label": label, "hostname": hostname}
+	_, err = apiRequestBody(http.MethodPost, "/api/auth/service-token", body, &r)
 	if err != nil {
 		return r, err
 	}

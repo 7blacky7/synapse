@@ -1,10 +1,12 @@
 /** A10: explicit restore contract beside legacy init, host identity from existing auth. */
 import type {FastifyInstance,FastifyRequest,FastifyReply} from 'fastify';
 import {ProjectRestoreService,ProjectRestoreError,API_CONTRACT_HEADER,apiCapabilitiesForClient,HostLoesenFehler,VirtuellesProjektFehler,projektHostLoesen,claimHostLoesungen,schliesseHostLoesung,mitUserHerkunft} from '@synapse/core';
-import {validateToken,type AuthTokenRow} from '../services/auth.js';
-export interface ProjectRestoreRoutesDeps {service?:ProjectRestoreService;validateToken?:typeof validateToken}
+import {validateToken,verifyTotp,type AuthTokenRow} from '../services/auth.js';
+import {DAEMON_HOSTBINDUNG_PFAD,istPcDaemonScope} from '../services/daemon-host-auth.js';
+export interface ProjectRestoreRoutesDeps {service?:ProjectRestoreService;validateToken?:typeof validateToken;verifyTotp?:typeof verifyTotp}
 export async function registerProjectRestoreRoutes(f:FastifyInstance,o:ProjectRestoreRoutesDeps={}){
  const service=o.service??new ProjectRestoreService(),validate=o.validateToken??validateToken;
+ const pruefeTotp=o.verifyTotp??verifyTotp;
  async function identity(req:FastifyRequest):Promise<AuthTokenRow>{
   const text=/^Bearer\s+(.+)$/i.exec(String(req.headers.authorization??''))?.[1];
   const auth=text?await validate(text):null;
@@ -13,7 +15,7 @@ export async function registerProjectRestoreRoutes(f:FastifyInstance,o:ProjectRe
   return auth;
  }
  function daemon(auth:AuthTokenRow){
-  return auth.kind==='service'&&(auth.scope==='daemon'||auth.scope?.startsWith('daemon:'));
+  return auth.kind==='service'&&istPcDaemonScope(auth.scope);
  }
  // P9-T30 (Nachbesserung): User = Web-UI-Sitzung des Users (session ohne scope; wie user-post P10-T41).
  function webUiUser(auth:AuthTokenRow){return auth.kind==='session'&&auth.scope===null;}
@@ -35,12 +37,17 @@ export async function registerProjectRestoreRoutes(f:FastifyInstance,o:ProjectRe
    throw e;
   }
  }
- f.get('/api/project-init/restore/host-binding',(req,reply)=>run(reply,async()=>{
+ f.get(DAEMON_HOSTBINDUNG_PFAD,(req,reply)=>run(reply,async()=>{
   const auth=await identity(req);if(!daemon(auth))throw new ProjectRestoreError('daemon_host_erforderlich',403);
   return {success:true,hostname:await service.daemonHost(auth.token_hash)};
  }));
- f.post<{Body:{hostname:string}}>('/api/project-init/restore/host-binding',(req,reply)=>run(reply,async()=>{
+ f.post<{Body:{hostname:string;code?:string}}>(DAEMON_HOSTBINDUNG_PFAD,(req,reply)=>run(reply,async()=>{
   const auth=await identity(req);if(!daemon(auth))throw new ProjectRestoreError('daemon_host_erforderlich',403);
+  const bestehend=await service.daemonHost(auth.token_hash);
+  if(!bestehend){
+   const code=typeof req.body?.code==='string'?req.body.code.trim():'';
+   if(!code||!(await pruefeTotp(code,req.socket.remoteAddress??'unbekannt','daemon_host')))throw new ProjectRestoreError('totp_erforderlich',403);
+  }
   return {success:true,hostname:await service.bindDaemonHost(auth.token_hash,req.body?.hostname)};
  }));
  f.post<{Params:{project:string};Body:{hostname?:string}}>('/api/projects/:project/restore-existing',(req,reply)=>run(reply,async()=>{

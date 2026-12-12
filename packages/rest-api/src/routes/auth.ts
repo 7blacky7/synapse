@@ -23,7 +23,7 @@
  */
 
 import { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
-import { getPool } from '@synapse/core';
+import { getPool, istGueltigerHost } from '@synapse/core';
 import { validateNodeId } from '../services/embedding-nodes.js';
 import {
   isTotpConfirmed,
@@ -41,6 +41,8 @@ import {
   SERVICE_TOKEN_TTL_MS,
   type AuthTokenRow,
 } from '../services/auth.js';
+import { daemonHostFuerToken, istPcDaemonScope } from '../services/daemon-host-auth.js';
+import { merkeAuthAusgabe, merkeAuthScope } from '../middleware/auth-scope-beobachtung.js';
 
 const SESSION_COOKIE = 'synapse_session';
 
@@ -130,6 +132,7 @@ async function requireUserSession(request: FastifyRequest, reply: FastifyReply) 
       error: { code: 'unauthorized', message: 'Gültige User-Session als Bearer-Token erforderlich.' },
     });
   }
+  merkeAuthScope(request, session);
   if (session.kind !== 'session' || session.scope !== null || session.client_id !== null) {
     return reply.code(403).send({
       success: false,
@@ -151,9 +154,11 @@ export async function authRoutes(fastify: FastifyInstance): Promise<void> {
     const token = currentToken(request);
     if (token) {
       const row = await validateToken(token);
-      // Fuer die Web-UI gelten access/session/service als "eingeloggt".
-      authenticated =
-        !!row && (row.kind === 'access' || row.kind === 'session' || row.kind === 'service');
+      if (row) {
+        merkeAuthScope(request, row);
+        authenticated = (row.kind === 'access' || row.kind === 'session' || row.kind === 'service')
+          && (!istPcDaemonScope(row.scope) || !!(await daemonHostFuerToken(row.token_hash)));
+      }
     }
 
     return reply.send({ success: true, totpConfigured, authenticated });
@@ -246,48 +251,30 @@ export async function authRoutes(fastify: FastifyInstance): Promise<void> {
    *   - KEIN Session-Cookie — ein Daemon ist kein Browser
    *   - scope 'daemon' bzw. 'daemon:<label>' zur Kennzeichnung
    *
-   * Der Auth-Hook wertet scope derzeit NICHT aus; das Feld dient allein der
-   * Wiedererkennung in GET /api/auth/sessions. Ein Token laesst sich dort
-   * jederzeit einsehen und per DELETE /api/auth/sessions/:id widerrufen —
-   * darum eine feste Laufzeit statt "unbegrenzt".
+   * Neue Daemon-Zugänge werden mit TOTP ausgestellt. Mit hostname wird
+   * der Rechner bei der Ausstellung gebunden. Ein gebundener Daemon kann
+   * weiterhin Zugänge für GPU-Knoten und Wrapper ausstellen.
    */
-  fastify.post<{ Body: { code?: string; label?: string; node_id?: string; wrapper_agent?: string } }>(
+  fastify.post<{ Body: { code?: string; label?: string; node_id?: string; wrapper_agent?: string; hostname?: string } }>(
     '/api/auth/service-token',
     async (request, reply) => {
       const code = (request.body?.code ?? '').toString().trim();
 
-      // ZWEITER AUSWEIS NEBEN DEM TOTP (User-Vorgabe 01.08.2026):
-      // Ein bereits ausgestelltes, GUELTIGES Service-Token darf ein weiteres
-      // ausloesen. Sonst muesste derselbe Rechner ein zweites Mal
-      // authentifiziert werden, nur weil der neue scope anders heisst
-      // (daemon:<label> -> compute-node:<id>).
-      // BEGRUENDUNG DES USERS: das Token liegt ohnehin nur auf seinem Rechner;
-      // wer dort Zugriff hat, kommt an alles.
-      // ⚠️ GRENZE, bewusst gezogen: nur ein Token mit scope 'daemon' bzw.
-      // 'daemon:*' taugt als Ausweis. Ein compute-node-Token darf KEINE
-      // weiteren Tokens ausstellen — sonst koennte sich ein einzelner Knoten
-      // beliebig viele fremde Knoten-Identitaeten verschaffen, und die Bindung
-      // aus GPU-1 (Test crossNode=403) waere umgehbar.
+      // Bestehende GPU- und Wrapper-Ausstellung bleibt für gebundene Daemons erreichbar.
       let ausweisScope: string | null = null;
       if (!code) {
-        const auth = request.headers['authorization'];
-        const m = typeof auth === 'string' ? /^Bearer\s+(.+)$/i.exec(auth.trim()) : null;
-        if (m) {
-          const row = await validateToken(m[1].trim());
-          const vorhandenerScope = (row?.scope ?? '').toString();
-          // Zusaetzlich zum daemon-Ausweis: ein Wrapper-Token darf SICH SELBST
-          // erneuern (API-Bruecke). Ohne das ist ein Wrapper nach Ablauf der
-          // Laufzeit tot, und der Totalausfall sieht aus wie Ruhe — 401 auf alles,
-          // keine Meldung. Die Grenze steht weiter unten: ein Wrapper-Ausweis
-          // taugt NUR fuer exakt denselben Scope, nicht fuer einen fremden.
-          if (
-            row &&
-            (vorhandenerScope === 'daemon' ||
-              vorhandenerScope.startsWith('daemon:') ||
-              vorhandenerScope.startsWith('wrapper:'))
-          ) {
-            ausweisScope = vorhandenerScope;
+        const bearer = extractBearer(request);
+        const row = bearer ? await validateToken(bearer) : null;
+        if (row) merkeAuthScope(request, row);
+        if (row && istPcDaemonScope(row.scope)) {
+          if (row.kind !== 'service' || !(await daemonHostFuerToken(row.token_hash))) {
+            return reply.code(403).send({ success: false, error: {
+              code: 'daemon_host_nicht_gebunden', message: 'Der Daemon-Zugang braucht zuerst eine TOTP-Hostbindung.',
+            } });
           }
+          ausweisScope = row.scope;
+        } else if (row?.kind === 'service' && row.scope?.startsWith('wrapper:')) {
+          ausweisScope = row.scope;
         }
         if (!ausweisScope) {
           return reply.code(400).send({
@@ -323,14 +310,7 @@ export async function authRoutes(fastify: FastifyInstance): Promise<void> {
           error: { code: 'invalid_node_id', message: 'node_id ist ungueltig' },
         });
       }
-      // API-BRUECKE: eigener Scope fuer Spezialisten-Wrapper.
-      // Der Auth-Hook wertet scope bis heute NICHT aus (siehe Absatz oben) — daran
-      // aendert dieses Feld NICHTS. Es sorgt nur dafuer, dass ein Wrapper-Token von
-      // Anfang an anders heisst als ein Tray-Token. Wenn die Scope-Pruefung spaeter
-      // kommt, ist die Einschraenkung damit eine Datenfrage und kein Umbau; sonst
-      // muesste jedes bereits ausgestellte Token neu verteilt werden.
-      // Warum das nicht kosmetisch ist: ein ungefiltertes Token darf ueber /mcp auch
-      // specialist(purge) — und purge beendet Prozesse und loescht Verzeichnisse.
+      // Eigener Service-Scope für Wrapper und Compute-Knoten.
       const rawWrapper = (request.body?.wrapper_agent ?? '').toString().trim();
       const wrapperAgent = rawWrapper.replace(/[^\w.-]/g, '').slice(0, 60);
       if (rawWrapper && !wrapperAgent) {
@@ -363,7 +343,15 @@ export async function authRoutes(fastify: FastifyInstance): Promise<void> {
         });
       }
 
-      const issued = await issueServiceToken(scope, label || rawNodeId || null, SERVICE_TOKEN_TTL_MS);
+      const hostname = request.body?.hostname;
+      if (!code && istPcDaemonScope(scope)) {
+        return reply.code(403).send({ success: false, error: { code: 'totp_erforderlich', message: 'Neue Daemon-Zugänge erfordern TOTP.' } });
+      }
+      if (hostname !== undefined && (!code || !istPcDaemonScope(scope) || !istGueltigerHost(hostname))) {
+        return reply.code(400).send({ success: false, error: { code: 'host_ungueltig', message: 'Ein gültiger hostname ist nur bei TOTP-Ausstellung eines Daemon-Zugangs erlaubt.' } });
+      }
+      const issued = await issueServiceToken(scope, label || rawNodeId || null, SERVICE_TOKEN_TTL_MS, hostname);
+      merkeAuthAusgabe(request, scope);
 
       return reply.send({
         success: true,
@@ -386,6 +374,8 @@ export async function authRoutes(fastify: FastifyInstance): Promise<void> {
   fastify.post('/api/auth/logout', async (request, reply) => {
     const token = currentToken(request);
     if (token) {
+      const row = await getTokenRow(token);
+      if (row) merkeAuthScope(request, row);
       await revokeToken(token);
     }
     clearSessionCookie(reply, request);

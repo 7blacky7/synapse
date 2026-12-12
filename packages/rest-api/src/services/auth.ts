@@ -330,28 +330,29 @@ async function insertToken(params: {
   redirectUri?: string | null;
   codeChallenge?: string | null;
   parentToken?: string | null;
+  daemonHost?: string;
   /** Absolutes Ablaufdatum; null = kein Ablauf (z.B. service-Token). */
   expiresAt: Date | null;
 }): Promise<IssuedToken> {
   const token = generateToken();
   const tokenHash = hashToken(token);
   const pool = getPool();
-  await pool.query(
-    `INSERT INTO auth_tokens
+  const insert = `INSERT INTO auth_tokens
        (token_hash, kind, client_id, scope, label, redirect_uri, code_challenge, parent_token, expires_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-    [
-      tokenHash,
-      params.kind,
-      params.clientId ?? null,
-      params.scope ?? null,
-      params.label ?? null,
-      params.redirectUri ?? null,
-      params.codeChallenge ?? null,
-      params.parentToken ?? null,
-      params.expiresAt,
-    ],
-  );
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`;
+  const values = [
+    tokenHash, params.kind, params.clientId ?? null, params.scope ?? null, params.label ?? null,
+    params.redirectUri ?? null, params.codeChallenge ?? null, params.parentToken ?? null, params.expiresAt,
+  ];
+  if (params.daemonHost) {
+    await pool.query(
+      `WITH token AS (${insert} RETURNING token_hash)
+       INSERT INTO daemon_restore_host_bindings (token_hash, hostname) SELECT token_hash, $10 FROM token`,
+      [...values, params.daemonHost],
+    );
+  } else {
+    await pool.query(insert, values);
+  }
   return {
     token,
     kind: params.kind,
@@ -435,11 +436,13 @@ export async function issueServiceToken(
   scope: string,
   label: string | null = null,
   ttlMs: number = SERVICE_TOKEN_TTL_MS,
+  daemonHost?: string,
 ): Promise<IssuedToken> {
   return insertToken({
     kind: 'service',
     scope,
     label,
+    daemonHost,
     expiresAt: new Date(Date.now() + ttlMs),
   });
 }

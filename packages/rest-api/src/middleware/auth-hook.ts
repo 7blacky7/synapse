@@ -23,6 +23,8 @@
 
 import { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { validateToken } from '../services/auth.js';
+import { DAEMON_HOSTBINDUNG_PFAD, daemonHostFuerToken, istPcDaemonScope } from '../services/daemon-host-auth.js';
+import { merkeAuthScope, registriereAuthScopeBeobachtung } from './auth-scope-beobachtung.js';
 import { mainScopePasst, agentScopeAusweisPasst } from '../services/agent-runtime/main-tool-profile.js';
 import { istOeffentlicherAnsichtPfad, logToolCall } from '@synapse/core';
 
@@ -201,11 +203,18 @@ function send401(
   });
 }
 
+function sendDaemonHost403(reply: FastifyReply) {
+  return reply.code(403).send({ success: false, error: {
+    code: 'daemon_host_nicht_gebunden', message: 'Der Daemon-Zugang muss zuerst mit TOTP an einen Rechner gebunden werden.',
+  } });
+}
+
 /**
  * Registriert den globalen Bearer-Auth-Hook. MUSS frueh in createServer
  * registriert werden (vor den Routen-Handlern wirkt onRequest ohnehin global).
  */
 export function registerAuthHook(fastify: FastifyInstance): void {
+  registriereAuthScopeBeobachtung(fastify);
   authHookInstanzen++;
   fastify.addHook('onClose', async () => {
     if (--authHookInstanzen !== 0) return;
@@ -235,6 +244,10 @@ export function registerAuthHook(fastify: FastifyInstance): void {
         return send401(reply, request, pathname, 'SSE: sse_token oder Session-Cookie erforderlich');
       }
       const row = await validateToken(sseToken);
+      if (row) {
+        merkeAuthScope(request, row);
+        if (istPcDaemonScope(row.scope) && !(await daemonHostFuerToken(row.token_hash))) return sendDaemonHost403(reply);
+      }
       if (row && !mainScopePasst(row.scope, method, pathname, request.headers as Record<string, unknown>)) {
         return send401(reply, request, pathname, 'Hauptagenten-Ausweis ist kein User-SSE-Zugang');
       }
@@ -255,6 +268,11 @@ export function registerAuthHook(fastify: FastifyInstance): void {
     const row = await validateToken(token);
     if (!row) {
       return send401(reply, request, pathname, 'Token ungueltig oder abgelaufen');
+    }
+    merkeAuthScope(request, row);
+    const hostbindungsBootstrap = pathname === DAEMON_HOSTBINDUNG_PFAD && (method === 'GET' || method === 'POST');
+    if (istPcDaemonScope(row.scope) && !hostbindungsBootstrap && !(await daemonHostFuerToken(row.token_hash))) {
+      return sendDaemonHost403(reply);
     }
     if (!mainScopePasst(row.scope, method, pathname, request.headers as Record<string, unknown>)) {
       // P22-T232: gueltiger Identitaets-Bearer, aber keine REST-Netzwerkberechtigung.

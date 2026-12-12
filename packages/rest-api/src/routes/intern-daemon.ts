@@ -15,7 +15,7 @@
  *   (scope compute-node:*) — die sollen keine Daemon-Befehle abholen koennen.
  */
 
-import type { FastifyInstance, FastifyRequest } from 'fastify';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import {
   alleSchalter,
   getPool,
@@ -30,15 +30,30 @@ import {
   vergissDaemons,
 } from '@synapse/core';
 import { validateToken } from '../services/auth.js';
+import { daemonHostFuerToken, istPcDaemonScope } from '../services/daemon-host-auth.js';
 
 const MAX_WARTE_S = 25;
 
-async function istGpuKnotenToken(request: FastifyRequest): Promise<boolean> {
+async function pruefeInternZugang(request: FastifyRequest, reply: FastifyReply, host: unknown): Promise<boolean> {
   const raw = request.headers.authorization;
   const token = typeof raw === 'string' ? /^Bearer\s+(.+)$/i.exec(raw.trim())?.[1]?.trim() : undefined;
-  if (!token) return false;
-  const row = await validateToken(token).catch(() => null);
-  return typeof row?.scope === 'string' && row.scope.startsWith('compute-node:');
+  const row = token ? await validateToken(token).catch(() => null) : null;
+  if (!row) {
+    reply.code(401).send({ success: false, error: 'unauthorized' });
+    return false;
+  }
+  if (row.scope?.startsWith('compute-node:')) {
+    reply.code(403).send({ success: false, error: 'token_nicht_erlaubt' });
+    return false;
+  }
+  if (istPcDaemonScope(row.scope)) {
+    const eigen = row.kind === 'service' ? await daemonHostFuerToken(row.token_hash) : null;
+    if (!eigen || eigen !== host) {
+      reply.code(403).send({ success: false, error: 'host_verboten' });
+      return false;
+    }
+  }
+  return true;
 }
 
 async function indexLiveVorrangStand(): Promise<Record<string, unknown>> {
@@ -56,7 +71,7 @@ export async function internDaemonRoutes(fastify: FastifyInstance): Promise<void
   fastify.get<{ Querystring: { host?: string; warte?: string } }>(
     '/api/intern/daemon/befehle',
     async (request, reply) => {
-      if (await istGpuKnotenToken(request)) return reply.code(403).send({ success: false, error: 'token_nicht_erlaubt' });
+      if (!(await pruefeInternZugang(request, reply, request.query.host))) return reply;
       if (!internToolAktiv()) return {
         success: true, debug: false, server_zeit: new Date().toISOString(),
         token_identitaet: await leseTokenIdentitaetSchalter(),
@@ -85,9 +100,9 @@ export async function internDaemonRoutes(fastify: FastifyInstance): Promise<void
   fastify.post<{ Body: { host?: string; id?: string; ergebnis?: Record<string, unknown>; anmeldung?: boolean; worker_status?: unknown } }>(
     '/api/intern/daemon/antwort',
     async (request, reply) => {
-      if (!internToolAktiv()) return { success: true, debug: false };
-      if (await istGpuKnotenToken(request)) return reply.code(403).send({ success: false, error: 'token_nicht_erlaubt' });
       const body = request.body ?? {};
+      if (!(await pruefeInternZugang(request, reply, body.host))) return reply;
+      if (!internToolAktiv()) return { success: true, debug: false };
       if (!istGueltigerHost(body.host)) return reply.code(400).send({ success: false, error: 'host_ungueltig' });
       if (body.worker_status !== undefined) meldeDaemonStatus(body.host, body.worker_status);
       let zugestellt: boolean | undefined;
