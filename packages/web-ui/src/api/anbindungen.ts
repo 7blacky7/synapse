@@ -14,7 +14,7 @@ async function json<T>(pfad: string, init?: RequestInit): Promise<T> {
 const koerper = (method: string, body: unknown): RequestInit => ({ method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
 
 export interface SchalterKurz { aktiv: boolean; quelle: string }
-export const ladeContainer = () => json<{ schalter: SchalterKurz; container: AnbindungContainer[] }>('/api/anbindungen/container');
+export const ladeContainer = () => json<{ schalter: SchalterKurz; container_ansicht?: { aktiv: boolean; quelle: string }; container: AnbindungContainer[] }>('/api/anbindungen/container');
 export const ladeModelle = () => json<{ schalter: SchalterKurz; anbieter: AnbindungAnbieter[] }>('/api/anbindungen/modelle');
 /** Schalter der Seite (Sidebar-Eintrag); Lesefehler = AUS. */
 export const ladeSeitenSchalter = (): Promise<boolean> =>

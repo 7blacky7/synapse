@@ -30,7 +30,9 @@ export type AnbindungAkteur = { art: 'user' } | { art: 'identity'; identity_id: 
 
 function fehler(code: string, details?: Record<string, unknown>): never { throw new ProfilVerwaltungFehler(code, details); }
 
-export async function leseAnbindungSchalter(funktion: typeof ANBINDUNGEN_FREIGABEN_FUNKTION | typeof ANBINDUNGEN_SEITE_FUNKTION = ANBINDUNGEN_FREIGABEN_FUNKTION): Promise<AnbindungSchalterStand> {
+export const ANBINDUNGEN_CONTAINER_ANSICHT_FUNKTION = 'anbindungen_container_ansicht' as const;
+
+export async function leseAnbindungSchalter(funktion: typeof ANBINDUNGEN_FREIGABEN_FUNKTION | typeof ANBINDUNGEN_SEITE_FUNKTION | typeof ANBINDUNGEN_CONTAINER_ANSICHT_FUNKTION = ANBINDUNGEN_FREIGABEN_FUNKTION): Promise<AnbindungSchalterStand> {
   const s = await leseProfilProduktSchalter(funktion, null);
   return { aktiv: s.aktiv && !s.letzter_fehler, quelle: s.quelle, letzter_fehler: s.letzter_fehler };
 }

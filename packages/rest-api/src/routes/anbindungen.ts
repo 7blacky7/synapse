@@ -14,7 +14,7 @@
  */
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import {
-  ANBINDUNG_CLI_ANBIETER, ANBINDUNG_API_ANBIETER, ANBINDUNG_ALLE_MODELLE, ANBINDUNGEN_SEITE_FUNKTION,
+  ANBINDUNG_CLI_ANBIETER, ANBINDUNG_API_ANBIETER, ANBINDUNG_ALLE_MODELLE, ANBINDUNGEN_SEITE_FUNKTION, ANBINDUNGEN_CONTAINER_ANSICHT_FUNKTION,
   leseAnbindungSchalter, leseAnbindungZeilen, bewerteAnbindung, setzeAnbindungFreigabe, pruefeAnbindungRecht, type AnbindungAkteur,
   leseApiModelle, leseApiBudget, synapseModellId, getPool, WRAPPER_ZIEL_SQL, maskiereShellAntwort, ProfilVerwaltungFehler,
   leseAbgleichStand, leseAbgleichSchalter, fuehreAbgleichAus, abgleichTakt, ANBINDUNGEN_ABGLEICH_FUNKTION, registriereWorker, workerPausiert, meldeWorkerArbeit,
@@ -314,7 +314,9 @@ export async function anbindungenRoutes(fastify: FastifyInstance, deps: Anbindun
         gestartet_am: new Date(Date.now() - process.uptime() * 1000).toISOString(), laufzeit_s: Math.round(process.uptime()),
         ram_bytes: process.memoryUsage().rss, ram_grenze_bytes: null, messung_grund: null, agenten: apiLaeufe, clis: [], aktionen: [],
       };
-      return { success: true, schalter: await leseAnbindungSchalter(ANBINDUNGEN_SEITE_FUNKTION), container: [...cli, api] };
+      // Neue Container-Ansicht (Schalter anbindungen_container_ansicht, Standard AUS); Lesefehler = AUS.
+      const ansicht = await leseAnbindungSchalter(ANBINDUNGEN_CONTAINER_ANSICHT_FUNKTION).catch(() => ({ aktiv: false, quelle: 'fehler' }));
+      return { success: true, schalter: await leseAnbindungSchalter(ANBINDUNGEN_SEITE_FUNKTION), container_ansicht: { aktiv: ansicht.aktiv === true, quelle: ansicht.quelle }, container: [...cli, api] };
     } catch (error) { return deps.fehler(reply, error); }
   });
 

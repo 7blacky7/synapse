@@ -16,11 +16,12 @@ import {
 } from './anbindungen-logik';
 import { VeniceKeyFeld } from './VeniceKeyFeld';
 import { CliKatalogAbschnitt } from './CliKatalogAbschnitt';
+import { ContainerDialog } from './ContainerDialog';
 import './anbindungen.css';
 
 type Dialog = { art: 'container' } | { art: 'api' } | { art: 'logs'; name: string; text: string } | { art: 'budget'; anbieter: string; name: string; betrag: string; zeitraum: string } | null;
 interface Stand {
-  container: AnbindungContainer[]; anbieter: AnbindungAnbieter[]; freigabenWirken: boolean; aktionenAn: boolean;
+  container: AnbindungContainer[]; anbieter: AnbindungAnbieter[]; freigabenWirken: boolean; aktionenAn: boolean; containerAnsicht: boolean;
   kosten: ApiKosten | null; budget: ApiBudgetStand | null; apiKey: ApiKeyStand | null; abgleich: AbgleichStand | null; anbieterBudgets: BudgetStandAnbieter | null;
 }
 
@@ -38,7 +39,7 @@ export function AnbindungenView() {
   const laden = useCallback(async () => {
     try {
       const [c, m, kosten, api, abgleich, anbieterBudgets] = await Promise.all([ladeContainer(), ladeModelle(), ladeKosten().catch(() => null), ladeApiStand().catch(() => null), ladeAbgleich().catch(() => null), ladeBudgets().catch(() => null)]);
-      setStand({ container: c.container, anbieter: m.anbieter, freigabenWirken: m.schalter.aktiv, aktionenAn: c.schalter.aktiv,
+      setStand({ container: c.container, anbieter: m.anbieter, freigabenWirken: m.schalter.aktiv, aktionenAn: c.schalter.aktiv, containerAnsicht: c.container_ansicht?.aktiv === true,
         kosten, budget: api?.budget ?? null, apiKey: api?.api_key ?? null, abgleich, anbieterBudgets });
       setFehler('');
     } catch (e) { setFehler(text(e)); }
@@ -201,11 +202,13 @@ export function AnbindungenView() {
         <header><strong>{dialogTitel}</strong>
           <button type="button" aria-label="Schließen" onClick={() => { setDialog(null); void laden(); }}>×</button></header>
         <div className="an-dialog-inhalt">
-          {dialog.art === 'container' && <>
-            <p>Heute gibt es je CLI genau einen Container. Richte ihn ein, starte ihn und melde dich im Login-Terminal an.</p>
-            <AgentRuntimeControl runtime="claude" compact />
-            <AgentRuntimeControl runtime="codex" compact />
-          </>}
+          {dialog.art === 'container' && (stand.containerAnsicht
+            ? <ContainerDialog onGeaendert={() => void laden()} />
+            : <>
+              <p>Heute gibt es je CLI genau einen Container. Richte ihn ein, starte ihn und melde dich im Login-Terminal an.</p>
+              <AgentRuntimeControl runtime="claude" compact />
+              <AgentRuntimeControl runtime="codex" compact />
+            </>)}
           {dialog.art === 'api' && <>
             <p>Die Schlüssel für Anthropic und Venice werden hier hinterlegt und verschlüsselt auf dem Server gespeichert, nie im Chat. OpenRouter und DeepSeek lesen ihren Schlüssel aus der Server-Umgebung (SYNAPSE_OPENROUTER_API_KEY, SYNAPSE_DEEPSEEK_API_KEY).</p>
             {gruppe('api').map((a) => <div key={a.id} className="an-apizeile"><span className="an-kuerzel">{KUERZEL[a.id]}</span><strong>{a.name}</strong><small>{a.anmeldung === 'authenticated' ? 'angebunden' : 'kein Schlüssel'}</small></div>)}
