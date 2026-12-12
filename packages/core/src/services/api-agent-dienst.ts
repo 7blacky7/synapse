@@ -203,7 +203,8 @@ export interface ApiModellPreis {
   /** P22-T183: Provider der Zeile (anthropic-api | openrouter-api); bestimmt Format und Transport. */
   anbieter: ApiAnbieter;
   anbieter_modell: string;
-  context_window: number;
+  anbieter_fehlt_seit?: string | null;
+  context_window: number | null;
   output_limit: number | null;
   /** USD je 1 Mio. Tokens; null = unbekannt (dann kein Aufruf) */
   eingabe: number | null;
@@ -213,12 +214,13 @@ export interface ApiModellPreis {
 
 /** Frisch aus PG (kein Prozess-Cache): ein geaenderter Preis wirkt sofort. */
 export async function leseApiModelle(): Promise<ApiModellPreis[]> {
-  const r = await getPool().query<{ alias: string; provider: ApiAnbieter; full_id: string; context_window: number; output_limit: number | null;
-    pi: string | null; po: string | null; pc: string | null }>(
+  const r = await getPool().query<{ alias: string; provider: ApiAnbieter; full_id: string; context_window: number | null; output_limit: number | null;
+    pi: string | null; po: string | null; pc: string | null; anbieter_fehlt_seit: Date | null }>(
     `SELECT alias, provider, full_id, context_window, output_limit, pricing_input_usd_per_mtok AS pi, pricing_output_usd_per_mtok AS po,
-            pricing_cache_usd_per_mtok AS pc
+            pricing_cache_usd_per_mtok AS pc, anbieter_fehlt_seit
        FROM model_registry WHERE enabled = true AND provider = ANY($1::text[]) ORDER BY alias`, [[...API_ANBIETER_ALLE]]);
   return r.rows.map(z => ({ alias: z.alias, anbieter: z.provider, anbieter_modell: z.full_id, context_window: z.context_window, output_limit: z.output_limit,
+    anbieter_fehlt_seit: z.anbieter_fehlt_seit?.toISOString() ?? null,
     eingabe: z.pi === null ? null : Number(z.pi), ausgabe: z.po === null ? null : Number(z.po), cache_lesen: z.pc === null ? null : Number(z.pc) }));
 }
 
@@ -399,7 +401,8 @@ export async function reserviereApiAufruf(e: ApiReservierungEingabe): Promise<Ap
   const modelle = await leseApiModelle();
   const m = modelle.find(x => x.alias === e.modell);
   if (!m) fehler('modell_unbekannt', { modell: e.modell });
-  if (!preisBekannt(m)) fehler('preis_unbekannt', { modell: e.modell });
+  if (!preisBekannt(m)) fehler('preis_unbekannt', { modell: e.modell, anbieter: m.anbieter,
+    grund: 'Ein- und Ausgabepreis fehlen oder sind für den kostenpflichtigen Transport nicht verwendbar.' });
   // P30-T2: mit anbindungen_freigaben entscheidet die account-weite Freigabe, die Einzelfreigabe ist nur noch Limit/Verbot.
   const anbindung = await leseAnbindungSchalter();
   const anbieterBudget = await leseBudgetSchalter();

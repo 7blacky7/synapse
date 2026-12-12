@@ -21,7 +21,7 @@ export interface ModelEntry {
   alias: string;
   fullId: string;
   provider: Provider;
-  contextWindow: number;
+  contextWindow: number | null;
   outputLimit?: number | null;
   envRequired: string[];
   binary: 'claude' | 'node';
@@ -45,7 +45,7 @@ interface DbRow {
   alias: string;
   full_id: string;
   provider: string;
-  context_window: number;
+  context_window: number | null;
   output_limit: number | null;
   env_required: string[] | null;
   runtime_binary: string;
@@ -103,14 +103,14 @@ async function loadCache(): Promise<Map<string, ModelEntry>> {
  * Returns null wenn unbekannt — Caller MUSS auf null checken und klare Error
  * mit listAliases() zurueckgeben (DB-4).
  */
-export async function getModel(alias: string): Promise<ModelEntry | null> {
+export async function getModel(alias: string, anbieter?: Provider): Promise<ModelEntry | null> {
   const map = await loadCache();
-  if (map.has(alias)) return map.get(alias)!;
-  // Fallback: full_id-Lookup
-  for (const entry of map.values()) {
-    if (entry.fullId === alias) return entry;
-  }
-  return null;
+  const exakt = map.get(alias);
+  if (exakt && (!anbieter || exakt.provider === anbieter)) return exakt;
+  // Kanonische CLI-IDs bleiben ohne Provider bei der CLI, selbst wenn eine API dieselbe ID meldet.
+  return [...map.values()].filter(m => m.fullId === alias && (!anbieter || m.provider === anbieter))
+    .sort((a, b) => Number(a.provider.endsWith('-api')) - Number(b.provider.endsWith('-api')) ||
+      a.provider.localeCompare(b.provider) || a.alias.length - b.alias.length || a.alias.localeCompare(b.alias))[0] ?? null;
 }
 
 /** Liste aller aktiven Modell-Aliases. Nuetzlich fuer Error-Messages und MCP-Tool-Schemas. */

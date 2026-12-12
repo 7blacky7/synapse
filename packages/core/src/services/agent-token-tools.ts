@@ -337,8 +337,15 @@ export async function mitAgentToolAufruf<T>(
     // wird veraendert (offene Plaene/Ops/Reservierungen bleiben). Hinweise kommen ueber die Hinweisquellen-Registry (Quelle zwangs_pin).
     const zpAufrufer = zwangsPinAufrufer(kontext.principal);
     const zpProjekt = typeof kontext.args.project === 'string' && kontext.args.project ? kontext.args.project : kontext.principal?.project ?? null;
+    const zpAktion = typeof kontext.args.action === 'string' ? kontext.args.action : undefined;
+    if (!kontext.antwort && tool === 'shell' && (zpAktion === 'exec' || !zpAktion) && kontext.principal &&
+        typeof kontext.args.command === 'string') {
+      const { pruefeShellBuildSperre } = await import('./shell-build-sperre.js');
+      const p = kontext.principal;
+      const pruefung = await pruefeShellBuildSperre({ project: p.project, identity_id: p.identitaet.id, agent_id: p.agent_id }, kontext.args.command);
+      if (pruefung.sperre) kontext.antwort = pruefung.sperre;
+    }
     if (!kontext.antwort) {
-      const zpAktion = typeof kontext.args.action === 'string' ? kontext.args.action : undefined;
       // Pflicht-Tags an Memories nur User/Koordinator (sonst Selbst-Freischaltung per memory update/write/delete).
       const schutz = await pruefePflichtTagSchutz({ tool, action: zpAktion, args: kontext.args, project: zpProjekt,
         legacyAgent: !kontext.principal && typeof kontext.args.agent_id === 'string' ? kontext.args.agent_id : null });

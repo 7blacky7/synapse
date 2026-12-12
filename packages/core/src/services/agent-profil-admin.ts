@@ -130,6 +130,8 @@ export const W1B_ADMIN_PARAMETER: Record<string, Record<string, unknown>> = {
   neuer_name: { type: 'string', description: 'identitaet_umbenennen: neuer Name der Identitaet ziel_identity_id (Kennung bleibt, alter Name wird Alias)' },
   // P22-T287: Produkt-Schalter je Agent ueber projekt/global (nur mit Schalter schalter_identitaet; modus entfernen = wieder erben).
   ziel_ebene: { type: 'string', enum: ['identitaet', 'agent', 'typ'], description: 'profil_schalter_setzen/status, shell_ausgabe_einstellungen, runtime_ueberwachung, ausweis_fristen je Agent: identitaet (ziel_identity_id) | agent (ziel = agent_id oder Muster luna-*, ohne Kennung) | typ (typ_id); modus entfernen = erben' },
+  befehlsmuster: { type: ['array', 'null'], items: { type: 'string' }, description: 'profil_schalter_setzen shell_build_sperre je Identität: einschließlich * als Platzhalter; null stellt die Standardliste wieder her' },
+  freigabe_bis: { type: ['string', 'null'], description: 'profil_schalter_setzen shell_build_sperre je Identität: zeitlich begrenzte Testfreigabe bis ISO-Zeit mit Zeitzone; null hebt die Ausnahme auf' },
   ...NETZWERK_ADMIN_PARAMETER,
   ...API_VERLAUF_NACHZUG_ADMIN_PARAMETER,
   ...HEX_ADMIN_PARAMETER,
@@ -397,7 +399,10 @@ async function zielSetzenAntwort(project: string, a: Args, setzer: ZielSetzer): 
   const zf = pflicht(s(a, 'profil_funktion'), 'profil_funktion_fehlt');
   const ziel = zielEbene === 'identitaet' ? s(a, 'ziel_identity_id') : zielEbene === 'typ' ? s(a, 'typ_id') : s(a, 'ziel');
   const aenderung = await setzeZielSchalter({ ebene: zielEbene, project, ziel, funktion: zf,
-    aktiv: a.modus === 'entfernen' ? null : a.aktiv as boolean, grund: String(a.grund ?? '') }, setzer);
+    aktiv: a.modus === 'entfernen' ? null : a.aktiv as boolean, grund: String(a.grund ?? ''),
+    ...(a.befehlsmuster !== undefined || a.freigabe_bis !== undefined ? { shell_build_einstellungen: {
+      befehlsmuster: a.befehlsmuster, freigabe_bis: a.freigabe_bis,
+    } } : {}) }, setzer);
   const sicht = await zielSicht(project, a);
   const wirksam = sicht.ziel ? await leseUiProduktSchalter(zf as ProfilProduktFunktion, project, sicht.ziel) : null;
   return { project, ziel_ebene: zielEbene, ziel: aenderung.ziel, aenderung, ...(wirksam ? { wirksam } : {}), ...sicht.antwort };
@@ -449,6 +454,10 @@ async function ausfuehren(action: Exclude<W1bAdminAction, AusweisAktion>, projec
       if (zielEbene !== undefined) return zielSetzenAntwort(project, a, akteurRoh);
       const ebene = (s(a, 'ebene') ?? 'projekt') as 'global' | 'projekt';
       const funktion = pflicht(s(a, 'profil_funktion'), 'profil_funktion_fehlt') as ProfilProduktFunktion | 'alle';
+      if (a.befehlsmuster !== undefined || a.freigabe_bis !== undefined) throw new ProfilVerwaltungFehler('nur_ebene_identitaet');
+      if (funktion === 'shell_build_sperre' && akteurRoh.art === 'identitaet' && akteurRoh.principal.rolle !== 'koordinator') {
+        throw new ProfilVerwaltungFehler('recht_fehlt');
+      }
       await setzeProfilProduktSchalter(
         { ebene, project: ebene === 'projekt' ? project : null, funktion, aktiv: a.aktiv as boolean, grund: String(a.grund ?? '') },
         akteurRoh.art === 'user' ? { system: 'user' }

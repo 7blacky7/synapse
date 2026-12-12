@@ -23,7 +23,7 @@ export interface ModelEntry {
   fullId: string;
   provider: Provider;
   /** Token-Kapazitaet (input + output kombiniert) */
-  contextWindow: number;
+  contextWindow: number | null;
   /** Output-Limit pro Turn */
   outputLimit?: number;
   /** Welche ENV-Vars muessen gesetzt sein (z.B. ['GOOGLE_API_KEY']) */
@@ -253,20 +253,23 @@ const DB_LADE_TIMEOUT_MS = 5_000;
  * Caller die DB-Werte garantiert brauchen muessen vorher loadFromDb() rufen.
  */
 export function resolveModel(aliasOrId: string): ModelEntry | null {
-  // 1. DB-Cache zuerst (falls schon geladen)
-  if (dbCache) {
-    if (dbCache.has(aliasOrId)) return dbCache.get(aliasOrId)!;
-    for (const entry of dbCache.values()) {
-      if (entry.fullId === aliasOrId) return entry;
-    }
-  }
-  // 2. STATIC_FALLBACK (Bootstrap, Tests, DB-Down)
-  if (STATIC_FALLBACK[aliasOrId]) return STATIC_FALLBACK[aliasOrId];
-  for (const entry of Object.values(STATIC_FALLBACK)) {
-    if (entry.fullId === aliasOrId) return entry;
-  }
-  // 3. P22-T62: Modelle aus den ausgelesenen CLI-Listen (Gueltigkeit prueft die API, core hauptagent-modelle.ts)
-  return cliKatalogEintrag(aliasOrId);
+  return resolveModelBeimAnbieter(aliasOrId);
+}
+
+export function resolveModelBeimAnbieter(aliasOrId: string, anbieter?: string): ModelEntry | null {
+  const exakt = dbCache?.get(aliasOrId) ?? STATIC_FALLBACK[aliasOrId];
+  if (exakt && (!anbieter || exakt.provider === anbieter)) return exakt;
+  const passend = (m: ModelEntry) => m.fullId === aliasOrId && (!anbieter || m.provider === anbieter);
+  const kandidaten = [...(dbCache?.values() ?? [])].filter(passend).sort((a, b) =>
+    Number(a.provider.endsWith('-api')) - Number(b.provider.endsWith('-api')) ||
+    a.provider.localeCompare(b.provider) || a.alias.length - b.alias.length || a.alias.localeCompare(b.alias));
+  const ausDB = kandidaten[0];
+  if (ausDB && (anbieter || !ausDB.provider.endsWith('-api'))) return ausDB;
+  const ausSeed = Object.values(STATIC_FALLBACK).find(passend);
+  if (ausSeed && (anbieter || !ausSeed.provider.endsWith('-api'))) return ausSeed;
+  const ausCLI = cliKatalogEintrag(aliasOrId);
+  if (ausCLI && (!anbieter || ausCLI.provider === anbieter)) return ausCLI;
+  return ausDB ?? ausSeed ?? null;
 }
 
 /** P22-T62: Codex-Modell in Synapse = 'codex/<slug>' (slug = ID der Codex-CLI). */
@@ -445,8 +448,8 @@ export function kontextSchwellen(alias: string): KontextSchwellen {
  * (Vorher nur die DB, sobald geladen — dann fehlten in Fehlermeldungen Aliase,
  * die resolveModel sehr wohl kannte, z.B. neue vor dem Registry-Update.)
  */
-export function listAliases(): string[] {
-  const aliase = new Set(Object.keys(STATIC_FALLBACK));
-  if (dbCache) for (const alias of dbCache.keys()) aliase.add(alias);
-  return Array.from(aliase);
+export function listAliases(anbieter?: readonly string[]): string[] {
+  const aliase = new Map(Object.entries(STATIC_FALLBACK));
+  if (dbCache) for (const [alias, modell] of dbCache) aliase.set(alias, modell);
+  return [...aliase.values()].filter(m => !anbieter || anbieter.includes(m.provider)).map(m => m.alias);
 }

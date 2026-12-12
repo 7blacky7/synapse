@@ -40,7 +40,7 @@ try{
  }
  url.searchParams.set('options','-c search_path='+schema+',public');process.env.DATABASE_URL=url.href;
  const C=await load('packages/core/dist/index.js');pool=C.getPool();
- for(const file of ['agent-profil-schema','agent-api-budget-schema','api-agent-schluessel-schema','api-agent-lauf-schema','anbindung-abgleich-schema']){
+ for(const file of ['agent-profil-schema','agent-api-budget-schema','api-agent-schluessel-schema','api-agent-lauf-schema','anbindung-freigaben-schema','anbindung-abgleich-schema']){
   const module=await load('packages/core/dist/db/'+file+'.js');
   await pool.query(Object.values(module).find(v=>typeof v==='string')).catch(e=>console.error('Schema '+file+': '+e.message));
  }
@@ -51,13 +51,31 @@ try{
   ('ds-x','deepseek-x','deepseek-api',1000,ARRAY[]::TEXT[],'node','x',73,88,1,2),
   ('ds-weg','deepseek-weg','deepseek-api',1000,ARRAY[]::TEXT[],'node','x',73,88,1,2)`);
 
- let preis=1,anfragen=[];
+ let preis=1,anfragen=[], katalogNeu=false, dsWiederDa=false, dsFehler=false;
  const antwort=d=>new Response(JSON.stringify(d),{status:200,headers:{'content-type':'application/json'}});
  const holen=async(ziel,opt)=>{const u=String(ziel);anfragen.push({u,auth:opt?.headers?.Authorization??null});
   if(u.endsWith('/credits'))return antwort({data:{total_credits:20,total_usage:4.5}});
   if(u.endsWith('/user/balance'))return antwort({balance_infos:[{currency:'USD',total_balance:'7.25'}]});
-  if(u.includes('deepseek'))return antwort({data:[{id:'deepseek-x'},{id:'deepseek-neu'}]});
-  if(u.includes('openrouter'))return antwort({data:[{id:'acme/a',context_length:1000,pricing:{prompt:String(preis/1e6),completion:String(2/1e6)}}]});
+  if(u.includes('deepseek')) {
+    if(dsFehler) return antwort({fehler: 'invalid'});
+    return antwort({data:[{id:'deepseek-x'},{id:'deepseek-neu',context_window:131072,max_output_tokens:4096},
+      ...(dsWiederDa ? [{id:'deepseek-weg'}] : [])]});
+  }
+  if(u.includes('anthropic') && u.includes('/v1/models')) {
+    if(new URL(u).searchParams.get('after_id')==='claude-test-20261201') return antwort({data:[{id:'claude-zweite',max_input_tokens:300000,max_tokens:6000}],has_more:false});
+    return antwort({data:[{id:'claude-test-20261201'}],last_id:'claude-test-20261201',has_more:true});
+  }
+  if(u.includes('venice') && u.endsWith('/models?type=text')) return antwort({data:[
+    {id:'venice-chat',type:'text',model_spec:{availableContextTokens:42000,pricing:{input:{usd:1},output:{usd:2}}}},
+    {id:'venice-bild',type:'image'},
+  ]});
+  if(u.includes('openrouter')) return antwort({data:[
+    {id:'acme/a',context_length:1000,pricing:{prompt:String(preis/1e6),completion:String(2/1e6)}},
+    ...(katalogNeu ? [
+      {id:'acme/frisch',context_length:40000,pricing:{prompt:'0.000002',completion:'0.000004'},top_provider:{max_completion_tokens:2048}},
+      {id:'andere/frisch',context_length:80000,pricing:{prompt:'0',completion:'0'}},
+    ] : []),
+  ]});
   return new Response('x',{status:404});};
  const {abgleichQuellen}=await load('packages/rest-api/dist/services/anbindung-abgleich-quellen.js');
  const quellen=abgleichQuellen({holen});
@@ -90,6 +108,71 @@ try{
   check(s.aenderungen.length===1&&s.aenderungen[0].modell==='or-a'&&s.aenderungen[0].prozent===50&&s.ausloeser==='user','C Preisaenderung seit letztem Abgleich',s.aenderungen);
   check(!JSON.stringify(s).includes('GEHEIM'),'C keine Schluessel im gespeicherten Stand');
   check(anfragen.filter(a=>a.u.includes('openrouter.ai/api/v1/models')).every(a=>a.auth===null),'C Katalogabruf ohne Schluessel');
+ });
+
+ await section('D Modellimport: Freigaben, Kollision, Wegfall, Wiederkehr und fehlerhafte Listen',async()=>{
+  check(!(await C.leseAbgleichStand()).modellimport_schalter.aktiv
+    && !(await C.leseApiModelle()).some(m=>m.alias==='ds-neu'),'D Standard AUS: keine Übernahme');
+  await C.setzeProfilProduktSchalter({ebene:'global',funktion:'anbindungen_modellimport',aktiv:true,grund:'Test P30-T4 Modellimport'},{system:'user'});
+  await pool.query(`INSERT INTO anbindung_freigaben (anbieter, modell, frei, grund, gesetzt_von) VALUES
+    ('openrouter-api','*',true,'Anbieter ist freigegeben','test'),('deepseek-api','ds-weg',true,'Bestehende Freigabe','test')`);
+  katalogNeu=true;
+  await C.fuehreAbgleichAus(quellen,'user');
+  const modelle=await C.leseApiModelle();
+  const frisch=modelle.find(m=>m.alias==='or-frisch');
+  check(frisch?.eingabe===2&&frisch.ausgabe===4&&frisch.context_window===40000&&frisch.output_limit===2048,'D OpenRouter-Metadaten',frisch);
+  const kollision=modelle.find(m=>m.anbieter_modell==='andere/frisch');
+  check(kollision?.alias.startsWith('or-frisch-')&&kollision?.eingabe===0,'D stabile Aliaskollision und Nulltarif',kollision);
+  const ds=modelle.find(m=>m.alias==='ds-neu');
+  check(ds?.context_window===131072&&ds.output_limit===4096&&ds.eingabe===null,'D DeepSeek-Kontext ohne erfundenen Preis',ds);
+  const zeilen=await C.leseAnbindungZeilen();
+  check(!C.bewerteAnbindung(zeilen,'openrouter-api','or-frisch',false).frei,'D Anbieterfreigabe gibt neue Modelle nicht automatisch frei');
+  const weg=modelle.find(m=>m.alias==='ds-weg');
+  check(!!weg?.anbieter_fehlt_seit&&C.bewerteAnbindung(zeilen,'deepseek-api','ds-weg',false).frei,'D Wegfall markiert ohne Verlust der Freigabe',weg);
+
+  await pool.query("UPDATE anbindung_freigaben SET frei=true WHERE anbieter='openrouter-api' AND modell='or-frisch'");
+  dsWiederDa=true;
+  await C.fuehreAbgleichAus(quellen,'user');
+  const wieder=await C.leseApiModelle();
+  check(wieder.find(m=>m.alias==='ds-weg')?.anbieter_fehlt_seit===null,'D Wiederkehr löscht Markierung');
+  check(wieder.find(m=>m.anbieter_modell==='andere/frisch')?.alias===kollision?.alias
+    && C.bewerteAnbindung(await C.leseAnbindungZeilen(),'openrouter-api','or-frisch',false).frei,'D Wiederholung ändert weder Alias noch manuelle Freigabe');
+
+  dsFehler=true;
+  await C.fuehreAbgleichAus(quellen,'user');
+  const status=(await C.leseAbgleichStand()).anbieter.find(m=>m.anbieter==='deepseek-api');
+  check(status?.status==='fehler'&&(await C.leseApiModelle()).find(m=>m.alias==='ds-weg')?.anbieter_fehlt_seit===null,
+    'D Fehlerhafte Liste markiert keine Modelle als weggefallen',status);
+ });
+
+ await section('E Anthropic-Paging, Datumsalias, Venice und manuelle Preise', async()=>{
+  process.env.SYNAPSE_ANTHROPIC_API_KEY='sk-ant-api03-test-p30t4';
+  process.env.SYNAPSE_VENICE_API_KEY='vapi-test-p30t4';
+  await pool.query(`INSERT INTO model_registry(alias,full_id,provider,context_window,corridor_min,corridor_max)
+    VALUES('api-test','claude-test','anthropic-api',1000,73,88),
+    ('native-test','claude-test','anthropic',1000,73,88)`);
+  await C.fuehreAbgleichAus(quellen,'user');
+  const modelle=await C.leseApiModelle();
+  const anth=modelle.find(m=>m.alias==='api-test-20261201');
+  const zweite=modelle.find(m=>m.alias==='api-zweite');
+  check(anth?.context_window===null && zweite?.context_window===300000 && zweite.output_limit===6000,
+    'E Anthropic liest alle Seiten und speichert unbekannten Kontext als NULL', [anth,zweite]);
+  check(modelle.find(m=>m.alias==='api-test')?.anbieter_fehlt_seit===null,'E Anthropic-Datums-ID hält Alias ohne Datum verfügbar');
+  const venice=modelle.find(m=>m.alias==='vn-venice-chat');
+  check(venice?.context_window===42000 && venice.eingabe===1 && venice.ausgabe===2 &&
+    !modelle.some(m=>m.anbieter_modell==='venice-bild'), 'E Venice importiert nur Text mit Anbieterpreisen',venice);
+  check((await C.getModel('claude-test'))?.alias==='native-test' &&
+    (await C.getModel('claude-test','anthropic-api'))?.alias==='api-test','E volle ID wird für den angegebenen Anbieter aufgelöst');
+  const akteur={ art:'user' };
+  const freigabe={ anbieter:'anthropic-api',modell:'api-test-20261201',frei:true,grund:'Tests P30-T4' };
+  await assert.rejects(C.setzeAnbindungFreigabe(akteur,freigabe),{code:'preis_unbekannt'});
+  await assert.rejects(C.setzeAnbindungModellpreis(null,{modell:freigabe.modell,preis_ein:1,preis_aus:2,grund:'Test P30-T4'}),{code:'recht_fehlt'});
+  await C.setzeAnbindungModellpreis(akteur,{modell:freigabe.modell,preis_ein:1,preis_aus:2,grund:'Anbieterpreis erfasst'});
+  await C.setzeAnbindungFreigabe(akteur,freigabe);
+  await C.fuehreAbgleichAus(quellen,'user');
+  const danach=(await C.leseApiModelle()).find(m=>m.alias===freigabe.modell);
+  check(danach?.eingabe===1&&danach.ausgabe===2&&C.bewerteAnbindung(await C.leseAnbindungZeilen(), 'anthropic-api', freigabe.modell, false).frei,
+    'E Manuelle Preise bleiben beim Abgleich ohne Anbieterpreis erhalten und Freigabe greift',danach);
  });
 }finally{
  if(pool)await pool.end().catch(()=>{});

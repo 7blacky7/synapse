@@ -15,6 +15,97 @@ case "$HOOK_EVENT" in
     *) exit 0 ;;
 esac
 
+# Der Projekt-Matcher startet diesen Zweig fuer native Tools. Der bisherige globale
+# Onboarding-Hook bleibt davon getrennt. API-Zugang und Ausweis kommen aus dem Starttransport.
+if [ "$HOOK_EVENT" = "PreToolUse" ] && [ "${1:-}" = "--werkzeug-regeln" ]; then
+    melde_inaktiv() {
+        local sitzung marker
+        sitzung=$(jq -r '.session_id // empty' <<< "$INPUT")
+        sitzung=${sitzung:-${CLAUDE_WRAPPER_PID:-$PPID}}
+        sitzung=$(printf '%.128s' "$sitzung" | tr -c '[:alnum:]_.-' '_')
+        marker="${TMPDIR:-/tmp}/synapse-regel-hook-$UID-$sitzung.marker"
+        if (umask 077; set -o noclobber; : > "$marker") 2>/dev/null; then
+            jq -nc --arg grund "$1" '{hookSpecificOutput: {hookEventName: "PreToolUse", additionalContext: ("Regel-Hook inaktiv: " + $grund)}}'
+        fi
+    }
+
+    normalisiere_api() {
+        local url="${1%/}"
+        case "$url" in
+            */mcp/sse) url="${url%/mcp/sse}" ;;
+            */mcp/messages) url="${url%/mcp/messages}" ;;
+            */mcp) url="${url%/mcp}" ;;
+        esac
+        printf '%s' "$url"
+    }
+
+    API_BASIS=$(normalisiere_api "${SYNAPSE_AGENT_MCP_URL:-${SYNAPSE_API_URL:-}}")
+    API_ZUGANG="${SYNAPSE_AGENT_MCP_TOKEN:-${SYNAPSE_API_TOKEN:-}}"
+    AUSWEIS="${SYNAPSE_AGENT_KENNUNG:-${SYNAPSE_AGENT_TOKEN:-}}"
+    if [ -z "$API_BASIS" ] || [ -z "$API_ZUGANG" ] || [ -z "$AUSWEIS" ]; then
+        KONFIG="${SYNAPSE_KONFIG_DIR:-$HOME/.synapse}"
+        for DATEI in "$KONFIG/config.json" "$KONFIG/file-watcher/config.json"; do
+            [ -r "$DATEI" ] || continue
+            LOKAL_URL=$(jq -r '.synapse_api_url // .api_url // empty | strings' "$DATEI" 2>/dev/null) || continue
+            LOKAL_TOKEN=$(jq -r '.synapse_api_token // .api_token // empty | strings' "$DATEI" 2>/dev/null) || continue
+            LOKAL_AUSWEIS=$(jq -r '.agent_kennung // .agent_token // empty | strings' "$DATEI" 2>/dev/null) || continue
+            LOKAL_URL=$(normalisiere_api "$LOKAL_URL")
+            if [ -z "$API_BASIS" ]; then API_BASIS="$LOKAL_URL"; fi
+            if [ -z "$API_ZUGANG" ] && [ -n "$LOKAL_URL" ] && [ "${API_BASIS%/}" = "${LOKAL_URL%/}" ]; then API_ZUGANG="$LOKAL_TOKEN"; fi
+            if [ -z "$AUSWEIS" ]; then AUSWEIS="$LOKAL_AUSWEIS"; fi
+        done
+    fi
+    if [ -z "$API_BASIS" ] || [ -z "$API_ZUGANG" ] || [[ "$AUSWEIS" != sai_* ]]; then
+        melde_inaktiv 'API-URL, API-Zugang oder Agentenkennung fehlen.'
+        exit 0
+    fi
+    if [[ "$API_ZUGANG$AUSWEIS" == *$'\n'* || "$API_ZUGANG$AUSWEIS" == *$'\r'* ]]; then
+        melde_inaktiv 'API-Zugang oder Agentenkennung haben ein ungültiges Format.'
+        exit 0
+    fi
+    if ! command -v node &>/dev/null || ! command -v curl &>/dev/null; then
+        melde_inaktiv 'Node.js oder curl ist in dieser Sitzung nicht verfügbar.'
+        exit 0
+    fi
+
+    START_PATH=$(jq -r '.cwd // empty' <<< "$INPUT")
+    ROOT="${START_PATH:-${CLAUDE_PROJECT_DIR:-$PWD}}"
+    case "$ROOT" in /*) ;; *) exit 0 ;; esac
+    while [ "$ROOT" != "/" ] && [ ! -f "$ROOT/.synapse/status.json" ]; do
+        ROOT=$(dirname -- "$ROOT")
+    done
+    if [ ! -f "$ROOT/.synapse/status.json" ]; then exit 0; fi
+    PROJEKT=$(jq -r '.project // empty' "$ROOT/.synapse/status.json")
+    if [ -z "$PROJEKT" ]; then exit 0; fi
+    HOOK_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+    DATEN=$(node "$HOOK_DIR/claude-tool-pfade.cjs" "$ROOT" <<< "$INPUT") || exit 0
+    if [ -z "$DATEN" ]; then exit 0; fi
+    ANFRAGE=$(jq -c --arg project "$PROJEKT" '. + {project: $project}' <<< "$DATEN")
+    if ! ANTWORT=$(printf 'Authorization: Bearer %s\nX-Synapse-Agent-Token: %s\n' "$API_ZUGANG" "$AUSWEIS" |
+        curl -fsS --max-time 8 -H @- -H 'Content-Type: application/json' --data-binary "$ANFRAGE" \
+            "${API_BASIS%/}/api/claude/pre-tool-use" 2>/dev/null); then
+        melde_inaktiv 'Synapse konnte Regeln und Sperren für diesen Werkzeugaufruf nicht prüfen.'
+        exit 0
+    fi
+    BUILD_SPERRE=''
+    if jq -e '.shell_build_lokal != null' <<< "$ANTWORT" >/dev/null; then
+        BUILD_SPERRE=$(printf '%s\0%s' "$INPUT" "$ANTWORT" | node "$HOOK_DIR/claude-tool-pfade.cjs" --build-sperre) || {
+            melde_inaktiv 'Die lokale Build-Sperre konnte nicht ausgewertet werden.'
+            exit 0
+        }
+    fi
+    jq -c --arg build "$BUILD_SPERRE" '
+        select(.success == true)
+        | ([.werkzeug_regeln[]? | .name + "\n" + .content] + (.hinweise // []) | join("\n\n")) as $kontext
+        | (if $build != "" then $build else (.sperre.message // "") end) as $sperre
+        | select($kontext != "" or $sperre != "")
+        | {hookSpecificOutput: ({hookEventName: "PreToolUse"}
+            + (if $kontext == "" then {} else {additionalContext: $kontext} end)
+            + (if $sperre == "" then {} else {permissionDecision: "deny", permissionDecisionReason: $sperre} end))}
+    ' <<< "$ANTWORT"
+    exit 0
+fi
+
 # Der globale Claude-Hook wird auch in den Spezialisten-Wrapper-Prozessen
 # ausgefuehrt. Deren System-Prompt enthaelt bereits das richtige Onboarding.
 if [ "$HOOK_EVENT" = "PreToolUse" ] && {

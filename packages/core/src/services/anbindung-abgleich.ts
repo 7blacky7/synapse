@@ -4,13 +4,18 @@
  * PREISE: OpenRouter aus dem oeffentlichen Katalog (aktualisiereOpenRouterPreise schreibt die Registry); Anthropic und DeepSeek
  *   bieten keine Preisschnittstelle, dort ist model_registry die Quelle. Verbrauch steht in api_agent_reservierungen (apiKostenUebersicht).
  * SCHALTER anbindungen_abgleich (global, Standard AUS, nur ausdruecklich): AUS = kein Netzaufruf, weder per Takt noch per Knopf.
+ * anbindungen_modellimport (Standard AUS) uebernimmt API-Kataloge samt Preisen und markiert weggefallene Modelle.
  * DEBUG: GET /api/anbindungen/abgleich (Schalter mit Quelle, letzter Lauf, je Anbieter Status/Fehler).
  */
 import { getPool } from '../db/client.js';
 import { leseProfilProduktSchalter } from './agent-profil-schalter.js';
+import { ANBINDUNG_API_ANBIETER, type AnbindungSchalterStand } from './anbindung-freigaben.js';
+import { synchronisiereAbgleichKatalog, type AbgleichKataloge } from './anbindung-modellimport.js';
+export type { AbgleichKataloge, AbgleichKatalogModell } from './anbindung-modellimport.js';
 
 export const ANBINDUNGEN_ABGLEICH_FUNKTION = 'anbindungen_abgleich' as const;
 export const ABGLEICH_ABSTAND_STUNDEN = 24;
+export const ANBINDUNGEN_MODELLIMPORT_FUNKTION = 'anbindungen_modellimport' as const;
 
 export interface AbgleichAnbieter {
   anbieter: string; art: 'cli' | 'api'; status: 'ok' | 'ohne_zugang' | 'fehler'; fehler: string | null;
@@ -18,11 +23,12 @@ export interface AbgleichAnbieter {
   /** Beim Anbieter vorhanden, nicht in der Registry (gekuerzt) bzw. in der Registry, beim Anbieter nicht mehr. */
   neu: string[]; fehlen: string[];
   guthaben_usd: number | null; hinweis: string | null;
+  modellimport?: { angelegt: number; neu_fehlend: number; wieder_da: number; fehler: string | null };
 }
 export interface AbgleichQuellen {
   /** Preise in die Registry schreiben (OpenRouter); Fehler landen im Ergebnis, sie brechen den Lauf nicht ab. */
   preise: () => Promise<unknown>;
-  anbieter: () => Promise<AbgleichAnbieter[]>;
+  anbieter: (kataloge?: AbgleichKataloge) => Promise<AbgleichAnbieter[]>;
 }
 export interface Preis { anbieter: string; modell: string; eingabe: number | null; ausgabe: number | null; context_window: number | null }
 export interface PreisAenderung { anbieter: string; modell: string; eingabe_alt: number | null; eingabe: number | null; ausgabe_alt: number | null; ausgabe: number | null; prozent: number }
@@ -49,6 +55,11 @@ export async function leseAbgleichSchalter(): Promise<{ aktiv: boolean; quelle: 
   return { aktiv: s.aktiv && !s.letzter_fehler, quelle: s.quelle, letzter_fehler: s.letzter_fehler };
 }
 
+async function leseModellimportSchalter(): Promise<AnbindungSchalterStand> {
+  const s = await leseProfilProduktSchalter(ANBINDUNGEN_MODELLIMPORT_FUNKTION, null);
+  return { aktiv: s.aktiv && !s.letzter_fehler, quelle: s.quelle, letzter_fehler: s.letzter_fehler };
+}
+
 const kurz = (e: unknown): string => (e instanceof Error ? e.message : String(e)).slice(0, 200);
 
 /** Ein Lauf. null = ein anderer Prozess gleicht gerade ab (Advisory-Lock). */
@@ -58,9 +69,26 @@ export async function fuehreAbgleichAus(quellen: AbgleichQuellen, ausloeser: str
     const frei = (await c.query<{ ok: boolean }>("SELECT pg_try_advisory_lock(hashtext('anbindung-abgleich')) AS ok")).rows[0]?.ok;
     if (!frei) return null;
     try {
-      const preise_fehler = await quellen.preise().then(() => null, kurz);
-      const anbieter = await quellen.anbieter();
+      const modellimport_schalter = await leseModellimportSchalter();
+      const kataloge: AbgleichKataloge | undefined = modellimport_schalter.aktiv ? {} : undefined;
+      const preise_fehler = kataloge ? null : await quellen.preise().then(() => null, kurz);
+      const anbieter = await quellen.anbieter(kataloge);
       await c.query('BEGIN');
+      for (const name of ANBINDUNG_API_ANBIETER) {
+        const katalog = kataloge?.[name];
+        const stand = anbieter.find(m => m.anbieter === name);
+        if (!katalog || !stand) continue;
+        await c.query('SAVEPOINT modellimport_anbieter');
+        try {
+          const { fehlen, ...zahlen } = await synchronisiereAbgleichKatalog(c, name, katalog);
+          stand.fehlen = fehlen;
+          stand.modellimport = { ...zahlen, fehler: null };
+        } catch (e) {
+          await c.query('ROLLBACK TO SAVEPOINT modellimport_anbieter');
+          stand.modellimport = { angelegt: 0, neu_fehlend: 0, wieder_da: 0, fehler: kurz(e) };
+        }
+        await c.query('RELEASE SAVEPOINT modellimport_anbieter');
+      }
       const id = (await c.query<{ id: string }>('INSERT INTO anbindung_abgleiche (ausloeser, ergebnis) VALUES ($1, $2::jsonb) RETURNING id::text AS id',
         [ausloeser, JSON.stringify({ anbieter, preise_fehler })])).rows[0].id;
       await c.query(
@@ -94,14 +122,15 @@ async function preiseVon(abgleich_id: string): Promise<Preis[]> {
 export async function leseAbgleichStand(): Promise<{
   schalter: Awaited<ReturnType<typeof leseAbgleichSchalter>>; zeitpunkt: string | null; ausloeser: string | null; anbieter: AbgleichAnbieter[];
   preise_fehler: string | null; aenderungen: PreisAenderung[]; naechster_ab: string | null;
+  modellimport_schalter: AnbindungSchalterStand;
 }> {
-  const schalter = await leseAbgleichSchalter();
+  const [schalter, modellimport_schalter] = await Promise.all([leseAbgleichSchalter(), leseModellimportSchalter()]);
   const r = await getPool().query<{ id: string; zeitpunkt: Date; ausloeser: string; ergebnis: { anbieter?: AbgleichAnbieter[]; preise_fehler?: string | null } }>(
     'SELECT id::text AS id, zeitpunkt, ausloeser, ergebnis FROM anbindung_abgleiche ORDER BY anbindung_abgleiche.id DESC LIMIT 2');
   const [neu, alt] = r.rows;
   const aenderungen = neu && alt ? preisAenderungen(await preiseVon(alt.id), await preiseVon(neu.id)) : [];
   return {
-    schalter, zeitpunkt: neu?.zeitpunkt.toISOString() ?? null, ausloeser: neu?.ausloeser ?? null, anbieter: neu?.ergebnis.anbieter ?? [],
+    schalter, modellimport_schalter, zeitpunkt: neu?.zeitpunkt.toISOString() ?? null, ausloeser: neu?.ausloeser ?? null, anbieter: neu?.ergebnis.anbieter ?? [],
     preise_fehler: neu?.ergebnis.preise_fehler ?? null, aenderungen,
     naechster_ab: neu && schalter.aktiv ? new Date(neu.zeitpunkt.getTime() + ABGLEICH_ABSTAND_STUNDEN * 3_600_000).toISOString() : null,
   };

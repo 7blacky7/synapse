@@ -63,7 +63,7 @@ export const ZIEL_FAEHIGE_FUNKTIONEN: readonly string[] = [
   //   zwangs-pin.ts ermittleBefund/quittiereZwangsPinLesen (Ziel = aufrufer der Sperre), agent-token-tools.ts (profil_antwortanpassung).
   'tool_antworten_schlank', 'fall_skill_hinweis', 'shell_fremde_ergebnisse', 'task_pins', 'zwangs_pin',
   // work_jobs_beenden: Freigabe je Kennung - Lesestelle intern-work-jobs.ts hatWorkJobsFreigabe (leseZielTreffer, Ziel = AUFRUFENDE Identitaet).
-  'work_jobs_beenden',
+  'work_jobs_beenden', 'shell_build_sperre',
   'speicher_aehnlichkeit', 'speicher_aehnlichkeit_pruefen', 'profil_antwortanpassung',
   // S4: runtime_tool_ausgabe - Lesestelle je Agent ist der Daemon-Start (rest-api daemon-jobs.ts agent_start: Ziel = GESTARTETE Identitaet);
   //   Main-Start (claude-/codex-driver), Status und intern lesen ohne Ziel (Projektsicht).
@@ -235,13 +235,13 @@ export interface ZielSchalterRegel {
 
 /** Debug/Verwaltung: gesetzte Zielregeln des Projekts (optional je Ebene/Ziel) samt Herkunft des Setzenden. */
 export async function listeZielSchalter(project: string, f: { ebene?: SchalterZielEbene; ziel?: string } = {}): Promise<ZielSchalterRegel[]> {
-  const r = await getPool().query<SchalterZielZeile & { funktion: string; herkunft: string | null; setter_agent_id: string | null }>(
-    `SELECT ebene, ziel, funktion, aktiv, grund, gesetzt_von, gesetzt_am, herkunft, setter_agent_id FROM agent_profil_schalter_ziel
+  const r = await getPool().query<SchalterZielZeile & { funktion: string; herkunft: string | null; setter_agent_id: string | null; einstellwert: unknown }>(
+    `SELECT ebene, ziel, funktion, aktiv, grund, gesetzt_von, gesetzt_am, herkunft, setter_agent_id, einstellwert FROM agent_profil_schalter_ziel
       WHERE project = $1 AND ($2::text IS NULL OR ebene = $2) AND ($3::text IS NULL OR ziel = $3)
       ORDER BY ebene, ziel, funktion LIMIT 500`, [project, f.ebene ?? null, f.ziel ?? null]);
   return r.rows.map((z) => ({ ebene: z.ebene, ziel: z.ziel, funktion: z.funktion, aktiv: z.aktiv, grund: z.grund, gesetzt_von: z.gesetzt_von,
     gesetzt_am: z.gesetzt_am instanceof Date ? z.gesetzt_am.toISOString() : String(z.gesetzt_am), herkunft: z.herkunft ?? null,
-    setter_agent_id: z.setter_agent_id ?? null }));
+    setter_agent_id: z.setter_agent_id ?? null, ...(z.einstellwert ? { einstellwert: z.einstellwert } : {}) }));
 }
 
 export class SchalterZielFehler extends Error {
@@ -257,6 +257,7 @@ export interface ZielSchalterEingabe {
   /** null = Regel entfernen (wieder erben) */
   aktiv: boolean | null;
   grund: string;
+  shell_build_einstellungen?: { befehlsmuster?: unknown; freigabe_bis?: unknown };
 }
 export interface ZielSchalterAenderung {
   ebene: SchalterZielEbene; project: string; ziel: string; funktion: string; alt: boolean | null; neu: boolean | null; wer: string; geaendert: boolean;
@@ -360,6 +361,19 @@ export async function setzeZielSchalter(e: ZielSchalterEingabe, akteur: ZielSetz
   const ziel = text(e.ziel);
   if (!ziel) throw new SchalterZielFehler('ziel_fehlt', { ebene, parameter: ebene === 'identitaet' ? 'ziel_identity_id' : ebene === 'typ' ? 'typ_id' : 'ziel' });
   if (!akteur) throw new SchalterZielFehler('recht_fehlt');
+  let einstellwert: import('./shell-build-sperre.js').ShellBuildEinstellung | undefined;
+  if (e.funktion === 'shell_build_sperre' || e.shell_build_einstellungen) {
+    if (e.funktion !== 'shell_build_sperre' || ebene !== 'identitaet') throw new SchalterZielFehler('nur_ebene_identitaet');
+    if (akteur.art === 'ohne_ausweis' || (akteur.art === 'identitaet' && akteur.principal.rolle !== 'koordinator')) {
+      throw new SchalterZielFehler('recht_fehlt');
+    }
+    const { validiereShellBuildEinstellung } = await import('./shell-build-sperre.js');
+    const g = validiereShellBuildEinstellung(e.shell_build_einstellungen, e.aktiv);
+    if (!g) throw new SchalterZielFehler('shell_build_einstellwert_ungueltig', {
+      hinweis: 'Befehlsmuster als Liste nichtleerer Globs. Zeitbegrenzte Ausnahme: aktiv=true und zukünftiges freigabe_bis als ISO-Zeit mit Zeitzone.',
+    });
+    einstellwert = g;
+  }
   const v = await pruefeZielRechtUndZiel(ebene, project, ziel, grund, akteur);
   const S = await import('./agent-profil-schalter.js');
   const pool = getPool();
@@ -369,8 +383,8 @@ export async function setzeZielSchalter(e: ZielSchalterEingabe, akteur: ZielSetz
   let geaendert = false;
   try {
     await c.query('BEGIN');
-    const a = await c.query<{ aktiv: boolean }>(
-      'SELECT aktiv FROM agent_profil_schalter_ziel WHERE ebene=$1 AND project=$2 AND ziel=$3 AND funktion=$4 FOR UPDATE', [ebene, project, ziel, e.funktion]);
+    const a = await c.query<{ aktiv: boolean; einstellwert: unknown }>(
+      'SELECT aktiv, einstellwert FROM agent_profil_schalter_ziel WHERE ebene=$1 AND project=$2 AND ziel=$3 AND funktion=$4 FOR UPDATE', [ebene, project, ziel, e.funktion]);
     alt = a.rows[0]?.aktiv ?? null;
     if (e.aktiv === null) {
       if (a.rows[0]) {
@@ -379,12 +393,15 @@ export async function setzeZielSchalter(e: ZielSchalterEingabe, akteur: ZielSetz
       }
     } else {
       await c.query(
-        `INSERT INTO agent_profil_schalter_ziel (ebene, project, ziel, funktion, aktiv, grund, gesetzt_von, setter_identity_id, herkunft, setter_agent_id, gesetzt_am)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,NOW())
+        `INSERT INTO agent_profil_schalter_ziel (ebene, project, ziel, funktion, aktiv, grund, gesetzt_von, setter_identity_id, herkunft, setter_agent_id, gesetzt_am, einstellwert)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,NOW(),$11::jsonb)
          ON CONFLICT (ebene, project, ziel, funktion) DO UPDATE SET aktiv=EXCLUDED.aktiv, grund=EXCLUDED.grund,
            gesetzt_von=EXCLUDED.gesetzt_von, setter_identity_id=EXCLUDED.setter_identity_id, herkunft=EXCLUDED.herkunft,
-           setter_agent_id=EXCLUDED.setter_agent_id, gesetzt_am=EXCLUDED.gesetzt_am`,
-        [ebene, project, ziel, e.funktion, e.aktiv, grund, v.wer, v.actor_identity_id, v.herkunft, v.setter_agent_id]);
+           setter_agent_id=EXCLUDED.setter_agent_id, gesetzt_am=EXCLUDED.gesetzt_am,
+           einstellwert=CASE WHEN EXCLUDED.einstellwert IS NULL THEN agent_profil_schalter_ziel.einstellwert
+             ELSE COALESCE(agent_profil_schalter_ziel.einstellwert, '{}'::jsonb) || EXCLUDED.einstellwert END`,
+        [ebene, project, ziel, e.funktion, e.aktiv, grund, v.wer, v.actor_identity_id, v.herkunft, v.setter_agent_id,
+          einstellwert && Object.keys(einstellwert).length ? JSON.stringify(einstellwert) : null]);
       geaendert = true;
     }
     if (geaendert) {
@@ -395,8 +412,8 @@ export async function setzeZielSchalter(e: ZielSchalterEingabe, akteur: ZielSetz
       if (ebene === 'identitaet') {
         await c.query(
           'INSERT INTO agent_identitaet_audit (identity_id, wer, aktion, alt, neu, grund, actor_identity_id) VALUES ($1,$2,$3,$4,$5,$6,$7)',
-          [ziel, v.wer, e.aktiv === null ? 'schalter_entfernt' : 'schalter_gesetzt', JSON.stringify({ funktion: e.funktion, aktiv: alt }),
-            JSON.stringify({ funktion: e.funktion, aktiv: e.aktiv, herkunft: v.herkunft, setter_agent_id: v.setter_agent_id }), grund, v.actor_identity_id]);
+          [ziel, v.wer, e.aktiv === null ? 'schalter_entfernt' : 'schalter_gesetzt', JSON.stringify({ funktion: e.funktion, aktiv: alt, einstellwert: a.rows[0]?.einstellwert ?? undefined }),
+            JSON.stringify({ funktion: e.funktion, aktiv: e.aktiv, herkunft: v.herkunft, setter_agent_id: v.setter_agent_id, einstellwert }), grund, v.actor_identity_id]);
       }
     }
     await c.query('COMMIT');

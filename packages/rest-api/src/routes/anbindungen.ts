@@ -15,7 +15,7 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import {
   ANBINDUNG_CLI_ANBIETER, ANBINDUNG_API_ANBIETER, ANBINDUNG_ALLE_MODELLE, ANBINDUNGEN_SEITE_FUNKTION, ANBINDUNGEN_CONTAINER_ANSICHT_FUNKTION,
-  leseAnbindungSchalter, leseAnbindungZeilen, bewerteAnbindung, setzeAnbindungFreigabe, pruefeAnbindungRecht, type AnbindungAkteur,
+  leseAnbindungSchalter, leseAnbindungZeilen, bewerteAnbindung, setzeAnbindungFreigabe, setzeAnbindungModellpreis, pruefeAnbindungRecht, type AnbindungAkteur,
   leseApiModelle, leseApiBudget, synapseModellId, getPool, WRAPPER_ZIEL_SQL, maskiereShellAntwort, ProfilVerwaltungFehler,
   leseAbgleichStand, leseAbgleichSchalter, fuehreAbgleichAus, abgleichTakt, ANBINDUNGEN_ABGLEICH_FUNKTION, registriereWorker, workerPausiert, meldeWorkerArbeit,
   leseAnbieterBudgets, leseBudgetSchalter, setzeAnbieterBudget, leseGuthabenSchwelle, setzeGuthabenSchwelle,
@@ -44,7 +44,7 @@ const API_NAMEN: Record<string, string> = { 'anthropic-api': 'Anthropic API', 'o
 export const ABHILFE: Record<string, string> = {
   gesperrt: 'Auf der Seite Anbindungen freischalten.',
   nicht_freigeschaltet: 'Auf der Seite Anbindungen freischalten.',
-  preis_unbekannt: 'Preisabgleich ausfuehren; ohne Preis kein kostenpflichtiger Aufruf.',
+  preis_unbekannt: 'Preis fehlt. Ein- und Ausgabepreis beim Anbieter prüfen und unter Anbindungen nachtragen.',
   api_zugang_fehlt: 'API-Schluessel des Anbieters hinterlegen.',
   budget_fehlt: 'API-Budget setzen.',
   budget_erschoepft: 'API-Budget ist fuer den Zeitraum verbraucht.',
@@ -209,7 +209,12 @@ export async function anbindungenRoutes(fastify: FastifyInstance, deps: Anbindun
     } catch (error) { return deps.fehler(reply, error); }
   });
 
-  fastify.get('/api/anbindungen/modelle', async (request, reply) => {
+  fastify.get<{ Querystring: { anbieter?: string; q?: string; filter?: string; limit?: number; offset?: number } }>(
+    '/api/anbindungen/modelle', { schema: { querystring: { type: 'object', properties: {
+      anbieter: { enum: [...ANBINDUNG_CLI_ANBIETER, ...ANBINDUNG_API_ANBIETER] },
+      q: { type: 'string', maxLength: 200 }, filter: { enum: ['alle', 'frei', 'gesperrt', 'neu', 'weggefallen'] },
+      limit: { type: 'integer', minimum: 1, maximum: 200 }, offset: { type: 'integer', minimum: 0, maximum: 1000000 },
+    } } } }, async (request, reply) => {
     try {
       await recht(request);
       const [schalter, zeilen, budget, apiModelle, zugang, statuses] = await Promise.all([
@@ -221,7 +226,9 @@ export async function anbindungenRoutes(fastify: FastifyInstance, deps: Anbindun
       });
       const anbieterAn = (anbieter: string) => zeilen.find((z) => z.anbieter === anbieter && z.modell === ANBINDUNG_ALLE_MODELLE)?.frei ?? null;
       const zeile = (grund: string | null) => ({ waehlbar: !grund, grund_code: grund, abhilfe: grund ? ABHILFE[grund] ?? null : null });
-      const cli = await Promise.all(ANBINDUNG_CLI_ANBIETER.map(async (rt) => {
+      const { anbieter: nurAnbieter, q, filter, limit, offset = 0 } = request.query;
+      const suchwoerter = q?.trim().toLowerCase().split(/\s+/).filter(Boolean) ?? [];
+      const cli = await Promise.all(ANBINDUNG_CLI_ANBIETER.filter(rt => !nurAnbieter || nurAnbieter === rt).map(async (rt) => {
         const d = manager.driver(rt);
         const s = statuses.find((x) => x.runtime === rt);
         const grund = !s || !s.configured ? 'nicht_konfiguriert' : !s.installed ? 'cli_nicht_installiert'
@@ -237,22 +244,49 @@ export async function anbindungenRoutes(fastify: FastifyInstance, deps: Anbindun
           }),
         };
       }));
-      const api = ANBINDUNG_API_ANBIETER.map((anbieter) => {
+      const api = ANBINDUNG_API_ANBIETER.filter(a => !nurAnbieter || nurAnbieter === a).map((anbieter) => {
         const z = zugang[anbieter] as { vorhanden: boolean; quelle: string | null; schalter_aktiv?: boolean };
         return {
           id: anbieter, art: 'api' as const, name: API_NAMEN[anbieter], eintrag: anbieterAn(anbieter), anmeldung: z.vorhanden ? 'authenticated' : 'not_authenticated',
           grund_code: z.vorhanden ? null : 'api_zugang_fehlt', stand: null,
           modelle: apiModelle.filter((m) => m.anbieter === anbieter).map((m) => {
             const f = bewerte(anbieter, m.alias, budget.erlaubte_modelle.includes(m.alias));
-            const grund = !f.frei ? 'nicht_freigeschaltet' : !(m.eingabe && m.ausgabe) ? 'preis_unbekannt' : !z.vorhanden ? 'api_zugang_fehlt'
+            const neu = zeilen.some(z => z.anbieter === anbieter && z.modell === m.alias && !z.frei && z.gesetzt_von === 'anbindung-abgleich');
+            const grund = !(m.eingabe && m.ausgabe) ? 'preis_unbekannt' : !f.frei ? 'nicht_freigeschaltet' : !z.vorhanden ? 'api_zugang_fehlt'
               : anbieter === 'deepseek-api' && !z.schalter_aktiv ? 'deepseek_aus' : anbieter === 'venice-api' && !z.schalter_aktiv ? 'venice_aus' : !budget.gesetzt ? 'budget_fehlt' : budget.erschoepft ? 'budget_erschoepft' : null;
-            return { modell: m.alias, name: m.anbieter_modell, kontext: m.context_window, preis_ein: m.eingabe, preis_aus: m.ausgabe, ...f, ...zeile(grund) };
+            return { modell: m.alias, name: m.anbieter_modell, kontext: m.context_window, preis_ein: m.eingabe, preis_aus: m.ausgabe,
+              neu, anbieter_fehlt_seit: m.anbieter_fehlt_seit ?? null, ...f, ...zeile(grund) };
           }),
         };
       });
-      return { success: true, schalter, anbieter: [...cli, ...api] };
+      const anbieter = [...cli, ...api].map(a => {
+        const modelle = a.modelle.filter(m => {
+          const suchtext = (m.modell + ' ' + m.name).toLowerCase();
+          if (!suchwoerter.every(wort => suchtext.includes(wort))) return false;
+          switch (filter) {
+            case 'frei': return m.frei;
+            case 'gesperrt': return !m.frei;
+            case 'neu': return 'neu' in m && m.neu;
+            case 'weggefallen': return 'anbieter_fehlt_seit' in m && !!m.anbieter_fehlt_seit;
+            default: return true;
+          }
+        });
+        if (limit === undefined && request.query.offset === undefined) return { ...a, modelle };
+        const groesse = limit ?? 20;
+        return { ...a, modelle: modelle.slice(offset, offset + groesse),
+          paging: { gesamt: modelle.length, limit: groesse, offset, naechster_offset: offset + groesse < modelle.length ? offset + groesse : null } };
+      });
+      return { success: true, schalter, anbieter };
     } catch (error) { return deps.fehler(reply, error); }
   });
+
+  fastify.put<{ Params: { modell: string }; Body: { preis_ein?: unknown; preis_aus?: unknown; preis_cache?: unknown; grund?: unknown } }>(
+    '/api/anbindungen/modelle/:modell/preis', async (request, reply) => {
+      try {
+        const preis = await setzeAnbindungModellpreis(await deps.akteur(request), { ...request.body, modell: request.params.modell });
+        return { success: true, preis };
+      } catch (error) { return deps.fehler(reply, error); }
+    });
 
   // P30-T7: leichte Sicht fuer den Modell-Chip (ohne CLI-Listen).
   fastify.get('/api/anbindungen/freigaben', async (request, reply) => {

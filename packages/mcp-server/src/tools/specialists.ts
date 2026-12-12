@@ -71,6 +71,9 @@ import {
 // Helpers
 // ---------------------------------------------------------------------------
 
+// Klassische Spezialisten-Runtimes und der bisherige Anthropic-API-Worker.
+const SPEZIALISTEN_ANBIETER = ['anthropic', 'anthropic-api', 'google', 'antigravity', 'openai'] as const;
+
 function resolveWrapperPath(): string {
   // ESM-compatible resolution: use createRequire to locate the wrapper binary
   const require = createRequire(import.meta.url);
@@ -127,7 +130,7 @@ async function spawnSpecialistMitUmgebung(
   if (!modelEntry) {
     return jsonResult({
       success: false,
-      message: `Unbekanntes Modell-Alias "${model}". Verfuegbar: ${listAliases().join(', ')}`,
+      message: `Unbekanntes Modell-Alias "${model}". Verfuegbar: ${listAliases(SPEZIALISTEN_ANBIETER).join(', ')}`,
     });
   }
 
@@ -1147,7 +1150,7 @@ export function getAgentCapabilitiesTool() {
     // Effort je Modell (claude --effort): Stufe ohne Angabe beim Spawn und ob das
     // Modell ueberhaupt eine bekommt. Aus dem Registry-Cache bzw. STATIC_FALLBACK.
     effortStufen: [...EFFORT_STUFEN],
-    models: listAliasesAusCache().map((alias) => {
+    models: listAliasesAusCache(SPEZIALISTEN_ANBIETER).map((alias) => {
       const e = resolveModelAusCache(alias);
       return {
         alias,

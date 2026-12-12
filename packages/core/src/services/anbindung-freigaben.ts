@@ -100,6 +100,40 @@ export async function pruefeAnbindungRecht(akteur: AnbindungAkteur | null, geld 
   fehler('recht_fehlt', { grund: geld ? 'API-Freigaben (Geld) aendern nur User oder der Koordinator von synapse' : 'Anbindungen verwalten User, Koordinator von synapse oder Hauptagent' });
 }
 
+/** Manuelle Eingabe je 1 Mio. Tokens. Positive Aufrufpreise müssen in die Registry-Präzision passen. */
+export async function setzeAnbindungModellpreis(
+  akteur: AnbindungAkteur | null, e: { modell: unknown; preis_ein?: unknown; preis_aus?: unknown; preis_cache?: unknown; grund?: unknown },
+) {
+  const von = await pruefeAnbindungRecht(akteur, true);
+  const modell = pflichtText(e.modell, 'modell_unbekannt');
+  const grund = pflichtText(e.grund, 'grund_fehlt');
+  function preis(wert: unknown, feld: string, minimum: number): number {
+    if (typeof wert !== 'number' || !Number.isFinite(wert) || wert < minimum || wert >= 999999.99995) {
+      fehler('preis_ungueltig', { feld, einheit: 'USD je 1 Mio. Tokens' });
+    }
+    return Math.round(wert * 10000) / 10000;
+  }
+  const ein = preis(e.preis_ein, 'preis_ein', 0.0001);
+  const aus = preis(e.preis_aus, 'preis_aus', 0.0001);
+  const cache = e.preis_cache === undefined || e.preis_cache === null ? null : preis(e.preis_cache, 'preis_cache', 0);
+  const r = await getPool().query<{ anbieter: string }>(
+    `WITH modell AS (
+       UPDATE model_registry SET pricing_input_usd_per_mtok=$2, pricing_output_usd_per_mtok=$3,
+         pricing_cache_usd_per_mtok=CASE WHEN $4::boolean THEN $5::numeric ELSE pricing_cache_usd_per_mtok END, updated_at=NOW()
+       WHERE alias=$1 AND provider=ANY($6::text[]) AND enabled RETURNING alias, provider, context_window
+     )
+     INSERT INTO api_modell_preisstand (alias, quelle, eingabe_usd_mtok, ausgabe_usd_mtok, context_window, stand, letzter_manueller_grund)
+       SELECT alias,$7,$2,$3,context_window,NOW(),$8 FROM modell
+     ON CONFLICT (alias) DO UPDATE SET quelle=EXCLUDED.quelle, eingabe_usd_mtok=EXCLUDED.eingabe_usd_mtok,
+       ausgabe_usd_mtok=EXCLUDED.ausgabe_usd_mtok, context_window=EXCLUDED.context_window, stand=EXCLUDED.stand,
+       letzter_manueller_grund=EXCLUDED.letzter_manueller_grund
+     RETURNING (SELECT provider FROM modell) AS anbieter`,
+    [modell, ein, aus, e.preis_cache !== undefined, cache, ANBINDUNG_API_ANBIETER, 'manuell:' + von, grund]);
+  if (!r.rows[0]) fehler('modell_unbekannt', { modell });
+  return { modell, anbieter: r.rows[0].anbieter, preis_ein: ein, preis_aus: aus,
+    ...(e.preis_cache !== undefined ? { preis_cache: cache } : {}), grund, gesetzt_von: von };
+}
+
 /** frei null = Zeile entfernen (zurueck zum Standard); modell null = ganzer Anbieter. */
 export async function setzeAnbindungFreigabe(
   akteur: AnbindungAkteur | null, e: { anbieter: unknown; modell?: unknown; frei: unknown; grund: unknown },
@@ -114,6 +148,14 @@ export async function setzeAnbindungFreigabe(
   if (e.frei !== null && typeof e.frei !== 'boolean') fehler('frei_ungueltig', { erlaubt: [true, false, null] });
   const frei = e.frei as boolean | null;
   const grund = pflichtText(e.grund, 'grund_fehlt');
+  if (frei === true && modell !== ANBINDUNG_ALLE_MODELLE && (ANBINDUNG_API_ANBIETER as readonly string[]).includes(anbieter)) {
+    const { rows } = await getPool().query<{ preis_bekannt: boolean | null }>(
+      `SELECT pricing_input_usd_per_mtok > 0 AND pricing_output_usd_per_mtok > 0 AS preis_bekannt
+       FROM model_registry WHERE provider=$1 AND alias=$2 AND enabled`, [anbieter, modell]);
+    if (!rows[0]) fehler('modell_unbekannt', { modell, anbieter });
+    if (!rows[0].preis_bekannt) fehler('preis_unbekannt', { modell, anbieter,
+      grund: 'Ein- und Ausgabepreis müssen vor der Modellfreigabe hinterlegt sein.' });
+  }
   if (frei === null) {
     await getPool().query('DELETE FROM anbindung_freigaben WHERE anbieter = $1 AND modell = $2', [anbieter, modell]);
   } else {

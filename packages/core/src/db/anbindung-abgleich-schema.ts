@@ -16,4 +16,7 @@ CREATE TABLE IF NOT EXISTS anbindung_preis_verlauf (
   context_window INTEGER,
   PRIMARY KEY (abgleich_id, anbieter, modell)
 );
+ALTER TABLE model_registry ADD COLUMN IF NOT EXISTS anbieter_fehlt_seit TIMESTAMPTZ;
+ALTER TABLE model_registry ALTER COLUMN context_window DROP NOT NULL;
+UPDATE model_registry SET context_window = NULL WHERE context_window = 0 AND provider IN ('anthropic-api','openrouter-api','deepseek-api','venice-api');
 `;

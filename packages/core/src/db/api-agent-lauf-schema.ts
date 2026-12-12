@@ -118,6 +118,7 @@ CREATE TABLE IF NOT EXISTS api_modell_preisstand (
   context_window INTEGER,
   stand TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+ALTER TABLE api_modell_preisstand ADD COLUMN IF NOT EXISTS letzter_manueller_grund TEXT;
 INSERT INTO model_registry
   (alias, full_id, provider, context_window, env_required, runtime_binary, runtime_path, corridor_min, corridor_max, pricing_input_usd_per_mtok, pricing_output_usd_per_mtok, pricing_cache_usd_per_mtok, cutoff_date, output_limit)
 VALUES

@@ -88,14 +88,16 @@ export function fallbackKorridor(modell: string): KorridorWerte {
  *                        noch nicht). Sonst rechnete fable dort mit 200k.
  */
 export function berechneKontextSchwellen(
-  eintrag: KorridorWerte | null | undefined,
+  eintrag: (Omit<KorridorWerte, 'contextWindow'> & { contextWindow: number | null }) | null | undefined,
   modell: string,
   fensterRueckfall?: number | null,
   fensterQuelle?: 'cli' | null,
 ): KontextSchwellen {
+  const registry = eintrag?.contextWindow != null && eintrag.contextWindow > 0
+    ? { ...eintrag, contextWindow: eintrag.contextWindow } : null;
   let werte: KorridorWerte;
-  if (eintrag) {
-    werte = eintrag;
+  if (registry) {
+    werte = registry;
   } else {
     werte = fallbackKorridor(modell);
     if (fensterRueckfall && fensterRueckfall > 0) werte = { ...werte, contextWindow: fensterRueckfall };
@@ -108,7 +110,7 @@ export function berechneKontextSchwellen(
     Math.min(Math.floor((ceiling * werte.corridorMin) / 100), rotationTokens - HANDOFF_VORLAUF_TOKENS),
   );
   return {
-    quelle: eintrag ? (eintrag.kontextQuelle ?? 'registry') : fensterQuelle === 'cli' && fensterRueckfall && fensterRueckfall > 0 ? 'cli' : 'fallback',
+    quelle: registry ? (registry.kontextQuelle ?? 'registry') : fensterQuelle === 'cli' && fensterRueckfall && fensterRueckfall > 0 ? 'cli' : 'fallback',
     ceiling,
     handoffTokens,
     rotationTokens,

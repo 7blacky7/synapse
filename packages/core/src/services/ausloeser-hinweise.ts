@@ -39,7 +39,7 @@ export interface HinweisQuelle {
   quelle_id: string;
   pruefe(kontext: HinweisKontext): AusloeserHinweis[] | Promise<AusloeserHinweis[]>;
 }
-export interface HinweisOptionen { pool?: Pool; zeitbudgetMs?: number }
+export interface HinweisOptionen { pool?: Pool; zeitbudgetMs?: number; nurQuellen?: readonly string[] }
 export interface HinweisMetrik {
   quelle_id: string; ausgeliefert: number; gefolgt: number;
   unterdrueckt: number; fehler: number; zeitueberschreitung: number;
@@ -113,10 +113,11 @@ export async function haengeAusloeserHinweiseAn(
   result: unknown, tool: string, args: Record<string, unknown>, agentId?: string | null,
   optionen: HinweisOptionen = {},
 ): Promise<unknown> {
-  if (!quellen.size || !agentId || (objekt(result) && 'ausloeser_hinweise' in result)) return result;
+  const auswahl = [...quellen.values()].filter(q => !optionen.nurQuellen || optionen.nurQuellen.includes(q.quelle_id));
+  if (!auswahl.length || !agentId || (objekt(result) && 'ausloeser_hinweise' in result)) return result;
   // P22-T13 Paket C: profilseitig abgeschaltete Quellen (ausloeser.<quelle_id>) weder pruefen noch claimen;
   // sind alle aus, keine DB-Verbindung. Ohne Snapshot immer an (t109). Legacy-Profile wirken zusaetzlich.
-  if (![...quellen.keys()].some(id => W12_PFLICHT_HINWEISQUELLEN.includes(id) || hinweisAktiv('ausloeser.' + id, agentId))) return result;
+  if (!auswahl.some(({ quelle_id: id }) => W12_PFLICHT_HINWEISQUELLEN.includes(id) || hinweisAktiv('ausloeser.' + id, agentId))) return result;
   let project = typeof args.project === 'string' ? args.project : '';
   const daten = objekt(result) ? result : { result };
   const pool = optionen.pool ?? getPool();
@@ -155,7 +156,7 @@ export async function haengeAusloeserHinweiseAn(
     project = meta.projekt;
     const ctx = baueHinweisKontext(tool,{...args,project},daten,agentId,meta.sitzung,controller.signal);
     const kandidaten: Array<AusloeserHinweis & {quelle_id:string}> = [];
-    const aktiveQuellen = [...quellen.values()].filter(q=>!!project && meta.aktiv && quelleErlaubt(q.quelle_id,meta.profile,agentId,identity) && (W12_PFLICHT_HINWEISQUELLEN.includes(q.quelle_id) || hinweisAktiv('ausloeser.'+q.quelle_id,agentId)));
+    const aktiveQuellen = auswahl.filter(q=>!!project && meta.aktiv && quelleErlaubt(q.quelle_id,meta.profile,agentId,identity) && (W12_PFLICHT_HINWEISQUELLEN.includes(q.quelle_id) || hinweisAktiv('ausloeser.'+q.quelle_id,agentId)));
     await Promise.all(aktiveQuellen.map(async q=>{
       try {
         const hinweise = await q.pruefe(ctx);
@@ -224,7 +225,7 @@ export async function haengeAusloeserHinweiseAn(
     })]);
   } catch(e) {
     controller.abort();
-    for (const q of quellen.values()) merkeQuelle(q.quelle_id,e===TIMEOUT || (e as {code?:string})?.code==='57014');
+    for (const q of auswahl) merkeQuelle(q.quelle_id,e===TIMEOUT || (e as {code?:string})?.code==='57014');
     return result;
   } finally {
     if (timer) clearTimeout(timer);

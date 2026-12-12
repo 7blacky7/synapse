@@ -7,7 +7,7 @@
  */
 import type { CliModellListe } from './cli-modelle.js';
 
-export interface RegistryZeileKurz { alias: string; fullId: string; provider: string; contextWindow: number }
+export interface RegistryZeileKurz { alias: string; fullId: string; provider: string; contextWindow: number | null }
 
 export type AbgleichStatus = 'ok' | 'fehlt_in_registry' | 'kontext_abweichend' | 'kontext_fehlt';
 
@@ -16,7 +16,7 @@ export interface AbgleichBefund {
   status: AbgleichStatus;
   cli_kontext: number | null;
   /** Registry-Zeilen mit dieser full_id (nur Claude). */
-  registry: Array<{ alias: string; kontext: number }>;
+  registry: Array<{ alias: string; kontext: number | null }>;
 }
 
 export interface RegistryAbgleich {
@@ -44,7 +44,7 @@ export function gleicheCliListeMitRegistry(liste: CliModellListe, registry: read
   const claudeZeilen = (registry ?? []).filter((r) => r.provider === 'anthropic');
   for (const m of liste.modelle) {
     let status: AbgleichStatus = 'ok';
-    let zeilen: Array<{ alias: string; kontext: number }> = [];
+    let zeilen: Array<{ alias: string; kontext: number | null }> = [];
     if (liste.runtime === 'claude') {
       zeilen = claudeZeilen.filter((r) => r.fullId === m.id).map((r) => ({ alias: r.alias, kontext: r.contextWindow }));
       if (!zeilen.length) {

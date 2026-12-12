@@ -130,6 +130,7 @@ CREATE TABLE IF NOT EXISTS api_modell_preisstand (
   context_window INTEGER,
   stand TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+ALTER TABLE api_modell_preisstand ADD COLUMN IF NOT EXISTS letzter_manueller_grund TEXT;
 -- OpenRouter-Modelle der API-Agenten (Entscheid O2: deepseek-chat und deepseek-r1). OHNE Preis angelegt: erst der Abgleich
 --   (core aktualisiereOpenRouterPreise) traegt Preis und Kontext aus der OpenRouter-Modellliste ein; ohne Preis kein Aufruf.
 INSERT INTO model_registry

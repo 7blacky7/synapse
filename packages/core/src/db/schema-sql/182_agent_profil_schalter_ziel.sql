@@ -37,6 +37,7 @@ CREATE INDEX IF NOT EXISTS idx_agent_profil_schalter_ziel_verlauf
 -- User-Korrektur 27f9c071: Herkunft des Setzenden (user|ausweis|legacy_koordinator|ohne_ausweis) und dessen agent_id (Audit).
 ALTER TABLE agent_profil_schalter_ziel ADD COLUMN IF NOT EXISTS herkunft TEXT;
 ALTER TABLE agent_profil_schalter_ziel ADD COLUMN IF NOT EXISTS setter_agent_id TEXT;
+ALTER TABLE agent_profil_schalter_ziel ADD COLUMN IF NOT EXISTS einstellwert JSONB;
 ALTER TABLE agent_profil_schalter_ziel_verlauf ADD COLUMN IF NOT EXISTS herkunft TEXT;
 ALTER TABLE agent_profil_schalter_ziel_verlauf ADD COLUMN IF NOT EXISTS setter_agent_id TEXT;
 -- P22-T287 S4: Einstellwerte je Agent (Ebenen identitaet/agent/typ) fuer die ziel-faehigen Werte der Bereiche shell_ausgabe,

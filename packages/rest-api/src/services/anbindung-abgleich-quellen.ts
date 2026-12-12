@@ -9,7 +9,7 @@
 import {
   aktuellerApiKey, anthropicKopfzeilen, aktualisiereOpenRouterPreise, ladeOpenRouterKatalog, leseApiModelle, ANBINDUNG_CLI_ANBIETER,
   ladeVeniceModelle, aktualisiereVenicePreise, aktuellerVeniceKey,
-  type AbgleichAnbieter, type AbgleichQuellen,
+  type AbgleichAnbieter, type AbgleichQuellen, type AbgleichKataloge, type AbgleichKatalogModell,
 } from '@synapse/core';
 import { openRouterSchluessel, openRouterBasis, deepseekSchluessel, deepseekBasis, veniceBasis } from './api-agent-transport.js';
 import type { getAgentRuntimeManager } from './agent-runtime/manager.js';
@@ -28,7 +28,35 @@ async function json(holen: typeof fetch, url: string, headers: Record<string, st
   if (!r.ok) throw new Error('http_' + r.status);
   return await r.json() as Record<string, unknown>;
 }
-const ids = (d: Record<string, unknown>): string[] => (Array.isArray(d.data) ? (d.data as Array<{ id?: unknown }>).flatMap((m) => (typeof m.id === 'string' ? [m.id] : [])) : []);
+type KatalogZeile = {
+  id: string;
+  max_input_tokens?: number | null;
+  max_tokens?: number | null;
+  context_window?: number | null;
+  max_output_tokens?: number | null;
+};
+
+function katalogZeilen(d: Record<string, unknown>): KatalogZeile[] {
+  if (!Array.isArray(d?.data) || d.data.some(m => typeof m?.id !== 'string' || !m.id.trim())) {
+    throw new Error('katalog_format');
+  }
+  return d.data as KatalogZeile[];
+}
+
+async function anthropicKatalog(holen: typeof fetch, basis: string, kopf: Record<string, string>): Promise<AbgleichKatalogModell[]> {
+  const url = new URL(basis + '/v1/models');
+  url.searchParams.set('limit', '100');
+  const modelle: AbgleichKatalogModell[] = [];
+  const cursor = new Set<string>();
+  for (;;) {
+    const d = await json(holen, url.href, kopf);
+    modelle.push(...katalogZeilen(d).map(m => ({ id: m.id, kontext: m.max_input_tokens, ausgabelimit: m.max_tokens })));
+    if (d.has_more !== true) return modelle;
+    if (typeof d.last_id !== 'string' || !d.last_id || cursor.has(d.last_id)) throw new Error('katalog_cursor');
+    cursor.add(d.last_id);
+    url.searchParams.set('after_id', d.last_id);
+  }
+}
 const leer = (anbieter: string, art: 'cli' | 'api'): AbgleichAnbieter => ({ anbieter, art, status: 'ok', fehler: null, modelle_beim_anbieter: null, neu: [], fehlen: [], guthaben_usd: null, hinweis: null });
 const fehlschlag = (z: AbgleichAnbieter, e: unknown): AbgleichAnbieter => ({ ...z, status: 'fehler', fehler: (e instanceof Error ? e.message : String(e)).slice(0, 200) });
 
@@ -39,7 +67,7 @@ function vergleiche(z: AbgleichAnbieter, dort: string[], registriert: string[], 
     fehlen: registriert.filter((m) => !dort.some((d) => d === m || d.startsWith(m + '-'))) };
 }
 
-export async function pruefeAnbieter(o: AbgleichOptionen = {}): Promise<AbgleichAnbieter[]> {
+export async function pruefeAnbieter(o: AbgleichOptionen = {}, kataloge?: AbgleichKataloge): Promise<AbgleichAnbieter[]> {
   const holen = o.holen ?? fetch;
   const registry = await leseApiModelle();
   const registriert = (anbieter: string) => registry.filter((m) => m.anbieter === anbieter).map((m) => m.anbieter_modell);
@@ -50,7 +78,9 @@ export async function pruefeAnbieter(o: AbgleichOptionen = {}): Promise<Abgleich
       const { key } = await aktuellerApiKey();
       if (!key) return { ...z, status: 'ohne_zugang' };
       const basis = (process.env.ANTHROPIC_BASE_URL?.trim() || 'https://api.anthropic.com').replace(/\/+$/, '');
-      z = vergleiche(z, ids(await json(holen, basis + '/v1/models?limit=100', { 'x-api-key': key, 'anthropic-version': '2023-06-01', ...anthropicKopfzeilen() })), registriert('anthropic-api'), true) as typeof z;
+      const katalog = await anthropicKatalog(holen, basis, { 'x-api-key': key, 'anthropic-version': '2023-06-01', ...anthropicKopfzeilen() });
+      if (kataloge) kataloge['anthropic-api'] = katalog;
+      z = vergleiche(z, katalog.map(m => m.id), registriert('anthropic-api'), true) as typeof z;
       return z;
     } catch (e) { return fehlschlag(z, e); }
   };
@@ -59,7 +89,10 @@ export async function pruefeAnbieter(o: AbgleichOptionen = {}): Promise<Abgleich
     let z = leer('openrouter-api', 'api');
     try {
       const katalog = await ladeOpenRouterKatalog({ holen });
-      z = vergleiche(z, [...katalog.keys()], registriert('openrouter-api'), false);
+      if (kataloge) kataloge['openrouter-api'] = [...katalog].map(([id, m]) => ({
+        id, kontext: m.contextLength, ausgabelimit: m.maxOutputTokens, eingabe: m.priceInPerMTok, ausgabe: m.priceOutPerMTok,
+      }));
+      z = vergleiche(z, [...katalog.keys()], registriert('openrouter-api'), !!kataloge);
       const { key } = openRouterSchluessel();
       if (!key) return { ...z, status: 'ohne_zugang' };
       const d = (await json(holen, openRouterBasis() + '/credits', { Authorization: 'Bearer ' + key })).data as { total_credits?: unknown; total_usage?: unknown } | undefined;
@@ -79,7 +112,9 @@ export async function pruefeAnbieter(o: AbgleichOptionen = {}): Promise<Abgleich
       const { key } = deepseekSchluessel();
       if (!key) return { ...z, status: 'ohne_zugang' };
       const kopf = { Authorization: 'Bearer ' + key };
-      z = vergleiche(z, ids(await json(holen, deepseekBasis() + '/models', kopf)), registriert('deepseek-api'), true) as typeof z;
+      const modelle = katalogZeilen(await json(holen, deepseekBasis() + '/models', kopf));
+      if (kataloge) kataloge['deepseek-api'] = modelle.map(m => ({ id: m.id, kontext: m.context_window, ausgabelimit: m.max_output_tokens }));
+      z = vergleiche(z, modelle.map(m => m.id), registriert('deepseek-api'), true) as typeof z;
       const b = (await json(holen, deepseekBasis() + '/user/balance', kopf)).balance_infos as Array<{ currency?: string; total_balance?: unknown }> | undefined;
       const usd = b?.find((x) => x.currency === 'USD');
       const betrag = Number(usd?.total_balance);
@@ -95,7 +130,8 @@ export async function pruefeAnbieter(o: AbgleichOptionen = {}): Promise<Abgleich
       const { key } = await aktuellerVeniceKey();
       if (!key) return { ...z, status: 'ohne_zugang' };
       const modelle = await ladeVeniceModelle({ basis: veniceBasis(), key, holen });
-      z = vergleiche(z, modelle.map((m) => m.id), registriert('venice-api'), true) as typeof z;
+      if (kataloge) kataloge['venice-api'] = modelle;
+      z = vergleiche(z, modelle.map(m => m.id), registriert('venice-api'), true) as typeof z;
       const b = await json(holen, veniceBasis() + '/api_keys/rate_limits', { Authorization: 'Bearer ' + key })
         .then((r) => r.data as { balances?: { USD?: unknown } } | undefined).catch(() => undefined);
       const usd = Number(b?.balances?.USD);
@@ -125,5 +161,5 @@ export const abgleichQuellen = (o: AbgleichOptionen = {}): AbgleichQuellen => ({
     if (key) await aktualisiereVenicePreise({ basis: veniceBasis(), key, holen: o.holen }).catch(() => undefined);
     return r;
   },
-  anbieter: () => pruefeAnbieter(o),
+  anbieter: (kataloge) => pruefeAnbieter(o, kataloge),
 });
