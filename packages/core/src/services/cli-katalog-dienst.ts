@@ -103,39 +103,112 @@ export async function listeKatalog(): Promise<KatalogZeile[]> {
   return r.rows.map((z: Record<string, unknown>) => zuZeile(z));
 }
 
+/** Instanz eines Runtime-Containers (P29-T3 Y1, Plan 91bd311d): Server = ort 'server' + knoten_id '', Tray-Knoten = ort 'knoten' + embedding_knoten.node_id. */
+export interface InstanzRef { ort: 'server' | 'knoten'; knoten_id: string; container: string }
+
 export interface AuswahlZeile {
-  container_name: string; cli_id: string; installieren: boolean; version_wunsch: string | null; kanal: string; autoupdate: boolean;
+  ort: 'server' | 'knoten'; knoten_id: string; container_name: string; cli_id: string; installieren: boolean; version_wunsch: string | null; kanal: string; autoupdate: boolean;
   zuletzt_ergebnis: unknown; zuletzt_am: string | null; geaendert_von: string | null;
+  /** Besitzer (P31, thought 8f6ece1b): Vorbereitung, NULL = nicht gesetzt; Freigaben folgen in einer eigenen Tabelle. */
+  besitzer: string | null;
 }
 
-export async function leseAuswahl(container: string): Promise<AuswahlZeile[]> {
-  pruefeContainerNamenMuster(container);
-  const r = await getPool().query(
-    'SELECT container_name, cli_id, installieren, version_wunsch, kanal, autoupdate, zuletzt_ergebnis, zuletzt_am, geaendert_von FROM cli_container_auswahl WHERE container_name = $1 ORDER BY cli_id', [container]);
-  return r.rows.map((z: Record<string, unknown>) => ({
-    container_name: String(z.container_name), cli_id: String(z.cli_id), installieren: z.installieren === true, version_wunsch: (z.version_wunsch as string | null) ?? null,
-    kanal: String(z.kanal), autoupdate: z.autoupdate === true, zuletzt_ergebnis: z.zuletzt_ergebnis ?? null,
-    zuletzt_am: z.zuletzt_am ? new Date(z.zuletzt_am as string | Date).toISOString() : null, geaendert_von: (z.geaendert_von as string | null) ?? null,
-  }));
+const KNOTEN_ID_MUSTER = /^[A-Za-z0-9][A-Za-z0-9._:@-]{0,119}$/;
+const AUSWAHL_SPALTEN = 'ort, knoten_id, container_name, cli_id, installieren, version_wunsch, kanal, autoupdate, zuletzt_ergebnis, zuletzt_am, geaendert_von, besitzer';
+const ERGEBNIS_MAX_ZEICHEN = 20000;
+
+function zuAuswahl(z: Record<string, unknown>): AuswahlZeile {
+  return {
+    ort: z.ort === 'knoten' ? 'knoten' : 'server', knoten_id: String(z.knoten_id ?? ''), container_name: String(z.container_name), cli_id: String(z.cli_id),
+    installieren: z.installieren === true, version_wunsch: (z.version_wunsch as string | null) ?? null, kanal: String(z.kanal), autoupdate: z.autoupdate === true,
+    zuletzt_ergebnis: z.zuletzt_ergebnis ?? null, zuletzt_am: z.zuletzt_am ? new Date(z.zuletzt_am as string | Date).toISOString() : null,
+    geaendert_von: (z.geaendert_von as string | null) ?? null, besitzer: (z.besitzer as string | null) ?? null,
+  };
 }
 
 export function pruefeContainerNamenMuster(name: unknown): asserts name is string {
   if (typeof name !== 'string' || !CONTAINER_NAME_MUSTER.test(name)) throw new CliKatalogFehler('container_ungueltig', 'Containername muss synapse-runtime-<name> sein');
 }
 
-/** Container muss der gemeinsame CLI-Container oder eine bekannte Runtime-Zeile (agent_runtime_instances.container_name) sein. */
+/**
+ * Instanz aus Containername (+ optional ort/knoten_id) oder aus einem Objekt {container, ort, knoten_id} bilden und pruefen.
+ * Ohne Angabe von ort und knoten_id gilt der Server (Alias fuer aeltere Clients). knoten_id ohne ort 'knoten' ist ein Fehler (kein stiller Rueckfall).
+ */
+export function normalisiereInstanz(e: unknown, opt: { ort?: unknown; knoten_id?: unknown } = {}): InstanzRef {
+  const roh = (typeof e === 'object' && e !== null ? e : { container: e, ort: opt.ort, knoten_id: opt.knoten_id }) as { container?: unknown; ort?: unknown; knoten_id?: unknown };
+  const container = roh.container;
+  pruefeContainerNamenMuster(container);
+  const knoten = roh.knoten_id === undefined || roh.knoten_id === null ? '' : roh.knoten_id;
+  if (typeof knoten !== 'string') throw new CliKatalogFehler('instanz_ungueltig', 'knoten_id muss Text sein');
+  const ortRoh = roh.ort === undefined || roh.ort === null || roh.ort === '' ? null : roh.ort;
+  if (ortRoh === null) {
+    if (knoten !== '') throw new CliKatalogFehler('instanz_ungueltig', 'knoten_id braucht ort "knoten"');
+    return { ort: 'server', knoten_id: '', container };
+  }
+  if (ortRoh === 'server') {
+    if (knoten !== '') throw new CliKatalogFehler('instanz_ungueltig', 'Eine Server-Instanz hat keine knoten_id');
+    return { ort: 'server', knoten_id: '', container };
+  }
+  if (ortRoh === 'knoten') {
+    if (!KNOTEN_ID_MUSTER.test(knoten)) throw new CliKatalogFehler('instanz_ungueltig', 'Eine Knoten-Instanz braucht eine gueltige knoten_id (max. 120 Zeichen)');
+    return { ort: 'knoten', knoten_id: knoten, container };
+  }
+  throw new CliKatalogFehler('instanz_ungueltig', 'ort muss "server" oder "knoten" sein');
+}
+
+export const gleicheInstanz = (a: InstanzRef, b: InstanzRef): boolean => a.ort === b.ort && a.knoten_id === b.knoten_id && a.container === b.container;
+
+/** Opus-Auflage A3: unbekannte angefragte Instanz = Fehler instanz_unbekannt; nur OHNE Angabe gilt die erste (Server-Standard). */
+export function waehleInstanz(instanzen: readonly InstanzRef[], angefragt: InstanzRef | null): InstanzRef {
+  if (!angefragt) {
+    const standard = instanzen[0];
+    if (!standard) throw new CliKatalogFehler('instanz_unbekannt', 'Keine Instanz bekannt');
+    return standard;
+  }
+  const treffer = instanzen.find((i) => gleicheInstanz(i, angefragt));
+  if (!treffer) throw new CliKatalogFehler('instanz_unbekannt', `Instanz "${angefragt.container}" (${angefragt.ort}${angefragt.knoten_id ? ' ' + angefragt.knoten_id : ''}) ist nicht bekannt`);
+  return treffer;
+}
+
+export async function leseAuswahl(container: unknown, opt: { ort?: unknown; knoten_id?: unknown } = {}): Promise<AuswahlZeile[]> {
+  const i = normalisiereInstanz(container, opt);
+  const r = await getPool().query(
+    `SELECT ${AUSWAHL_SPALTEN} FROM cli_container_auswahl WHERE ort = $1 AND knoten_id = $2 AND container_name = $3 ORDER BY cli_id`, [i.ort, i.knoten_id, i.container]);
+  return r.rows.map((z: Record<string, unknown>) => zuAuswahl(z));
+}
+
+/**
+ * Instanz muss bekannt sein. Server: der gemeinsame CLI-Container oder eine Runtime-Zeile mit ort 'server'. Knoten: Runtime-Zeile mit ort 'knoten' + knoten_id,
+ * oder der gemeinsame CLI-Container auf einem registrierten Knoten (embedding_knoten.node_id). Vergleiche nur mit COALESCE(knoten_id, '') (Opus-Auflage A2).
+ * Hinweis A2: agent_runtime_instances ist KEINE Instanzliste (PK runtime); eine eigene Instanztabelle folgt vor Y2/Y4.
+ */
+export async function pruefeInstanzBekannt(e: unknown, opt: { ort?: unknown; knoten_id?: unknown } = {}): Promise<InstanzRef> {
+  const i = normalisiereInstanz(e, opt);
+  const pool = getPool();
+  if (i.ort === 'server') {
+    if (i.container === CLI_CONTAINER_STANDARD) return i;
+    const r = await pool.query("SELECT 1 FROM agent_runtime_instances WHERE container_name = $1 AND COALESCE(ort, 'server') = 'server' AND COALESCE(knoten_id, '') = '' LIMIT 1", [i.container]);
+    if (!r.rows.length) throw new CliKatalogFehler('instanz_unbekannt', `Container "${i.container}" ist weder der CLI-Container noch eine konfigurierte Runtime`);
+    return i;
+  }
+  const z = await pool.query("SELECT 1 FROM agent_runtime_instances WHERE container_name = $1 AND ort = 'knoten' AND COALESCE(knoten_id, '') = $2 LIMIT 1", [i.container, i.knoten_id]);
+  if (z.rows.length) return i;
+  if (i.container === CLI_CONTAINER_STANDARD) {
+    const k = await pool.query('SELECT 1 FROM embedding_knoten WHERE node_id = $1 LIMIT 1', [i.knoten_id]);
+    if (k.rows.length) return i;
+  }
+  throw new CliKatalogFehler('instanz_unbekannt', `Knoten-Instanz "${i.container}" auf "${i.knoten_id}" ist nicht bekannt`);
+}
+
+/** Kompatibilitaet: nur Containername, immer Server-Instanz. */
 export async function pruefeContainerBekannt(name: unknown): Promise<string> {
-  pruefeContainerNamenMuster(name);
-  if (name === CLI_CONTAINER_STANDARD) return name;
-  const r = await getPool().query('SELECT 1 FROM agent_runtime_instances WHERE container_name = $1 LIMIT 1', [name]);
-  if (!r.rows.length) throw new CliKatalogFehler('container_unbekannt', `Container "${name}" ist weder der CLI-Container noch eine konfigurierte Runtime`);
-  return name;
+  return (await pruefeInstanzBekannt(name)).container;
 }
 
 export interface AuswahlWunsch { installieren?: boolean; version_wunsch?: unknown; kanal?: unknown; autoupdate?: boolean }
 
-export async function setzeAuswahl(container: unknown, cliId: unknown, w: AuswahlWunsch, akteur: string): Promise<AuswahlZeile> {
-  const name = await pruefeContainerBekannt(container);
+export async function setzeAuswahl(container: unknown, cliId: unknown, w: AuswahlWunsch, akteur: string, opt: { ort?: unknown; knoten_id?: unknown } = {}): Promise<AuswahlZeile> {
+  const instanz = await pruefeInstanzBekannt(container, opt);
   if (typeof cliId !== 'string') throw new CliKatalogFehler('cli_ungueltig', 'cli_id fehlt');
   const k = await getPool().query('SELECT id, installer_art, aktiv FROM cli_katalog WHERE id = $1', [cliId]);
   const eintrag = k.rows[0] as { id: string; installer_art: string; aktiv: boolean } | undefined;
@@ -147,23 +220,25 @@ export async function setzeAuswahl(container: unknown, cliId: unknown, w: Auswah
   const version = pruefeVersionsZiel(w.version_wunsch);
   const kanal = w.kanal === undefined || w.kanal === null || w.kanal === '' ? 'latest' : pruefeVersionsZiel(w.kanal) ?? 'latest';
   const r = await getPool().query(
-    `INSERT INTO cli_container_auswahl (container_name, cli_id, installieren, version_wunsch, kanal, autoupdate, geaendert_von)
-     VALUES ($1,$2,$3,$4,$5,$6,$7)
-     ON CONFLICT (container_name, cli_id) DO UPDATE SET installieren=EXCLUDED.installieren, version_wunsch=EXCLUDED.version_wunsch, kanal=EXCLUDED.kanal,
+    `INSERT INTO cli_container_auswahl (ort, knoten_id, container_name, cli_id, installieren, version_wunsch, kanal, autoupdate, geaendert_von)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+     ON CONFLICT (ort, knoten_id, container_name, cli_id) DO UPDATE SET installieren=EXCLUDED.installieren, version_wunsch=EXCLUDED.version_wunsch, kanal=EXCLUDED.kanal,
        autoupdate=EXCLUDED.autoupdate, geaendert_von=EXCLUDED.geaendert_von, updated_at=NOW()
-     RETURNING container_name, cli_id, installieren, version_wunsch, kanal, autoupdate, zuletzt_ergebnis, zuletzt_am, geaendert_von`,
-    [name, cliId, installieren, version, kanal, w.autoupdate === true, akteur.slice(0, 120)]);
-  const z = r.rows[0] as Record<string, unknown>;
-  return {
-    container_name: String(z.container_name), cli_id: String(z.cli_id), installieren: z.installieren === true, version_wunsch: (z.version_wunsch as string | null) ?? null,
-    kanal: String(z.kanal), autoupdate: z.autoupdate === true, zuletzt_ergebnis: z.zuletzt_ergebnis ?? null,
-    zuletzt_am: z.zuletzt_am ? new Date(z.zuletzt_am as string | Date).toISOString() : null, geaendert_von: (z.geaendert_von as string | null) ?? null,
-  };
+     RETURNING ${AUSWAHL_SPALTEN}`,
+    [instanz.ort, instanz.knoten_id, instanz.container, cliId, installieren, version, kanal, w.autoupdate === true, akteur.slice(0, 120)]);
+  return zuAuswahl(r.rows[0] as Record<string, unknown>);
 }
 
-export async function speichereInstallErgebnis(container: string, cliId: string, ergebnis: unknown): Promise<void> {
-  pruefeContainerNamenMuster(container);
-  await getPool().query(
-    'UPDATE cli_container_auswahl SET zuletzt_ergebnis = $3::jsonb, zuletzt_am = NOW(), updated_at = NOW() WHERE container_name = $1 AND cli_id = $2',
-    [container, cliId, JSON.stringify(ergebnis ?? null).slice(0, 20000)]);
+/**
+ * Speichert das letzte Aktionsergebnis der Instanz. Ein Ergebnis ueber 20000 Zeichen wird NICHT mitten im JSON abgeschnitten (frueher ungueltiges JSON, UPDATE scheiterte),
+ * sondern als gueltiges Objekt {abgeschnitten, laenge, anfang} abgelegt. Rueckgabe: true, wenn eine Zeile aktualisiert wurde.
+ */
+export async function speichereInstallErgebnis(container: unknown, cliId: string, ergebnis: unknown, opt: { ort?: unknown; knoten_id?: unknown } = {}): Promise<boolean> {
+  const i = normalisiereInstanz(container, opt);
+  const roh = JSON.stringify(ergebnis ?? null) ?? 'null';
+  const wert = roh.length > ERGEBNIS_MAX_ZEICHEN ? JSON.stringify({ abgeschnitten: true, laenge: roh.length, anfang: roh.slice(0, ERGEBNIS_MAX_ZEICHEN - 1000) }) : roh;
+  const r = await getPool().query(
+    'UPDATE cli_container_auswahl SET zuletzt_ergebnis = $5::jsonb, zuletzt_am = NOW(), updated_at = NOW() WHERE ort = $1 AND knoten_id = $2 AND container_name = $3 AND cli_id = $4',
+    [i.ort, i.knoten_id, i.container, cliId, wert]);
+  return (r.rowCount ?? 0) > 0;
 }

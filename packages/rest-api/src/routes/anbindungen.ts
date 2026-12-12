@@ -14,7 +14,7 @@
  */
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import {
-  ANBINDUNG_CLI_ANBIETER, ANBINDUNG_API_ANBIETER, ANBINDUNG_ALLE_MODELLE, ANBINDUNGEN_SEITE_FUNKTION, ANBINDUNGEN_CONTAINER_ANSICHT_FUNKTION,
+  ANBINDUNG_CLI_ANBIETER, ANBINDUNG_API_ANBIETER, ANBINDUNG_ALLE_MODELLE, ANBINDUNGEN_SEITE_FUNKTION, ANBINDUNGEN_CONTAINER_ANSICHT_FUNKTION, leseAssetPaket, setzeAssetPaket,
   leseAnbindungSchalter, leseAnbindungZeilen, bewerteAnbindung, setzeAnbindungFreigabe, setzeAnbindungModellpreis, pruefeAnbindungRecht, type AnbindungAkteur,
   leseApiModelle, leseApiBudget, synapseModellId, getPool, WRAPPER_ZIEL_SQL, maskiereShellAntwort, ProfilVerwaltungFehler,
   leseAbgleichStand, leseAbgleichSchalter, fuehreAbgleichAus, abgleichTakt, ANBINDUNGEN_ABGLEICH_FUNKTION, registriereWorker, workerPausiert, meldeWorkerArbeit,
@@ -22,7 +22,7 @@ import {
   leseRouter, setzeRouter, routerTakt,
   waechterTakt, leseMeldungen, erledigeMeldung, setzeStillstandMinuten,
   leseVeniceKeyStand, setzeVeniceKey, entferneVeniceKey,
-  CliKatalogFehler, leseCliKatalogSchalter, stelleKatalogSicher, listeKatalog, leseAuswahl, setzeAuswahl, CLI_CONTAINER_STANDARD,
+  CliKatalogFehler, leseCliKatalogSchalter, stelleKatalogSicher, listeKatalog, leseAuswahl, setzeAuswahl, CLI_CONTAINER_STANDARD, normalisiereInstanz, gleicheInstanz, waehleInstanz,
 } from '@synapse/core';
 import { testeVeniceKey } from '../services/venice-key-test.js';
 import { routerDienste } from '../services/anbindung-router-wechsel.js';
@@ -305,6 +305,20 @@ export async function anbindungenRoutes(fastify: FastifyInstance, deps: Anbindun
     } catch (error) { return deps.fehler(reply, error); }
   });
 
+  // Asset-Paket: die vier Asset-Schalter eines Projekts gemeinsam lesen/setzen (Rechte wie setzeProfilProduktSchalter; Grund Pflicht).
+  fastify.get<{ Params: { project: string } }>('/api/anbindungen/asset-paket/:project', async (request, reply) => {
+    try {
+      await recht(request);
+      return { success: true, ...(await leseAssetPaket(request.params.project)) };
+    } catch (error) { return deps.fehler(reply, error); }
+  });
+
+  fastify.put<{ Params: { project: string }; Body: { aktiv?: unknown; grund?: unknown } }>('/api/anbindungen/asset-paket/:project', async (request, reply) => {
+    try {
+      return { success: true, ...(await setzeAssetPaket(await deps.akteur(request), request.params.project, request.body?.aktiv, request.body?.grund)) };
+    } catch (error) { return deps.fehler(reply, error); }
+  });
+
   fastify.get('/api/anbindungen/container', async (request, reply) => {
     try {
       await recht(request);
@@ -398,36 +412,44 @@ export async function anbindungenRoutes(fastify: FastifyInstance, deps: Anbindun
     return String(v.agent_id ?? v.label ?? v.art ?? 'unbekannt').slice(0, 80);
   };
 
-  fastify.get<{ Querystring: { container?: string } }>('/api/anbindungen/cli-katalog', async (request, reply) => {
+  fastify.get<{ Querystring: { container?: string; ort?: string; knoten_id?: string } }>('/api/anbindungen/cli-katalog', async (request, reply) => {
     try {
       await recht(request);
       const schalter = await leseCliKatalogSchalter();
-      if (!schalter.aktiv) return { success: true, schalter, katalog: [], container: [], auswahl: [], hinweis: 'Schalter cli_katalog ist AUS (Standard).' };
+      if (!schalter.aktiv) return { success: true, schalter, katalog: [], container: [], instanzen: [], auswahl: [], hinweis: 'Schalter cli_katalog ist AUS (Standard).' };
       await stelleKatalogSicher();
-      const bekannt = await getPool().query<{ container_name: string }>('SELECT DISTINCT container_name FROM agent_runtime_instances ORDER BY container_name');
-      const container = [...new Set([CLI_CONTAINER_STANDARD, ...bekannt.rows.map((r) => r.container_name)])];
-      const gewaehlt = request.query.container && container.includes(request.query.container) ? request.query.container : container[0];
-      return { success: true, schalter, katalog: await listeKatalog(), container, gewaehlt, auswahl: await leseAuswahl(gewaehlt) };
+      // P29-T3 Y1: Instanz = ort + knoten_id + container. agent_runtime_instances ist keine Instanzliste (A2), die Liste hier ist abgeleitet; eigene Instanztabelle folgt vor Y2/Y4.
+      const bekannt = await getPool().query<{ container_name: string; ort: string; knoten_id: string }>("SELECT DISTINCT container_name, COALESCE(ort, 'server') AS ort, COALESCE(knoten_id, '') AS knoten_id FROM agent_runtime_instances ORDER BY 2, 3, 1");
+      const instanzen: Array<{ ort: 'server' | 'knoten'; knoten_id: string; container: string }> = [{ ort: 'server', knoten_id: '', container: CLI_CONTAINER_STANDARD }];
+      for (const r of bekannt.rows) {
+        const i = normalisiereInstanz(r.container_name, r.ort === 'knoten' ? { ort: 'knoten', knoten_id: r.knoten_id } : {});
+        if (!instanzen.some((x) => gleicheInstanz(x, i))) instanzen.push(i);
+      }
+      const container = [...new Set(instanzen.map((i) => i.container))];
+      const q = request.query;
+      const angefragt = q.container !== undefined && q.container !== '' ? normalisiereInstanz(q.container, { ort: q.ort, knoten_id: q.knoten_id }) : null;
+      const gewaehlt = waehleInstanz(instanzen, angefragt);
+      return { success: true, schalter, katalog: await listeKatalog(), container, instanzen, gewaehlt: gewaehlt.container, gewaehlte_instanz: gewaehlt, auswahl: await leseAuswahl(gewaehlt) };
     } catch (error) { return deps.fehler(reply, katalogFehler(error)); }
   });
 
-  fastify.put<{ Body: { container?: unknown; cli_id?: unknown; installieren?: unknown; version_wunsch?: unknown; kanal?: unknown; autoupdate?: unknown } }>('/api/anbindungen/cli-katalog/auswahl', async (request, reply) => {
+  fastify.put<{ Body: { container?: unknown; ort?: unknown; knoten_id?: unknown; cli_id?: unknown; installieren?: unknown; version_wunsch?: unknown; kanal?: unknown; autoupdate?: unknown } }>('/api/anbindungen/cli-katalog/auswahl', async (request, reply) => {
     try {
       const von = await recht(request);
       await katalogEin();
       const b = request.body ?? {};
-      const zeile = await setzeAuswahl(b.container, b.cli_id, { installieren: b.installieren !== false, version_wunsch: b.version_wunsch, kanal: b.kanal, autoupdate: b.autoupdate === true }, akteurName(von));
-      request.log.info({ container: zeile.container_name, cli: zeile.cli_id, von: akteurName(von) }, 'cli-katalog: Auswahl gesetzt');
+      const zeile = await setzeAuswahl(b.container, b.cli_id, { installieren: b.installieren !== false, version_wunsch: b.version_wunsch, kanal: b.kanal, autoupdate: b.autoupdate === true }, akteurName(von), { ort: b.ort, knoten_id: b.knoten_id });
+      request.log.info({ ort: zeile.ort, knoten_id: zeile.knoten_id, container: zeile.container_name, cli: zeile.cli_id, von: akteurName(von) }, 'cli-katalog: Auswahl gesetzt');
       return { success: true, auswahl: zeile };
     } catch (error) { return deps.fehler(reply, katalogFehler(error)); }
   });
 
-  fastify.post<{ Body: { container?: unknown; cli_id?: unknown; aktion?: unknown; ziel?: unknown } }>('/api/anbindungen/cli-katalog/aktion', async (request, reply) => {
+  fastify.post<{ Body: { container?: unknown; ort?: unknown; knoten_id?: unknown; cli_id?: unknown; aktion?: unknown; ziel?: unknown } }>('/api/anbindungen/cli-katalog/aktion', async (request, reply) => {
     try {
       const von = await recht(request);
       await katalogEin();
       const b = request.body ?? {};
-      const e = await fuehreKatalogAktionAus({ container: b.container, cli_id: b.cli_id, aktion: b.aktion, ziel: b.ziel, akteur: akteurName(von) });
+      const e = await fuehreKatalogAktionAus({ container: b.container, ort: b.ort, knoten_id: b.knoten_id, cli_id: b.cli_id, aktion: b.aktion, ziel: b.ziel, akteur: akteurName(von) });
       request.log.info({ container: e.container, cli: e.cli_id, aktion: e.aktion, ok: e.ok, von: akteurName(von) }, 'cli-katalog: Aktion ausgefuehrt');
       // success=true auch bei fehlgeschlagener Aktion (ok/fehler stehen im Koerper), damit die Web-UI Ausgabe und Fehlertext anzeigen kann.
       return { ...e, success: true };

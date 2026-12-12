@@ -52,6 +52,44 @@ test('Seeds: 14 Eintraege, Allow-List-Konsistenz (npm nur mit Paket), proprietae
   assert.equal(core.KATALOG_SEEDS.find((s) => s.id === 'agy').installer_art, 'keiner');
 });
 
+// P29-T3 Y1 (Plan 91bd311d, Opus cdb2938d): gleicher Containername auf Server und Knoten = getrennte Auswahl; Fehlercodes; grosses Ergebnis. Muss VOR dem Test laufen, der den Pool beendet.
+test('Y1 Instanz: getrennte Auswahl je Instanz, instanz_unbekannt, grosses Ergebnis gueltig gespeichert', { skip: !mitDb && 'keine Testdatenbank' }, async () => {
+  const pool = core.getPool();
+  const knoten = 'y1-' + process.pid;
+  try {
+    await pool.query(CLI_KATALOG_SCHEMA_SQL);
+    await pool.query('DELETE FROM cli_container_auswahl');
+    await pool.query('DELETE FROM cli_katalog');
+    await core.stelleKatalogSicher();
+    const s = await core.setzeAuswahl('synapse-runtime-cli', 'gemini', { installieren: true }, 'test');
+    assert.equal(s.ort, 'server');
+    assert.equal(s.knoten_id, '');
+    assert.equal(s.besitzer, null);
+    await pool.query("INSERT INTO cli_container_auswahl (ort, knoten_id, container_name, cli_id, installieren, kanal) VALUES ('knoten', $1, 'synapse-runtime-cli', 'gemini', false, 'next')", [knoten]);
+    const serverAuswahl = await core.leseAuswahl('synapse-runtime-cli');
+    assert.equal(serverAuswahl.length, 1);
+    assert.equal(serverAuswahl[0].installieren, true);
+    assert.equal(serverAuswahl[0].kanal, 'latest');
+    const knotenAuswahl = await core.leseAuswahl('synapse-runtime-cli', { ort: 'knoten', knoten_id: knoten });
+    assert.equal(knotenAuswahl.length, 1);
+    assert.equal(knotenAuswahl[0].installieren, false);
+    assert.equal(knotenAuswahl[0].kanal, 'next');
+    await assert.rejects(core.setzeAuswahl('synapse-runtime-cli', 'gemini', {}, 't', { ort: 'knoten', knoten_id: knoten }), (e) => e.code === 'instanz_unbekannt');
+    await assert.rejects(core.setzeAuswahl('synapse-runtime-unbekannt', 'gemini', {}, 't'), (e) => e.code === 'instanz_unbekannt');
+    await assert.rejects(core.pruefeInstanzBekannt('synapse-runtime-cli', { ort: 'server', knoten_id: 'x' }), (e) => e.code === 'instanz_ungueltig');
+    assert.equal(await core.speichereInstallErgebnis('synapse-runtime-cli', 'gemini', { text: 'x'.repeat(50000) }), true);
+    const nach = (await core.leseAuswahl('synapse-runtime-cli'))[0];
+    assert.equal(nach.zuletzt_ergebnis.abgeschnitten, true);
+    assert.ok(nach.zuletzt_ergebnis.laenge > 20000);
+    assert.equal(await core.speichereInstallErgebnis('synapse-runtime-cli', 'qwen', { ok: true }), false, 'ohne Zeile false statt Fehler');
+    assert.equal(await core.speichereInstallErgebnis('synapse-runtime-cli', 'gemini', { ok: true }, { ort: 'knoten', knoten_id: knoten }), true);
+    assert.equal((await core.leseAuswahl('synapse-runtime-cli'))[0].zuletzt_ergebnis.abgeschnitten, true, 'Server-Zeile bleibt unberuehrt');
+  } finally {
+    await pool.query('DELETE FROM cli_container_auswahl').catch(() => {});
+    await pool.query('DELETE FROM cli_katalog').catch(() => {});
+  }
+});
+
 test('Testdatenbank: Schema idempotent, Seeds einmalig, Auswahl mit Pruefungen, Aufraeumen', { skip: !mitDb && 'keine Testdatenbank' }, async () => {
   const pool = core.getPool();
   try {
@@ -80,7 +118,7 @@ test('Testdatenbank: Schema idempotent, Seeds einmalig, Auswahl mit Pruefungen, 
     await core.setzeAuswahl('synapse-runtime-cli', 'agy', { installieren: false }, 't');
     await assert.rejects(core.setzeAuswahl('synapse-runtime-cli', 'gibtsnicht', {}, 't'), (e) => e.code === 'cli_unbekannt');
     await assert.rejects(core.setzeAuswahl('postgres', 'gemini', {}, 't'), (e) => e.code === 'container_ungueltig');
-    await assert.rejects(core.setzeAuswahl('synapse-runtime-unbekannt', 'gemini', {}, 't'), (e) => e.code === 'container_unbekannt');
+    await assert.rejects(core.setzeAuswahl('synapse-runtime-unbekannt', 'gemini', {}, 't'), (e) => e.code === 'instanz_unbekannt');
     await assert.rejects(core.setzeAuswahl('synapse-runtime-cli', 'gemini', { version_wunsch: '1.2' }, 't'), (e) => e.code === 'ziel_ungueltig');
     await core.speichereInstallErgebnis('synapse-runtime-cli', 'gemini', { aktion: 'install', ok: true });
     const auswahl = await core.leseAuswahl('synapse-runtime-cli');

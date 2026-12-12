@@ -6,7 +6,7 @@
  *        (installer_art npm) mit validiertem Versionsziel angestossen. Nur eigene, laufende Container mit Agent-Runtime-Image.
  *        Schluessel werden hier NIE uebergeben (Tresor-Weg ist ein eigener Schritt, Konzept 0c6c27ac Punkt 4).
  */
-import { getPool, pruefeContainerBekannt, pruefeVersionsZiel, speichereInstallErgebnis, CliKatalogFehler } from '@synapse/core';
+import { getPool, pruefeInstanzBekannt, normalisiereInstanz, pruefeVersionsZiel, speichereInstallErgebnis, CliKatalogFehler } from '@synapse/core';
 import { runtimeZugriff } from './container-zugriff.js';
 import { AGENT_RUNTIME_IMAGE_LABEL, istAgentRuntimeImage } from './runtime-container-spez.js';
 
@@ -15,6 +15,8 @@ export type KatalogAktion = 'install' | 'update' | 'rollback' | 'list';
 export interface KatalogAktionErgebnis {
   ok: boolean; container: string; cli_id: string; aktion: KatalogAktion; exit_code: number | null;
   ergebnis: unknown; ausgabe: string; fehler: string | null;
+  /** false = das Aktionsergebnis konnte nicht in cli_container_auswahl gespeichert werden (frueher still verschluckt). */
+  ergebnis_gespeichert?: boolean;
 }
 
 export function baueKatalogBefehl(aktion: KatalogAktion, cli: string, ziel: string | null, akteur: string): string[] {
@@ -29,9 +31,13 @@ export function baueKatalogBefehl(aktion: KatalogAktion, cli: string, ziel: stri
 }
 
 export async function fuehreKatalogAktionAus(o: {
-  container: unknown; cli_id: unknown; aktion: unknown; ziel?: unknown; akteur: string; timeout_ms?: number;
+  container: unknown; ort?: unknown; knoten_id?: unknown; cli_id: unknown; aktion: unknown; ziel?: unknown; akteur: string; timeout_ms?: number;
 }): Promise<KatalogAktionErgebnis> {
-  const container = await pruefeContainerBekannt(o.container);
+  // P29-T3 Y1 (Opus-Auflage A1): Knoten-Aktionen sind noch nicht verdrahtet (Y2). NIE im gleichnamigen Server-Container ausfuehren.
+  const wunsch = normalisiereInstanz(o.container, { ort: o.ort, knoten_id: o.knoten_id });
+  if (wunsch.ort === 'knoten') throw new CliKatalogFehler('knoten_aktion_fehlt', 'Aktionen fuer Tray-Knoten-Instanzen sind noch nicht verfuegbar (Y2)');
+  const instanz = await pruefeInstanzBekannt(wunsch);
+  const container = instanz.container;
   if (typeof o.cli_id !== 'string') throw new CliKatalogFehler('cli_ungueltig', 'cli_id fehlt');
   if (o.aktion !== 'install' && o.aktion !== 'update' && o.aktion !== 'rollback' && o.aktion !== 'list') {
     throw new CliKatalogFehler('aktion_ungueltig', 'aktion muss install, update, rollback oder list sein');
@@ -45,7 +51,7 @@ export async function fuehreKatalogAktionAus(o: {
   }
   if (eintrag.installer_art === 'nativ') throw new CliKatalogFehler('bestand_cli', `"${o.cli_id}" wird vom Runtime-Daemon verwaltet (Bundle/Autoupdate), nicht ueber den Katalog`);
   const ziel = pruefeVersionsZiel(o.ziel);
-  const zeile = await getPool().query('SELECT runtime FROM agent_runtime_instances WHERE container_name = $1 ORDER BY runtime LIMIT 1', [container]);
+  const zeile = await getPool().query("SELECT runtime FROM agent_runtime_instances WHERE container_name = $1 AND COALESCE(ort, 'server') = 'server' AND COALESCE(knoten_id, '') = '' ORDER BY runtime LIMIT 1", [container]);
   const rt = ((zeile.rows[0] as { runtime?: string } | undefined)?.runtime === 'codex' ? 'codex' : 'claude') as 'claude' | 'codex';
   const z = runtimeZugriff(rt);
   if (!z) throw new CliKatalogFehler('zugriff_fehlt', 'Kein Container-Zugriff fuer diese Runtime');
@@ -67,6 +73,6 @@ export async function fuehreKatalogAktionAus(o: {
     ok, container, cli_id: o.cli_id, aktion, exit_code: r.exitCode, ergebnis, ausgabe,
     fehler: ok ? null : ((ergebnis as { message?: string } | null)?.message ?? 'Aktion fehlgeschlagen (Exit ' + String(r.exitCode) + ')').slice(0, 500),
   };
-  if (aktion !== 'list') await speichereInstallErgebnis(container, o.cli_id, { aktion, ok, exit_code: r.exitCode, ziel, fehler: antwort.fehler, zeit: new Date().toISOString() }).catch(() => undefined);
+  if (aktion !== 'list') antwort.ergebnis_gespeichert = await speichereInstallErgebnis(instanz, o.cli_id, { aktion, ok, exit_code: r.exitCode, ziel, fehler: antwort.fehler, zeit: new Date().toISOString() }).catch(() => false);
   return antwort;
 }

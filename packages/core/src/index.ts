@@ -936,6 +936,7 @@ export type { ApiFreigabe } from './services/api-agent-freigabe.js';
 export { API_AGENT_FREIGABEN_SCHEMA_SQL } from './db/api-agent-freigaben-schema.js';
 export { ANBINDUNG_FREIGABEN_SCHEMA_SQL } from './db/anbindung-freigaben-schema.js';
 export * from './services/anbindung-freigaben.js';
+export * from './services/asset-paket.js';
 export * from './services/anbindung-abgleich.js';
 export * from './services/anbindung-budget.js';
 export { ANBINDUNG_BUDGET_SCHEMA_SQL } from './db/anbindung-budget-schema.js';
