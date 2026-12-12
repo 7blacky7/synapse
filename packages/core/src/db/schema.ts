@@ -1096,22 +1096,24 @@ CREATE INDEX IF NOT EXISTS idx_code_call_edges_callee ON code_call_edges(project
 CREATE INDEX IF NOT EXISTS idx_code_call_edges_statement ON code_call_edges(statement_id) WHERE statement_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_code_call_edges_target ON code_call_edges(target_symbol_id) WHERE target_symbol_id IS NOT NULL;
 
--- Migration: FKs auf code_files DEFERRABLE machen (fuer move-Operation)
+-- Migration: FKs auf code_files DEFERRABLE machen (fuer move-Operation).
+-- NUR umbauen, wenn der FK noch NICHT deferrable ist (pg_constraint.condeferrable). Vorher lief DROP+ADD bei JEDEM API-Start; das
+-- Validieren auf ~11,3 Mio Zeilen brach am statement_timeout (60 s, 57014) und liess den Start mehrfach scheitern (t277).
 DO $$ BEGIN
   -- code_symbols FK
-  IF EXISTS (SELECT 1 FROM information_schema.table_constraints WHERE constraint_name = 'code_symbols_project_file_path_fkey') THEN
+  IF EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'code_symbols_project_file_path_fkey' AND conrelid = 'code_symbols'::regclass AND NOT condeferrable) THEN
     ALTER TABLE code_symbols DROP CONSTRAINT code_symbols_project_file_path_fkey;
     ALTER TABLE code_symbols ADD CONSTRAINT code_symbols_project_file_path_fkey
       FOREIGN KEY (project, file_path) REFERENCES code_files(project, file_path) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED;
   END IF;
   -- code_references FK
-  IF EXISTS (SELECT 1 FROM information_schema.table_constraints WHERE constraint_name = 'code_references_project_file_path_fkey') THEN
+  IF EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'code_references_project_file_path_fkey' AND conrelid = 'code_references'::regclass AND NOT condeferrable) THEN
     ALTER TABLE code_references DROP CONSTRAINT code_references_project_file_path_fkey;
     ALTER TABLE code_references ADD CONSTRAINT code_references_project_file_path_fkey
       FOREIGN KEY (project, file_path) REFERENCES code_files(project, file_path) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED;
   END IF;
   -- code_chunks FK
-  IF EXISTS (SELECT 1 FROM information_schema.table_constraints WHERE constraint_name = 'code_chunks_project_file_path_fkey') THEN
+  IF EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'code_chunks_project_file_path_fkey' AND conrelid = 'code_chunks'::regclass AND NOT condeferrable) THEN
     ALTER TABLE code_chunks DROP CONSTRAINT code_chunks_project_file_path_fkey;
     ALTER TABLE code_chunks ADD CONSTRAINT code_chunks_project_file_path_fkey
       FOREIGN KEY (project, file_path) REFERENCES code_files(project, file_path) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED;
