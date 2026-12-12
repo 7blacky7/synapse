@@ -1,37 +1,16 @@
-/* Neuer Dialog „Container hinzufuegen“ (Schalter anbindungen_container_ansicht). Nur Theme-Variablen, hell und dunkel. */
-.cd-wurzel{display:grid;gap:14px}
-.cd-erklaerung{margin:0;color:var(--muted);font-size:12px;line-height:1.6}
-.cd-karte{border:1px solid var(--border);background:var(--panel)}
-.cd-kopf{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:10px;align-items:center;padding:12px 14px;border-bottom:1px solid var(--border2)}
-.cd-kopf strong{display:block;font-size:13px;overflow-wrap:anywhere}
-.cd-kopf small{display:block;margin-top:2px;color:var(--faint);font:700 9px "IBM Plex Mono",monospace;letter-spacing:.08em;text-transform:uppercase}
-.cd-punkt{width:9px;height:9px;background:var(--faint)}
-.cd-punkt.ok{background:var(--success)}.cd-punkt.warn{background:var(--warning)}.cd-punkt.fehler{background:var(--danger)}.cd-punkt.leer{background:transparent;border:1px solid var(--faint)}
-.cd-marke{padding:3px 8px;border:1px solid currentColor;font:700 9px "IBM Plex Mono",monospace;letter-spacing:.1em;text-transform:uppercase;white-space:nowrap}
-.cd-marke.ok{color:var(--success)}.cd-marke.warn{color:var(--warning)}.cd-marke.fehler{color:var(--danger)}.cd-marke.leer{color:var(--muted)}
-.cd-block{display:grid;gap:3px;padding:12px 14px;border-bottom:1px solid var(--border2);border-left:3px solid var(--faint);background:var(--soft)}
-.cd-block.ok{border-left-color:var(--success)}.cd-block.warn{border-left-color:var(--warning)}.cd-block.fehler{border-left-color:var(--danger)}
-.cd-block b{font-family:"Syne",sans-serif;font-size:13px}
-.cd-block span{color:var(--muted);font-size:11px;line-height:1.55}
-.cd-pfad{padding:10px 14px;border-bottom:1px solid var(--border2);color:var(--muted);font-size:11px;overflow-wrap:anywhere}
-.cd-pfad b{color:var(--text);font-weight:600}
-.cd-clis{display:grid}
-.cd-cli{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px 12px;align-items:center;padding:12px 14px;border-bottom:1px solid var(--border2)}
-.cd-cli:last-child{border-bottom:0}
-.cd-cli h3{margin:0;font-family:"Syne",sans-serif;font-size:13px}
-.cd-cli small{display:block;margin-top:2px;color:var(--muted);font-size:10px}
-.cd-rechts{display:flex;gap:8px;align-items:center;flex-wrap:wrap;justify-content:flex-end}
-.cd-anm{font:700 9px "IBM Plex Mono",monospace;letter-spacing:.08em;text-transform:uppercase}
-.cd-anm.ok{color:var(--success)}.cd-anm.warn{color:var(--warning)}.cd-anm.leer{color:var(--faint)}
-.cd-leiste{display:flex;gap:8px;flex-wrap:wrap;align-items:center;padding:12px 14px;border-top:1px solid var(--border);background:var(--soft)}
-.cd-rest{margin-left:auto;display:flex;gap:8px;flex-wrap:wrap}
-.cd-karte button:disabled{opacity:.4;cursor:not-allowed}
-.cd-feld{display:grid;gap:4px;padding:10px 14px;border-bottom:1px solid var(--border2)}
-.cd-feld label{color:var(--muted);font:700 9px "IBM Plex Mono",monospace;letter-spacing:.1em;text-transform:uppercase}
-.cd-feld input{min-width:0;padding:7px 10px;border:1px solid var(--border);border-radius:0;background:var(--panel);color:var(--text);font:12px "IBM Plex Mono",monospace}
-.cd-feld summary{cursor:pointer;color:var(--muted);font-size:11px}
-.cd-meldung{margin:0;padding:8px 14px;border-left:3px solid var(--accent);background:var(--soft);color:var(--muted);font-size:11px}
-.cd-meldung.fehler{border-left-color:var(--danger);color:var(--danger)}
-.cd-terminal{border-top:1px solid var(--border);padding:10px 14px}
-.cd-terminal>header{display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;color:var(--muted);font:700 9px "IBM Plex Mono",monospace;letter-spacing:.1em;text-transform:uppercase}
-@media (max-width:640px){.cd-cli{grid-template-columns:1fr}.cd-rechts{justify-content:flex-start}.cd-rest{margin-left:0}}
+/* Dialog „Container hinzufuegen“ (Schalter anbindungen_container_ansicht): nutzt die .ad2-* Klassen aus api-dialog.css (Akkordeon, Knoepfe,
+   Rueckmeldung); hier nur Zusaetze fuer Zustandsblock, CLI-Zeilen und Terminal. Nur Theme-Variablen, hell und dunkel. */
+.cd2 .cd-block{display:grid;gap:3px;padding:10px 12px;border-left:3px solid var(--faint);background:var(--strong)}
+.cd2 .cd-block.ok{border-left-color:var(--success)}.cd2 .cd-block.warn{border-left-color:var(--warning)}.cd2 .cd-block.fehler{border-left-color:var(--danger)}
+.cd2 .cd-block b{font-family:"Syne",sans-serif;font-size:13px}
+.cd2 .cd-block span{color:var(--muted);font-size:12px;line-height:1.5}
+.cd2 .cd-anm{font:700 10px "IBM Plex Mono",monospace;letter-spacing:.06em;text-transform:uppercase}
+.cd2 .cd-anm.ok{color:var(--success)}.cd2 .cd-anm.warn{color:var(--warning)}.cd2 .cd-anm.leer{color:var(--faint)}
+.cd2-feld{display:grid;gap:6px}
+.cd2-feld label{color:var(--muted);font:700 10px "IBM Plex Mono",monospace;letter-spacing:.08em;text-transform:uppercase}
+.cd2-clis{display:grid;border:1px solid var(--border2)}
+.cd2-cli{padding:10px 12px;border-bottom:1px solid var(--border2)}
+.cd2-cli:last-child{border-bottom:0}
+.cd2-cli small{color:var(--faint);font-size:11px}
+.cd2-leiste{flex-wrap:wrap;padding-top:4px}
+.cd2-terminal{display:grid;gap:8px;border-top:1px solid var(--border2);padding-top:10px}
