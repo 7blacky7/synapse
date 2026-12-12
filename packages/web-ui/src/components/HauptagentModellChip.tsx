@@ -7,7 +7,7 @@ import { useLaufHerkunft } from './LaufHerkunftMarke';
 import { findeLaufHerkunft } from './lauf-herkunft-logik';
 import { oeffneAusweisVerwaltung } from '../ausweis-deeplink';
 import {
-  API_BASIS, API_GRUPPEN, AUTO_AUFTRAG, AUTO_GRUND, anbieterName, externerLauf, fehlerText, kurzGrund, modellwechselFehler, uebernahmeFrage, laufZeile, neuerStartSchluessel, preisEtikett, preisTitel, sperrCode, sperrGrund, cliGesperrt, type AnbindungKurz,
+  API_BASIS, API_GRUPPEN, AUTO_AUFTRAG, AUTO_GRUND, anbieterName, externerLauf, fehlerText, kurzGrund, modellwechselFehler, uebernahmeFrage, laufZeile, neuerStartSchluessel, preisEtikett, preisTitel, sperrCode, cliGesperrt, apiModelleSichtbar, apiMenueHinweis, type AnbindungKurz,
   type ApiAuswahlStand, type ApiLauf, type ApiModell,
 } from './api-laufwahl-logik';
 import '../hauptagent-modell-chip.css';
@@ -319,7 +319,8 @@ export function HauptagentModellChip({ kompakt = true, status: anzeige, identity
   };
 
   const apiAn = api?.schalter.aktiv === true;
-  const apiGesperrt = apiAn && (api?.modelle ?? []).some((m) => !!sperrGrund(api!, m));
+  const apiHinweis = apiAn && api ? apiMenueHinweis(api) : null;
+  const apiGesperrt = apiHinweis === 'ausgegraut';
   const menue = offen && pos && createPortal(
     <div ref={menueRef} className="hauptagent-modell-chip chip-portal" style={{ left: pos.x, top: pos.y }} onPointerDown={(event) => event.stopPropagation()}>
       <div className="chip-menue" role="menu" aria-label={'Modell ' + (name ?? 'Hauptagent')} style={{ maxHeight: 'min(64vh, calc(100vh - ' + Math.round(pos.y + 16) + 'px))' }}>
@@ -347,7 +348,7 @@ export function HauptagentModellChip({ kompakt = true, status: anzeige, identity
               + (r.pruefung.hinweis ? ' – ' + r.pruefung.hinweis : '') + (r.pruefung.schalter.aktiv ? '' : ' (Stabilisierung AUS)')}</small>}
           {istMain && r.bereit && r.modelle.length === 0 && <small className="hinweis">keine Modelle: {r.grund ?? 'unbekannt'}</small>}
           {istMain && r.bereit && modelle?.schalter.aktiv && !apiAktuell && <EffortLeiste r={r} />}
-          {r.bereit && r.modelle.filter((m) => m.sichtbar || m.modell === r.user_wahl || gleich(m.modell, gewaehlt)).map((m) => {
+          {r.bereit && r.modelle.filter((m) => (m.sichtbar || m.modell === r.user_wahl || gleich(m.modell, gewaehlt)) && (!cliGesperrt(anbindung, r.runtime, m.modell) || (r.runtime === laufRt && gleich(m.modell, laeuft)) || (r.runtime === rt && gleich(m.modell, gewaehlt)))).map((m) => {
             const aktiv = !apiAktuell && r.runtime === rt && gleich(m.modell, gewaehlt);
             const gesperrt = cliGesperrt(anbindung, r.runtime, m.modell);
             return <div key={m.modell} className={'modell-zeile' + (aktiv ? ' aktiv' : '')}>
@@ -361,7 +362,7 @@ export function HauptagentModellChip({ kompakt = true, status: anzeige, identity
           })}
         </div>)}
         {apiAn && api && API_GRUPPEN.map((g) => {
-          const liste = api.modelle.filter((m) => m.anbieter === g.anbieter);
+          const liste = apiModelleSichtbar(api, g.anbieter, apiAktuell ? { modell: apiAktuell.modell, anbieter: apiAktuell.anbieter } : null);
           if (!liste.length) return null;
           return <div key={g.anbieter} className="gruppe api">
             <strong>{g.titel}</strong>
@@ -385,6 +386,7 @@ export function HauptagentModellChip({ kompakt = true, status: anzeige, identity
             })}
           </div>;
         })}
+        {apiHinweis === 'keine_freigabe' && <small className="hinweis">Kein API-Modell freigeschaltet. Freigeben kannst du Modelle unter Anbindungen.</small>}
         {apiGesperrt && <small className="hinweis">Ausgegraut: Budget, Freigabe oder Schalter fehlen. <button type="button" className="chip-link"
           onClick={() => { setOffen(false); oeffneAusweisVerwaltung({ project: project ?? api?.identity?.project ?? 'synapse', agentId: '', bereich: 'api' }); }}>Einstellungen › API-Agenten</button></small>}
         {istMain && !kompakt && modelle && <small>Schalter {modelle.schalter.aktiv ? 'EIN' : 'AUS'} ({modelle.schalter.quelle})</small>}

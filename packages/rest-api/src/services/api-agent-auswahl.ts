@@ -136,8 +136,8 @@ export async function starteApiAuswahl(e: { identity_id?: unknown; modell?: unkn
     await keineOffenenStarts(db,z.identity_id,z.project,z.agent_id);
     const chats = await db.query("SELECT 1 FROM agent_runtime_sessions WHERE identity_id=$1 AND status='running' LIMIT 1",[z.identity_id]);
     if(chats.rows.length) fehler('main_chat_turn_aktiv');
-    const alt = await db.query<{aktiv:boolean}>("SELECT (lease_token IS NOT NULL AND lease_bis>NOW()) AS aktiv FROM api_agent_laeufe WHERE identity_id=$1 FOR UPDATE",[z.identity_id]);
-    if (alt.rows[0]?.aktiv) fehler('lauf_turn_aktiv');
+    const alt = await db.query<{aktiv:boolean;rest_s:number|null}>("SELECT (lease_token IS NOT NULL AND lease_bis>NOW()) AS aktiv, CEIL(GREATEST(0, EXTRACT(EPOCH FROM (lease_bis - NOW()))))::int AS rest_s FROM api_agent_laeufe WHERE identity_id=$1 FOR UPDATE",[z.identity_id]);
+    if (alt.rows[0]?.aktiv) fehler('lauf_turn_aktiv', { rest_s: alt.rows[0].rest_s, hinweis: 'Der bisherige API-Lauf wird noch beendet; nach Ablauf der Restzeit (Sekunden) erneut waehlen.' });
     const wahl = await db.query<{phase:string}>("SELECT startrezept->'api_lauf_wahl'->>'phase' AS phase FROM agent_identitaeten WHERE id=$1",[z.identity_id]);
     if (wahl.rows[0]?.phase === 'wechsel') fehler('wechsel_laeuft');
     await schreibeApiLaufWahl(db,z.identity_id,w);

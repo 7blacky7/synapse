@@ -52,6 +52,14 @@ type Db = NonNullable<Parameters<typeof leseApiLaufEinstellungen>[0]>;
 
 export const TAKT_MS = 2_000;
 const MAX_TOKENS_WUNSCH = 128_000;
+/**
+ * P22-T333: Sperre eines in DIESEM Prozess wirklich laufenden Turns je Takt. Laeuft/pausiert: volle Dauer ($3 s). Gestoppt: nur kurz (10 s) weiter
+ * verlaengern, solange der Turn noch arbeitet (z. B. ein langes Werkzeug, das das Abbruchsignal nicht kennt) - sonst koennte eine CLI oder ein
+ * zweiter Lauf starten, waehrend das Werkzeug noch schreibt. Verwaiste Sperren (kein Turn im Prozess, z. B. nach API-Neustart) verlaengert niemand;
+ * sie laufen nach STEUER_SQL.stoppen (hoechstens 5 s) aus. Exportiert fuer den SQL-Test.
+ */
+export const PRUEFE_AKTIV_SQL = `UPDATE api_agent_laeufe SET lease_bis = CASE WHEN status = 'gestoppt' THEN NOW() + interval '10 seconds' ELSE NOW() + make_interval(secs => $3) END
+  WHERE identity_id = $1 AND lease_token = $2 RETURNING status`;
 const WIEDERHOL_SEKUNDEN = 60;
 const VORUEBERGEHEND = new Set(['ueberlastet', 'anbieter_nicht_erreichbar']);
 const ANMELDUNG_MAX_ZEICHEN = 20_000;
@@ -479,7 +487,7 @@ export class LaufVerwaltung {
   private async pruefeAktive(leaseSek: number): Promise<void> {
     for (const [identity_id, a] of this.aktiv) {
       const r = await this.db.query<{ status: string }>(
-        'UPDATE api_agent_laeufe SET lease_bis = NOW() + make_interval(secs => $3) WHERE identity_id = $1 AND lease_token = $2 RETURNING status',
+        PRUEFE_AKTIV_SQL,
         [identity_id, a.lease, leaseSek]);
       const status = r.rows[0]?.status;
       if (!status || status === 'gestoppt') a.abbruch.abort();

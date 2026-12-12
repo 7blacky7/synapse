@@ -194,9 +194,17 @@ export async function apiLaeufeStand(akteur: AusweisAkteur | null, project: stri
 export const API_LAUF_STEUERUNG = ['pausieren', 'fortsetzen', 'stoppen', 'neustart'] as const;
 export type ApiLaufSteuerung = typeof API_LAUF_STEUERUNG[number];
 
-const STEUER_SQL: Record<ApiLaufSteuerung, string> = {
+/**
+ * P22-T333: STOPP gibt die Lauf-Sperre fast sofort frei: lease_bis wird auf hoechstens jetzt + 5 s gekuerzt (der Turn bricht beim naechsten Takt ab
+ * und raeumt die Sperre selbst; eine verwaiste Sperre, z. B. nach einem API-Neustart, laeuft statt nach bis zu 120 s nach 5 s aus). Ein zweites
+ * Stoppen eines schon gestoppten Laufs mit noch langer Sperre kuerzt sie ebenfalls. Exportiert fuer den SQL-Test.
+ */
+export const STEUER_SQL: Record<ApiLaufSteuerung, string> = {
   pausieren: `UPDATE api_agent_laeufe SET status='pausiert', aktualisiert_am=NOW() WHERE identity_id=$1 AND status IN ('bereit','laeuft','fehler')`,
-  stoppen: `UPDATE api_agent_laeufe SET status='gestoppt', aktualisiert_am=NOW() WHERE identity_id=$1 AND status <> 'gestoppt'`,
+  stoppen: `UPDATE api_agent_laeufe SET status='gestoppt',
+    lease_bis = CASE WHEN lease_token IS NOT NULL AND lease_bis > NOW() + interval '5 seconds' THEN NOW() + interval '5 seconds' ELSE lease_bis END,
+    aktualisiert_am=NOW()
+    WHERE identity_id=$1 AND (status <> 'gestoppt' OR (lease_token IS NOT NULL AND lease_bis > NOW() + interval '5 seconds'))`,
   // Laeuft noch ein Turn (gueltige Sperre), bleibt er 'laeuft' und geht an seinem Ende auf bereit.
   fortsetzen: `UPDATE api_agent_laeufe SET status=CASE WHEN lease_token IS NOT NULL AND lease_bis > NOW() THEN 'laeuft' ELSE 'bereit' END,
     letzter_fehler=NULL, aktualisiert_am=NOW() WHERE identity_id=$1 AND status IN ('pausiert','gestoppt','fehler')`,

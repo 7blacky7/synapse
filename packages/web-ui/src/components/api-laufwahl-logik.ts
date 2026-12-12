@@ -74,6 +74,33 @@ export function cliGesperrt(a: AnbindungKurz | null, runtime: string, modell: st
   return zeile('*')?.frei === false || zeile(schluessel)?.frei === false;
 }
 
+/**
+ * Ist das API-Modell freigeschaltet? Der Server liefert in budget.erlaubte_modelle die wirksame Liste (account-weite Freigaben aus Anbindungen bzw.
+ * API-Budget). Ohne Budget-Stand ist es unbekannt: dann nichts ausblenden (der Server prüft beim Start).
+ */
+export const apiFreigeschaltet = (s: ApiAuswahlStand, m: ApiModell): boolean => (s.budget ? s.budget.erlaubte_modelle.includes(m.alias) : true);
+
+/**
+ * Modelle eines Anbieters für das Chip-Menü: NUR freigeschaltete (nicht freigeschaltete gar nicht, auch nicht ausgegraut); das gerade laufende
+ * API-Modell bleibt sichtbar. Leere Liste = der Anbieter-Abschnitt entfällt.
+ */
+export function apiModelleSichtbar(s: ApiAuswahlStand, anbieter: string, aktuell: { modell: string; anbieter: string } | null): ApiModell[] {
+  return s.modelle.filter((m) => m.anbieter === anbieter && (apiFreigeschaltet(s, m) || (!!aktuell && aktuell.modell === m.alias && aktuell.anbieter === m.anbieter)));
+}
+
+/**
+ * Fußhinweis im API-Teil des Chip-Menüs, nur über die FREIGESCHALTETEN Modelle (das laufende, nicht freigeschaltete Modell zählt nicht):
+ * 'ausgegraut' = mindestens ein freigeschaltetes Modell ist nicht startbar (Budget, Schalter, Zugang); 'keine_freigabe' = es gibt API-Modelle, aber
+ * keines ist freigeschaltet (Freigabe unter Anbindungen); null = nichts zu sagen. Ausgeblendete Modelle lösen nie den Ausgegraut-Hinweis aus.
+ */
+export function apiMenueHinweis(s: ApiAuswahlStand): 'ausgegraut' | 'keine_freigabe' | null {
+  // Nur freigeschaltete Modelle zählen: ein laufendes, nicht (mehr) freigeschaltetes Modell steht zwar im Menü, ist aber wegen „aktiv“ deaktiviert
+  // und löst keinen Ausgegraut-Hinweis aus (ohne weiteres freigeschaltetes Modell gilt dann 'keine_freigabe').
+  const frei = s.modelle.filter((m) => apiFreigeschaltet(s, m));
+  if (!frei.length) return s.modelle.length ? 'keine_freigabe' : null;
+  return frei.some((m) => !!sperrGrund(s, m)) ? 'ausgegraut' : null;
+}
+
 export const kurzGrund = (code: string): string => KURZGRUND[code] ?? code;
 /** Kurzer Grund für die Zeile im Chip; null = startbar. */
 export function sperrGrund(s: ApiAuswahlStand, m: ApiModell): string | null {
@@ -126,7 +153,7 @@ const HINWEIS: Record<string, string> = {
   anbieter_guthaben_fehlt: 'Beim Anbieter fehlt Guthaben (HTTP 402).',
   cli_laeuft: 'Der Agent läuft gerade als CLI. Ein API-Modell im Modell-Chip wählen, um kontrolliert zu wechseln.',
   api_lauf_aktiv: 'Der Agent läuft als API-Lauf. Ein CLI-Modell im Modell-Chip wählen, um zu wechseln.',
-  lauf_turn_aktiv: 'Der API-Lauf arbeitet gerade; nach dem Turn erneut wählen.', wechsel_laeuft: 'Ein Wechsel läuft bereits.',
+  lauf_turn_aktiv: 'Der bisherige API-Lauf wird noch beendet (ein laufendes Werkzeug oder der Stopp); gleich erneut wählen.', wechsel_laeuft: 'Ein Wechsel läuft bereits.',
   api_eingaenge_offen: 'API gestoppt; offene API-Aufträge erst erledigen.', main_chat_turn_aktiv: 'Der Hauptagent antwortet gerade; danach erneut wählen.',
   // P22-T326: Plattform-Modellwechsel (runtime-agenten/modellwechsel).
   kein_startrezept: 'Für diese Identität gibt es kein Startrezept (nie auf der Plattform gestartet). Schalter modellwechsel_rezept_erzeugen erzeugt eines aus der Identität.',
