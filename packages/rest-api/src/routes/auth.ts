@@ -3,8 +3,8 @@
  *
  * Endpunkte fuer den eigenen Web-UI-Login-Flow (kein OAuth — das ist routes/oauth.ts
  * fuer claude.ai/ChatGPT). Alle Routen liegen unter /api/auth/* und sind im
- * globalen Auth-Hook (middleware/auth-hook.ts) ALLOWLISTED, d.h. ohne Bearer-Token
- * erreichbar (Bootstrap: Weg zum ersten Token muss offen sein).
+ * globalen Auth-Hook (middleware/auth-hook.ts) allowlisted (Bootstrap).
+ * Session-Liste und Widerruf prüfen den User-Bearer deshalb am jeweiligen Endpunkt.
  *
  * ENDPUNKTE:
  *   GET    /api/auth/status            -> { totpConfigured, authenticated }
@@ -133,6 +133,24 @@ function toSessionMeta(row: AuthTokenRow): Record<string, unknown> {
     expiresAt: row.expires_at,
     lastUsedAt: row.last_used_at,
   };
+}
+
+/** Session-Verwaltung ist dem TOTP-Login der Web-UI vorbehalten. */
+async function requireUserSession(request: FastifyRequest, reply: FastifyReply) {
+  const bearer = extractBearer(request);
+  const session = bearer ? await validateToken(bearer) : null;
+  if (!session) {
+    return reply.header('WWW-Authenticate', 'Bearer').code(401).send({
+      success: false,
+      error: { code: 'unauthorized', message: 'Gültige User-Session als Bearer-Token erforderlich.' },
+    });
+  }
+  if (session.kind !== 'session' || session.scope !== null || session.client_id !== null) {
+    return reply.code(403).send({
+      success: false,
+      error: { code: 'forbidden', message: 'Session-Verwaltung ist nur für User-Sessions erlaubt.' },
+    });
+  }
 }
 
 export async function authRoutes(fastify: FastifyInstance): Promise<void> {
@@ -372,7 +390,7 @@ export async function authRoutes(fastify: FastifyInstance): Promise<void> {
         hint:
           'Als synapse_api_token in ~/.synapse/file-watcher/config.json eintragen ' +
           '(oder als SYNAPSE_API_TOKEN in die Umgebung). Widerruf: ' +
-          'GET /api/auth/sessions zum Auflisten, DELETE /api/auth/sessions/:id zum Loeschen.',
+          'Mit einer User-Session über die Session-Verwaltung widerrufen oder den eigenen Bearer per POST /api/auth/logout widerrufen.',
       });
     }
   );
@@ -396,7 +414,7 @@ export async function authRoutes(fastify: FastifyInstance): Promise<void> {
    * Listet aktive Tokens als Metadaten (KEIN Klartext-Token, token_hash nur als
    * opaque id). Fuer die Session-/Geraete-Verwaltung im Web-UI.
    */
-  fastify.get('/api/auth/sessions', async (_request, reply) => {
+  fastify.get('/api/auth/sessions', { onRequest: requireUserSession }, async (_request, reply) => {
     const rows = await listTokens();
     return reply.send({
       success: true,
@@ -411,7 +429,7 @@ export async function authRoutes(fastify: FastifyInstance): Promise<void> {
    * in auth_tokens geloescht. Falls die widerrufene Session die aktuelle ist,
    * wird zusaetzlich das Cookie geloescht.
    */
-  fastify.delete<{ Params: { id: string } }>('/api/auth/sessions/:id', async (request, reply) => {
+  fastify.delete<{ Params: { id: string } }>('/api/auth/sessions/:id', { onRequest: requireUserSession }, async (request, reply) => {
     const id = (request.params?.id ?? '').trim();
     if (!id) {
       return reply.code(400).send({
