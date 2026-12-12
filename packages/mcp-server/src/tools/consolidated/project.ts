@@ -11,6 +11,7 @@
  * - list_active_projects → "list"
  */
 
+import { hostname as lokalerHostname } from 'node:os';
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 import { ConsolidatedTool, str, reqStr, bool } from './types.js';
 import { resolveAgentId } from '@synapse/core';
@@ -161,6 +162,7 @@ const projectTool: ConsolidatedTool = {
             const { id: jobId } = await enqueueProjectInitJob({
               name: requestedName,
               hostname: str(args, 'hostname'),
+              kontext_hostname: lokalerHostname(),
               template: str(args, 'template'),
               requested_by: agentId,
             });
@@ -172,6 +174,15 @@ const projectTool: ConsolidatedTool = {
               try { await expirePendingProjectInitJobs(30); } catch { /* best-effort */ }
             }
             if (job.status === 'done' && job.resolved_path) {
+              if (job.hostname && job.hostname !== lokalerHostname()) {
+                const { standardPlaeneBeiInit } = await import('@synapse/core');
+                return {
+                  success: true, project: job.name, path: job.resolved_path, hostname: job.hostname, job_id: job.id,
+                  projekt_db: await projektDbFeld(job.name),
+                  ...(await standardPlaeneBeiInit(args.standard_plaene, job.name)),
+                  message: job.message ?? `Projekt "${job.name}" auf ${job.hostname} angelegt.`,
+                };
+              }
               const result = await initProjekt(job.resolved_path, job.name, indexDocs, agentId);
               // P3-T16: optional die fuenf Standardplaene (ohne standard_plaene:true kein Feld = Altverhalten)
               const { standardPlaeneBeiInit } = await import('@synapse/core');
@@ -254,6 +265,7 @@ const projectTool: ConsolidatedTool = {
           const { id: jobId } = await enqueueProjectInitJob({
             name,
             hostname: str(args, 'hostname'),
+            kontext_hostname: lokalerHostname(),
             template: 'projekt_db',
             requested_by: resolveAgentId(str(args, 'agent_id')) ?? undefined,
           });

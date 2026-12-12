@@ -134,6 +134,7 @@ export async function setzeRuntimeUeberwachungSchalter(akteur: AusweisAkteur | n
 type EinstellungDef =
   | { art: 'zahl'; standard: number; min: number; max: number }
   | { art: 'bool'; standard: boolean }
+  | { art: 'hostname'; standard: string }
   | { art: 'liste'; standard: readonly string[]; erlaubt: readonly string[] }
   // P27 (Koordinator 31.10.2026): Name -> Ganzzahl mit Grenzen (Schluessel [a-z0-9_], hoechstens max_eintraege).
   | { art: 'map'; standard: Readonly<Record<string, number>>; min: number; max: number; max_eintraege: number };
@@ -165,6 +166,8 @@ export const RUNTIME_UEBERWACHUNG_EINSTELLUNGEN = {
   user_inbox_abgleich_sekunden: { art: 'zahl', standard: 15, min: 5, max: 300 },
   user_inbox_text_max: { art: 'zahl', standard: 20000, min: 100, max: 100000 },
   takt_sekunden: { art: 'zahl', standard: 15, min: 5, max: 300 },
+  // P9-T35: exakter Daemon-Hostname für Project-Init ohne aufrufenden PC. Leer = kein Standardhost.
+  projekt_init_standard_host: { art: 'hostname', standard: '' },
   // P22-T113 (Abnahme R6): Takt und Menge der Zustellung ueber den Startort-Daemon (agent-startort-zustellung.ts).
   startort_zustell_takt_sekunden: { art: 'zahl', standard: 5, min: 1, max: 300 },
   startort_zustell_je_takt: { art: 'zahl', standard: 3, min: 1, max: 20 },
@@ -285,7 +288,7 @@ export const RUNTIME_UEBERWACHUNG_EINSTELLUNGEN = {
 } as const satisfies Record<string, EinstellungDef>;
 export type RuntimeUeberwachungEinstellungName = keyof typeof RUNTIME_UEBERWACHUNG_EINSTELLUNGEN;
 export const RUNTIME_UEBERWACHUNG_EINSTELLUNG_NAMEN = Object.keys(RUNTIME_UEBERWACHUNG_EINSTELLUNGEN) as RuntimeUeberwachungEinstellungName[];
-type WertVon<D> = D extends { art: 'zahl' } ? number : D extends { art: 'bool' } ? boolean : D extends { art: 'map' } ? Record<string, number> : string[];
+type WertVon<D> = D extends { art: 'zahl' } ? number : D extends { art: 'bool' } ? boolean : D extends { art: 'map' } ? Record<string, number> : D extends { art: 'hostname' } ? string : string[];
 export type RuntimeUeberwachungWerte = { [K in RuntimeUeberwachungEinstellungName]: WertVon<typeof RUNTIME_UEBERWACHUNG_EINSTELLUNGEN[K]> };
 export type RuntimeUeberwachungEinstellungen = {
   [K in RuntimeUeberwachungEinstellungName]: { wert: RuntimeUeberwachungWerte[K]; quelle: 'standard' | 'einstellung'; gesetzt_von: string | null; gesetzt_am: string | null }
@@ -299,6 +302,12 @@ function pruefeWert(name: RuntimeUeberwachungEinstellungName, wert: unknown): un
   }
   if (d.art === 'bool') {
     if (typeof wert !== 'boolean') fehler('einstellung_ungueltig', { name, erwartet: 'boolean' });
+    return wert;
+  }
+  if (d.art === 'hostname') {
+    if (typeof wert !== 'string' || (wert !== '' && !/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,252}$/.test(wert))) {
+      fehler('einstellung_ungueltig', { name, erwartet: 'Daemon-Hostname' });
+    }
     return wert;
   }
   if (d.art === 'map') {

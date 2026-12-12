@@ -37,6 +37,7 @@
  * zieht sich ein Agent den Build-Log eines fremden Jobs in den Kontext.
  */
 
+import { error as logError } from 'node:console';
 import { getPool } from '../db/index.js';
 import { aktuelleAgentIdentityId, aktuellerAgentPrincipal } from './agent-bezug.js';
 import { leseAusweisFristen } from './agent-ausweis-fristen.js';
@@ -110,6 +111,50 @@ function gueltigkeitsText(r: {
     + `(${liste})${wieOft}. Neu ausfuehren.`;
 }
 
+interface ShellHintRow {
+  job_id: string;
+  kind: 'start' | 'done';
+  sortzeit: Date;
+  agent_id: string | null;
+  owner_identity_id?: string | null;
+  command: string;
+  status: string;
+  exit_code: number | null;
+  error: string | null;
+  pruefbar: boolean;
+  dateien_anzahl: string;
+  dateien_namen: string[] | null;
+  schreibzugriffe: string;
+}
+
+/** P22-T182: Ein sichtbares Ergebnis erledigt auch die aktive Meldung für seinen Eigentümer. */
+async function quittiereShellAbschluesse(project: string, identityId: string, agentId: string, jobIds: readonly string[]): Promise<void> {
+  if (!jobIds.length) return;
+  try {
+    await getPool().query(
+      `WITH ereignisse AS (
+         SELECT id FROM agent_events
+         WHERE project=$1 AND target_identity_id=$2 AND event_type='SHELL_JOB_DONE' AND scope='identity:' || $2
+           AND dedupe_key=ANY($4::text[])
+       ), quittiert AS (
+         INSERT INTO agent_identitaet_event_acks (event_id, identity_id, agent_id, actor_identity_id, reaction)
+         SELECT id, $2, $3, $2, 'shell_ergebnis_gelesen' FROM ereignisse
+         ON CONFLICT (event_id, identity_id) DO NOTHING
+       )
+       UPDATE agent_zustellungen z
+       SET quittiert_am=COALESCE(z.quittiert_am,NOW()),
+           status=CASE WHEN z.status='pending' THEN 'zugestellt' ELSE z.status END,
+           zugestellt_am=CASE WHEN z.status='pending' THEN NOW() ELSE z.zugestellt_am END,
+           letzter_grund=CASE WHEN z.status='pending' THEN 'shell_ergebnis_gelesen' ELSE z.letzter_grund END
+       FROM ereignisse e
+       WHERE z.identity_id=$2 AND z.weg='event' AND z.message_id=e.id AND z.quittiert_am IS NULL`,
+      [project, identityId, agentId, jobIds.map((id) => 'shell-job-done:' + id)],
+    );
+  } catch (error) {
+    logError('[ShellHints] Abschlussmeldung konnte nicht quittiert werden:', error);
+  }
+}
+
 function kuerze(befehl: string): string {
   const einzeilig = befehl.replace(/\s+/g, ' ').trim();
   return einzeilig.length > BEFEHL_MAX ? `${einzeilig.slice(0, BEFEHL_MAX - 1)}…` : einzeilig;
@@ -138,21 +183,7 @@ export async function claimShellJobHints(
   const fertigFensterMin = (await leseAusweisFristen(project, { ziel: identityId ? { identity_id: identityId } : { agent_id: agentId } })).fristen.shell_hinweis_minuten.wert;
   const fremdHinweisAn = (await leseFallSkillSchalter('fremd', project)).aktiv;
   try {
-    const { rows } = await getPool().query<{
-      job_id: string;
-      kind: 'start' | 'done';
-      sortzeit: Date;
-      agent_id: string | null;
-      owner_identity_id?:string|null;
-      command: string;
-      status: string;
-      exit_code: number | null;
-      error: string | null;
-      pruefbar: boolean;
-      dateien_anzahl: string;
-      dateien_namen: string[] | null;
-      schreibzugriffe: string;
-    }>(
+    const { rows }: { rows: ShellHintRow[] } = await getPool().query<ShellHintRow>(
       `WITH kandidaten AS (
          SELECT j.id AS job_id,
                 CASE WHEN j.status = 'running' THEN 'start' ELSE 'done' END AS kind,
@@ -229,6 +260,10 @@ export async function claimShellJobHints(
       [project, identityId ?? agentId, limit, fertigFensterMin, LAUFEND_PLAUSIBEL_MIN, excludeJobIds, ...(identityId ? [agentId] : [])],
     );
 
+    if (identityId) {
+      const erledigt = rows.filter((r) => r.kind === 'done' && r.owner_identity_id === identityId);
+      await quittiereShellAbschluesse(project, identityId, agentId, erledigt.map((r) => r.job_id));
+    }
     return rows.map((r) => {
       const basis: ShellJobHint = {
         job_id: r.job_id,
@@ -378,28 +413,28 @@ export async function markShellJobSeenForToolCall(
     const identityId = project ? aktuelleAgentIdentityId(project, agentId) : null;
     const notices = identityId ? 'agent_identitaet_shell_job_notices' : 'shell_job_notices';
     const noticeActor = identityId ? 'identity_id' : 'agent_id';
-    if (jobId) {
-      await pool.query(
-        `INSERT INTO ${notices} (job_id, ${noticeActor}, kind${identityId ? ',agent_id' : ''})
-         SELECT id, $2, CASE WHEN status IN ('pending', 'running') THEN 'start' ELSE 'done' END${identityId ? ', $3' : ''}
-         FROM shell_jobs WHERE id = $1::uuid
-         ON CONFLICT DO NOTHING`,
-        [jobId, identityId ?? agentId, ...(identityId ? [agentId] : [])],
-      );
-    } else if (streamId) {
-      await pool.query(
-        `INSERT INTO ${notices} (job_id, ${noticeActor}, kind${identityId ? ',agent_id' : ''})
-         SELECT id, $2, CASE WHEN status IN ('pending', 'running') THEN 'start' ELSE 'done' END${identityId ? ', $3' : ''}
-         FROM shell_jobs WHERE stream_id = $1
-         ORDER BY created_at DESC
-         LIMIT 1
-         ON CONFLICT DO NOTHING`,
-        [streamId, identityId ?? agentId, ...(identityId ? [agentId] : [])],
-      );
+    if (!jobId && !streamId) return;
+    const jobStatus = (result.job as { status?: unknown } | undefined)?.status ?? result.status;
+    const nochLaufend = jobStatus === 'pending' || jobStatus === 'running' || jobStatus === 'running_background';
+    const filter = jobId ? 'id = $1::uuid' : 'stream_id = $1';
+    const { rows } = await pool.query<{ job_id: string; kind: 'start' | 'done' }>(
+      `WITH gelesen AS (
+         SELECT id AS job_id, CASE WHEN $3::boolean OR status IN ('pending', 'running') THEN 'start' ELSE 'done' END AS kind
+         FROM shell_jobs WHERE ${filter} ORDER BY created_at DESC LIMIT 1
+       ), vermerkt AS (
+         INSERT INTO ${notices} (job_id, ${noticeActor}, kind${identityId ? ',agent_id' : ''})
+         SELECT job_id, $2, kind${identityId ? ', $4' : ''} FROM gelesen
+         ON CONFLICT DO NOTHING
+       )
+       SELECT job_id, kind FROM gelesen`,
+      [jobId ?? streamId, identityId ?? agentId, nochLaufend, ...(identityId ? [agentId] : [])],
+    );
+    if (project && identityId && rows[0]?.kind === 'done') {
+      await quittiereShellAbschluesse(project, identityId, agentId, [rows[0].job_id]);
     }
   } catch (error) {
     // Seen-Marker ist Best-effort und darf die Shell-Antwort nie brechen.
-    console.error('[ShellHints] Gelesener Job konnte nicht vermerkt werden:', error);
+    logError('[ShellHints] Gelesener Job konnte nicht vermerkt werden:', error);
   }
 }
 

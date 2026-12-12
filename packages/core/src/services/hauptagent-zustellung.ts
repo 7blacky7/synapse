@@ -75,6 +75,7 @@ async function stehtImVerlauf(identityId: string, z: { weg: string; message_id: 
 export interface ZustellOptionen {
   aktiv: boolean;
   channel_modus: 'alle' | 'erwaehnung';
+  nur_adressiert?: boolean;
   turn_warte_ms: number;
 }
 
@@ -105,7 +106,15 @@ interface Roh {
   inhalt: string; gesendet: Date | null; channel?: string | null; event_typ?: string | null; prioritaet?: string | null;
 }
 
-const ABFRAGEN: Record<ZustellWeg, { max: string; neu: (modus: ZustellOptionen['channel_modus']) => string }> = {
+function erwaehnungsMuster(agentId: string): string {
+  const name = agentId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return `(^|[^[:alnum:]_.@-])@${name}(?![[:alnum:]_@-]|\\.[[:alnum:]_@-])`;
+}
+
+// Meldungen an die Identität, die in der externen Claude-Sitzung einen Turn auslösen dürfen.
+const MOD_INBOX_EVENT_TYPEN = ['SHELL_JOB_DONE', 'WORK_STOP', 'CRITICAL_REVIEW', 'PLAN_READY', 'PLAN_WAITING'] as const;
+
+const ABFRAGEN: Record<ZustellWeg, { max: string; neu: (modus: ZustellOptionen['channel_modus'], adressiert: boolean) => string }> = {
   inbox: {
     max: 'SELECT COALESCE(MAX(id),0)::bigint AS m FROM specialist_inbox WHERE to_identity_id=$1',
     neu: () => `SELECT i.id, i.from_agent AS agent_id, i.from_identity_id AS identity_id, s.rolle, i.project, i.content AS inhalt,
@@ -120,10 +129,11 @@ const ABFRAGEN: Record<ZustellWeg, { max: string; neu: (modus: ZustellOptionen['
   },
   event: {
     max: 'SELECT COALESCE(MAX(id),0)::bigint AS m FROM agent_events WHERE target_identity_id=$1',
-    neu: () => `SELECT e.id, e.source_id AS agent_id, e.source_identity_id AS identity_id, s.rolle, e.project,
+    neu: (_modus, adressiert) => `SELECT e.id, e.source_id AS agent_id, e.source_identity_id AS identity_id, s.rolle, e.project,
         COALESCE(e.payload::text,'') AS inhalt, e.created_at AS gesendet, e.event_type AS event_typ, e.priority AS prioritaet
        FROM agent_events e LEFT JOIN agent_identitaeten s ON s.id=e.source_identity_id
        WHERE e.target_identity_id=$1 AND e.id>$2
+         ${adressiert ? "AND e.event_type=ANY($3::text[])" : ''}
          AND NOT EXISTS (SELECT 1 FROM agent_identitaet_event_acks a WHERE a.event_id=e.id AND a.identity_id=$1)
        ORDER BY e.id LIMIT ${JE_WEG}`,
   },
@@ -133,13 +143,13 @@ const ABFRAGEN: Record<ZustellWeg, { max: string; neu: (modus: ZustellOptionen['
     max: `SELECT COALESCE(MAX(m.id),0)::bigint AS m FROM specialist_channel_messages m
             JOIN agent_identitaet_channel_mitglieder k ON k.channel_id=m.channel_id AND k.identity_id=$1
            WHERE m.created_at >= k.joined_at`,
-    neu: (modus) => `SELECT m.id, m.sender AS agent_id, m.sender_identity_id AS identity_id, s.rolle, c.project, m.content AS inhalt,
+    neu: (modus, adressiert) => `SELECT m.id, m.sender AS agent_id, m.sender_identity_id AS identity_id, s.rolle, c.project, m.content AS inhalt,
         m.created_at AS gesendet, c.name AS channel
        FROM specialist_channel_messages m JOIN specialist_channels c ON c.id=m.channel_id
        JOIN agent_identitaet_channel_mitglieder k ON k.channel_id=m.channel_id AND k.identity_id=$1
        LEFT JOIN agent_identitaeten s ON s.id=m.sender_identity_id
        WHERE m.id>$2 AND m.created_at >= k.joined_at AND m.sender_identity_id IS DISTINCT FROM $1
-         ${modus === 'erwaehnung' ? `AND m.content ILIKE '%@${HAUPTAGENT_AGENT_ID}%'` : ''}
+         ${adressiert ? 'AND m.content ~* $3' : modus === 'erwaehnung' ? `AND m.content ILIKE '%@${HAUPTAGENT_AGENT_ID}%'` : ''}
        ORDER BY m.id LIMIT ${JE_WEG}`,
   },
 };
@@ -187,7 +197,11 @@ export async function sammleZustellungen(identityId: string, opt: ZustellOptione
   await raeumeChannelVorBeitritt(identityId);
   for (const weg of ZUSTELL_WEGE) {
     const bis = await wasserstand(identityId, weg, verlustfrei);
-    const r = await getPool().query<Roh>(ABFRAGEN[weg].neu(opt.channel_modus), [identityId, bis]);
+    const adressiert = opt.nur_adressiert === true;
+    const params: Array<string | number | readonly string[]> = [identityId, bis];
+    if (adressiert && weg === 'channel') params.push(erwaehnungsMuster(empfaengerAgentId));
+    if (adressiert && weg === 'event') params.push(MOD_INBOX_EVENT_TYPEN);
+    const r = await getPool().query<Roh>(ABFRAGEN[weg].neu(opt.channel_modus, adressiert), params);
     if (!r.rows.length && weg !== 'channel') continue;
     for (const z of r.rows) {
       const zustellung: Zustellung = {
@@ -311,8 +325,18 @@ export async function fuehreIdentitaetsZustellungAus(o: {
   const mitQuittung = await inboxQuittungAktiv(o.project);
   const belegAn = await verlaufBelegAktiv(o.project);
   const faellig = await getPool().query<{ id: string; zustellung: Zustellung; versuche: number; erstellt_am: Date }>(
-    `SELECT id, zustellung, versuche, erstellt_am FROM agent_zustellungen WHERE identity_id=$1 AND status='pending' AND naechster_versuch<=NOW()
-      ORDER BY erstellt_am, id LIMIT $2`, [o.identity_id, Math.max(1, Math.min(20, o.max ?? 5))]);
+    `SELECT z.id, z.zustellung, z.versuche, z.erstellt_am FROM agent_zustellungen z
+      WHERE z.identity_id=$1 AND z.status='pending' AND z.naechster_versuch<=NOW()
+        AND (NOT $3::boolean OR z.weg IN ('inbox','chat')
+          OR (z.weg='event' AND z.zustellung->>'event_typ'=ANY($5::text[]))
+          OR (z.weg='channel' AND z.zustellung->>'inhalt' ~* $4))
+        AND NOT EXISTS (
+          SELECT 1 FROM agent_identitaet_event_acks a
+          WHERE z.weg='event' AND z.zustellung->>'event_typ'='SHELL_JOB_DONE'
+            AND a.event_id=z.message_id AND a.identity_id=z.identity_id
+        )
+      ORDER BY z.erstellt_am, z.id LIMIT $2`,
+    [o.identity_id, Math.max(1, Math.min(20, o.max ?? 5)), opt.nur_adressiert === true, erwaehnungsMuster(o.agent_id), MOD_INBOX_EVENT_TYPEN]);
   for (const z of faellig.rows) {
     let grund: string | null = null;
     let jobId: string | null = null;

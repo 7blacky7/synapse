@@ -18,6 +18,17 @@
 import { getPool } from '../db/client.js';
 import { pruefeNichtVirtuell } from './virtuelle-projekte.js';
 
+/** P9-T35: Bindung und Standard-PC gelten global. Bei Lesefehlern gibt es keinen Claim ohne Ziel. */
+async function leseProjectInitHostbindung(): Promise<{ aktiv: boolean; standardHost: string | null }> {
+  const { leseProfilProduktSchalter } = await import('./agent-profil-schalter.js');
+  const stand = await leseProfilProduktSchalter('projekt_init_hostbindung', null);
+  if (!stand.aktiv) return { aktiv: stand.letzter_fehler != null, standardHost: null };
+  const { leseRuntimeUeberwachungWerte } = await import('./runtime-ueberwachung.js');
+  const werte = await leseRuntimeUeberwachungWerte();
+  return { aktiv: true, standardHost: werte.projekt_init_standard_host || null };
+}
+
+
 export type ProjectInitStatus = 'pending' | 'running' | 'done' | 'failed' | 'rejected' | 'timeout';
 
 export interface ProjectInitJobRow {
@@ -60,6 +71,8 @@ function doneChannelForJob(id: string): string {
 export async function enqueueProjectInitJob(args: {
   name: string;
   hostname?: string;
+  /** Tatsächlicher Rechner des lokalen Tool-Aufrufs. Die REST-API setzt diesen Wert nicht. */
+  kontext_hostname?: string;
   template?: string;
   requested_by?: string;
   mode?: 'create' | 'restore_existing';
@@ -70,25 +83,34 @@ export async function enqueueProjectInitJob(args: {
     const {ProjectRestoreService}=await import('./project-restore.js');
     return new ProjectRestoreService().enqueue(args.name,args.hostname??'',args.requested_by);
   }
+  const bindung = await leseProjectInitHostbindung();
+  const hostname = bindung.aktiv
+    ? args.hostname?.trim() || args.kontext_hostname?.trim() || bindung.standardHost
+    : args.hostname ?? null;
+  if (bindung.aktiv && !hostname) {
+    throw new Error('Zielhost für Projektanlage fehlt. hostname angeben oder projekt_init_standard_host konfigurieren.');
+  }
   const pool = getPool();
   const res = await pool.query<{ id: string }>(
     `INSERT INTO project_init_jobs (name, hostname, template, requested_by)
      VALUES ($1, $2, $3, $4)
      RETURNING id`,
-    [args.name, args.hostname ?? null, args.template ?? null, args.requested_by ?? null],
+    [args.name, hostname, args.template ?? null, args.requested_by ?? null],
   );
   return { id: res.rows[0].id };
 }
 
 /**
  * Daemon-Seite: claimt den aeltesten pending Job atomar.
- * Filter: nur Jobs ohne hostname-Vorgabe ODER mit Match auf den eigenen Hostname.
+ * Explizite Hosts müssen übereinstimmen. Bei Hostbindung claimt nur der Standard-PC ungebundene Jobs.
  * Aelter als 30s = ueberspringen (gilt als timeout via expirePending).
  */
 export async function claimPendingProjectInitJob(
   daemonId: string,
   hostname: string,
 ): Promise<ProjectInitJobRow | null> {
+  const bindung = await leseProjectInitHostbindung();
+  const ohneHostErlaubt = !bindung.aktiv || hostname === bindung.standardHost;
   const pool = getPool();
   const client = await pool.connect();
   try {
@@ -97,12 +119,12 @@ export async function claimPendingProjectInitJob(
       `SELECT * FROM project_init_jobs
        WHERE status = 'pending'
          AND mode = 'create'
-         AND (hostname IS NULL OR hostname = $1)
+         AND (hostname = $1 OR (hostname IS NULL AND $2::boolean))
          AND created_at > NOW() - interval '30 seconds'
        ORDER BY created_at ASC
        LIMIT 1
        FOR UPDATE SKIP LOCKED`,
-      [hostname],
+      [hostname, ohneHostErlaubt],
     );
     if (res.rows.length === 0) {
       await client.query('ROLLBACK');
@@ -111,10 +133,11 @@ export async function claimPendingProjectInitJob(
     const job = res.rows[0];
     const upd = await client.query<ProjectInitJobRow>(
       `UPDATE project_init_jobs
-       SET status = 'running', claimed_by = $1, claimed_at = NOW(), updated_at = NOW()
+       SET status = 'running', claimed_by = $1, claimed_at = NOW(), updated_at = NOW(),
+           hostname = COALESCE(hostname, $3::text)
        WHERE id = $2
        RETURNING *`,
-      [daemonId, job.id],
+      [daemonId, job.id, bindung.aktiv ? hostname : null],
     );
     await client.query('COMMIT');
     return upd.rows[0];
@@ -155,6 +178,8 @@ export async function completeProjectInitJob(
 
 /** Setzt Jobs aelter als maxAgeSec auf timeout (Daemon down / nicht erreichbar). */
 export async function expirePendingProjectInitJobs(maxAgeSec: number = 30, hostname?: string): Promise<number> {
+  const bindung = hostname ? await leseProjectInitHostbindung() : null;
+  const ungebundenErlaubt = bindung?.aktiv === true && hostname === bindung.standardHost;
   const pool = getPool();
   const res = await pool.query<{ id: string }>(
     `UPDATE project_init_jobs
@@ -166,9 +191,9 @@ export async function expirePendingProjectInitJobs(maxAgeSec: number = 30, hostn
      WHERE status = 'pending'
        AND mode = 'create'
        AND created_at < NOW() - ($1 || ' seconds')::interval
-       AND ($2::text IS NULL OR hostname = $2)
+       AND ($2::text IS NULL OR hostname = $2 OR (hostname IS NULL AND $3::boolean))
      RETURNING id`,
-    [String(maxAgeSec), hostname ?? null],
+    [String(maxAgeSec), hostname ?? null, ungebundenErlaubt],
   );
   for (const row of res.rows) {
     const channel = doneChannelForJob(row.id);

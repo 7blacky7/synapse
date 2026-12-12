@@ -38,6 +38,7 @@ export type EventType =
   | 'ARCH_DECISION'
   | 'TEAM_DISCUSSION'
   | 'ANNOUNCEMENT'
+  | 'SHELL_JOB_DONE'
   | 'PLAN_READY'
   // P6-T31: wartender Agent bittet den Reservierenden um Plan oder Freigabe.
   | 'PLAN_WAITING'

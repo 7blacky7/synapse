@@ -172,6 +172,33 @@ ALTER TABLE shell_jobs ADD COLUMN IF NOT EXISTS owner_identity_id TEXT REFERENCE
 CREATE INDEX IF NOT EXISTS idx_aib_shell_jobs_owner_identity_id ON shell_jobs(owner_identity_id) WHERE owner_identity_id IS NOT NULL;
 ALTER TABLE shell_jobs ADD COLUMN IF NOT EXISTS cancelled_by_identity_id TEXT REFERENCES agent_identitaeten(id);
 CREATE INDEX IF NOT EXISTS idx_aib_shell_jobs_cancelled_by_identity_id ON shell_jobs(cancelled_by_identity_id) WHERE cancelled_by_identity_id IS NOT NULL;
+-- P22-T182: Ablösung beim Eigentümer vormerken. Jobabschluss und Ereignis teilen die Transaktion.
+ALTER TABLE shell_jobs ADD COLUMN IF NOT EXISTS abschluss_melden BOOLEAN NOT NULL DEFAULT FALSE;
+
+CREATE OR REPLACE FUNCTION melde_abgeloesten_shell_abschluss() RETURNS trigger AS $shell_abschluss$
+BEGIN
+  INSERT INTO agent_events (project, event_type, priority, scope, source_id, payload, dedupe_key, target_identity_id)
+  SELECT NEW.project, 'SHELL_JOB_DONE', 'normal', 'identity:' || i.id, 'system',
+    jsonb_build_object(
+      'job_id', NEW.id,
+      'status', CASE WHEN NEW.cancelled_at IS NOT NULL THEN 'abgebrochen' ELSE NEW.status::text END,
+      'exit_code', NEW.exit_code,
+      'dauer_ms', (EXTRACT(EPOCH FROM (COALESCE(NEW.completed_at, NOW()) - COALESCE(NEW.claimed_at, NEW.created_at))) * 1000)::bigint,
+      'hinweis', format('Ergebnis mit shell(get, id:"%s") abrufen.', NEW.id)
+    )::text,
+    'shell-job-done:' || NEW.id::text, i.id
+  FROM agent_identitaeten i
+  WHERE i.id = NEW.owner_identity_id AND i.project = NEW.project AND i.status = 'aktiv'
+  ON CONFLICT (project, event_type, scope, dedupe_key) WHERE dedupe_key IS NOT NULL DO NOTHING;
+  RETURN NULL;
+END;
+$shell_abschluss$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_shell_abschlussmeldung ON shell_jobs;
+CREATE TRIGGER trg_shell_abschlussmeldung AFTER UPDATE OF status ON shell_jobs
+  FOR EACH ROW WHEN (NEW.abschluss_melden AND NEW.owner_identity_id IS NOT NULL
+    AND OLD.status IN ('pending', 'running') AND NEW.status IN ('done', 'failed', 'rejected', 'timeout'))
+  EXECUTE FUNCTION melde_abgeloesten_shell_abschluss();
 ALTER TABLE shell_demaskierungen ADD COLUMN IF NOT EXISTS actor_identity_id TEXT REFERENCES agent_identitaeten(id);
 CREATE INDEX IF NOT EXISTS idx_aib_shell_demaskierungen_actor_identity_id ON shell_demaskierungen(actor_identity_id) WHERE actor_identity_id IS NOT NULL;
 ALTER TABLE shell_sicherungs_audit ADD COLUMN IF NOT EXISTS actor_identity_id TEXT REFERENCES agent_identitaeten(id);

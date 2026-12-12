@@ -113,6 +113,11 @@ function frisch(m: Meldung, jetzt: number): boolean {
   return m.sitzungen.size > 0;
 }
 
+export function modInboxEmpfangBereit(identityId: string): boolean {
+  const meldung = gemeldet.get(identityId);
+  return meldung !== undefined && frisch(meldung, Date.now());
+}
+
 function merkeBekannt(m: Meldung, sitzung: string): void {
   m.bekannt.delete(sitzung);
   m.bekannt.add(sitzung);
@@ -194,7 +199,7 @@ export async function fuehreModInboxZustellungenAus(jetzt = Date.now()): Promise
       gemeldet.delete(m.identity_id);
       return false;
     });
-    const opt = { ...leseZustellOptionen(), aktiv: true, turn_warte_ms: MOD_TURN_WARTE_MS };
+    const opt = { ...leseZustellOptionen(), aktiv: true, nur_adressiert: true, turn_warte_ms: MOD_TURN_WARTE_MS };
     const agenten = await Promise.all(kandidaten.map(async (m): Promise<ModInboxAgent> => {
       const basis = { identity_id: m.identity_id, agent_id: m.agent_id, project: m.project, host: m.host };
       if (!(await modInboxSchalterAktiv(m.project))) {

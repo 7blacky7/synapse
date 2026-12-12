@@ -88,6 +88,15 @@ try {
   ok(s.aktiv === true && s.quelle === 'standard' && s.wert_quelle === 'standard_aktives_projekt' && s.standard_aktive_projekte?.projekt_aktiv === true,
     'P22-T311 C/SOLL 1+5 aktives Projekt: freigegebener Schalter EIN, Quelle standard_aktives_projekt', s);
   ok((await lies('coedit_ohne_gate')).aktiv === false, 'P22-T311 C Ausnahme bleibt AUS im aktiven Projekt');
+  for (const funktion of ['cli_container_gemeinsam', 'anbindungen_modellimport', 'shell_build_sperre']) {
+    const standard = await lies(funktion);
+    ok(S.NUR_AUSDRUECKLICH.includes(funktion) && !standard.aktiv && standard.wert_quelle === 'standard',
+      `P22-T311 C ${funktion} bleibt ohne Freigabe AUS`, standard);
+    await setze({ebene: 'projekt', project: P, funktion, aktiv: true});
+    const freigegeben = await lies(funktion);
+    ok(freigegeben.aktiv && freigegeben.wert_quelle === 'projekt' && !(await lies(funktion, Q)).aktiv,
+      `P22-T311 C ausdrückliches EIN für ${funktion} gilt im eingestellten Projekt`, freigegeben);
+  }
   const mi = await lies('mod_inbox');
   ok(mi.aktiv === false && mi.wert_quelle === 'standard' && (await lies('inbox_quittung')).aktiv === false, 'P22-T311 C Befund 08c5c214: mod_inbox/inbox_quittung bleiben AUS im aktiven Projekt', mi);
   ok((await lies('tool_ausgabe_seiten')).aktiv === false, 'P22-T311 C nicht abgenommener Schalter bleibt AUS im aktiven Projekt');

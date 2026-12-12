@@ -19,6 +19,7 @@
 
 import { aktuelleAgentIdentityId, loeseAgentZiel, aktuellerAgentAufruf } from './agent-bezug.js';
 import { randomUUID } from 'node:crypto';
+import { leseProfilProduktSchalter } from './agent-profil-schalter.js';
 import { shellJobAnzeige, shellHistoryAnzeige, type ShellJobAnzeige } from './shell-job-anzeige.js';
 import {pruefeShellEinreihung,type ShellJobSicherung}from'./shell-einreihung-sicherung.js';
 import {aktuelleShellDemaskierung,type ShellBestaetigungEingabe,type ShellDemaskierung}from'./shell-rueckfrage.js';
@@ -783,106 +784,35 @@ export async function waitForShellJob(
   const agentId = optionen.agentId || null;
   let notificationHandler: ((msg: { channel: string; payload?: string }) => void) | null = null;
   let timer: NodeJS.Timeout | null = null;
-
-  const fetchFinal = async (): Promise<ShellJobResult> => {
-    const r = await pool.query<ShellJobRow>(
-      `SELECT * FROM shell_jobs WHERE id = $1`,
-      [id],
-    );
-    if (r.rows.length === 0) {
-      throw new Error(`Shell-Job ${id} nicht gefunden`);
-    }
-    return formatResult(r.rows[0]);
-  };
+  let job: ShellJobRow;
+  let ausgang: { art: 'fertig' | 'hintergrund' } | { art: 'unterbrochen'; hinweis: ChannelUnterbrechung };
 
   try {
     await client.query(`LISTEN "${channel}"`);
     if (agentId) await client.query(`LISTEN ${CHANNEL_NOTIFY_KANAL}`);
 
-    // Race-Schutz: Job koennte bereits fertig sein bevor LISTEN aktiv wurde.
-    const initial = await client.query<ShellJobRow>(
-      `SELECT * FROM shell_jobs WHERE id = $1`,
-      [id],
-    );
-    if (initial.rows.length === 0) {
-      throw new Error(`Shell-Job ${id} nicht gefunden`);
-    }
-    if (TERMINAL_STATUSES.includes(initial.rows[0].status)) {
-      return formatResult(initial.rows[0]);
-    }
+    // Der Job kann schon fertig sein, bevor LISTEN aktiv wurde.
+    const initial = await client.query<ShellJobRow>('SELECT * FROM shell_jobs WHERE id = $1', [id]);
+    if (initial.rows.length === 0) throw new Error(`Shell-Job ${id} nicht gefunden`);
+    job = initial.rows[0];
+    if (TERMINAL_STATUSES.includes(job.status)) return formatResult(job);
 
-    return await new Promise<ShellJobResult>((resolve, reject) => {
-      // Genau EIN Ausgang: done-Notify, Channel-Nachricht oder Abloesegrenze.
-      let erledigt = false;
-      const beenden = (): boolean => {
-        if (erledigt) return false;
-        erledigt = true;
-        if (timer) {
-          clearTimeout(timer);
-          timer = null;
-        }
-        if (notificationHandler) {
-          client.removeListener('notification', notificationHandler);
-          notificationHandler = null;
-        }
-        return true;
-      };
-
-      timer = setTimeout(() => {
-        if (!beenden()) return;
-        // Abloesegrenze erreicht (SH-1). Der Job laeuft weiter — wir hoeren nur
-        // auf zu warten. Frueher kam hier der DB-Stand mit status 'timeout'
-        // zurueck; das las jede KI als Fehlschlag und fuehrte dazu, dass sie
-        // beim naechsten Mal ein hoeheres timeout_ms setzte.
-        fetchFinal()
-          .then((r) => {
-            if (TERMINAL_STATUSES.includes(r.status as ShellJobRow['status'])) {
-              resolve(r);
-              return;
-            }
-            resolve({
-              ...r,
-              status: 'running_background',
-              message:
-                `Laeuft im Hintergrund weiter (Job ${r.id}). Arbeite weiter — das Ergebnis ` +
-                `kommt von selbst. Nur bei Bedarf gezielt abrufen: shell(get, id) oder shell(log, id).`,
-            });
-          })
-          .catch(reject);
-      }, timeoutMs);
-
+    ausgang = await new Promise<typeof ausgang>((resolve) => {
+      timer = setTimeout(() => resolve({ art: 'hintergrund' }), timeoutMs);
       notificationHandler = (msg) => {
-        if (erledigt) return;
         if (msg.channel === channel) {
-          if (!beenden()) return;
-          fetchFinal().then(resolve).catch(reject);
-          return;
-        }
-        if (agentId && msg.channel === CHANNEL_NOTIFY_KANAL) {
-          void pruefeUnterbrechung(msg.payload, agentId).then((u) => {
-            if (!u || !beenden()) return;
-            fetchFinal()
-              .then((r) => {
-                // Gerade fertig geworden: das Endergebnis ist mehr wert als der Hinweis.
-                if (TERMINAL_STATUSES.includes(r.status as ShellJobRow['status'])) {
-                  resolve(r);
-                  return;
-                }
-                resolve({ ...r, status: 'running', unterbrochen_durch: u, message: unterbrechungsMeldung(u) });
-              })
-              .catch(reject);
+          resolve({ art: 'fertig' });
+        } else if (agentId && msg.channel === CHANNEL_NOTIFY_KANAL) {
+          void pruefeUnterbrechung(msg.payload, agentId).then((hinweis) => {
+            if (hinweis) resolve({ art: 'unterbrochen', hinweis });
           });
         }
       };
       client.on('notification', notificationHandler);
     });
   } finally {
-    if (timer) {
-      clearTimeout(timer);
-    }
-    if (notificationHandler) {
-      client.removeListener('notification', notificationHandler);
-    }
+    if (timer) clearTimeout(timer);
+    if (notificationHandler) client.removeListener('notification', notificationHandler);
     try {
       await client.query(`UNLISTEN "${channel}"`);
       if (agentId) await client.query(`UNLISTEN ${CHANNEL_NOTIFY_KANAL}`);
@@ -891,6 +821,42 @@ export async function waitForShellJob(
     }
     client.release();
   }
+
+  let vorgemerkt: ShellJobRow | undefined;
+  const eigentuemer = aktuelleAgentIdentityId(job.project, optionen.agentId ?? undefined);
+  if (ausgang.art !== 'fertig' && eigentuemer && eigentuemer === job.owner_identity_id
+      && (await leseProfilProduktSchalter('shell_abschlussmeldung', job.project)).aktiv) {
+    // Die Vormerkung und der konkurrierende Abschluss sperren dieselbe Jobzeile.
+    // War der Job zuerst fertig, liefert die Statusabfrage das Endergebnis direkt.
+    const r = await pool.query<ShellJobRow>(
+      `UPDATE shell_jobs SET abschluss_melden = true
+       WHERE id = $1 AND owner_identity_id = $2 AND status IN ('pending', 'running')
+       RETURNING *`,
+      [id, eigentuemer],
+    );
+    vorgemerkt = r.rows[0];
+  }
+  const stand = vorgemerkt ?? (await pool.query<ShellJobRow>('SELECT * FROM shell_jobs WHERE id = $1', [id])).rows[0];
+  if (!stand) throw new Error(`Shell-Job ${id} nicht gefunden`);
+  const ergebnis = await formatResult(stand);
+  if (ausgang.art === 'fertig' || TERMINAL_STATUSES.includes(stand.status)) return ergebnis;
+
+  const abruf = `Ergebnis per shell(get, id) oder shell(log, id).`;
+  const modBereit = vorgemerkt && eigentuemer && (await import('./mod-inbox.js')).modInboxEmpfangBereit(eigentuemer);
+  const meldung = modBereit ? ' Fertigmeldung für deine registrierte Mod-Inbox vorgemerkt.' : '';
+  if (ausgang.art === 'unterbrochen') {
+    return {
+      ...ergebnis,
+      status: 'running',
+      unterbrochen_durch: ausgang.hinweis,
+      message: unterbrechungsMeldung(ausgang.hinweis, abruf + meldung),
+    };
+  }
+  return {
+    ...ergebnis,
+    status: 'running_background',
+    message: `Läuft im Hintergrund weiter (Job ${id}). ${abruf}${meldung}`,
+  };
 }
 
 /**
