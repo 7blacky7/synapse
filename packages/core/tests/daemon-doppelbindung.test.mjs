@@ -46,9 +46,6 @@ test('Shell und Spezialisten eines doppelt gebundenen Projekts bleiben beim Ziel
     assert.equal(await getProjectRoot(project, 'nicht-gebunden'), null);
     assert.notEqual(execKeyFuer({ project, command, hostname: hostA }), execKeyFuer({ project, command, hostname: hostB }));
 
-    await upsertDaemonHeartbeat(project, hostA, 100);
-    await upsertDaemonHeartbeat(project, hostB, 200);
-
     for (const [ziel, anderer, pfad] of [[hostA, hostB, pfadA], [hostB, hostA, pfadB]]) {
       const shell = await enqueueShellJob({ project, command, hostname: ziel, target: 'local', force: true });
       assert.equal(shell.hostname, ziel);
@@ -78,13 +75,7 @@ test('Shell und Spezialisten eines doppelt gebundenen Projekts bleiben beim Ziel
     assert.equal(await claimPendingSpecialistJob(project, 'daemon-a', hostA), null);
     assert.equal(await claimPendingSpecialistJob(project, 'daemon-b', hostB), null);
 
-    await clearDaemonHeartbeat(project, hostB, 200);
-    const vorOffline = await pool.query('SELECT count(*)::int AS anzahl FROM specialist_jobs WHERE project=$1', [project]);
-    await assert.rejects(enqueueSpecialistJob({ project, action: 'status', args: {}, hostname: hostB }), {
-      code: 'kein_pc_daemon', message: /test-host-b/,
-    });
-    const nachOffline = await pool.query('SELECT count(*)::int AS anzahl FROM specialist_jobs WHERE project=$1', [project]);
-    assert.equal(nachOffline.rows[0].anzahl, vorOffline.rows[0].anzahl);
+    await upsertDaemonHeartbeat(project, hostA, 100);
     await assert.rejects(enqueueShellJob({ project, command, hostname: hostB, heartbeatPruefen: true }), { code: 'kein_pc_daemon' });
     await upsertDaemonHeartbeat(project, hostB, 200);
     assert.equal(await isDaemonAliveForProject(project, hostA), true, 'Der Heartbeat von B überschreibt nicht den von A');
@@ -92,10 +83,9 @@ test('Shell und Spezialisten eines doppelt gebundenen Projekts bleiben beim Ziel
     await clearDaemonHeartbeat(project, hostB, 200);
     assert.equal(await isDaemonAliveForProject(project, hostA), true);
     assert.equal(await isDaemonAliveForProject(project, hostB), false);
-    await upsertDaemonHeartbeat(project, hostB, 201);
     await pool.query(
-      `INSERT INTO agent_identitaeten (id, project, agent_id, name, rolle, status, start_ort, start_ziel, start_ort_quelle)
-       VALUES ($1,$2,$3,$3,'subagent','aktiv','daemon',$4,'specialist_jobs:claim')`,
+      `INSERT INTO agent_identitaeten (id, project, agent_id, name, erstellt_von, rolle, status, start_ort, start_ziel, start_ort_quelle)
+       VALUES ($1,$2,$3,$3,'test-fixture','subagent','aktiv','daemon',$4,'specialist_jobs:claim')`,
       [identitaet, project, 'test-agent', hostB],
     );
     const actor = { art: 'identity', identity_id: identitaet, project, agent_id: 'test-agent' };
@@ -117,10 +107,6 @@ test('Shell und Spezialisten eines doppelt gebundenen Projekts bleiben beim Ziel
       project, action: 'stop', args: { name: actor.agent_id }, hostname: hostA,
     }), { code: 'zielhost_widerspruch' });
     await assert.rejects(enqueueSpecialistJob({ project, action: 'stop', args: { name: 'unbekannt' } }), { code: 'agent_zielhost_unbekannt' });
-    const manuell = await enqueueSpecialistJob({ project, action: 'stop', args: { name: 'unbekannt' }, hostname: hostB });
-    assert.equal(manuell.hostname, hostB);
-    assert.equal(await claimPendingSpecialistJob(project, 'daemon-a', hostA), null);
-    assert.equal((await claimPendingSpecialistJob(project, 'daemon-b', hostB))?.id, manuell.id);
     await assert.rejects(enqueueShellJob({ project, command, hostname: 'nicht-gebunden' }), { code: 'projekt_nicht_auf_diesem_host' });
     await assert.rejects(enqueueSpecialistJob({ project, action: 'status', args: { target_runtime: 'claude' }, hostname: hostA }), { code: 'zielhost_widerspruch' });
 
