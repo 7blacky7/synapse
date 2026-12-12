@@ -182,10 +182,17 @@ try{
   check('schatten:alle hält Typbefunde je Plan getrennt',()=>{assert(all.staende.some(s=>s.plan_id===shadow&&collect(s).some(b=>b.datei===caller&&b.code==='TS2322')),JSON.stringify(all));});
   const arity=await typen.pruefePlanTypen(project,[typDatei(definition,good,'export function build(value:number, second:number):number { return value+second; }\n')]);
   check('CodeIntel Parameterzahlwarning plus TS-Aufruferfehler',()=>{assert(arity.befunde.some(b=>b.code==='INTEL_PARAMETERZAHL'),JSON.stringify(arity));assert(arity.befunde.some(b=>b.datei===caller&&b.code==='TS2554'),JSON.stringify(arity));});
+  const optional=await typen.pruefePlanTypen(project,[typDatei(definition,good,'export function build(value:number, second?:number):number { return value+(second??0); }\n')]);
+  check('Optionaler Parameter hält Ein-Argument-Aufruf gültig',()=>assert(!optional.befunde.some(b=>['INTEL_PARAMETERZAHL','TS2554'].includes(b.code)),JSON.stringify(optional)));
   const removed=await typen.pruefePlanTypen(project,[typDatei(definition,good,'export const replacement=1;\n')]);
   check('CodeIntel entfernter Export warning',()=>assert(removed.befunde.some(b=>b.code==='INTEL_EXPORT_ENTFERNT'),JSON.stringify(removed)));
   const p=await batch.planBatch({project,agent_id:agent,task_id:task,ops:[{action:'search_replace',file_path:fixture+'enabled-sync.ts',search:enabledGood,replace:enabledBad}]});
   check('files(plan) Typstufe+Commit-Sperre',()=>{assert.equal(p.pruefung.sperre,true,JSON.stringify(p));assert(p.pruefung.typen);});
+  const gespeicherteSicht=await run('file',{file_path:enabledFile,schatten:p.plan_id});
+  check('Schatten zeigt gespeicherte files-Prüfung mit derselben TS2322-Diagnose',()=>{
+   assert.equal(gespeicherteSicht.typbefunde?.quelle,'files_plan_pruefung',JSON.stringify(gespeicherteSicht));
+   assert(collect(gespeicherteSicht).some(b=>b.code==='TS2322'),JSON.stringify(gespeicherteSicht));
+  });
   const blocked=await batch.commitBatch({plan_id:p.plan_id,agent_id:agent,task_id:task});
   check('commit Typfehler schreibt nichts',()=>{assert.equal(blocked.error,'pruef_befunde');assert.equal(blocked.geschrieben,false);});
   const befund=(await batch.pruefeGespeichertenPlan(p.plan_id)).pruefung.befunde.find(b=>b.quelle==='typen'&&b.severity==='error');
@@ -208,7 +215,12 @@ try{
   assert.equal((await run('file',{file_path:'golden/base.py',typen:true})).typen_hinweis,undefined);check('Hinweis-Deduplikation',()=>{});
   process.env.FEHLERPRUEFUNG_TYPEN_MS='1';
   const limited=await typen.pruefePlanTypen(project,[typDatei(fixture+'enabled-sync.ts',enabledGood,enabledBad)]);
-  check('Zeitdeckel ohne Typ-Sperre',()=>{assert.equal(limited.status,'zeitlimit');assert.equal(limited.befunde.filter(b=>b.severity==='error').length,0);});
+  check('Zeitdeckel ohne Typ-Sperre',()=>{
+   assert.equal(limited.status,'zeitlimit');
+   assert.equal(limited.pruefstand,'ungeprueft');
+   assert.match(limited.hinweis,/Typen ungeprüft/);
+   assert.equal(limited.befunde.filter(b=>b.severity==='error').length,0);
+  });
   process.env.FEHLERPRUEFUNG_TYPEN_MS='20000';process.env.FEHLERPRUEFUNG_TYPEN='0';
   const disabled=await typen.pruefePlanTypen(project,[typDatei(fixture+'enabled-sync.ts',enabledGood,enabledBad)]);
   check('FEHLERPRUEFUNG_TYPEN=0',()=>{assert.equal(disabled.status,'aus');assert.equal(disabled.befunde.filter(b=>b.severity==='error').length,0);});delete process.env.FEHLERPRUEFUNG_TYPEN;
@@ -231,6 +243,31 @@ try{
    const mit=await typen.pruefePlanTypen(project,[typDatei(fixture+'enabled-sync.ts',enabledGood,enabledBad)]);
    check('P16-T24 Pruef-Container-Ort liefert Typbefund',()=>{assert.equal(mit.ort,'pruefcontainer',JSON.stringify(mit));assert(mit.befunde.some(b=>b.code==='TS2322'&&b.severity==='error'),JSON.stringify(mit));assert.equal(imContainer.project,project);});
   }finally{typen.registriereTypContainerPruefer(containerFake);}
+  const typAenderung = [typDatei(fixture+'enabled-sync.ts',enabledGood,enabledBad)];
+  let pruefAufrufe = 0;
+  const knotenZeitlimit = async () => {
+   pruefAufrufe++;
+   return { status:'zeitlimit', dauer_ms:1, befunde:[], altlasten:0, dateien:[],
+    vollstaendig:false, fehlende_module:[], betroffene_aufrufer:[] };
+  };
+  try {
+   typen.registriereTypContainerPruefer(knotenZeitlimit,()=>({bereit:false,grund:'kein Pruefknoten frei'}));
+   const nichtBereit = await typen.pruefePlanTypen(project,typAenderung);
+   check('Bekannt nicht bereiter Prüfknoten überspringt Typstufe',()=>{
+    assert.equal(nichtBereit.pruefstand,'ungeprueft');
+    assert.equal(nichtBereit.pruefung,'uebersprungen');
+    assert.equal(pruefAufrufe,0);
+   });
+   typen.registriereTypContainerPruefer(knotenZeitlimit,()=>({bereit:true}));
+   assert.equal((await typen.pruefePlanTypen(project,typAenderung)).status,'zeitlimit');
+   assert.equal((await typen.pruefePlanTypen(project,typAenderung)).status,'zeitlimit');
+   const pausiert = await typen.pruefePlanTypen(project,typAenderung);
+   check('Zwei Zeitlimits am Prüfknoten pausieren weitere Typprüfungen',()=>{
+    assert.equal(pausiert.pruefstand,'ungeprueft');
+    assert.equal(pausiert.pruefcontainer,'typen_zeitlimit_in_folge');
+    assert.equal(pruefAufrufe,2);
+   });
+  } finally { typen.registriereTypContainerPruefer(containerFake); }
   console.log('TEST_GRUEN P16-T15 checks='+ok);
  }
 }finally{await cleanup();await db.closePool();}

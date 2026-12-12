@@ -1223,7 +1223,7 @@ export async function getReferences(
     `SELECT cr.symbol_id, cr.file_path, cr.line_number, cr.context
      FROM code_references cr
      JOIN code_symbols cs ON cs.id = cr.symbol_id
-     WHERE cr.project = $1 AND cs.name = $2
+     WHERE cr.project = $1 AND cs.project = $1 AND cs.name = $2
        AND (cs.symbol_type <> 'field' OR $3)
      ORDER BY cr.file_path, cr.line_number`,
     [project, name, mitFeldern]

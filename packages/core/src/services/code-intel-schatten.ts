@@ -463,7 +463,7 @@ async function schattenOhneGrenzenInnen(action: string,args: Row,bestand: ()=>Pr
       console.error('[code-intel] Typprüfung nicht verfügbar:', (err as Error).message);
       const file = typeof args.file_path === 'string' ? args.file_path : '';
       if (/\.(?:ts|tsx|mts|cts)$/.test(file)) antwort = {...basisAntwort,
-        typbefunde:{status:'nicht_verfuegbar',vollstaendig:false,fehlende_module:[],hinweis:'Typprüfung nicht verfügbar.'}};
+        typbefunde:{status:'nicht_verfuegbar',pruefstand:'ungeprueft',vollstaendig:false,fehlende_module:[],hinweis:'Typprüfung nicht verfügbar. Der Schattenstand gilt als ungeprüft.'}};
     }
   }
   const project = s(args,'project');

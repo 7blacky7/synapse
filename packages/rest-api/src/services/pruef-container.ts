@@ -79,7 +79,9 @@ function typenUeberVermittler(a: TypAuftrag, pc: PruefContainer | null): Promise
       const [engine, budget] = await Promise.all([ladeTypEngine(), wirksamesBuildBudget()]);
       return { typen: { ...engine, auftrag: { ...a, budget_ms: rest }, ...(budget.heap_mb ? { heap_mb: budget.heap_mb } : {}) } };
     },
-    pc ? (rest) => pc.pruefeTypen({ ...a, budget_ms: rest }) as Promise<TypPruefung & Record<string, unknown>> : null,
+    pc && pc.typenBereit().bereit
+      ? (rest) => pc.pruefeTypen({ ...a, budget_ms: rest }) as Promise<TypPruefung & Record<string, unknown>>
+      : null,
     (status, hinweis, ms) => leereTypPruefung(status, hinweis, ms) as TypPruefung & Record<string, unknown>);
 }
 

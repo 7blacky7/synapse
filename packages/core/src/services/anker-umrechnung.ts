@@ -170,9 +170,10 @@ export async function ankerUmrechnungVorbereiten<T extends AnkerOp>(project: str
  */
 export async function ankerUmrechnungImPlan<T extends AnkerOp>(
   project: string, ops: T[], inhalte: Map<string, string>, nurIndex: (index: number) => boolean,
+  aktiv?: boolean,
 ): Promise<AnkerVorbereitung<T> | null> {
   if (!ops.some((op, index) => nurIndex(index) && istKandidat(op))) return null;
-  if (!(await ankerUmrechnungAn(project))) return null;
+  if (!(aktiv ?? await ankerUmrechnungAn(project))) return null;
   const sicht = new Map<string, string | null>([...inhalte].map(([pfad, inhalt]) => [pfad, istMaskierteDatei(pfad) ? maskiereDatei(pfad, inhalt) : inhalt]));
   const r = rechneAnkerUm(ops, sicht);
   const nur = <V>(m: Record<number, V>): Record<number, V> => Object.fromEntries(Object.entries(m).filter(([i]) => nurIndex(Number(i))));

@@ -88,7 +88,7 @@ import { lesePlanPruefEinstellungen } from './plan-pruef-einstellungen.js';
 // P22-T201: Schattenstand-Puffer je Plan und Datei (Co-Edit ohne Gate).
 import { holePuffer, legePufferAb, verwerfeSchattenPuffer, zaehleSchattenPuffer, schattenPufferStatus, type SchattenPufferArt } from './coedit-schatten-puffer.js';
 // P22-T217: veraltete Zeilen-Ops mit eindeutigem Anker umrechnen (Schalter anker_umrechnung, Standard AUS).
-import { ankerUmrechnungVorbereiten, ankerUmrechnungImPlan, ankerFundstellenText, ergaenzeAnkerVorschau, type AnkerUmrechnung } from './anker-umrechnung.js';
+import { ankerUmrechnungAn, ankerUmrechnungVorbereiten, ankerUmrechnungImPlan, ankerFundstellenText, ergaenzeAnkerVorschau, type AnkerUmrechnung } from './anker-umrechnung.js';
 
 /**
  * Keine Beschraenkung beim Aendern (User-Vorgabe 29.09.2026): so viele Ops je plan/coedit_add,
@@ -2860,14 +2860,18 @@ async function bewerteOffenePlanOpsKern(planId: string, neuIdx: number[], opt: {
  * Teilcommit aus diesem Plan - der Rest-Plan eines Teilcommits hat oft nur noch EINEN Autor und muss trotzdem im
  * ohne-Gate-Weg bleiben (sonst schriebe der Altweg einen festen Konflikt still ueber die fremde Aenderung). Wirft nie.
  */
-async function ohneGatePlan(plan: { id: string; project: string; owner_agent_id: string | null; owner_identity_id?: string | null; ops: FileBatchOp[] }): Promise<boolean> {
-  if (!(await coeditOhneGate(plan.project))) return false;
+async function ohneGatePlan(
+  plan: { id: string; project: string; owner_agent_id: string | null; owner_identity_id?: string | null; ops: FileBatchOp[] },
+  transaktion?: { client: PoolClient; coeditAktiv: boolean },
+): Promise<boolean> {
+  if (!(transaktion?.coeditAktiv ?? await coeditOhneGate(plan.project))) return false;
   // P22-T264 (34569 b): ein Web-Editor-User-Plan laeuft nie ohne Gate - kein Umrechnen fremder Drift (kein stiller Rebase).
-  if (await istEditorUserPlan(plan.id)) return false;
+  const leser = transaktion?.client ?? getPool();
+  if (await istEditorUserPlan(plan.id, leser)) return false;
   const ops = Array.isArray(plan.ops) ? plan.ops : [];
   if (new Set(ops.map((op) => opAgentKey(op, plan))).size > 1) return true;
   try {
-    return ((await getPool().query('SELECT 1 FROM file_batch_plans WHERE aus_plan_id = $1::bigint LIMIT 1', [plan.id])).rowCount ?? 0) > 0;
+    return ((await leser.query('SELECT 1 FROM file_batch_plans WHERE aus_plan_id = $1::bigint LIMIT 1', [plan.id])).rowCount ?? 0) > 0;
   } catch { return false; }
 }
 
@@ -6899,9 +6903,13 @@ async function updatePlanInPlace(
   if (!caller) throw new Error('agent_id ist fuer plan_update erforderlich');
   // P15-T36: plan_update im selben Plan laeuft nicht ueber planBatch -> hier dieselbe Pfadpruefung.
   args = { ...args, ops: await normalisiereOps(args.project, await Promise.all((await (await import('./regex-glob.js')).expandiereMusterOps(args.project, args.ops)).map(async (op) => op.task_id !== undefined ? { ...op, task_id: await resolveProjectTaskId(args.project, op.task_id) } : op))) };
+  const [coeditAktiv, ankerAktiv] = await Promise.all([coeditOhneGate(args.project), ankerUmrechnungAn(args.project)]);
   const client = await getPool().connect();
+  let freigegeben = false;
+  let defekt = false;
   try {
     await client.query('BEGIN');
+    await client.query(`SET LOCAL idle_in_transaction_session_timeout = ${dbIdleTransaktionTimeoutMs()}`);
     const res = await client.query<FileBatchPlanRow>(
       `SELECT id::text AS id, project, owner_agent_id, owner_identity_id, committed_by_identity_id, cancelled_by_identity_id, ops, expected_hashes, previews,
               status, open_for_coedit, notify_channel, reason,
@@ -6943,7 +6951,7 @@ async function updatePlanInPlace(
       const author = authorOf(plan.ops[args.op_index]);
       // P22-T264 (34569 c, U4): Ops des Web-Editor-User-Plans (Autor user, ohne Ausweis) darf ein beigetretener Agent ersetzen.
       const userOp = plan.ops[args.op_index].agent_id === EDITOR_USER_AGENT && !plan.ops[args.op_index].author_identity_id
-        && await istEditorUserPlan(plan.id);
+        && await istEditorUserPlan(plan.id, client);
       if (!userOp && author !== null && (plan.ops[args.op_index].author_identity_id || aktuelleAgentIdentityId(plan.project,caller)
         ? opAgentKey(plan.ops[args.op_index],plan) !== fileCallerKey(plan.project,caller)
         : author !== caller && author !== plan.owner_agent_id)) {
@@ -6960,7 +6968,7 @@ async function updatePlanInPlace(
     if (planTask) nextOps = nextOps.map((op) => !op.task_id && opAgentKey(op,plan) === fileCallerKey(plan.project,caller) ? { ...op, task_id: planTask } : op);
     // P22-T199: Schalter coedit_ohne_gate EIN und gemeinsamer Plan -> Ueberlappung, Drift und nicht anwendbare Ops sperren die
     // Korrektur nicht; die Ops werden danach bewertet (fehlerhaft/konflikt/drift beim Autor, niemand blockiert).
-    const ohneGate = await ohneGatePlan({ ...plan, ops: nextOps });
+    const ohneGate = await ohneGatePlan({ ...plan, ops: nextOps }, { client, coeditAktiv });
     const isReplaced = (index: number) => index >= replacedFrom && index < replacedFrom + replacement.length;
 
     // P6-T21 (a): nur Dateien, die nach der Aenderung noch eine Op haben. Eine Datei ohne Op bliebe
@@ -6974,7 +6982,7 @@ async function updatePlanInPlace(
     // P22-T217: Dateien mit Drift (nur ohne Gate) rechnet die Anker-Umrechnung nicht um - ihre Zeilen meinen die alte Basis.
     const driftDateien = new Set<string>();
     for (const filePath of uniqueStrings([...Object.keys(expected), ...verbleibend])) {
-      const content = (await getFileContentFromPg(args.project, filePath)) ?? '';
+      const content = (await getFileContentFromPg(args.project, filePath, client)) ?? '';
       const hash = contentHash(content);
       if (filePath in expected && expected[filePath] !== hash) {
         // P22-T199: ohne Gate bleibt die alte Basis; der commit rechnet die Ops dieser Datei um (sonst drift).
@@ -6986,7 +6994,7 @@ async function updatePlanInPlace(
     }
     // P22-T217 (Abnahme ed19eafd): ersetzte/angehaengte replace_lines/delete_lines mit veraltetem line_start und eindeutigem
     // Anker wie bei plan verschieben (Schalter anker_umrechnung, AUS = null); fremde und unveraenderte Ops bleiben.
-    const anker = await ankerUmrechnungImPlan(args.project, nextOps, new Map([...baselines].filter(([filePath]) => !driftDateien.has(filePath))), isReplaced);
+    const anker = await ankerUmrechnungImPlan(args.project, nextOps, new Map([...baselines].filter(([filePath]) => !driftDateien.has(filePath))), isReplaced, ankerAktiv);
     if (anker) nextOps = anker.ops;
     const ankerZusatz = Object.values(anker?.fundstellen ?? {}).map(ankerFundstellenText).join('');
     const overlaps = detectCrossAgentConflicts(nextOps, baselines)
@@ -7017,7 +7025,10 @@ async function updatePlanInPlace(
         [args.plan_id],
       );
     }
-    await client.query('COMMIT'); notifyPlanChange();
+    await client.query('COMMIT');
+    client.release();
+    freigegeben = true;
+    notifyPlanChange();
     if (ohneGate) await bewerteOffenePlanOps(plan.id, replacement.map((_, k) => replacedFrom + k));
     return {
       plan_id: plan.id,
@@ -7029,10 +7040,10 @@ async function updatePlanInPlace(
       ...planUpdateBilanz(plan.ops.length, nextOps.length, entfernt),
     };
   } catch (error) {
-    await client.query('ROLLBACK').catch(() => {});
+    if (!freigegeben) await client.query('ROLLBACK').catch(() => { defekt = true; });
     throw error;
   } finally {
-    client.release();
+    if (!freigegeben) client.release(defekt);
   }
 }
 
@@ -8193,9 +8204,9 @@ const EDITOR_USER_GRUND = 'P22-T264 Web-Editor: Aenderung des Users (Autor user)
  * P22-T264: belegter Web-Editor-User-Plan (Spalte editor_userplan, Schema 178; nur schreibeEditorUserPlan setzt sie). Eigene Abfrage
  * ueber den Pool, nie im Transaktions-Client (ein Fehler dort braeche die laufende Transaktion ab). Wirft nie.
  */
-async function istEditorUserPlan(planId: string): Promise<boolean> {
+async function istEditorUserPlan(planId: string, leser: Pick<PoolClient, 'query'> = getPool()): Promise<boolean> {
   try {
-    return (await getPool().query<{ u: boolean }>('SELECT editor_userplan AS u FROM file_batch_plans WHERE id = $1::bigint', [planId])).rows[0]?.u === true;
+    return (await leser.query<{ u: boolean }>('SELECT editor_userplan AS u FROM file_batch_plans WHERE id = $1::bigint', [planId])).rows[0]?.u === true;
   } catch { return false; }
 }
 

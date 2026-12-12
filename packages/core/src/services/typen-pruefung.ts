@@ -9,6 +9,8 @@ import ts from 'typescript';
 import { getPool } from '../db/client.js';
 import { getParserForFile } from '../parser/index.js';
 import { getReferences } from './code-intel.js';
+import { mitProjektCodeLeser, type CodeLeserDb } from './intel-bereich.js';
+import type { QueryConfig, QueryResultRow } from 'pg';
 import type { PruefDatei, PruefDateiOp } from './plan-befunde.js';
 import type { FehlerBefund } from './fehlermuster-pruefung.js';
 import { lesePlanPruefEinstellungen } from './plan-pruef-einstellungen.js';
@@ -20,6 +22,7 @@ export interface TypRohBefund extends FehlerBefund {
 }
 export interface TypPruefung {
   status: 'fertig' | 'zeitlimit' | 'nicht_verfuegbar' | 'aus';
+  pruefstand?: 'ungeprueft';
   dauer_ms: number;
   befunde: TypRohBefund[];
   altlasten: number;
@@ -53,6 +56,8 @@ let containerPruefer: ContainerPruefer | null = null;
 /** P22-T314: gepufferter Bereitschaftszustand des Pruef-Containers (kein Roundtrip), von der API mitangemeldet. */
 type ContainerBereit = () => { bereit: boolean; grund?: string };
 let containerBereit: ContainerBereit | null = null;
+const TYPEN_PAUSE_MS = 60_000;
+let typenZeitlimits = { anzahl: 0, zuletzt: 0 };
 /**
  * P16-T24: Die API meldet den dauerhaften Pruef-Container als Ausfuehrungsort an (rest-api pruef-container.ts).
  * Nie ein Projekt-Workspace (Regel regel-container-pruefcontainer-ein-container-workspace-nur-auf-anweisung).
@@ -61,11 +66,28 @@ let containerBereit: ContainerBereit | null = null;
 export function registriereTypContainerPruefer(pruefer: ContainerPruefer | null, bereit?: ContainerBereit): void {
   containerPruefer = pruefer;
   containerBereit = pruefer ? bereit ?? null : null;
+  typenZeitlimits = { anzahl: 0, zuletzt: 0 };
 }
 const sha = (s: string) => createHash('sha256').update(s).digest('hex');
 
 function leeresErgebnis(status: TypPruefung['status'], hinweis?: string): TypPruefung {
   return { status, dauer_ms: 0, befunde: [], altlasten: 0, dateien: [], vollstaendig: status === 'fertig', fehlende_module: [], betroffene_aufrufer: [], ...(hinweis ? { hinweis } : {}) };
+}
+
+function merkeTypStatus(stand: typeof typenZeitlimits, status: TypPruefung['status']): void {
+  if (status !== 'zeitlimit') {
+    stand.anzahl = 0;
+    return;
+  }
+  const jetzt = Date.now();
+  stand.anzahl = jetzt - stand.zuletzt < TYPEN_PAUSE_MS ? stand.anzahl + 1 : 1;
+  stand.zuletzt = jetzt;
+}
+
+function typPruefungUebersprungen(grund: string, start: number): TypPruefung {
+  return { ...leeresErgebnis('nicht_verfuegbar', `Typen ungeprüft: Prüfcontainer oder Prüfknoten nicht bereit (${grund}).`),
+    pruefstand: 'ungeprueft', pruefung: 'uebersprungen', grund: 'pruefcontainer_nicht_bereit',
+    pruefcontainer: grund, dauer_ms: Date.now() - start };
 }
 
 function opFuer(datei: PruefDatei, zeile: number): PruefDateiOp | undefined {
@@ -87,26 +109,117 @@ function aufrufAnzahlen(inhalt: string, pfad: string, name: string, zeile: numbe
   return zahlen;
 }
 
+function parameterbereiche(sf: ts.SourceFile, name: string): Array<{ min: number; max: number }> {
+  const signaturen: ts.SignatureDeclaration[] = [];
+  for (const statement of sf.statements) {
+    if (ts.isFunctionDeclaration(statement) && statement.name?.text === name) signaturen.push(statement);
+    if (!ts.isVariableStatement(statement)) continue;
+    for (const variable of statement.declarationList.declarations) {
+      const init = variable.initializer;
+      if (ts.isIdentifier(variable.name) && variable.name.text === name && init &&
+        (ts.isArrowFunction(init) || ts.isFunctionExpression(init))) signaturen.push(init);
+    }
+  }
+  // Überladungen sind die Aufrufsignaturen, die Implementierung ist nur der Fallback ohne Überladungen.
+  const ueberladungen = signaturen.filter(s => ts.isFunctionDeclaration(s) && !s.body);
+  return (ueberladungen.length ? ueberladungen : signaturen).map(s => {
+    const parameter = s.parameters.filter(p => !ts.isIdentifier(p.name) || p.name.text !== 'this');
+    let min = 0;
+    for (const [i, p] of parameter.entries()) {
+      if (!p.questionToken && !p.initializer && !p.dotDotDotToken) min = i + 1;
+    }
+    return { min, max: parameter.some(p => p.dotDotDotToken) ? Infinity : parameter.length };
+  });
+}
+
+class TypZeitlimit extends Error {}
+
+function typRestzeit(ende: number): number {
+  const rest = ende - Date.now();
+  if (rest <= 0) throw new TypZeitlimit();
+  return rest;
+}
+
+async function innerhalbTypbudget<T>(ende: number, lauf: () => Promise<T>): Promise<T> {
+  const rest = typRestzeit(ende);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const zeitlimit = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new TypZeitlimit()), rest);
+    });
+    return await Promise.race([lauf(), zeitlimit]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+type TypQuery = QueryConfig & { query_timeout: number };
+
+async function mitTypLeser<T>(ende: number, arbeite: (leser: CodeLeserDb) => Promise<T>): Promise<T> {
+  const client = await getPool().connect();
+  let begonnen = false;
+  let defekt = false;
+  try {
+    const begin: TypQuery = { text: 'BEGIN READ ONLY', query_timeout: typRestzeit(ende) };
+    defekt = true;
+    await client.query(begin);
+    begonnen = true;
+    defekt = false;
+    const leser: CodeLeserDb = {
+      async query<Row extends QueryResultRow>(text: string, values?: unknown[]) {
+        const rest = typRestzeit(ende);
+        const timeout: TypQuery = {
+          text: "SELECT set_config('statement_timeout', $1, true)",
+          values: [String(rest)],
+          query_timeout: rest,
+        };
+        await client.query(timeout);
+        const abfrage: TypQuery = { text, values, query_timeout: typRestzeit(ende) + 100 };
+        return client.query<Row>(abfrage);
+      },
+    };
+    return await arbeite(leser);
+  } finally {
+    if (begonnen) {
+      const rollback: TypQuery = { text: 'ROLLBACK', query_timeout: 1000 };
+      await client.query(rollback).catch(() => { defekt = true; });
+    }
+    client.release(defekt);
+  }
+}
+
 /** Gleicher Parser und derselbe Referenz-Leser wie code_intel; Schatten wird nur im Speicher geparst. */
-async function intelStufe(project: string, dateien: PruefDatei[], quellen: Map<string,string>) {
+async function intelStufe(project: string, dateien: PruefDatei[], quellen: Map<string,string>, leser: CodeLeserDb, ende: number) {
   const befunde: TypRohBefund[] = [];
   const callerCache = new Map<string, ReturnType<NonNullable<ReturnType<typeof getParserForFile>>['parse']> | undefined>();
   const ziele = new Set(dateien.filter(d => istTs(d.file_path)).map(d => d.file_path));
   for (const datei of dateien.filter(d => istTs(d.file_path))) {
+    typRestzeit(ende);
     const parser = getParserForFile(datei.file_path, datei.basis || datei.ergebnis);
     if (!parser) continue;
     const alt = parser.parse(datei.basis, datei.file_path).symbols.filter(s => s.is_exported && s.name);
     const neu = datei.geloescht ? [] : parser.parse(datei.ergebnis, datei.file_path).symbols.filter(s => s.is_exported && s.name);
+    const skriptart = datei.file_path.endsWith('.tsx') ? ts.ScriptKind.TSX : undefined;
+    const basisAst = ts.createSourceFile(datei.file_path, datei.basis, ts.ScriptTarget.Latest, true, skriptart);
+    const schattenAst = ts.createSourceFile(datei.file_path, datei.ergebnis, ts.ScriptTarget.Latest, true, skriptart);
     for (const sym of alt) {
+      typRestzeit(ende);
       const nach = neu.find(s => s.name === sym.name && s.symbol_type === sym.symbol_type);
       const alterTyp = sym.symbol_type === 'function' ? '' : datei.basis.split('\n').slice(sym.line_start-1,sym.line_end??sym.line_start).join('\n');
       const neuerTyp = nach?.symbol_type === 'function' ? '' : nach ? datei.ergebnis.split('\n').slice(nach.line_start-1,nach.line_end??nach.line_start).join('\n') : '';
       if (nach && alterTyp === neuerTyp && JSON.stringify([sym.params,sym.return_type,sym.value]) === JSON.stringify([nach.params,nach.return_type,nach.value])) continue;
-      const ids = (await getPool().query<{id:string}>(
+      const altParameter = sym.symbol_type === 'function' && nach ? parameterbereiche(basisAst, sym.name!) : [];
+      const neuParameter = sym.symbol_type === 'function' && nach ? parameterbereiche(schattenAst, sym.name!) : [];
+      const parameterGeaendert = altParameter.length > 0 && neuParameter.length > 0 &&
+        JSON.stringify(altParameter) !== JSON.stringify(neuParameter);
+      const passt = (n: number, grenzen: Array<{ min: number; max: number }>) =>
+        grenzen.some(({ min, max }) => n >= min && n <= max);
+      const ids = (await leser.query<{id:string}>(
         'SELECT id::text FROM code_symbols WHERE project=$1 AND file_path=$2 AND name=$3',
         [project,datei.file_path,sym.name])).rows.map(r => r.id);
       const refs = await getReferences(project, sym.name!, false, 0);
       for (const ref of refs.references.filter(r => r.file_path !== datei.file_path && r.symbol_id && ids.includes(String(r.symbol_id)))) {
+        typRestzeit(ende);
         ziele.add(ref.file_path);
         const caller = dateien.find(d => d.file_path === ref.file_path);
         if (caller?.geloescht) continue;
@@ -119,14 +232,9 @@ async function intelStufe(project: string, dateien: PruefDatei[], quellen: Map<s
         const verwendung = parsed?.references.find(r => r.symbol_name === name && r.line_number === ref.line_number)
           ?? parsed?.symbols.find(s => s.symbol_type === 'import' && s.line_start === ref.line_number
             && (s.name === name || s.params?.includes(name)));
-        const aufrufe = nach && JSON.stringify(sym.params) !== JSON.stringify(nach.params)
-          ? aufrufAnzahlen(text,ref.file_path,name,ref.line_number) : [];
-        const parameter = nach?.params ?? [];
-        const min = parameter.filter(p => !/\?|=|^\.\.\./.test(p)).length;
-        const max = parameter.some(p => /^\.\.\./.test(p)) ? Infinity : parameter.length;
+        const aufrufe = parameterGeaendert ? aufrufAnzahlen(text,ref.file_path,name,ref.line_number) : [];
         const entfernt = !nach && !!verwendung;
-        const anzahl = nach && sym.symbol_type === 'function' && JSON.stringify(sym.params) !== JSON.stringify(nach.params)
-          && aufrufe.some(n => n < min || n > max);
+        const anzahl = aufrufe.some(n => passt(n, altParameter) && !passt(n, neuParameter));
         if (!entfernt && !anzahl) continue;
         const op = opFuer(datei,nach?.line_start ?? sym.line_start);
         if (!op) continue;
@@ -172,62 +280,81 @@ export function checkJsAusPg(file:string,quellen:Map<string,string>):boolean {
 export async function pruefePlanTypen(project: string, dateien: PruefDatei[], basisvergleich = true, opt: { budget_ms?: number } = {}): Promise<TypPruefung | null> {
   if (!dateien.some(d => istTs(d.file_path))) return null;
   const start = Date.now();
-  // P22-T314 (User-Vorgabe thought 7613eaee, Befund f250768c): Pruef-Container nicht bereit -> Typstufe SOFORT auslassen,
-  // bevor der ganze TS-Bestand aus PG geladen wird und bevor auf den Container gewartet wird. Nie blockieren, keine Sperre.
-  if (containerPruefer && containerBereit && process.env.FEHLERPRUEFUNG_TYPEN !== '0') {
-    let b: { bereit: boolean; grund?: string };
-    try { b = containerBereit(); } catch (err) { b = { bereit: false, grund: (err as Error).message }; }
-    if (!b.bereit) {
-      return { ...leeresErgebnis('nicht_verfuegbar', `Pruef-Container nicht bereit (${b.grund ?? 'unbekannt'}); kleine Typpruefung uebersprungen, keine Sperre.`),
-        pruefung: 'uebersprungen', grund: 'pruefcontainer_nicht_bereit', ...(b.grund ? { pruefcontainer: b.grund } : {}), dauer_ms: Date.now() - start };
+  const aktiv = process.env.FEHLERPRUEFUNG_TYPEN !== '0';
+  const zeitlimits = typenZeitlimits;
+  if (aktiv && containerPruefer) {
+    // Der gemeinsame Prüfpfad erfasst auch Zeitlimits des Prüfknotens und der Vorbereitung.
+    if (zeitlimits.anzahl >= 2 && start - zeitlimits.zuletzt < TYPEN_PAUSE_MS) {
+      return typPruefungUebersprungen('typen_zeitlimit_in_folge', start);
     }
+    let b: { bereit: boolean; grund?: string };
+    try { b = containerBereit?.() ?? { bereit: true }; }
+    catch (err) { b = { bereit: false, grund: (err as Error).message }; }
+    if (!b.bereit) return typPruefungUebersprungen(b.grund ?? 'unbekannt', start);
   }
   // P22-T199: Budget aus der Einstellung typen_ms (projekt > global > Env FEHLERPRUEFUNG_TYPEN_MS > Standard 5000).
   // P22-T314: opt.budget_ms kappt es (code_intel: code_intel_typen_ms), die files-Plan-Pruefung behaelt typen_ms.
   const eingestellt = (await lesePlanPruefEinstellungen(project)).typen_ms.wert;
   const ms = typeof opt.budget_ms === 'number' && opt.budget_ms > 0 ? Math.min(eingestellt, opt.budget_ms) : eingestellt;
+  const ende = start + ms;
   let intel: Awaited<ReturnType<typeof intelStufe>> = { befunde:[],ziele:[] };
   try {
-    // Keine Quelltexte aus dem FS: gleiches Ergebnis im API- und Daemon-Schreibweg.
-    const rows = (await getPool().query<{file_path:string;content:string;file_type:string}>(
-      "SELECT file_path, content, file_type FROM code_files WHERE project=$1 AND deleted_at IS NULL AND ignored=false AND content IS NOT NULL AND file_path ~ '\\.(json|[cm]?[jt]sx?)$' ORDER BY file_path",
-      [project])).rows;
-    const quellen = new Map(rows.map(r => [r.file_path,r.content]));
-    for (const d of dateien) if (/\.json$/.test(d.file_path)) {
-      if (d.geloescht) quellen.delete(d.file_path); else quellen.set(d.file_path,d.ergebnis);
-    }
-    // JS nur bei checkJs des nächstgelegenen Paket-tsconfig (einschließlich extends).
-    const unterstuetzt = dateien.filter(d => {
-      // P16-T15/26209: ohne indexierten Paketkontext wird keine Typstufe versucht.
-      // Syntax-/Musterantworten solcher Dateien bleiben dadurch bytegleich.
-      let paketKontext = false;
-      for (let dir = path.posix.dirname(d.file_path);; dir = path.posix.dirname(dir)) {
-        const config = dir === '.' ? 'tsconfig.json' : dir + '/tsconfig.json';
-        if (quellen.has(config)) { paketKontext = true; break; }
-        if (dir === '.') break;
-      }
-      if (!paketKontext) return false;
-      const typ = rows.find(r=>r.file_path===d.file_path)?.file_type ?? path.extname(d.file_path).slice(1);
-      return ['ts','tsx','mts','cts'].includes(typ) || ['js','mjs','cjs'].includes(typ) && checkJsAusPg(d.file_path,quellen);
+    const resultat = await innerhalbTypbudget(ende, async () => {
+      const daten = await mitTypLeser(ende, async leser => {
+        // Keine Quelltexte aus dem FS: gleiches Ergebnis im API- und Daemon-Schreibweg.
+        const rows = (await leser.query<{file_path:string;content:string;file_type:string}>(
+          "SELECT file_path, content, file_type FROM code_files WHERE project=$1 AND deleted_at IS NULL AND ignored=false AND content IS NOT NULL AND file_path ~ '\\.(json|[cm]?[jt]sx?)$' ORDER BY file_path",
+          [project])).rows;
+        const quellen = new Map(rows.map(r => [r.file_path,r.content]));
+        for (const d of dateien) if (/\.json$/.test(d.file_path)) {
+          if (d.geloescht) quellen.delete(d.file_path); else quellen.set(d.file_path,d.ergebnis);
+        }
+        // JS nur bei checkJs des nächstgelegenen Paket-tsconfig (einschließlich extends).
+        const unterstuetzt = dateien.filter(d => {
+          // P16-T15/26209: ohne indexierten Paketkontext wird keine Typstufe versucht.
+          // Syntax-/Musterantworten solcher Dateien bleiben dadurch bytegleich.
+          let paketKontext = false;
+          for (let dir = path.posix.dirname(d.file_path);; dir = path.posix.dirname(dir)) {
+            const config = dir === '.' ? 'tsconfig.json' : dir + '/tsconfig.json';
+            if (quellen.has(config)) { paketKontext = true; break; }
+            if (dir === '.') break;
+          }
+          if (!paketKontext) return false;
+          const typ = rows.find(r=>r.file_path===d.file_path)?.file_type ?? path.extname(d.file_path).slice(1);
+          return ['ts','tsx','mts','cts'].includes(typ) || ['js','mjs','cjs'].includes(typ) && checkJsAusPg(d.file_path,quellen);
+        });
+        if (!unterstuetzt.length) return null;
+        const merkmale = basisvergleich
+          ? await mitProjektCodeLeser(leser, () => intelStufe(project, unterstuetzt, quellen, leser, ende))
+          : { befunde: [], ziele: unterstuetzt.map(d => d.file_path) };
+        const roots = aktiv && containerPruefer
+          ? (await leser.query<{ path: string }>('SELECT path FROM projects WHERE name=$1 AND path IS NOT NULL', [project])).rows
+          : [];
+        return { rows, unterstuetzt, merkmale, roots };
+      });
+      if (!daten) return null;
+      intel = daten.merkmale;
+      const betroffene = (dateien: PruefDatei[]) => intel.ziele.filter(p => !dateien.some(d => d.file_path === p));
+      if (!aktiv) return { ...leeresErgebnis('aus'), befunde: intel.befunde, dateien: intel.ziele,
+        betroffene_aufrufer: betroffene(dateien), dauer_ms: Date.now() - start };
+      const root = daten.roots.map(r => r.path).find(p => path.isAbsolute(p) && existsSync(path.join(p, 'node_modules')))
+        ?? path.resolve('/__synapse_typen__', sha(project).slice(0, 16));
+      const auftrag = { project, root, quellen: daten.rows, dateien, ziele: intel.ziele, budget_ms: typRestzeit(ende), basisvergleich };
+      const ergebnis = containerPruefer ? await containerPruefer(auftrag)
+        : leeresErgebnis('nicht_verfuegbar', 'Pruef-Container nicht angemeldet; Typstufe ausgelassen (kein Ersatzweg, keine Sperre).');
+      return { ...ergebnis,
+        ...(ergebnis.status === 'zeitlimit' || ergebnis.status === 'nicht_verfuegbar' ? { pruefstand: 'ungeprueft' as const } : {}),
+        dateien: intel.ziele, befunde: [...intel.befunde, ...ergebnis.befunde], dauer_ms: Date.now() - start,
+        betroffene_aufrufer: betroffene(daten.unterstuetzt) };
     });
-    if (!unterstuetzt.length) return null;
-    intel = basisvergleich ? await intelStufe(project,unterstuetzt,quellen) : {befunde:[],ziele:unterstuetzt.map(d=>d.file_path)};
-    if (process.env.FEHLERPRUEFUNG_TYPEN === '0') {
-      return { ...leeresErgebnis('aus'),befunde:intel.befunde,dateien:intel.ziele,betroffene_aufrufer:intel.ziele.filter(p=>!dateien.some(d=>d.file_path===p)),dauer_ms:Date.now()-start };
-    }
-    const rest = ms - (Date.now()-start);
-    if (rest <= 0) return { ...leeresErgebnis('zeitlimit'),befunde:intel.befunde,dateien:intel.ziele,dauer_ms:Date.now()-start };
-    const roots = (await getPool().query<{path:string}>('SELECT path FROM projects WHERE name=$1 AND path IS NOT NULL',[project])).rows;
-    // P16-T24: root ist nur der Pfadanker der PG-Quellen im Auftrag; ausgefuehrt wird ausschliesslich im Pruef-Container.
-    const root = roots.map(r=>r.path).find(p=>path.isAbsolute(p) && existsSync(path.join(p,'node_modules')))
-      ?? path.resolve('/__synapse_typen__',sha(project).slice(0,16));
-    const auftrag = {project,root,quellen:rows,dateien,ziele:intel.ziele,budget_ms:Math.max(1,ms-(Date.now()-start)),basisvergleich};
-    // P16-T24: nur der Pruef-Container (auch kein API-Worker mehr); nicht angemeldet -> nicht_verfuegbar, kein Ersatzweg.
-    const ergebnis: TypPruefung = containerPruefer ? await containerPruefer(auftrag)
-      : leeresErgebnis('nicht_verfuegbar', 'Pruef-Container nicht angemeldet; Typstufe ausgelassen (kein Ersatzweg, keine Sperre).');
-    return {...ergebnis,dateien:intel.ziele,befunde:[...intel.befunde,...ergebnis.befunde],dauer_ms:Date.now()-start,
-      betroffene_aufrufer:intel.ziele.filter(p=>!unterstuetzt.some(d=>d.file_path===p))};
+    if (aktiv && resultat) merkeTypStatus(zeitlimits, resultat.status);
+    return resultat;
   } catch (err) {
-    return { ...leeresErgebnis('nicht_verfuegbar',(err as Error).message),befunde:intel.befunde,dateien:intel.ziele,dauer_ms:Date.now()-start };
+    const zeitlimit = err instanceof TypZeitlimit || (err as { code?: string })?.code === '57014';
+    if (aktiv) merkeTypStatus(zeitlimits, zeitlimit ? 'zeitlimit' : 'nicht_verfuegbar');
+    return { ...leeresErgebnis(zeitlimit ? 'zeitlimit' : 'nicht_verfuegbar',
+      zeitlimit ? 'Typen ungeprüft: Zeitbudget der Typstufe erreicht.' : (err as Error).message),
+      ...(zeitlimit ? { pruefstand: 'ungeprueft' as const } : {}),
+      befunde: intel.befunde, dateien: intel.ziele, dauer_ms: Date.now() - start };
   }
 }

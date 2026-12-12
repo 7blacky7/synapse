@@ -7,8 +7,15 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import type { QueryResult, QueryResultRow } from 'pg';
 export interface CodeLeserDb {query<R extends QueryResultRow = any>(sql:string,params?:unknown[]):Promise<QueryResult<R>>}
 const reverseCodeLeser=new AsyncLocalStorage<CodeLeserDb>();
-/** Interner request-scoped Reverse-Leser. PROJEKT_BEREICH bleibt immer unverändert. */
+/** Interner Reverse-Leser für den aktuellen Aufruf. */
 export function mitReverseCodeLeser<T>(db:CodeLeserDb,run:()=>T):T{return reverseCodeLeser.run(db,run);}
+
+const projektCodeLeser = new AsyncLocalStorage<CodeLeserDb>();
+
+/** Interner Projektleser für budgetierte Typprüfungen einschließlich der Referenz-Helfer. */
+export function mitProjektCodeLeser<T>(db: CodeLeserDb, run: () => T): T {
+  return projektCodeLeser.run(db, run);
+}
 
 import { getPool } from '../db/client.js';
 
@@ -64,7 +71,7 @@ export function codeBereichSql(sql: string, bereich: CodeBereich = PROJEKT_BEREI
 /** Typisierte Lesegrenze: auch Alias-/Suffix-Helfer benutzen denselben Bereich. */
 export function codeBereichLeser(bereich: CodeBereich = PROJEKT_BEREICH) {
   pruefeCodeBereich(bereich);
-  const pool = bereich === REVERSE_BEREICH ? reverseCodeLeser.getStore() ?? getPool() : getPool();
+  const pool = (bereich === REVERSE_BEREICH ? reverseCodeLeser : projektCodeLeser).getStore() ?? getPool();
   return {
     // pg.query verwendet bisher ebenfalls any als Standard-Zeilentyp.
     // eslint-disable-next-line @typescript-eslint/no-explicit-any

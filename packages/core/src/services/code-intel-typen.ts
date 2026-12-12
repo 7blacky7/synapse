@@ -1,10 +1,11 @@
 /** P16-T15: additive Typbefunde an bestehenden Code-Intel-Antworten. */
+import { createHash } from 'node:crypto';
 import { getPool } from '../db/client.js';
 import { getTypPruefDateienFuerPlan } from './file-batch.js';
 import { pruefePlanTypen, checkJsAusPg, type TypPruefung } from './typen-pruefung.js';
 // P22-T314: code_intel wartet hoechstens code_intel_typen_ms auf die kleine Typpruefung (Antwort bleibt unter dem Client-Timeout).
 import { leseCodeIntelGrenzen } from './code-intel-grenzen.js';
-import type { PruefDatei } from './plan-befunde.js';
+import { ladePlanBefunde, type PruefDatei } from './plan-befunde.js';
 type Row=Record<string,unknown>;
 const hinweise=new Set<string>();
 function pfade(value:unknown,out=new Set<string>()):Set<string>{
@@ -16,7 +17,30 @@ function pfade(value:unknown,out=new Set<string>()):Set<string>{
 }
 function metadata(pruefung:TypPruefung){
   const {befunde,...meta}=pruefung;
-  return {...meta,dateien:pruefung.dateien.map(file_path=>({file_path,befunde:befunde.filter(b=>b.datei===file_path)}))};
+  const vollstaendig = pruefung.status === 'fertig' && pruefung.vollstaendig;
+  return { ...meta, pruefstand: vollstaendig ? 'geprueft' : 'ungeprueft',
+    ...(!vollstaendig ? { hinweis: ['Typprüfung unvollständig. Der Schattenstand gilt als ungeprüft.', meta.hinweis].filter(Boolean).join(' ') } : {}),
+    dateien: pruefung.dateien.map(file_path => {
+      const treffer = befunde.filter(b => b.datei === file_path);
+      return { file_path, befunde: treffer };
+    }),
+  };
+}
+
+/** Zeigt bei demselben Vollplan die tatsächlich gespeicherte files-Prüfung, inklusive Quittierungen und Zeitlimits. */
+async function gespeichertePlanTypen(project: string, planId: string, dateien: PruefDatei[]) {
+  if (!dateien.length || dateien.some(d => d.geloescht)) return null;
+  const pruefung = await ladePlanBefunde(planId);
+  if (!pruefung?.typen || Object.keys(pruefung.ergebnis_hashes ?? {}).length !== dateien.length) return null;
+  if (!dateien.every(d => pruefung.ergebnis_hashes[d.file_path] === createHash('sha256').update(d.ergebnis).digest('hex'))) return null;
+  const r = await getPool().query<{ neuer: boolean }>(
+    `SELECT EXISTS (SELECT 1 FROM code_files WHERE project=$1 AND file_path ~ '\\.(json|[cm]?[jt]sx?), befunde: pruefung.befunde.filter(b => b.quelle === 'typen') },
+    geprueft_am: pruefung.geprueft_am };
+}
+      AND GREATEST(updated_at, parsed_at, deleted_at) > $2::timestamptz) AS neuer`, [project, pruefung.geprueft_am]);
+  if (r.rows[0]?.neuer) return null;
+  return { typen: { ...pruefung.typen, befunde: pruefung.befunde.filter(b => b.quelle === 'typen') },
+    geprueft_am: pruefung.geprueft_am };
 }
 /** Ein einziger Eingang für REST und stdio. Standardantwort und nicht unterstützte Sprachen bleiben identisch. */
 export async function ergaenzeTypbefunde(action:string,args:Row,antwort:Row):Promise<Row>{
@@ -49,9 +73,13 @@ export async function ergaenzeTypbefunde(action:string,args:Row,antwort:Row):Pro
           'SELECT file_type FROM code_files WHERE project=$1 AND file_path=ANY($2::text[])',[project,[...gezielt]])).rows;
         if(!sichtbare.some(r=>['ts','tsx','mts','cts','js','mjs','cjs'].includes(r.file_type)))continue;
       }
-      const typ=await pruefePlanTypen(project,dateien,true,{budget_ms:(await leseCodeIntelGrenzen()).typen_ms});
-      if(typ && (action==='tree'||typ.dateien.some(p=>gezielt.has(p))))
-        result.push({plan_id:planId,...metadata(typ)});
+      const gespeichert = args.stand_nach_op === undefined ? await gespeichertePlanTypen(project, planId, dateien) : null;
+      const typ = gespeichert?.typen ?? await pruefePlanTypen(project, dateien);
+      if (typ && (action === 'tree' || typ.dateien.some(p => gezielt.has(p)) ||
+        (!typ.vollstaendig && dateien.some(d => gezielt.has(d.file_path))))) {
+        result.push({ plan_id: planId, ...metadata(typ),
+          quelle: gespeichert ? 'files_plan_pruefung' : 'code_intel', ...(gespeichert ? { geprueft_am: gespeichert.geprueft_am } : {}) });
+      }
     }
     if(result.length)return {...antwort,typbefunde:result.length===1?result[0]:{staende:result}};
   }
