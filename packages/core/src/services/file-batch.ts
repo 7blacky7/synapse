@@ -25,7 +25,7 @@ import { ausgelagertFeld } from './file-plan-ausgelagert.js';
 // P6-T55: Doppel-Waits (Retry nach Timeout) erkennen, coedit_ready nie daran haengen lassen.
 import { doppelWaitTokens } from './file-coedit-doppel.js';
 import { EventEmitter } from 'node:events';
-import { getPool } from '../db/client.js';
+import { dbIdleTransaktionTimeoutMs, getPool } from '../db/client.js';
 import { daemonUebersicht, sendeAnDaemon } from './daemon-bruecke.js';
 import { aktuellerAgentPrincipal, aktuellerAgentAufruf, leseAgentBezugModus, mitAgentAufrufKontext } from './agent-bezug.js';
 import { dateiAgentIdentityId as aktuelleAgentIdentityId, dateiAgentName, mitFileAgentBezug, fileAgentKey, fileCallerKey, fileIdentitySql, fileAgentSql, fileCallerSql, reservierungsQuelle } from './file-agent-bezug.js';
@@ -3213,6 +3213,7 @@ async function findJoinableSharedPlans(
   filePaths: string[],
   /** V4: auch offene Plaene des Aufrufers selbst (dort wird angehaengt statt ein Zweitplan gebaut). */
   mitEigenen = false,
+  ohneGate?: boolean,
 ): Promise<JoinableSharedPlanRow[]> {
   if (filePaths.length === 0) return [];
   const { rows } = await queryable.query<JoinableSharedPlanRow>(
@@ -3241,7 +3242,7 @@ async function findJoinableSharedPlans(
            ), $4)
         )
       ORDER BY f.file_path, p.created_at, p.id`,
-    [project, callerAgentId ?? null, filePaths, EMPTY_CONTENT_HASH, mitEigenen, await coeditOhneGate(project)],
+    [project, callerAgentId ?? null, filePaths, EMPTY_CONTENT_HASH, mitEigenen, ohneGate ?? await coeditOhneGate(project)],
   );
   return rows;
 }
@@ -3260,6 +3261,7 @@ async function reservierungenMitOffenemPlan(
   client: PoolClient,
   project: string,
   rows: ForeignActiveReservationPrimary[],
+  ohneGate: boolean,
 ): Promise<ForeignActiveReservationPrimary[]> {
   const ergebnis: ForeignActiveReservationPrimary[] = [];
   for (const row of rows) {
@@ -3271,7 +3273,7 @@ async function reservierungenMitOffenemPlan(
           AND ($4::boolean OR NOT (previews @> '[{"ok": false}]'::jsonb))
           AND created_at >= $3::timestamptz
         LIMIT 1`,
-      [project, row.reserved_by, row.reserved_since, await coeditOhneGate(project)],
+      [project, row.reserved_by, row.reserved_since, ohneGate],
     );
     if ((offen.rowCount ?? 0) > 0) ergebnis.push(row);
   }
@@ -3399,7 +3401,7 @@ async function planBatchKern(args: {
     ops: args.ops, owner: resolveAgentId(args.agent_id) ?? null, stand: schattenStand, start: schattenStart, previews, nurDateien, indexMap,
   });
   // P15-T17 E3: Pruefbefunde (Syntax + Signatur-Muster) auf DEMSELBEN Trockenlauf-Schatten - kein Extra-
-  // Lesezugriff; laeuft neben der Plan-TX und wird erst fuer die Antwort abgewartet. Wirft nie.
+  // Lesezugriff. Das Ergebnis wird vor der Plan-Transaktion abgewartet.
   const pruefungLauf: Promise<PlanPruefung | null> = failedOpsOf(previews).length > 0 || !(await planPruefungAn(args.project))
     ? Promise.resolve(null)
     : pruefePlanDateien(args.project, pruefDateienAus(schattenStand, args.ops, resolveAgentId(args.agent_id) ?? null, aktuelleAgentIdentityId(args.project,args.agent_id))).catch(() => null);
@@ -3532,10 +3534,15 @@ async function planBatchKern(args: {
   //    Die Window-Funktion bestimmt die primaere (aelteste) aktive Reservierung
   //    pro Datei. Eine eigene primaere Reservierung erzeugt keinen Wait.
   const pool = getPool();
+  // Schalter und Typprüfung können selbst DB-Verbindungen benötigen. Beide vor
+  // dem Checkout abwarten, damit Lock-Warter den Pool nicht gegenseitig blockieren.
+  const [ohneGate, pruefungVorTransaktion] = await Promise.all([coeditOhneGate(args.project), pruefungLauf]);
   const client = await pool.connect();
   let clientReleased = false;
+  let clientDefekt = false;
   try {
     await client.query('BEGIN');
+    await client.query(`SET LOCAL idle_in_transaction_session_timeout = ${dbIdleTransaktionTimeoutMs()}`);
     const ownerAgentId = resolveAgentId(args.agent_id);
     const plannedPaths = [...fileBuffers.keys()];
     await lockFilesForPlanning(client, args.project, plannedPaths);
@@ -3589,7 +3596,7 @@ async function planBatchKern(args: {
         toterTraeger = leer.rows[0]?.id ?? null;
       }
     }
-    const joinableRows = await findJoinableSharedPlans(client, args.project, ownerAgentId, plannedPaths, true);
+    const joinableRows = await findJoinableSharedPlans(client, args.project, ownerAgentId, plannedPaths, true, ohneGate);
     const eigeneRows = joinableRows.filter((row) => ownerAgentId && ownerAgentKey(row) === fileCallerKey(args.project,ownerAgentId));
     const fremdeRows = joinableRows.filter((row) => !ownerAgentId || ownerAgentKey(row) !== fileCallerKey(args.project,ownerAgentId));
     const offenePlanPfade = new Set(joinableRows.map((row) => row.file_path));
@@ -3614,7 +3621,7 @@ async function planBatchKern(args: {
     // Reservierungen ohne Plan bleiben sichtbar, blockieren aber keine Planung.
     // P6-T50 (P6-T48 Punkt 2): hat der Reservierende selbst einen offenen co-edit-Plan, bleibt es Co-Edit (Wait auf
     // diesen Plan, wie vor P6-T48); nur Reservierungen ohne offenen Plan des Reservierenden sind reine Hinweise.
-    const coeditReservationRows = reservationRows.length ? await reservierungenMitOffenemPlan(client, args.project, reservationRows) : [];
+    const coeditReservationRows = reservationRows.length ? await reservierungenMitOffenemPlan(client, args.project, reservationRows, ohneGate) : [];
     const hinweisReservationRows = reservationRows.filter((row) => !coeditReservationRows.includes(row));
     const planloseHinweise = hinweisReservationRows.length
       ? (await lesePlanloseReservierungen(args.project, hinweisReservationRows.map(row => row.file_path), client))
@@ -3718,7 +3725,7 @@ async function planBatchKern(args: {
       const pruefDateien = verbundeneDateien(neueOps.flatMap(touchedPaths), [...ziel.ops, ...neueOps]);
       const baselines = new Map<string, string>();
       for (const filePath of pruefDateien) {
-        const content = (await getFileContentFromPg(args.project, filePath)) ?? '';
+        const content = (await getFileContentFromPg(args.project, filePath, client)) ?? '';
         baselines.set(filePath, content);
         if (!(filePath in zielHashes)) zielHashes[filePath] = contentHash(content);
       }
@@ -3733,7 +3740,7 @@ async function planBatchKern(args: {
       );
       // Luecke 2 (P22-T199): Schalter coedit_ohne_gate EIN und gemeinsamer Ziel-Plan -> nicht anwendbare Ops werden angehaengt
       // und danach als fehlerhaft/konflikt markiert, statt das Anhaengen zu sperren.
-      const zielOhneGate = new Set([...ziel.ops, ...neueOps].map((op) => opAgentKey(op, ziel))).size > 1 && await coeditOhneGate(args.project);
+      const zielOhneGate = new Set([...ziel.ops, ...neueOps].map((op) => opAgentKey(op, ziel))).size > 1 && ohneGate;
       if (!probe.ok && !zielOhneGate) {
         throw new Error(
           `Deine Ops liegen auf Dateien deines offenen Plans ${ziel.id} und werden dort angehaengt (ein Plan je Datei), ` +
@@ -3767,7 +3774,10 @@ async function planBatchKern(args: {
     if (zusammengefuehrt.length > 0 && immediateOps.length === 0 && sharedPaths.size === 0) {
       // Alles angehaengt: kein neuer Plan, die Antwort nennt den (ersten) Ziel-Plan.
       if (toteWaits > 0) await closeOrphanCarriers(client, args.project, `Neuplanung nach Ablauf der Reservierung (angehaengt an Plan ${zusammengefuehrt[0].plan_id})`);
-      await client.query('COMMIT'); notifyPlanChange();
+      await client.query('COMMIT');
+      client.release();
+      clientReleased = true;
+      notifyPlanChange();
       const erster = zusammengefuehrt[0];
       // P15-T17 E3: die Zielplaene mit den angehaengten Ops neu pruefen (Befunde an deren Ops).
       const zielPruefung = await pruefeGespeichertenPlanSicher(erster.plan_id);
@@ -3830,7 +3840,7 @@ async function planBatchKern(args: {
         )).rows[0]?.id ?? null
       : null;
     // P15-T17 E3: voller Plan -> Befunde gleich beim INSERT speichern (kein zweiter Roundtrip nach dem COMMIT).
-    const vorabPruefung = !traeger && !umgewidmet && !geteilt && planOps.length > 0 && await planPruefungAn(args.project) ? await pruefungLauf : null;
+    const vorabPruefung = !traeger && !umgewidmet && !geteilt && planOps.length > 0 ? pruefungVorTransaktion : null;
     const planRes = traeger || umgewidmet ? null : await client.query<{ id: string; expires_at: string }>(
       `INSERT INTO file_batch_plans (project, owner_agent_id, ops, expected_hashes, previews, open_for_coedit, reason, befunde, owner_identity_id)
        VALUES ($1, $2, $3::jsonb, $4::jsonb, $5::jsonb, $6, $7, $8::jsonb, ${fileIdentitySql(aktuelleAgentIdentityId(args.project,ownerAgentId))})
@@ -4059,12 +4069,15 @@ async function planBatchKern(args: {
     }
 
     if (toteWaits > 0) await closeOrphanCarriers(client, args.project, `Neuplanung nach Ablauf der Reservierung (Plan ${planRow.id})`);
-    await client.query('COMMIT'); notifyPlanChange();
+    await client.query('COMMIT');
+    client.release();
+    clientReleased = true;
+    notifyPlanChange();
     // P15-T17 E3: Pruefbefunde an die Ops dieses Plans. Voller Plan: Ergebnis des Laufs auf dem Trockenlauf-
     // Schatten. Teilplan (Waits/Anhaengen): andere Op-Indizes -> am gespeicherten Plan neu pruefen.
     let planPruefung: PlanPruefung | null = null;
     if (planOps.length > 0 && await planPruefungAn(args.project)) {
-      const roh = geteilt ? null : await pruefungLauf;
+      const roh = geteilt ? null : pruefungVorTransaktion;
       if (roh) {
         planPruefung = roh;
         if (!vorabPruefung) await speicherePlanBefunde(planRow.id, roh);
@@ -4118,10 +4131,12 @@ async function planBatchKern(args: {
       coedit_waits: coeditWaits,
     };
   } catch (error) {
-    if (!clientReleased) await client.query('ROLLBACK');
+    if (!clientReleased) {
+      await client.query('ROLLBACK').catch(() => { clientDefekt = true; });
+    }
     throw error;
   } finally {
-    if (!clientReleased) client.release();
+    if (!clientReleased) client.release(clientDefekt);
   }
 }
 

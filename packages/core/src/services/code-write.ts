@@ -25,6 +25,7 @@
  */
 
 import * as crypto from 'crypto';
+import type { PoolClient } from 'pg';
 import { aktuelleAgentIdentityId } from './agent-bezug.js';
 import { getPool } from '../db/client.js';
 import { enqueueParseAndEmbed } from './code.js';
@@ -1164,11 +1165,10 @@ export async function copyFileInPg(
  */
 export async function getFileContentFromPg(
   project: string,
-  filePath: string
+  filePath: string,
+  client: Pick<PoolClient, 'query'> = getPool(),
 ): Promise<string | null> {
-  const pool = getPool();
-
-  const result = await pool.query<{ content: string }>(
+  const result = await client.query<{ content: string }>(
     `SELECT content FROM code_files
      WHERE project = $1 AND file_path = $2 AND deleted_at IS NULL
      LIMIT 1`,

@@ -19,6 +19,8 @@
  *
  * INPUT:
  *   - DATABASE_URL (via config) - PostgreSQL Connection String
+ *   - SYNAPSE_DB_IDLE_IN_TRANSACTION_MS (Default 60000): PostgreSQL beendet ruhende API-Transaktionen
+ *     nach dieser Frist und gibt deren Sperren frei.
  *   - SYNAPSE_DB_HINTERGRUND_MAX (Default 8): Verbindungen des Hintergrund-Pools
  *     (5 Parse-Worker + 2 Embedding-Claims + 1)
  *   - SYNAPSE_DB_HINTERGRUND_WARTE_MS (Default 60000): so lange wartet Hintergrundcode
@@ -112,8 +114,19 @@ const poolBewegung = new WeakMap<Pool, { acquire: number; release: number; letzt
 function beobachtePool(p: Pool): void {
   const b = { acquire: 0, release: 0, letzte_ms: null as number | null };
   poolBewegung.set(p, b);
-  p.on('acquire', () => { b.acquire++; b.letzte_ms = Date.now(); });
-  p.on('release', () => { b.release++; });
+  const meldeClientFehler = (err: Error) => {
+    console.error('[Synapse] Fehler einer ausgeliehenen DB-Verbindung:', err.message);
+  };
+  p.on('acquire', client => {
+    b.acquire++;
+    b.letzte_ms = Date.now();
+    // pg-pool behandelt Client-Fehler selbst nur zwischen Return und Checkout.
+    client.on('error', meldeClientFehler);
+  });
+  p.on('release', (_err, client) => {
+    b.release++;
+    client.removeListener('error', meldeClientFehler);
+  });
 }
 
 /** P27-T4: Zustand beider Pools dieses Prozesses (nur lesend, legt keinen Pool an). */
@@ -140,6 +153,10 @@ function envGanzzahl(name: string, ersatz: number): number {
   return Number.isInteger(wert) && wert > 0 ? wert : ersatz;
 }
 
+export function dbIdleTransaktionTimeoutMs(): number {
+  return Math.min(envGanzzahl('SYNAPSE_DB_IDLE_IN_TRANSACTION_MS', 60_000), 2_147_483_647);
+}
+
 function hauptPool(): Pool {
   if (!_pool) {
     const config = getConfig();
@@ -148,6 +165,7 @@ function hauptPool(): Pool {
       max: envGanzzahl('SYNAPSE_DB_HAUPT_MAX', kleinerProzess() ? 3 : 20),
       idleTimeoutMillis: envGanzzahl('SYNAPSE_DB_IDLE_MS', 10_000),
       connectionTimeoutMillis: kleinerProzess() ? 10_000 : 0,
+      ...(dbProzess === 'api' && { idle_in_transaction_session_timeout: dbIdleTransaktionTimeoutMs() }),
       application_name: 'synapse-' + dbProzess,
     });
     _pool.on('error', err => console.error('[Synapse] Ruhende DB-Verbindung:', err.message));
@@ -166,6 +184,7 @@ export function getHintergrundPool(): Pool {
       max: kleinerProzess() ? 2 : envGanzzahl('SYNAPSE_DB_HINTERGRUND_MAX', 8),
       idleTimeoutMillis: envGanzzahl('SYNAPSE_DB_IDLE_MS', 10_000),
       connectionTimeoutMillis: envGanzzahl('SYNAPSE_DB_HINTERGRUND_WARTE_MS', 60_000),
+      ...(dbProzess === 'api' && { idle_in_transaction_session_timeout: dbIdleTransaktionTimeoutMs() }),
       // P22-T314: in pg_stat_activity erkennbar (vorher namenlos, z. B. die INSERT-Stapel des Parse-Nachzugs).
       application_name: 'synapse-' + dbProzess + '-hintergrund',
     });
