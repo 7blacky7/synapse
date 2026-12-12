@@ -1,150 +1,198 @@
 /**
- * Neuer Inhalt des Dialogs „API hinzufuegen“ (Produkt-Schalter anbindungen_container_ansicht, Standard AUS; AUS = alte Ansicht).
- * Je Anbieter eine aufklappbare Zeile mit EINEM einheitlichen Schluesselblock (Status, Eingabe, Speichern/Testen/Entfernen gleich gestylt).
- * Anbieter mit Schluessel nur aus der Server-Umgebung sind so markiert. Die Schluesselwerte gehen genau einmal an den Server und
- * werden danach aus dem Feld geloescht; die Oberflaeche bekommt sie nie zurueck. Routen wie bisher (Anthropic /api/main-agent/api/key*,
- * Venice /api/anbindungen/venice-key*), keine neue API.
+ * Dialog „API hinzufuegen“ (Produkt-Schalter anbindungen_container_ansicht; AUS = alte Ansicht in AnbindungenView).
+ * Aufbau: nur die Anbieterliste. Ein Klick auf einen Anbieter klappt GENAU dessen Bereich auf (Akkordeon, immer nur einer offen).
+ * Im Bereich: Schluesselstatus, ein Eingabefeld mit den Aktionen direkt daneben, Testergebnis inline, Erweitert (nur Anthropic).
+ * Anbieter mit Schluessel aus der Server-Umgebung zeigen nur ihren Status, keine Eingabe.
+ * Schluesselwerte gehen genau einmal an den Server und werden danach aus dem Feld geloescht; die Oberflaeche bekommt sie nie zurueck.
+ * Routen wie bisher (Anthropic /api/main-agent/api/key*, Venice /api/anbindungen/venice-key*).
  */
-import { useCallback, useEffect, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { apiFetch } from '../../api/auth';
 import { ladeVeniceKey, sendeVeniceKey, testeVeniceKey } from '../../api/anbindungen';
 import { apiKeyFormOk, apiKeyTestText, type ApiKeyStand, type ApiKeyTest } from '../../components/api-budget-logik';
 import { veniceKeyFormOk, veniceKeyTestText, type VeniceKeyStand } from './venice-key-logik';
-import {
-  API_ANBIETER_INFO, SCHLUESSEL_EINGABE_TEXT, schluesselKurzstatus, schluesselStatusZeile, schluesselWarnung, sortiereApiAnbieter,
-  type ApiAnbieterInfo, type SchluesselStand,
-} from './api-dialog-logik';
+import { API_ANBIETER_INFO, sortiereApiAnbieter, type ApiAnbieterInfo } from './api-dialog-logik';
 import type { AnbindungAnbieter } from './anbindungen-logik';
-import './container-dialog.css';
 import './api-dialog.css';
 
-const text = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+type Senden = (pfad: string, methode: string, body: Record<string, unknown>, erfolg: string) => Promise<boolean>;
+type Ton = 'ok' | 'warn' | 'aus';
+interface Rueckmeldung { ton: 'ok' | 'fehler'; text: string }
 
-interface BlockProps {
-  info: ApiAnbieterInfo; stand: SchluesselStand | null; anmeldung?: string; busy: boolean;
-  formOk: (eingabe: string) => boolean;
-  speichern: (key: string) => Promise<boolean>;
-  testen?: () => Promise<string>;
-  entfernen?: () => Promise<boolean>;
-  extra?: ReactNode;
+const text = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+const KUERZEL: Record<string, string> = { 'anthropic-api': 'AN', 'venice-api': 'VN', 'openrouter-api': 'OR', 'deepseek-api': 'DS' };
+
+/** Einheitlicher Stand eines Schluessels, egal von welchem Anbieter. */
+interface Stand {
+  vorhanden: boolean; quelle: 'webui' | 'env' | null; letzte4: string | null;
+  eingabeAn: boolean; tresorDa: boolean; gespeichert: boolean;
 }
 
-/** Der einheitliche Schluesselblock: gleiche Reihenfolge, gleiche Knoepfe, gleiche Stile fuer jeden Anbieter. */
-function SchluesselBlock({ info, stand, anmeldung, busy, formOk, speichern, testen, entfernen, extra }: BlockProps) {
-  const [eingabe, setEingabe] = useState('');
-  const [test, setTest] = useState('');
-  const [prueft, setPrueft] = useState(false);
-  const umgebung = info.art === 'umgebung';
-  const warnung = schluesselWarnung(stand);
+function statusVon(info: ApiAnbieterInfo, s: Stand | null, anmeldung: string): { text: string; ton: Ton } {
+  if (info.art === 'umgebung') return anmeldung === 'authenticated' ? { text: 'Verbunden', ton: 'ok' } : { text: 'Kein Schlüssel', ton: 'aus' };
+  if (!s) return { text: '…', ton: 'aus' };
+  if (!s.vorhanden) return { text: 'Kein Schlüssel', ton: 'aus' };
+  return { text: 'Verbunden', ton: 'ok' };
+}
 
-  const pruefen = async () => {
-    if (!testen) return;
-    setPrueft(true); setTest('');
-    try { setTest(await testen()); } catch (e) { setTest('Test fehlgeschlagen: ' + text(e)); } finally { setPrueft(false); }
+function Schluesselbereich({ info, stand, anmeldung, formOk, speichern, testen, entfernen, eingabeSchalten, erweitert }: {
+  info: ApiAnbieterInfo; stand: Stand | null; anmeldung: string;
+  formOk: (v: string) => boolean;
+  speichern: (key: string) => Promise<string | null>;
+  testen: () => Promise<Rueckmeldung>;
+  entfernen: () => Promise<string | null>;
+  eingabeSchalten: (an: boolean) => Promise<string | null>;
+  erweitert?: React.ReactNode;
+}) {
+  const [wert, setWert] = useState('');
+  const [arbeitet, setArbeitet] = useState<null | 'speichern' | 'testen' | 'entfernen' | 'schalter'>(null);
+  const [rueck, setRueck] = useState<Rueckmeldung | null>(null);
+  const [sicher, setSicher] = useState(false);
+  const feld = useRef<HTMLInputElement>(null);
+  useEffect(() => { feld.current?.focus(); }, []);
+
+  const lauf = async (art: NonNullable<typeof arbeitet>, f: () => Promise<Rueckmeldung>) => {
+    setArbeitet(art); setRueck(null);
+    try { setRueck(await f()); } catch (e) { setRueck({ ton: 'fehler', text: text(e) }); } finally { setArbeitet(null); }
   };
-  const sichern = async () => { const key = eingabe.trim(); setEingabe(''); await speichern(key); };
+  const alsRueck = (fehler: string | null, ok: string): Rueckmeldung => (fehler ? { ton: 'fehler', text: fehler } : { ton: 'ok', text: ok });
 
-  return <div className="ad-block" data-schluessel={info.id} data-art={info.art}>
-    <p className="ad-status">{schluesselStatusZeile(info, stand, anmeldung)}</p>
-    {umgebung && <p className="ad-env"><span className="ad-kennung">Schlüssel aus Server-Umgebung</span><code>{info.env}</code></p>}
-    {warnung && <p className="ad-warnung" role="status">{warnung}</p>}
-    {!umgebung && stand?.eingabeMoeglich && <div className="ad-eingabe">
-      <input type="password" autoComplete="new-password" spellCheck={false} aria-label={info.name + '-Schlüssel'} placeholder={info.platzhalter}
-        value={eingabe} onChange={(e) => setEingabe(e.target.value)} />
-    </div>}
-    {!umgebung && <div className="ad-knoepfe">
-      {stand?.eingabeMoeglich && <button type="button" className="primary-action" disabled={busy || !formOk(eingabe)} onClick={() => void sichern()}>{stand.gespeichert ? 'Schlüssel ersetzen' : 'Schlüssel speichern'}</button>}
-      {testen && <button type="button" className="secondary-action" disabled={busy || prueft || !stand?.vorhanden} onClick={() => void pruefen()}>{prueft ? 'Teste …' : 'Testen'}</button>}
-      {entfernen && stand?.gespeichert && <button type="button" className="secondary-action" disabled={busy} onClick={() => void entfernen()}>Entfernen</button>}
-    </div>}
-    {test && <p className="ad-test" role="status" data-key-test="">{test}</p>}
-    {extra}
+  if (info.art === 'umgebung') {
+    return <div className="ad2-inhalt">
+      <p className="ad2-zeile">{anmeldung === 'authenticated' ? 'Der Schlüssel kommt aus der Server-Umgebung und ist aktiv.' : 'Kein Schlüssel in der Server-Umgebung gefunden.'}</p>
+      <p className="ad2-klein">Ändern auf dem Server über die Variable <code>{info.env}</code>.</p>
+    </div>;
+  }
+  if (!stand) return <div className="ad2-inhalt"><p className="ad2-klein">Stand wird gelesen …</p></div>;
+
+  const gueltig = formOk(wert.trim());
+  const speichernKnopf = async () => {
+    const key = wert.trim(); setWert('');
+    await lauf('speichern', async () => alsRueck(await speichern(key), stand.gespeichert ? 'Schlüssel ersetzt.' : 'Schlüssel gespeichert.'));
+  };
+
+  return <div className="ad2-inhalt">
+    <div className="ad2-status">
+      {stand.vorhanden
+        ? <span>Schlüssel <code>••••{stand.letzte4 ?? ''}</code> · {stand.quelle === 'env' ? 'aus der Server-Umgebung' : 'hier hinterlegt'}</span>
+        : <span>Noch kein Schlüssel hinterlegt.</span>}
+      {stand.vorhanden && <button type="button" className="ad2-link" disabled={arbeitet !== null} onClick={() => void lauf('testen', testen)}>
+        {arbeitet === 'testen' ? 'Teste …' : 'Verbindung testen'}</button>}
+    </div>
+
+    {stand.eingabeAn && stand.tresorDa && <form className="ad2-eingabe" onSubmit={(e) => { e.preventDefault(); if (gueltig && arbeitet === null) void speichernKnopf(); }}>
+      <input ref={feld} type="password" autoComplete="new-password" spellCheck={false} aria-label={info.name + '-Schlüssel'}
+        placeholder={stand.vorhanden ? 'Neuen Schlüssel einfügen, um ihn zu ersetzen' : info.platzhalter || 'Schlüssel einfügen'}
+        value={wert} onChange={(e) => { setWert(e.target.value); setRueck(null); }} />
+      <button type="submit" className="ad2-primaer" disabled={!gueltig || arbeitet !== null}>
+        {arbeitet === 'speichern' ? 'Speichert …' : stand.vorhanden ? 'Ersetzen' : 'Speichern'}</button>
+    </form>}
+    {wert && !gueltig && <p className="ad2-klein ad2-warn">Das sieht nicht nach einem gültigen {info.name}-Schlüssel aus.</p>}
+    {!stand.eingabeAn && <p className="ad2-klein">Die Eingabe in der Oberfläche ist ausgeschaltet. <button type="button" className="ad2-link" disabled={arbeitet !== null}
+      onClick={() => void lauf('schalter', async () => alsRueck(await eingabeSchalten(true), 'Eingabe eingeschaltet.'))}>Einschalten</button></p>}
+    {stand.eingabeAn && !stand.tresorDa && <p className="ad2-klein ad2-warn">Der Server-Tresor fehlt – Schlüssel können gerade nicht gespeichert werden.</p>}
+
+    {rueck && <p className={'ad2-rueck ' + rueck.ton} role="status">{rueck.text}</p>}
+
+    {(erweitert || stand.gespeichert || stand.eingabeAn) && <details className="ad2-erweitert">
+      <summary>Erweitert</summary>
+      <div className="ad2-erweitert-inhalt">
+        {erweitert}
+        {stand.gespeichert && <div className="ad2-reihe">
+          <span>Hinterlegten Schlüssel löschen</span>
+          {sicher
+            ? <span className="ad2-knoepfe"><button type="button" className="ad2-gefahr" disabled={arbeitet !== null}
+                onClick={() => { setSicher(false); void lauf('entfernen', async () => alsRueck(await entfernen(), 'Schlüssel entfernt.')); }}>Wirklich löschen</button>
+                <button type="button" className="ad2-link" onClick={() => setSicher(false)}>Abbrechen</button></span>
+            : <button type="button" className="ad2-link ad2-gefahr-text" disabled={arbeitet !== null} onClick={() => setSicher(true)}>Löschen</button>}
+        </div>}
+        {stand.eingabeAn && <div className="ad2-reihe">
+          <span>Schlüsseleingabe in der Oberfläche</span>
+          <button type="button" className="ad2-link" disabled={arbeitet !== null}
+            onClick={() => void lauf('schalter', async () => alsRueck(await eingabeSchalten(false), 'Eingabe ausgeschaltet.'))}>Ausschalten</button>
+        </div>}
+      </div>
+    </details>}
   </div>;
 }
 
-function AnthropicBlock({ info, k, busy, senden }: { info: ApiAnbieterInfo; k: ApiKeyStand | null; busy: boolean; senden: Senden }) {
-  const [workspace, setWorkspace] = useState('');
-  if (!k) return <div className="ad-block"><p className="ad-status">Schlüsselstand wird gelesen …</p></div>;
-  const stand: SchluesselStand = {
-    vorhanden: k.vorhanden, quelle: k.quelle, letzte4: k.letzte4 ?? k.webui.letzte4 ?? k.env.letzte4,
-    eingabeMoeglich: k.schalter.aktiv && k.tresor.vorhanden, eingabeAus: !k.schalter.aktiv, tresorFehlt: k.schalter.aktiv && !k.tresor.vorhanden, gespeichert: k.webui.gespeichert,
-  };
-  const testen = async () => {
-    const r = await apiFetch('/api/main-agent/api/key/testen', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
-    const d = await r.json().catch(() => null) as { test?: ApiKeyTest } | null;
-    return r.ok && d?.test ? apiKeyTestText(d.test) : 'Test fehlgeschlagen (HTTP ' + r.status + ').';
-  };
-  const wsOk = /^wrkspc_[A-Za-z0-9_-]{4,200}$/.test(workspace.trim());
-  const extra = k.schalter.aktiv && k.workspace_quelle !== undefined
-    ? <details className="ad-erweitert"><summary>Erweitert · Workspace-ID ({k.workspace_quelle === 'webui' ? 'hier eingetragen' : k.workspace_quelle === 'env' ? 'aus der Server-Umgebung' : 'nicht gesetzt'})</summary>
-      <p className="ad-status">Nur nötig für Schlüssel ohne eigenen Anthropic-Workspace.</p>
-      <div className="ad-eingabe"><input type="text" autoComplete="off" spellCheck={false} aria-label="Anthropic-Workspace-ID" placeholder="wrkspc_…" value={workspace} onChange={(e) => setWorkspace(e.target.value)} /></div>
-      <div className="ad-knoepfe">
-        <button type="button" className="primary-action" disabled={busy || !wsOk} onClick={() => void senden('/api/main-agent/api/key/workspace', 'PUT', { workspace_id: workspace }, 'Workspace-ID gespeichert.').then((ok) => { if (ok) setWorkspace(''); })}>Speichern</button>
-        {k.workspace_quelle === 'webui' && <button type="button" className="secondary-action" disabled={busy} onClick={() => void senden('/api/main-agent/api/key/workspace', 'PUT', { workspace_id: '' }, 'Workspace-ID entfernt.')}>Entfernen</button>}
-      </div></details>
-    : null;
-  return <SchluesselBlock info={info} stand={stand} busy={busy} formOk={apiKeyFormOk} testen={testen} extra={extra}
-    speichern={(key) => senden('/api/main-agent/api/key', 'PUT', { key }, stand.gespeichert ? 'Schlüssel ersetzt.' : 'Schlüssel gespeichert.')}
-    entfernen={() => senden('/api/main-agent/api/key', 'DELETE', {}, 'Schlüssel entfernt.')} />;
+function Workspace({ k, senden }: { k: ApiKeyStand; senden: Senden }) {
+  const [ws, setWs] = useState('');
+  const ok = /^wrkspc_[A-Za-z0-9_-]{4,200}$/.test(ws.trim());
+  if (!k.schalter.aktiv || k.workspace_quelle === undefined) return null;
+  return <div className="ad2-reihe ad2-spalte">
+    <span>Workspace-ID <small>({k.workspace_quelle === 'webui' ? 'hier eingetragen' : k.workspace_quelle === 'env' ? 'aus der Server-Umgebung' : 'nicht gesetzt'}) – nur für Schlüssel ohne eigenen Workspace</small></span>
+    <form className="ad2-eingabe" onSubmit={(e) => { e.preventDefault(); if (ok) void senden('/api/main-agent/api/key/workspace', 'PUT', { workspace_id: ws.trim() }, 'Workspace-ID gespeichert.').then((r) => { if (r) setWs(''); }); }}>
+      <input type="text" autoComplete="off" spellCheck={false} aria-label="Anthropic-Workspace-ID" placeholder="wrkspc_…" value={ws} onChange={(e) => setWs(e.target.value)} />
+      <button type="submit" className="ad2-zweit" disabled={!ok}>Speichern</button>
+    </form>
+  </div>;
 }
 
-function VeniceBlock({ info, busy, onGeaendert }: { info: ApiAnbieterInfo; busy: boolean; onGeaendert?: () => void }) {
-  const [v, setV] = useState<VeniceKeyStand | null>(null);
-  const [aktiv, setAktiv] = useState(false);
-  const [meldung, setMeldung] = useState('');
-  const laden = useCallback(async () => { try { setV((await ladeVeniceKey()).venice_key); } catch (e) { setMeldung(text(e)); } }, []);
-  useEffect(() => { void laden(); }, [laden]);
-  const tue = async (f: () => Promise<unknown>, ok: string): Promise<boolean> => {
-    setAktiv(true); setMeldung('');
-    try { await f(); setMeldung(ok); await laden(); onGeaendert?.(); return true; } catch (e) { setMeldung(text(e)); return false; } finally { setAktiv(false); }
-  };
-  const stand: SchluesselStand | null = v ? {
-    vorhanden: v.vorhanden, quelle: v.quelle, letzte4: v.letzte4,
-    eingabeMoeglich: v.schalter.aktiv && v.tresor.vorhanden, eingabeAus: !v.schalter.aktiv, tresorFehlt: v.schalter.aktiv && !v.tresor.vorhanden, gespeichert: v.webui.gespeichert,
-  } : null;
-  return <>
-    <SchluesselBlock info={info} stand={stand} busy={busy || aktiv} formOk={veniceKeyFormOk}
-      speichern={(key) => tue(() => sendeVeniceKey('PUT', { key }), stand?.gespeichert ? 'Schlüssel ersetzt.' : 'Schlüssel gespeichert.')}
-      testen={async () => veniceKeyTestText((await testeVeniceKey()).test)}
-      entfernen={() => tue(() => sendeVeniceKey('DELETE', {}), 'Schlüssel entfernt.')} />
-    {meldung && <p className="ad-test" role="status" data-venice-key-debug={v?.debug}>{meldung}</p>}
-  </>;
-}
-
-type Senden = (pfad: string, methode: string, body: Record<string, unknown>, erfolg: string) => Promise<boolean>;
-
-export function ApiDialog({ anbieter, apiKey, busy, meldung, senden, onGeaendert }: {
+export function ApiDialog({ anbieter, apiKey, senden, onGeaendert }: {
   anbieter: AnbindungAnbieter[]; apiKey: ApiKeyStand | null; busy: boolean; meldung: string; senden: Senden; onGeaendert?: () => void;
 }) {
   const [offen, setOffen] = useState<string | null>(null);
-  const liste = sortiereApiAnbieter(anbieter);
-  const eingabeAn = apiKey?.schalter.aktiv === true;
+  const [venice, setVenice] = useState<VeniceKeyStand | null>(null);
+  const ladeVenice = useCallback(async () => { try { setVenice((await ladeVeniceKey()).venice_key); } catch { /* Stand bleibt leer */ } }, []);
+  useEffect(() => { void ladeVenice(); }, [ladeVenice]);
 
-  return <div className="ad-wurzel">
-    <p className="cd-erklaerung">Je Anbieter ein Schlüssel. Schlüssel werden verschlüsselt auf dem Server gespeichert, nie im Chat und nie wieder angezeigt.</p>
-    <div className="ad-liste">
-      {liste.map((a) => {
-        const info = API_ANBIETER_INFO[a.id] ?? { id: a.id, name: a.name, art: 'umgebung' as const, env: '', platzhalter: '' };
-        const kurz = schluesselKurzstatus(info, a.id === 'anthropic-api' && apiKey ? { vorhanden: apiKey.vorhanden, quelle: apiKey.quelle } : null, a.anmeldung);
-        const auf = offen === a.id;
-        return <section key={a.id} className={'ad-zeile' + (auf ? ' auf' : '')} data-anbieter={a.id}>
-          <button type="button" className="ad-kopf" aria-expanded={auf} onClick={() => setOffen(auf ? null : a.id)}>
-            <span className="ad-name"><strong>{info.name}</strong><small>{a.modelle.length} Modelle{info.art === 'umgebung' ? ' · Schlüssel aus Server-Umgebung' : ''}</small></span>
-            <span className={'cd-marke ' + (kurz.ton === 'ok' ? 'ok' : 'warn')}>{kurz.text}</span>
-            <span className="ad-pfeil" aria-hidden="true">{auf ? '▾' : '▸'}</span>
-          </button>
-          {auf && (a.id === 'anthropic-api' ? <AnthropicBlock info={info} k={apiKey} busy={busy} senden={senden} />
-            : a.id === 'venice-api' ? <VeniceBlock info={info} busy={busy} onGeaendert={onGeaendert} />
-              : <SchluesselBlock info={info} stand={null} anmeldung={a.anmeldung} busy={busy} formOk={() => false} speichern={async () => false} />)}
-        </section>;
-      })}
-    </div>
-    {apiKey && <div className="ad-einstellung">
-      <span><b>{SCHLUESSEL_EINGABE_TEXT}</b><small>Gilt für Anthropic und Venice. Ausgeschaltet zählen nur die Schlüssel aus der Server-Umgebung.</small></span>
-      <button type="button" className="secondary-action" disabled={busy}
-        onClick={() => void senden('/api/main-agent/api/key/schalter', 'PUT', { aktiv: !eingabeAn }, 'Schlüsseleingabe ' + (eingabeAn ? 'ausgeschaltet.' : 'eingeschaltet.'))}>{eingabeAn ? 'Ausschalten' : 'Einschalten'}</button>
-    </div>}
-    {meldung && <p className="cd-meldung" role="status">{meldung}</p>}
+  /** senden() liefert true/false; fuer den Bereich brauchen wir eine Fehlermeldung oder null. */
+  const sende = async (pfad: string, methode: string, body: Record<string, unknown>, erfolg: string): Promise<string | null> =>
+    (await senden(pfad, methode, body, erfolg)) ? null : 'Aktion fehlgeschlagen – Details in der Meldung unten.';
+  const veniceTue = async (f: () => Promise<unknown>): Promise<string | null> => {
+    try { await f(); await ladeVenice(); onGeaendert?.(); return null; } catch (e) { return text(e); }
+  };
+
+  const anthropicStand: Stand | null = apiKey ? {
+    vorhanden: apiKey.vorhanden, quelle: apiKey.quelle, letzte4: apiKey.letzte4 ?? apiKey.webui.letzte4 ?? apiKey.env.letzte4,
+    eingabeAn: apiKey.schalter.aktiv, tresorDa: apiKey.tresor.vorhanden, gespeichert: apiKey.webui.gespeichert,
+  } : null;
+  const veniceStand: Stand | null = venice ? {
+    vorhanden: venice.vorhanden, quelle: venice.quelle, letzte4: venice.letzte4,
+    eingabeAn: venice.schalter.aktiv, tresorDa: venice.tresor.vorhanden, gespeichert: venice.webui.gespeichert,
+  } : null;
+  const eingabeSchalten = (an: boolean) => sende('/api/main-agent/api/key/schalter', 'PUT', { aktiv: an }, an ? 'Eingabe eingeschaltet.' : 'Eingabe ausgeschaltet.')
+    .then(async (r) => { await ladeVenice(); return r; });
+
+  const liste = sortiereApiAnbieter(anbieter);
+  return <div className="ad2" onKeyDown={(e) => { if (e.key === 'Escape' && offen) { e.stopPropagation(); setOffen(null); } }}>
+    {liste.map((a) => {
+      const info = API_ANBIETER_INFO[a.id] ?? { id: a.id, name: a.name, art: 'umgebung' as const, env: '', platzhalter: '' };
+      const stand = a.id === 'anthropic-api' ? anthropicStand : a.id === 'venice-api' ? veniceStand : null;
+      const st = statusVon(info, stand, a.anmeldung);
+      const auf = offen === a.id;
+      return <section key={a.id} className={'ad2-anbieter' + (auf ? ' auf' : '')}>
+        <button type="button" className="ad2-kopf" aria-expanded={auf} aria-controls={'ad2-' + a.id} onClick={() => setOffen(auf ? null : a.id)}>
+          <span className="ad2-kuerzel" aria-hidden="true">{KUERZEL[a.id] ?? a.name.slice(0, 2).toUpperCase()}</span>
+          <span className="ad2-name"><strong>{info.name}</strong><small>{a.modelle.length} Modelle{info.art === 'umgebung' ? ' · Server-Umgebung' : ''}</small></span>
+          <span className={'ad2-punkt ' + st.ton}>{st.text}</span>
+          <span className="ad2-pfeil" aria-hidden="true" />
+        </button>
+        <div id={'ad2-' + a.id} className="ad2-klappe" aria-hidden={!auf}>
+          <div className="ad2-klappe-innen">
+            {auf && (a.id === 'anthropic-api'
+              ? <Schluesselbereich info={info} stand={stand} anmeldung={a.anmeldung} formOk={apiKeyFormOk}
+                  speichern={(key) => sende('/api/main-agent/api/key', 'PUT', { key }, 'Schlüssel gespeichert.')}
+                  entfernen={() => sende('/api/main-agent/api/key', 'DELETE', {}, 'Schlüssel entfernt.')}
+                  testen={async () => {
+                    const r = await apiFetch('/api/main-agent/api/key/testen', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+                    const d = await r.json().catch(() => null) as { test?: ApiKeyTest } | null;
+                    return r.ok && d?.test ? { ton: d.test.ok ? 'ok' : 'fehler', text: apiKeyTestText(d.test) } : { ton: 'fehler', text: 'Test fehlgeschlagen (HTTP ' + r.status + ').' };
+                  }}
+                  eingabeSchalten={eingabeSchalten}
+                  erweitert={apiKey ? <Workspace k={apiKey} senden={senden} /> : undefined} />
+              : a.id === 'venice-api'
+                ? <Schluesselbereich info={info} stand={stand} anmeldung={a.anmeldung} formOk={veniceKeyFormOk}
+                    speichern={(key) => veniceTue(() => sendeVeniceKey('PUT', { key }))}
+                    entfernen={() => veniceTue(() => sendeVeniceKey('DELETE', {}))}
+                    testen={async () => { const t = (await testeVeniceKey()).test; return { ton: t.ok ? 'ok' : 'fehler', text: veniceKeyTestText(t) }; }}
+                    eingabeSchalten={eingabeSchalten} />
+                : <Schluesselbereich info={info} stand={null} anmeldung={a.anmeldung} formOk={() => false}
+                    speichern={async () => null} entfernen={async () => null} testen={async () => ({ ton: 'ok', text: '' })} eingabeSchalten={async () => null} />)}
+          </div>
+        </div>
+      </section>;
+    })}
   </div>;
 }
