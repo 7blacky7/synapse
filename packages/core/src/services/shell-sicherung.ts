@@ -183,7 +183,7 @@ function indirekteAusfuehrung(command: string, roh: ShellTextKommando[], lage: S
     if (w.includes('config') && w.some(x => /^alias\./i.test(x)) && w.some(x => x.trim().startsWith('!'))) gruende.push('git_konfig_befehl');
   }
   // 3./4. Interpreter-Einzeiler mit gefaehrlicher API, PowerShell -EncodedCommand, iex.
-  for (const k of [...roh.map(normalisiere), ...alle.filter(x => !x.skript_operation)]) {
+  for (const k of [...roh.map(k => normalisiere(k)), ...alle.filter(x => !x.skript_operation)]) {
     const name = (k.argv[0]?.text ?? '').toLowerCase().replace(/\.exe$/, '');
     const args = k.argv.slice(1);
     // Runde 3: eval mit dynamischem Inhalt, Ausfuehrer mit Befehlsargument, seltene Interpreter.
@@ -319,9 +319,9 @@ export function pruefeShellText(
   const katalog = opts.katalog ?? SHELL_SICHERUNG_SEED;
   const tree = parseShellText(command, opts.shell ?? 'bash');
   const workspaceFakten=new WeakSet<ShellTextKommando>();
-  const commands=(opts.kommandos??tree.kommandos).map(normalisiere).flatMap(k=>{
+  const commands=(opts.kommandos??tree.kommandos).map(k => normalisiere(k)).flatMap(k=>{
     if(!k.inline_skript)return [k];
-    const facts=skriptFakten(k.inline_skript.text,k.inline_skript.sprache,{...opts,testprojekt:opts.projekt_db_geprueft?opts.projekt_eigene_db===true:k.inline_skript.testprojekt??opts.testprojekt,cwd:k.inline_skript.cwd??opts.cwd}).map(normalisiere);
+    const facts=skriptFakten(k.inline_skript.text,k.inline_skript.sprache,{...opts,testprojekt:opts.projekt_db_geprueft?opts.projekt_eigene_db===true:k.inline_skript.testprojekt??opts.testprojekt,cwd:k.inline_skript.cwd??opts.cwd}).map(k => normalisiere(k));
     if(opts.workspace_testdateien&&k.inline_skript.workspace_testdatei)facts.forEach(f=>workspaceFakten.add(f));
     return facts;
   });
@@ -338,7 +338,7 @@ export function pruefeShellText(
   for (const k of commands) {
     const n = k.argv[0]?.text;
     if (n === 'eval' && k.argv.length > 1) {
-      for (const e of parseShellText(k.argv.slice(1).map(a => a.text).join(' '), opts.shell ?? 'bash').kommandos.map(normalisiere)) { verdeckt.add(e); zusatz.push(e); }
+      for (const e of parseShellText(k.argv.slice(1).map(a => a.text).join(' '), opts.shell ?? 'bash').kommandos.map(k => normalisiere(k))) { verdeckt.add(e); zusatz.push(e); }
     } else if (n && aliase.has(n)) {
       const e = normalisiere({ ...k, argv: [...aliase.get(n)!, ...k.argv.slice(1)] }); verdeckt.add(e); zusatz.push(e);
     }
@@ -359,7 +359,7 @@ export function pruefeShellText(
     else if (SHELL_PROGRAMM.test(n)) { const i = args.findIndex(a => /^-[A-Za-z]*c$/.test(a)); if (i >= 0) text = args[i + 1]; }
     if (!text) continue;
     const unbekannt = verdeckt.has(k) || k.argumente_aus_stdin === true || /\{\}|\$[@*#0-9]/.test(text);
-    for (const e of parseShellText(text, art).kommandos.map(normalisiere)) {
+    for (const e of parseShellText(text, art).kommandos.map(k => normalisiere(k))) {
       if (unbekannt) verdeckt.add(e);
       commands.push(e); offenListe.push(e);
     }
@@ -478,7 +478,7 @@ export function zaehleShellSicherungsBestand(
     if (r.ungeklaert.length) counts.ungeklart++;
     for (const t of r.treffer) counts.je_regel[t.regel_id] = (counts.je_regel[t.regel_id] ?? 0) + 1;
     const tree = parseShellText(command, opts.shell);
-    const ks = tree.kommandos.map(normalisiere);
+    const ks = tree.kommandos.map(k => normalisiere(k));
     // Jede Build/Test-Teiloperation gesondert: angehängtes bewusstes Cleanup ist
     // kein Fehlalarm auf dem Build. Logumleitungen gehören aber zum Build.
     const builds = ks.filter(k => {
