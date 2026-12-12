@@ -124,28 +124,47 @@ export async function holeWerkzeugRegeln(
   action?: string | null,
   /** P23-T3: Legacy-agent_id fuer die Zustellung je Sitzung (nur mit Schalter tool_antworten_schlank). */
   agentId?: string | null,
+  optionen?: { argumente?: Record<string, unknown>; pfade?: readonly string[]; aliasMarken?: readonly string[] },
 ): Promise<WerkzeugRegel[]> {
   const bezug = await laufBezug();
   const projekt = String(project ?? '').trim() || bezug?.project || '';
   if (!projekt) return [];
-  const marken = baueWerkzeugMarken(toolName, action);
+  const marken = [...baueWerkzeugMarken(toolName, action), ...(optionen?.aliasMarken ?? [])];
   if (marken.length === 0) return [];
 
   try {
+    const { normalisierePinPfad, sammleZwangsPinPfade, stammPasst } = await import('./zwangs-pin.js');
+    const werkzeugPfade = optionen?.pfade ?? (optionen?.argumente
+      ? await sammleZwangsPinPfade(toolName, action, optionen.argumente, projekt).catch(() => []) : []);
+    const cwd = toolName === 'shell' && typeof optionen?.argumente?.cwd_relative === 'string'
+      ? normalisierePinPfad(optionen.argumente.cwd_relative) : '';
+    const pfade = cwd ? [...werkzeugPfade, cwd] : werkzeugPfade;
     const pool = getPool();
-    const res = await pool.query<{ name: string; content: string }>(
-      `SELECT name, content
+    const res = await pool.query<{ name: string; content: string; tags: string[] }>(
+      `SELECT name, content, tags
          FROM memories
         WHERE project = $1
           AND category = 'rules'
           AND EXISTS (
                 SELECT 1 FROM unnest(tags) AS t
                  WHERE lower(btrim(t)) = ANY($2::text[])
+                    OR ($3::boolean AND lower(split_part(btrim(t), ':', 1) || ':' || split_part(btrim(t), ':', 2)) = ANY($2::text[]))
               )
         ORDER BY name`,
-      [projekt, marken],
+      [projekt, marken, pfade.length > 0],
     );
-    const regeln = res.rows.map((r) => ({ name: r.name, content: r.content }));
+    // bei:<werkzeug>[.<aktion>]:<glob> oder kombinierte Marken bei:<werkzeug>[.<aktion>] + pfad:<glob>.
+    // Der Werkzeugteil ist ohne Gross-/Kleinschreibung, der Pfad so wie im Dateisystem.
+    const regeln = res.rows.filter(({ tags }) => {
+      const zusatzPfade = tags.map(t => t.trim()).filter(t => /^pfad:/i.test(t)).map(t => t.slice(5).trim());
+      return tags.some(tag => {
+        const [praefix, werkzeug, ...rest] = tag.trim().split(':');
+        if (!marken.includes((praefix + ':' + werkzeug).toLowerCase())) return false;
+        const muster = rest.join(':').trim();
+        if (rest.length) return !!muster && pfade.some(p => stammPasst(muster, p));
+        return !zusatzPfade.length || pfade.some(p => zusatzPfade.some(m => !!m && stammPasst(m, p)));
+      });
+    }).map(({ name, content }) => ({ name, content }));
     if (regeln.length === 0) return regeln;
     if (bezug) return bezug.project === projekt ? await nurNeueImLauf(bezug, regeln) : regeln;
     if (agentId && await toolAntwortenSchlank(projekt)) return await nurNeueInSitzung(projekt, agentId, regeln);

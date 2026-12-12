@@ -7,6 +7,7 @@
  */
 
 import { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
+import { registriereClaudePreToolRoute } from './claude-pre-tool.js';
 import {mitShellAufrufPerId,mitShellAusgabe,SHELL_SICHERUNGS_PARAMETER,shellSicherungsParameter,shellSicherungsAntwortAus} from '@synapse/core';
 // P23-T3: schlanke Tool-Antworten (Schalter tool_antworten_schlank, Standard AUS).
 import { schlankeShellRueckfrageWennAktiv, fremderLaufFeld } from '@synapse/core';
@@ -2243,7 +2244,7 @@ async function attachWerkzeugRegeln(
     if (WERKZEUG_REGEL_FELD in (result as Record<string, unknown>)) return result;
     const project = typeof args.project === 'string' ? args.project : undefined;
     const action = typeof args.action === 'string' ? args.action : undefined;
-    const regeln = await holeWerkzeugRegeln(project, toolName, action, typeof args.agent_id === 'string' ? args.agent_id : undefined);
+    const regeln = await holeWerkzeugRegeln(project, toolName, action, typeof args.agent_id === 'string' ? args.agent_id : undefined, { argumente: args });
     if (regeln.length === 0) return result;
     return { ...result, [WERKZEUG_REGEL_FELD]: regeln };
   } catch {
@@ -6766,6 +6767,7 @@ export async function apiLaufWerkzeugAufruf(name: string, args: Record<string, u
 }
 
 export async function mcpRoutes(fastify: FastifyInstance): Promise<void> {
+  registriereClaudePreToolRoute(fastify);
   initialisiereAssetKonfliktHinweise();
   initialisiereW1bAnmeldungHinweise();
   initialisiereLogStromHinweise();

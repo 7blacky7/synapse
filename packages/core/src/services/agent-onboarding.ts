@@ -10,7 +10,7 @@
  */
 import { getOnboardingMemories } from './memory.js';
 import { istOnboardingBekannt, registerAgent } from './project-status.js';
-import { rolleFuerAgent, rollenQuelleKlartext, baueOnboardingRegelwerk, baueRegelAbrufHinweis, wendeTypRegelnAn, type OnboardingRegel } from './agent-rollen.js';
+import { rolleFuerAgent, rollenQuelleKlartext, baueOnboardingRegelwerk, baueRegelAbrufHinweis, wendeTypRegelnAn, erlaubteRollen, regelSichtbarFuer, type OnboardingRegel } from './agent-rollen.js';
 import { w12ZustellKontext, w12ProfilBlock, markiereZugestellt, typRegelnFuer } from './agent-lauf.js';
 import { markiereWerkzeugRegelnZugestellt } from './werkzeug-regeln.js';
 import { TEXT_NEUINSTANZ } from './agent-profil-vertrag.js';
@@ -101,7 +101,7 @@ async function handoffFuer(project: string, identityId: string, agentId: string,
  */
 async function baueKoordinatorKurz(
   project: string, agentId: string, identityId: string,
-  regelwerk: { rules: OnboardingRegel[]; regel_verzeichnis: RegelVerzeichnis }, mitTyp: boolean,
+  regelwerk: { rules: OnboardingRegel[]; regel_verzeichnis: RegelVerzeichnis }, voll: OnboardingRegel[], mitTyp: boolean,
 ): Promise<{ handoff: HandoffZeile | null; aktiver_plan: unknown; aktiver_plan_hinweis?: string; top3: string[]; regeln: Record<string, unknown>;
   channels: { aktiv?: string[]; standard?: string[]; zeile?: string } | null; skills_andere: string[] } | null> {
   const { leseProfilProduktSchalter } = await import('./agent-profil-schalter.js');
@@ -167,14 +167,16 @@ async function baueKoordinatorKurz(
        SELECT typ, COUNT(DISTINCT skill)::int AS n FROM quelle GROUP BY typ ORDER BY typ`,
       [project, identityId])).rows.map((z) => `${z.typ} » ${z.n}`);
   } catch { /* Zaehlung ist Zugabe */ }
-  const voll = mitTyp ? regelwerk.rules.filter((r) => r.vollstaendig && typeof r.content === 'string') : [];
-  const namen = mitTyp ? (regelwerk.regel_verzeichnis.regeln ?? []) : regelwerk.rules.map((r) => r.name);
+  const vollNamen = new Set(voll.map(r => r.name));
+  const namen = (mitTyp ? (regelwerk.regel_verzeichnis.regeln ?? []) : regelwerk.rules.map(r => r.name)).filter(name => !vollNamen.has(name));
+  const kurz = regelwerk.regel_verzeichnis.regeln_kurz?.filter(r => !vollNamen.has(r.name));
   return {
     handoff,
     aktiver_plan: lage.aktiver_plan,
     ...(lage.aktiver_plan_hinweis ? { aktiver_plan_hinweis: lage.aktiver_plan_hinweis } : {}),
     top3: lage.top3,
-    regeln: { ...(voll.length ? { voll: voll.map((r) => ({ name: r.name, content: r.content })) } : {}), namen, abruf: regelwerk.regel_verzeichnis.abruf },
+    regeln: { ...(voll.length ? { voll: voll.map((r) => ({ name: r.name, content: r.content })) } : {}),
+      ...(kurz?.length ? { kurz } : {}), namen, abruf: regelwerk.regel_verzeichnis.abruf },
     channels,
     skills_andere: skillsAndere,
   };
@@ -354,10 +356,13 @@ export async function holeAgentOnboarding(e: {
   // P22-T48: Ausweis-Agent mit wirksamem Typ (Schalter profilverwaltung + typkatalog EIN) -> nur Typ-Regeln voll, Rest als Namen.
   const typ = w12 ? await typRegelnFuer(w12.identity_id, project).catch(() => null) : null;
   if (typ) regelwerk = wendeTypRegelnAn(regelwerk, memories, typ);
-  // P22-T315: Schalter regeln_mit_inhalt -> zu den nur als Namen gelieferten Regeln je eine Kurzfassung (regel-kurzinhalt.ts).
-  if (regelwerk.regel_verzeichnis.regeln?.length) {
+  // P22-T315: Schalter regeln_mit_inhalt -> Kurzfassungen im Regelverzeichnis und Pflicht-/Koordinator-Regeln im kurzen Koordinator-Onboarding.
+  const koordinatorKurz = e.koordinatorKurz && e.explizit && w12 && rolle === 'koordinator';
+  let regelnMitInhalt = false;
+  if (koordinatorKurz || regelwerk.regel_verzeichnis.regeln?.length) {
     const { leseRegelnMitInhalt, regelKurzfassungen } = await import('./regel-kurzinhalt.js');
-    if (await leseRegelnMitInhalt(project)) {
+    regelnMitInhalt = await leseRegelnMitInhalt(project);
+    if (regelnMitInhalt && regelwerk.regel_verzeichnis.regeln?.length) {
       const k = regelKurzfassungen(regelwerk.regel_verzeichnis.regeln, memories);
       regelwerk = { ...regelwerk, regel_verzeichnis: { ...regelwerk.regel_verzeichnis, regeln_kurz: k.regeln_kurz,
         regeln_kurz_quelle: { schalter: true, anzahl: k.regeln_kurz.length, aus_tag: k.aus_tag, aus_text: k.aus_text } } };
@@ -428,15 +433,31 @@ export async function holeAgentOnboarding(e: {
   const personaTeil = w12 ? await (await import('./persona-generator.js')).personaStartTeil(w12.identity_id, agentId, project) : null;
   // P22-T141: eine Zeile zu den Design-Vorlieben des Users (Schalter artefakt_bewertung, nur mit Eintraegen; sonst nichts).
   const design = await import('./artefakt-bewertung.js').then((m) => m.designVorliebenZeile()).catch(() => null);
-  // P22-T49: Koordinator mit Ausweis bei chat(anmelden) -> kurze Ausgabe (Handoff, aktiver Plan, Top 3, Regelnamen).
-  if (e.koordinatorKurz && e.explizit && w12 && rolle === 'koordinator') {
-    const kurz = await baueKoordinatorKurz(project, agentId, w12.identity_id, regelwerk, regelDiagnose.regeln_quelle === 'typ').catch(() => null);
+  // P22-T49: Pflicht- und Koordinator-Regeln im kurzen Block bei regeln_mit_inhalt.
+  if (koordinatorKurz && w12) {
+    const registry = new Map<string, OnboardingRegel>();
+    if (regelDiagnose.regeln_quelle === 'typ' || regelnMitInhalt) {
+      for (const r of regelwerk.rules) {
+        if (r.vollstaendig && typeof r.content === 'string') registry.set(r.name, r);
+      }
+    }
+    if (regelnMitInhalt) {
+      for (const m of memories) {
+        if (m.category !== 'rules' || registry.has(m.name) || !regelSichtbarFuer(m.tags, 'koordinator')) continue;
+        const tags = m.tags ?? [];
+        if (erlaubteRollen(tags)?.has('koordinator') || tags.some(t => t.trim().toLowerCase() === 'pflicht')) {
+          registry.set(m.name, { name: m.name, content: m.content, vollstaendig: true });
+        }
+      }
+    }
+    const voll = [...registry.values()];
+    const kurz = await baueKoordinatorKurz(project, agentId, w12.identity_id, regelwerk, voll, regelDiagnose.regeln_quelle === 'typ').catch(() => null);
     if (kurz) {
       // P22-T50: ohne fortsetzung-Block kommt der Profilblock (kompakt, einmal je Lauf) hier.
       const profilErg = await profilTeilFuer(w12.principal, rolle, regelDiagnose.regeln_quelle === 'typ');
       const block = {
         isFirstVisit: !w12.bestehend,
-        message: '📋 KOORDINATOR (Kennung, kurz): Handoff, aktiver Plan, Top 3, Regelnamen. Volles Onboarding: admin(action:"index_stats", onboarding:true).',
+        message: '📋 KOORDINATOR (Kennung, kurz): Handoff, aktiver Plan, Top 3 und Regeln. Volles Onboarding: admin(action:"index_stats", onboarding:true).',
         project, rolle, rolle_quelle: quelle,
         ...(kurz.handoff ? { handoff: kurz.handoff } : {}),
         // Nachtrag 27979: abgeschlossener aktiver Plan -> statt aktiver_plan nur die Aktivieren-Zeile.
@@ -454,7 +475,7 @@ export async function holeAgentOnboarding(e: {
       };
       const geliefert = await registerAgent(project, agentId, e.serverInstanceId, rolle, quelle, e.explizit);
       if (geliefert) {
-        if (regelDiagnose.regeln_quelle === 'typ') await markiereVoll(w12.lauf_id, regelwerk.rules);
+        await markiereVoll(w12.lauf_id, voll);
         await markiereZugestellt(w12.lauf_id, { regeln_stand: w12.regeln_stand }).catch(() => undefined);
       }
       return geliefert ? block : null;

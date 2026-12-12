@@ -102,6 +102,8 @@ export function mainProfileScope(sessionId: string): string {
   return MAIN_SYNAPSE_SCOPE + sessionId;
 }
 
+export const CLAUDE_PRE_TOOL_PFAD = '/api/claude/pre-tool-use';
+
 /** Selbst ein entfernter Profil-/Sessionheader darf den Ausweis nicht zum Legacy-Token machen. */
 export function mainScopePasst(
   scope: string | null,
@@ -109,6 +111,11 @@ export function mainScopePasst(
   pathname: string,
   headers: Record<string, unknown>,
 ): boolean {
+  if (method === 'POST' && pathname === CLAUDE_PRE_TOOL_PFAD &&
+    (scope?.startsWith(HAUPTAGENT_IDENTITAET_SCOPE) || scope?.startsWith(AGENT_IDENTITAET_SCOPE))) {
+    // Der PreToolUse-Handler bindet den Ausweis an dieselbe Identität und führt kein Werkzeug aus.
+    return typeof headers['x-synapse-agent-token'] === 'string';
+  }
   // P22-T36: der Identitaets-Bearer gilt nur fuer den MCP-Weg mit Werkzeugprofil und Ausweis.
   if (scope?.startsWith(HAUPTAGENT_IDENTITAET_SCOPE)) {
     // P22-T8: derselbe Bearer darf den API-Transport des Hauptagenten nutzen (Ausweis Pflicht; Identitaet prueft die Route).

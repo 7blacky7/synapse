@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|Read|Write|Edit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"$CLAUDE_PROJECT_DIR/packages/mcp-server/hooks/pre-synapse-onboarding.sh\" --werkzeug-regeln",
+            "timeout": 12
+          }
+        ]
+      }
+    ]
+  }
+}

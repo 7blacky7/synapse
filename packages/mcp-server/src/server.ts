@@ -294,6 +294,7 @@ export function createServer(): Server {
           name,
           typeof args?.action === 'string' ? args.action : undefined,
           agentId,
+          { argumente: (args ?? {}) as Record<string, unknown> },
         );
         if (regeln.length === 0) return;
         parsed[WERKZEUG_REGEL_FELD] = regeln;

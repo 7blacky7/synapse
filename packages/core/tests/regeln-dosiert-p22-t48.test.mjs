@@ -128,6 +128,18 @@ try{
   const w6=await tokenAufruf('shell',{action:'exec',project:P,token:tokT},async()=>W.holeWerkzeugRegeln(P,'shell','exec'));
   check(Array.isArray(w6)&&w6.length===0,'3: mit project im selben Lauf ebenfalls nur einmal');
 
+  await regel('regel-datei-glob','Volltext zum Dateipfad',['bei:files.update:packages/web-ui/**']);
+  await regel('regel-datei-tag','Volltext zum separaten Pfad-Tag',['bei:files.update','pfad:packages/web-ui/src/**']);
+  const pfadRegeln=pfade=>tokenAufruf('files',{action:'update',token:tokT},async()=>
+    W.holeWerkzeugRegeln(P,'files','update',undefined,{pfade,aliasMarken:W.baueWerkzeugMarken('Edit','update')}));
+  check(namen(await pfadRegeln(['packages/core/src/index.ts']))==='','3 Pfadregeln sind ausserhalb des Globs noch nicht zugestellt');
+  const pfadTreffer=await pfadRegeln(['packages/web-ui/src/view.tsx']);
+  check(namen(pfadTreffer)==='regel-datei-glob,regel-datei-tag'&&pfadTreffer.every(r=>r.content.startsWith('Volltext')),
+    '3 Pfad und Aktion liefern den Volltext der passenden Regeln');
+  check(namen(await pfadRegeln(['packages/web-ui/src/other.tsx']))==='','3 Pfadregeln wiederholen sich im selben Lauf nicht');
+  await anmelden(tokT);
+  check(namen(await pfadRegeln(['packages/web-ui/src/view.tsx']))==='regel-datei-glob,regel-datei-tag','3 neuer Lauf liefert Pfadregeln wieder');
+
   // ================= 2: Legacy-Form =================
   const tokL=await identitaet('t48-ohne-typ','ohnetyp',null);
   const l1=await anmelden(tokL);

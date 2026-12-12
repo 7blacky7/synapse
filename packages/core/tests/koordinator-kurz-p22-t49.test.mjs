@@ -65,6 +65,8 @@ try{
   await regel('regel-pflicht-x','Pflichtregel X',['pflicht']);
   await regel('regel-normal-y','Normale Regel Y',[]);
   await regel('regel-typ-a','Typ-Regel A',[]);
+  await regel('regel-koordinator-z','Voller Inhalt für den Koordinator',['koordinator-only','bei:shell.exec']);
+  await regel('regel-nur-sub','Voller Inhalt für Subagenten',['subagent-only']);
   const plan=(id,kurz,name,aktiv,prio,tasks,bis=null)=>pool.query(
     `INSERT INTO plans(id,project,name,description,goals,tasks,created_at,updated_at,kurz_id,aktiv,naechste_task_nr,prioritaet,zurueckgestellt_bis)
      VALUES($1,$2,$3,'',ARRAY[]::text[],$4,NOW(),NOW(),$5,$6,10,$7,$8)`,[id,P,name,JSON.stringify(tasks),kurz,aktiv,prio,bis]);
@@ -123,6 +125,13 @@ try{
   check(!('quellen' in (ob?.zustellung??{}))&&!('fortsetzung' in (ob?.zustellung??{})),'T50 zustellung ohne quellen und ohne fortsetzung');
   check(!('fortsetzung' in a1)&&!('open_plans' in a1),'T50 Anmeldung ohne fortsetzung-Block und ohne open_plans');
   check(!('profil' in ob)&&ob.zustellung?.profilblock===true,'T50 Profil ohne Inhalt (nur Revision) entfaellt, gilt als zugestellt');
+  await pool.query("INSERT INTO agent_profil_schalter(ebene,project,funktion,aktiv,grund,gesetzt_von) VALUES('projekt',$1,'regeln_mit_inhalt',true,'Test Koordinator-Volltext','user')",[P]);
+  const mitInhalt=(await anmelden(tokK))?.agentOnboarding?.regeln;
+  check(mitInhalt?.voll?.some(r=>r.name==='regel-pflicht-x'&&r.content==='Pflichtregel X')
+    &&mitInhalt.voll.some(r=>r.name==='regel-koordinator-z'&&r.content==='Voller Inhalt für den Koordinator')
+    &&!mitInhalt.voll.some(r=>r.name==='regel-nur-sub')&&!mitInhalt.namen.includes('regel-pflicht-x'),
+    'B Schalter EIN: Pflicht und Koordinator vollständig, keine Doppelung als Name');
+  await pool.query("DELETE FROM agent_profil_schalter WHERE ebene='projekt' AND project=$1 AND funktion='regeln_mit_inhalt'",[P]);
   const leer=v=>v===null||v===''||(Array.isArray(v)&&!v.length)||(v&&typeof v==='object'&&!Array.isArray(v)&&Object.keys(v).length===0);
   check(Object.entries(ob??{}).every(([,v])=>!leer(v)),'T50 keine leeren Felder in der Koordinator-Anmeldung');
   check(!('skills' in ob)&&!('skills_andere' in ob),'T50 Skills fehlen, solange keine festgelegt sind');
