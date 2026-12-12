@@ -1,0 +1,29 @@
+/* Neuer Dialog „API hinzufuegen“ (Schalter anbindungen_container_ansicht). Nur Theme-Variablen, hell und dunkel. */
+.ad-wurzel{display:grid;gap:14px}
+.ad-liste{border:1px solid var(--border);background:var(--panel)}
+.ad-zeile{border-bottom:1px solid var(--border2)}
+.ad-zeile:last-child{border-bottom:0}
+.ad-kopf{display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:12px;align-items:center;width:100%;padding:12px 14px;border:0;background:transparent;color:var(--text);text-align:left;cursor:pointer;font:inherit}
+.ad-kopf:hover{background:var(--soft)}
+.ad-zeile.auf .ad-kopf{background:var(--soft)}
+.ad-name strong{display:block;font-family:"Syne",sans-serif;font-size:13px}
+.ad-name small{display:block;margin-top:2px;color:var(--muted);font-size:10px}
+.ad-pfeil{color:var(--faint);font-size:12px}
+.ad-block{display:grid;gap:10px;padding:12px 14px 14px;border-top:1px solid var(--border2);border-left:3px solid var(--accent);background:var(--panel)}
+.ad-status{margin:0;color:var(--muted);font-size:11px;line-height:1.6}
+.ad-env{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:0}
+.ad-kennung{padding:3px 8px;border:1px solid var(--border);color:var(--muted);font:700 9px "IBM Plex Mono",monospace;letter-spacing:.08em;text-transform:uppercase}
+.ad-env code{color:var(--faint);font:10px "IBM Plex Mono",monospace;overflow-wrap:anywhere}
+.ad-warnung{margin:0;padding:8px 10px;border-left:3px solid var(--warning);background:var(--soft);color:var(--muted);font-size:11px}
+.ad-eingabe input{width:100%;min-width:0;padding:8px 10px;border:1px solid var(--border);border-radius:0;background:var(--panel);color:var(--text);font:12px "IBM Plex Mono",monospace}
+.ad-knoepfe{display:flex;gap:8px;flex-wrap:wrap}
+.ad-knoepfe button{min-width:128px}
+.ad-test{margin:0;color:var(--muted);font-size:11px;line-height:1.5}
+.ad-erweitert{border-top:1px dashed var(--border2);padding-top:8px}
+.ad-erweitert summary{cursor:pointer;color:var(--muted);font-size:11px}
+.ad-erweitert .ad-eingabe,.ad-erweitert .ad-knoepfe,.ad-erweitert .ad-status{margin-top:8px}
+.ad-einstellung{display:flex;justify-content:space-between;gap:14px;align-items:center;padding:12px 14px;border:1px solid var(--border);background:var(--soft)}
+.ad-einstellung b{display:block;font-size:12px}
+.ad-einstellung small{display:block;margin-top:2px;color:var(--muted);font-size:10px;line-height:1.5}
+.ad-wurzel button:disabled{opacity:.4;cursor:not-allowed}
+@media (max-width:640px){.ad-kopf{grid-template-columns:minmax(0,1fr) auto}.ad-marke{grid-column:1/-1}.ad-einstellung{flex-direction:column;align-items:flex-start}}

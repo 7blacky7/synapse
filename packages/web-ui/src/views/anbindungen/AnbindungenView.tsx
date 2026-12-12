@@ -17,6 +17,7 @@ import {
 import { VeniceKeyFeld } from './VeniceKeyFeld';
 import { CliKatalogAbschnitt } from './CliKatalogAbschnitt';
 import { ContainerDialog } from './ContainerDialog';
+import { ApiDialog } from './ApiDialog';
 import './anbindungen.css';
 
 type Dialog = { art: 'container' } | { art: 'api' } | { art: 'logs'; name: string; text: string } | { art: 'budget'; anbieter: string; name: string; betrag: string; zeitraum: string } | null;
@@ -209,7 +210,9 @@ export function AnbindungenView() {
               <AgentRuntimeControl runtime="claude" compact />
               <AgentRuntimeControl runtime="codex" compact />
             </>)}
-          {dialog.art === 'api' && <>
+          {dialog.art === 'api' && stand.containerAnsicht && <ApiDialog anbieter={gruppe('api')} apiKey={stand.apiKey} busy={busy} meldung={meldung}
+            senden={(pfad, methode, body, erfolg) => tue(() => sendeApiKey(pfad, methode, body), erfolg)} onGeaendert={() => void laden()} />}
+          {dialog.art === 'api' && !stand.containerAnsicht && <>
             <p>Die Schlüssel für Anthropic und Venice werden hier hinterlegt und verschlüsselt auf dem Server gespeichert, nie im Chat. OpenRouter und DeepSeek lesen ihren Schlüssel aus der Server-Umgebung (SYNAPSE_OPENROUTER_API_KEY, SYNAPSE_DEEPSEEK_API_KEY).</p>
             {gruppe('api').map((a) => <div key={a.id} className="an-apizeile"><span className="an-kuerzel">{KUERZEL[a.id]}</span><strong>{a.name}</strong><small>{a.anmeldung === 'authenticated' ? 'angebunden' : 'kein Schlüssel'}</small></div>)}
             {stand.apiKey && <ApiKeyFeld stand={stand.apiKey} grundOk busy={busy} senden={(pfad, methode, body, erfolg) => tue(() => sendeApiKey(pfad, methode, body), erfolg)} />}
