@@ -8,7 +8,7 @@
  *
  * ENDPUNKTE:
  *   GET    /api/auth/status            -> { totpConfigured, authenticated }
- *   POST   /api/auth/totp/setup        -> { otpauthUri, qrDataUrl }  (nur unconfirmed ODER localhost)
+ *   POST   /api/auth/totp/setup        -> { otpauthUri, qrDataUrl }  (nur vor Bestätigung)
  *   POST   /api/auth/totp/confirm      { code } -> 200/400
  *   POST   /api/auth/verify            { code } = verify_2fa_session -> { token, expiresAt } + Set-Cookie
  *   POST   /api/auth/logout            -> revoke aktuellen Token + Cookie loeschen
@@ -76,21 +76,6 @@ function isSecureRequest(request: FastifyRequest): boolean {
   const proto = Array.isArray(fwd) ? fwd[0] : fwd;
   if (proto) return proto.split(',')[0].trim().toLowerCase() === 'https';
   return request.protocol === 'https';
-}
-
-/**
- * Kommt der Request von localhost? Bootstrap-Ausnahme fuer /totp/setup,
- * damit der erste TOTP-QR auch dann noch gezogen werden kann, wenn bereits
- * confirmed ist (z.B. Recovery am Host). request.ip beruecksichtigt die von
- * Fastify ermittelte Remote-Adresse.
- */
-function isLocalhost(request: FastifyRequest): boolean {
-  const ip = request.ip;
-  return (
-    ip === '127.0.0.1' ||
-    ip === '::1' ||
-    ip === '::ffff:127.0.0.1'
-  );
 }
 
 /** Setzt das httpOnly-Session-Cookie (Max-Age in Sekunden). */
@@ -177,13 +162,11 @@ export async function authRoutes(fastify: FastifyInstance): Promise<void> {
   /**
    * POST /api/auth/totp/setup
    * Liefert otpauth-URI + QR-Data-URL fuer die Authenticator-App.
-   * ERLAUBT nur wenn TOTP noch NICHT confirmed ist ODER der Request von
-   * localhost kommt (Bootstrap/Recovery am Host). Sonst 403 — sonst koennte
-   * jeder ohne Token das Secret abgreifen.
+   * Nur vor der Bestätigung erreichbar. Danach bleibt das Secret geschützt.
    */
   fastify.post('/api/auth/totp/setup', async (request, reply) => {
     const confirmed = await isTotpConfirmed();
-    if (confirmed && !isLocalhost(request)) {
+    if (confirmed) {
       return reply.code(403).send({
         success: false,
         error: { code: 'forbidden', message: 'TOTP ist bereits eingerichtet.' },
@@ -207,7 +190,7 @@ export async function authRoutes(fastify: FastifyInstance): Promise<void> {
         error: { code: 'invalid_request', message: 'code fehlt' },
       });
     }
-    const ok = await confirmTotp(code);
+    const ok = await confirmTotp(code, request.socket.remoteAddress ?? 'unbekannt');
     if (!ok) {
       return reply.code(400).send({
         success: false,
@@ -233,7 +216,7 @@ export async function authRoutes(fastify: FastifyInstance): Promise<void> {
       });
     }
 
-    const valid = await verifyTotp(code);
+    const valid = await verifyTotp(code, request.socket.remoteAddress ?? 'unbekannt', 'session');
     if (!valid) {
       return reply.code(401).send({
         success: false,
@@ -320,7 +303,7 @@ export async function authRoutes(fastify: FastifyInstance): Promise<void> {
       }
 
       if (code) {
-        const valid = await verifyTotp(code);
+        const valid = await verifyTotp(code, request.socket.remoteAddress ?? 'unbekannt', 'service_token');
         if (!valid) {
           return reply.code(401).send({
             success: false,

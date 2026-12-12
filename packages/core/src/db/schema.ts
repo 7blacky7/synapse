@@ -2880,6 +2880,18 @@ CREATE TABLE IF NOT EXISTS auth_totp (
   CONSTRAINT auth_totp_singleton CHECK (id = 1)
 );
 
+-- P31-T7: persistente Versuchsgrenzen für den Login-TOTP, gemeinsam für alle Endpunkte.
+ALTER TABLE auth_totp ADD COLUMN IF NOT EXISTS letzter_zeitschritt BIGINT;
+CREATE TABLE IF NOT EXISTS auth_totp_versuche (
+  quelle TEXT PRIMARY KEY,
+  fehlversuche INTEGER NOT NULL,
+  fenster_ab TIMESTAMPTZ NOT NULL,
+  sperre_bis TIMESTAMPTZ,
+  stufe INTEGER NOT NULL,
+  zuletzt TIMESTAMPTZ NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_auth_totp_versuche_zuletzt ON auth_totp_versuche (zuletzt);
+
 -- Registrierte OAuth-Clients (ersetzt In-Memory registeredClients).
 CREATE TABLE IF NOT EXISTS auth_oauth_clients (
   client_id TEXT PRIMARY KEY,

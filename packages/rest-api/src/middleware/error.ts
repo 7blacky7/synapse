@@ -3,6 +3,7 @@
  */
 
 import { FastifyError, FastifyReply, FastifyRequest } from 'fastify';
+import { TotpSperre } from '../services/auth.js';
 
 /**
  * Globaler Error Handler
@@ -12,6 +13,11 @@ export function errorHandler(
   request: FastifyRequest,
   reply: FastifyReply
 ): void {
+  if (error instanceof TotpSperre) {
+    reply.headers(error.headers).code(error.statusCode).send({ success: false,
+      error: { code: error.code, message: error.message } });
+    return;
+  }
   console.error(`[Synapse API] Fehler:`, error);
 
   const statusCode = error.statusCode || 500;

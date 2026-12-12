@@ -48,8 +48,24 @@ CREATE TABLE public.auth_totp (
     secret text NOT NULL,
     confirmed_at timestamp with time zone,
     created_at timestamp with time zone DEFAULT now(),
+    letzter_zeitschritt bigint,
     CONSTRAINT auth_totp_singleton CHECK ((id = 1))
 );
+
+--
+-- Name: auth_totp_versuche; Type: TABLE; Schema: public
+--
+
+CREATE TABLE public.auth_totp_versuche (
+    quelle text PRIMARY KEY,
+    fehlversuche integer NOT NULL,
+    fenster_ab timestamp with time zone NOT NULL,
+    sperre_bis timestamp with time zone,
+    stufe integer NOT NULL,
+    zuletzt timestamp with time zone NOT NULL
+);
+
+CREATE INDEX idx_auth_totp_versuche_zuletzt ON public.auth_totp_versuche USING btree (zuletzt);
 
 --
 -- Name: provider_credentials; Type: TABLE; Schema: public

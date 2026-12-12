@@ -438,7 +438,7 @@ export async function oauthRoutes(fastify: FastifyInstance): Promise<void> {
     }
 
     // TOTP-Gate.
-    const ok = await verifyTotp(totp_code);
+    const ok = await verifyTotp(totp_code, request.socket.remoteAddress ?? 'unbekannt', 'oauth');
     if (!ok) {
       reply.header('Content-Type', 'text/html; charset=utf-8');
       return reply.status(401).send(

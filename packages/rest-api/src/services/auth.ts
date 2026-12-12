@@ -19,7 +19,7 @@
 import { randomBytes, createHash } from 'node:crypto';
 import { OTP } from 'otplib';
 import * as QRCode from 'qrcode';
-import { getPool } from '@synapse/core';
+import { getPool, logToolCall } from '@synapse/core';
 
 /**
  * otplib v13 ist klassenbasiert (kein `authenticator`-Singleton mehr wie v12).
@@ -121,8 +121,7 @@ function generateToken(): string {
  * und persistiert. Bootstrap-Quelle optional ENV SYNAPSE_TOTP_SECRET.
  * Das zurueckgegebene Secret ist base32 (otplib-kompatibel).
  */
-export async function getOrCreateTotpSecret(): Promise<string> {
-  const pool = getPool();
+export async function getOrCreateTotpSecret(pool: Pick<ReturnType<typeof getPool>, 'query'> = getPool()): Promise<string> {
   const existing = await pool.query<{ secret: string }>(
     'SELECT secret FROM auth_totp WHERE id = 1',
   );
@@ -166,30 +165,121 @@ export async function generateQrDataUrl(uri: string): Promise<string> {
   return QRCode.toDataURL(uri, { errorCorrectionLevel: 'M', margin: 1, width: 256 });
 }
 
-/**
- * Verifiziert einen 6-stelligen TOTP-Code gegen das gespeicherte Secret.
- * Toleriert eine 30s-Zeitscheibe vor/nach jetzt (= window +/-1 / Uhren-Drift).
- */
-export async function verifyTotp(code: string): Promise<boolean> {
-  const secret = await getOrCreateTotpSecret();
-  const token = (code || '').trim();
-  if (!token) return false;
-  // epochTolerance: 30s = ein 30s-Step Toleranz in beide Richtungen (frueher window:+/-1).
-  return totp.verifySync({ secret, token, epochTolerance: TOTP_TOLERANCE_SEC }).valid;
+type TotpWeg = 'confirm' | 'session' | 'service_token' | 'oauth' | 'loesch_token' | 'daemon_host';
+
+const TOTP_GLOBALE_QUELLE = 'global';
+const TOTP_RATENFENSTER_MS = MINUTE;
+const TOTP_SPERRE_MAX_MS = 15 * MINUTE;
+
+interface TotpVersuche {
+  quelle: string;
+  fehlversuche: number;
+  fenster_ab: Date;
+  sperre_bis: Date | null;
+  stufe: number;
+}
+
+export class TotpSperre extends Error {
+  readonly statusCode = 429;
+  readonly code = 'totp_gesperrt';
+  readonly headers: Record<string, string>;
+
+  constructor(warteSekunden: number) {
+    super('Zu viele TOTP-Versuche. Bitte später erneut versuchen.');
+    this.headers = { 'Retry-After': String(warteSekunden) };
+  }
+}
+
+function naechsterTotpFehler(alt: TotpVersuche | undefined, grenze: number, jetzt: Date) {
+  const ms = jetzt.getTime();
+  const imFenster = alt && ms - alt.fenster_ab.getTime() < TOTP_RATENFENSTER_MS;
+  const fehlversuche = imFenster ? alt.fehlversuche + 1 : 1;
+  const alteSperre = alt?.sperre_bis?.getTime();
+  const alteStufe = alteSperre !== undefined && ms - alteSperre < TOTP_SPERRE_MAX_MS ? (alt?.stufe ?? 0) : 0;
+  const stufe = alteStufe > 0 || fehlversuche >= grenze ? Math.min(alteStufe + 1, 5) : 0;
+  const sperre = stufe ? Math.min(TOTP_RATENFENSTER_MS * 2 ** (stufe - 1), TOTP_SPERRE_MAX_MS) : 0;
+  return { fehlversuche, fenster: imFenster ? alt.fenster_ab : jetzt, stufe, sperre, bis: sperre ? new Date(ms + sperre) : null };
 }
 
 /**
- * Bestaetigt die TOTP-Einrichtung: prueft den Code und setzt — bei Erfolg —
- * confirmed_at. Idempotent. Liefert true bei gueltigem Code.
+ * Gemeinsamer Login-TOTP für alle Eingänge. Die Sperre der Secret-Zeile
+ * serialisiert Fehlversuche, Bestätigung und Verbrauch desselben Zeitschritts
+ * über alle Serverprozesse. Bei Konkurrenz wartet kein zweiter DB-Client.
  */
-export async function confirmTotp(code: string): Promise<boolean> {
-  const ok = await verifyTotp(code);
-  if (!ok) return false;
-  const pool = getPool();
-  await pool.query(
-    'UPDATE auth_totp SET confirmed_at = NOW() WHERE id = 1 AND confirmed_at IS NULL',
-  );
-  return true;
+export async function verifyTotp(code: unknown, direkteQuelle: string, weg: TotpWeg): Promise<boolean> {
+  const quelle = hashToken(direkteQuelle.replace(/^::ffff:/i, ''));
+  const client = await getPool().connect();
+  let audit: { grund: 'ungueltig' | 'wiederverwendet'; sperre_sekunden: number } | undefined;
+  try {
+    await client.query('BEGIN');
+    const liesStand = () => client.query<{ secret: string; letzter_zeitschritt: string | null; zeit: Date }>(
+      'SELECT secret, letzter_zeitschritt, clock_timestamp() AS zeit FROM auth_totp WHERE id = 1 FOR UPDATE NOWAIT',
+    );
+    let stand = (await liesStand()).rows[0];
+    if (!stand) {
+      await getOrCreateTotpSecret(client);
+      stand = (await liesStand()).rows[0];
+    }
+
+    const { rows } = await client.query<TotpVersuche>(
+      'SELECT quelle, fehlversuche, fenster_ab, sperre_bis, stufe FROM auth_totp_versuche WHERE quelle IN ($1, $2)',
+      [TOTP_GLOBALE_QUELLE, quelle],
+    );
+    const global = rows.find((row: TotpVersuche) => row.quelle === TOTP_GLOBALE_QUELLE);
+    const lokal = rows.find((row: TotpVersuche) => row.quelle === quelle);
+    const warteMs = Math.max(global?.sperre_bis?.getTime() ?? 0, lokal?.sperre_bis?.getTime() ?? 0) - stand.zeit.getTime();
+    if (warteMs > 0) throw new TotpSperre(Math.ceil(warteMs / SECOND));
+
+    const token = typeof code === 'string' ? code.trim() : '';
+    const pruefung = /^\d{6}$/.test(token) ? totp.verifySync({
+      secret: stand.secret,
+      token,
+      epoch: Math.floor(stand.zeit.getTime() / SECOND),
+      epochTolerance: TOTP_TOLERANCE_SEC,
+    }) : null;
+    const schritt = pruefung?.valid && 'timeStep' in pruefung ? pruefung.timeStep : null;
+    const schonVerbraucht = schritt !== null && stand.letzter_zeitschritt !== null && schritt <= Number(stand.letzter_zeitschritt);
+    if (schritt !== null && !schonVerbraucht) {
+      await client.query(
+        'UPDATE auth_totp SET letzter_zeitschritt = $1, confirmed_at = CASE WHEN $2 THEN COALESCE(confirmed_at, NOW()) ELSE confirmed_at END WHERE id = 1',
+        [schritt, weg === 'confirm'],
+      );
+      await client.query('DELETE FROM auth_totp_versuche WHERE quelle IN ($1, $2)', [TOTP_GLOBALE_QUELLE, quelle]);
+      await client.query('COMMIT');
+      return true;
+    }
+
+    const g = naechsterTotpFehler(global, 10, stand.zeit);
+    const l = naechsterTotpFehler(lokal, 5, stand.zeit);
+    await client.query(
+      `INSERT INTO auth_totp_versuche (quelle, fehlversuche, fenster_ab, sperre_bis, stufe, zuletzt)
+       VALUES ($1, $2, $3, $4, $5, $6), ($7, $8, $9, $10, $11, $6)
+       ON CONFLICT (quelle) DO UPDATE SET fehlversuche = EXCLUDED.fehlversuche,
+         fenster_ab = EXCLUDED.fenster_ab, sperre_bis = EXCLUDED.sperre_bis,
+         stufe = EXCLUDED.stufe, zuletzt = EXCLUDED.zuletzt`,
+      [TOTP_GLOBALE_QUELLE, g.fehlversuche, g.fenster, g.bis, g.stufe, stand.zeit, quelle, l.fehlversuche, l.fenster, l.bis, l.stufe],
+    );
+    await client.query('DELETE FROM auth_totp_versuche WHERE zuletzt < $1', [new Date(stand.zeit.getTime() - DAY)]);
+    await client.query('COMMIT');
+    audit = { grund: schonVerbraucht ? 'wiederverwendet' : 'ungueltig', sperre_sekunden: Math.max(g.sperre, l.sperre) / SECOND };
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    if ((error as { code?: string })?.code === '55P03') throw new TotpSperre(1);
+    throw error;
+  } finally {
+    client.release();
+  }
+  if (audit) {
+    void logToolCall({ source: 'cloud', tool: 'auth', action: 'totp_fehler', ok: false,
+      error: audit.grund, result: JSON.stringify({ weg, ...audit }) });
+    if (audit.sperre_sekunden) throw new TotpSperre(audit.sperre_sekunden);
+  }
+  return false;
+}
+
+/** Bestätigt die Einrichtung und verbraucht den Code in derselben Transaktion. */
+export function confirmTotp(code: string, direkteQuelle: string): Promise<boolean> {
+  return verifyTotp(code, direkteQuelle, 'confirm');
 }
 
 /** True, wenn TOTP eingerichtet UND bestaetigt wurde. */
