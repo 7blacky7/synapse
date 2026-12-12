@@ -1,10 +1,11 @@
 /** Task-Referenzen projektgebunden aus PostgreSQL aufloesen; ohne Schreib- oder Embedding-Nebenwirkung. */
 import { getPool } from '../db/client.js';
+import type { PoolClient } from 'pg';
 
-export async function resolveProjectTaskId(project: string, ref: string): Promise<string> {
+export async function resolveProjectTaskId(project: string, ref: string, client: Pick<PoolClient, 'query'> = getPool()): Promise<string> {
   const normalized = ref.trim();
   if (!normalized) throw new Error('task_id darf nicht leer sein');
-  const result = await getPool().query<{ id: string }>(
+  const result = await client.query<{ id: string }>(
     `SELECT task->>'id' AS id
        FROM plans p
        CROSS JOIN LATERAL jsonb_array_elements(COALESCE(p.tasks, '[]'::jsonb)) task

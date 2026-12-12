@@ -712,6 +712,20 @@ export interface EinzelSchreibOptionen {
   quittieren?: string;
 }
 
+/** Der Batch führt die Nebenwirkungen erst nach der bestätigten Transaktion aus. */
+export interface DateiSchreibTransaktion {
+  client: PoolClient;
+  nachCommit: Array<() => Promise<void> | void>;
+}
+
+function nachDateiCommit(
+  transaktion: DateiSchreibTransaktion | undefined, arbeit: () => Promise<SchreibErgebnis>,
+): Promise<SchreibErgebnis> {
+  if (!transaktion) return arbeit();
+  transaktion.nachCommit.push(async () => { await arbeit(); });
+  return Promise.resolve({});
+}
+
 /** Ergebnis von createFileInPg/updateFileInPg. befunde = Signatur-Treffer und Syntax-Hinweise (auch ausgeliefert). */
 export interface SchreibErgebnis {
   warnings?: ErrorPatternWarning[];
@@ -769,22 +783,23 @@ export async function createFileInPg(
   batchId?: number,
   editAction?: string,
   enrichment?: VersionEnrichment,
-  einzel?: EinzelSchreibOptionen
+  einzel?: EinzelSchreibOptionen,
+  transaktion?: DateiSchreibTransaktion,
 ): Promise<SchreibErgebnis> {
   const resolvedAgentId = resolveAgentId(agentId);
-  const taskId = enrichment?.task_id != null ? await resolveProjectTaskId(project, enrichment.task_id) : null;
+  const taskId = enrichment?.task_id != null ? await resolveProjectTaskId(project, enrichment.task_id, transaktion?.client) : null;
   let warnings: ErrorPatternWarning[] | undefined;
   // P15-T17 E-a: Syntaxfehler lehnen den Einzelschreibvorgang ab, bevor etwas geschrieben wird.
   const syntax = await syntaxVorDemSchreiben(filePath, '', content, resolvedAgentId, einzel, project);
   reason = quittierVermerk(reason, syntax.quittiert);
   // Neue Datei: alles daran ist neu, der Anfang steht also fuer die Aenderung.
   // Trotzdem gedeckelt — auch eine frisch angelegte Datei kann gross sein.
-  if (resolvedAgentId) {
+  if (!transaktion && resolvedAgentId) {
     pruefeFehlermusterNebenlaeufig(content.slice(0, PRUEFTEXT_MAX_ZEICHEN), resolvedAgentId, filePath);
   }
 
   const { v4: uuidv4 } = await import('uuid');
-  const pool = getPool();
+  const pool = transaktion?.client ?? getPool();
 
   const fileName = filePath.split('/').pop() ?? filePath;
   const fileType = fileName.includes('.') ? fileName.split('.').pop() ?? '' : '';
@@ -793,13 +808,13 @@ export async function createFileInPg(
 
   await pool.query(
     `INSERT INTO code_files (id, project, file_path, file_name, file_type, content, content_hash, file_size, chunk_count, updated_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0, NOW())
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0, clock_timestamp())
      ON CONFLICT (project, file_path) DO UPDATE
        SET content = EXCLUDED.content,
            content_hash = EXCLUDED.content_hash,
            file_size = EXCLUDED.file_size,
            deleted_at = NULL,
-           updated_at = NOW()`,
+           updated_at = clock_timestamp()`,
     [uuidv4(), project, filePath, fileName, fileType, content, hash, fileSize]
   );
 
@@ -809,6 +824,7 @@ export async function createFileInPg(
   // schreiben wenn KEIN Konflikt war (content_hash hat sich geaendert).
   // Wir koennten das genauer pruefen, aber pragmatisch: immer einen Marker schreiben.
   // Der spaetere "echte" Snapshot via updateFileInPg fuegt sich nahtlos an.
+  let versionId: string | undefined;
   try {
     const marker = await pool.query<{ id: string }>(
       `INSERT INTO file_versions (project, file_path, content, content_hash, edit_action, agent_id, batch_id, size_bytes, reason, feature_tag, parent_version_id, git_commit_sha, agent_note, task_id, author_identity_id)
@@ -828,26 +844,34 @@ export async function createFileInPg(
         taskId, aktuelleAgentIdentityId(project, resolvedAgentId),
       ]
     );
-    if (marker.rows[0]) merkeFileTaskVersion({ id: marker.rows[0].id, file_path: filePath, task_id: taskId, edit_action: editAction ?? 'create' });
-  } catch { /* Tabelle existiert in alten Schemata vlt nicht — best-effort */ }
-
-  enqueueParseAndEmbed(project, filePath);
-
-  const released_reservations = batchId === undefined && resolvedAgentId
-    ? await releasePlanlessReservationsAfterSingleWrite(project, resolvedAgentId)
-    : [];
-
-  // P15-T17: Signatur-Muster (geschrieben wird trotzdem, error wird deutlich gemeldet).
-  let befunde: FehlerBefund[] = [];
-  if (resolvedAgentId && resolvedAgentId !== FS_AGENT_ID) {
-    befunde = await befundeNachDemSchreiben(project, filePath, '', content, resolvedAgentId, null, syntax.hinweise);
+    versionId = marker.rows[0]?.id;
+  } catch (error) {
+    if (transaktion) throw error;
+    // Bei einzelnen Schreibvorgängen bleibt der Marker in alten Schemata best-effort.
   }
 
-  return {
-    ...(warnings?.length ? { warnings } : {}),
-    ...(befunde.length ? { befunde } : {}),
-    ...(released_reservations.length ? { released_reservations } : {}),
-  };
+  return nachDateiCommit(transaktion, async () => {
+    if (versionId) merkeFileTaskVersion({ id: versionId, file_path: filePath, task_id: taskId, edit_action: editAction ?? 'create' });
+    if (transaktion && resolvedAgentId) {
+      pruefeFehlermusterNebenlaeufig(content.slice(0, PRUEFTEXT_MAX_ZEICHEN), resolvedAgentId, filePath);
+    }
+    enqueueParseAndEmbed(project, filePath);
+
+    const released_reservations = !transaktion && batchId === undefined && resolvedAgentId
+      ? await releasePlanlessReservationsAfterSingleWrite(project, resolvedAgentId)
+      : [];
+
+    // Signatur-Befunde für den Einzelweg zurückgeben und für Pläne ausliefern.
+    let befunde: FehlerBefund[] = [];
+    if (resolvedAgentId && resolvedAgentId !== FS_AGENT_ID) {
+      befunde = await befundeNachDemSchreiben(project, filePath, '', content, resolvedAgentId, null, syntax.hinweise);
+    }
+    return {
+      ...(warnings?.length ? { warnings } : {}),
+      ...(befunde.length ? { befunde } : {}),
+      ...(released_reservations.length ? { released_reservations } : {}),
+    };
+  });
 }
 
 /**
@@ -871,10 +895,11 @@ export async function updateFileInPg(
   batchId?: number,
   reason?: string,
   enrichment?: VersionEnrichment,
-  einzel?: EinzelSchreibOptionen
+  einzel?: EinzelSchreibOptionen,
+  transaktion?: DateiSchreibTransaktion,
 ): Promise<SchreibErgebnis> {
   const resolvedAgentId = resolveAgentId(agentId);
-  const taskId = enrichment?.task_id != null ? await resolveProjectTaskId(project, enrichment.task_id) : null;
+  const taskId = enrichment?.task_id != null ? await resolveProjectTaskId(project, enrichment.task_id, transaktion?.client) : null;
   let warnings: ErrorPatternWarning[] | undefined;
   // P15-T17 E-a: Syntaxpruefung vor dem Schreiben (nur Einzelweg und nur, wenn fuer die Endung ein
   // Pruefer registriert ist - sonst wird der alte Inhalt gar nicht erst gelesen).
@@ -902,17 +927,15 @@ export async function updateFileInPg(
   // Inhalt aus dem Versions-Snapshot vor, und nur damit laesst sich der geaenderte
   // Abschnitt bestimmen.
 
-  const pool = getPool();
-
   const hash = contentHash(newContent);
   const fileSize = Buffer.byteLength(newContent, 'utf8');
 
-  const client = await pool.connect();
+  const client = transaktion?.client ?? await getPool().connect();
   let rowCount = 0;
   let alterInhalt: string | undefined;
   let versionIdVorher: string | undefined;
   try {
-    await client.query('BEGIN');
+    if (!transaktion) await client.query('BEGIN');
 
     // Snapshot: alten Inhalt sichern — nur wenn vorhanden UND vom neuen verschieden.
     // Verhindert Versions-Spam durch idempotente Writes (gleicher Inhalt 2x geschrieben).
@@ -948,7 +971,7 @@ export async function updateFileInPg(
 
     const result = await client.query(
       `UPDATE code_files
-       SET content = $3, content_hash = $4, file_size = $5, updated_at = NOW()
+       SET content = $3, content_hash = $4, file_size = $5, updated_at = clock_timestamp()
        WHERE project = $1 AND file_path = $2`,
       [project, filePath, newContent, hash, fileSize]
     );
@@ -956,39 +979,41 @@ export async function updateFileInPg(
     alterInhalt = schnappschuss.rows[0]?.content;
     versionIdVorher = schnappschuss.rows[0]?.id;
 
-    await client.query('COMMIT');
+    if (!transaktion) await client.query('COMMIT');
   } catch (err) {
-    await client.query('ROLLBACK').catch(() => { /* ignore rollback failure */ });
+    if (!transaktion) await client.query('ROLLBACK').catch(() => { /* ignore rollback failure */ });
     throw err;
   } finally {
-    client.release();
+    if (!transaktion) client.release();
   }
 
-  if (versionIdVorher) merkeFileTaskVersion({ id: versionIdVorher, file_path: filePath, task_id: taskId, edit_action: editAction ?? 'update' });
-  if (rowCount === 0) {
-    console.error(`[code-write] updateFileInPg: Keine Datei gefunden fuer ${project}/${filePath}`);
-  }
+  return nachDateiCommit(transaktion, async () => {
+    if (versionIdVorher) merkeFileTaskVersion({ id: versionIdVorher, file_path: filePath, task_id: taskId, edit_action: editAction ?? 'update' });
+    if (rowCount === 0) {
+      console.error(`[code-write] updateFileInPg: Keine Datei gefunden fuer ${project}/${filePath}`);
+    }
 
-  // Geprueft wird nur der geaenderte Abschnitt, nicht die ganze Datei. Fehlt die
-  // Snapshot-Zeile, war der Inhalt identisch — dann gibt es nichts zu pruefen.
-  let befunde: FehlerBefund[] = [];
-  if (resolvedAgentId && resolvedAgentId !== FS_AGENT_ID && alterInhalt !== undefined) {
-    pruefeFehlermusterNebenlaeufig(geaenderterAbschnitt(alterInhalt, newContent), resolvedAgentId, filePath);
-    // P15-T17: Signatur-Muster synchron auf den geaenderten Zeilen (geschrieben wird trotzdem).
-    befunde = await befundeNachDemSchreiben(project, filePath, alterInhalt, newContent, resolvedAgentId,
-      versionIdVorher ?? null, syntax.hinweise);
-  }
+    // Geprueft wird nur der geaenderte Abschnitt, nicht die ganze Datei. Fehlt die
+    // Snapshot-Zeile, war der Inhalt identisch — dann gibt es nichts zu pruefen.
+    let befunde: FehlerBefund[] = [];
+    if (resolvedAgentId && resolvedAgentId !== FS_AGENT_ID && alterInhalt !== undefined) {
+      pruefeFehlermusterNebenlaeufig(geaenderterAbschnitt(alterInhalt, newContent), resolvedAgentId, filePath);
+      // P15-T17: Signatur-Muster synchron auf den geaenderten Zeilen (geschrieben wird trotzdem).
+      befunde = await befundeNachDemSchreiben(project, filePath, alterInhalt, newContent, resolvedAgentId,
+        versionIdVorher ?? null, syntax.hinweise);
+    }
 
-  enqueueParseAndEmbed(project, filePath);
+    enqueueParseAndEmbed(project, filePath);
 
-  const released_reservations = batchId === undefined && resolvedAgentId
-    ? await releasePlanlessReservationsAfterSingleWrite(project, resolvedAgentId)
-    : [];
-  return {
-    ...(warnings?.length ? { warnings } : {}),
-    ...(befunde.length ? { befunde } : {}),
-    ...(released_reservations.length ? { released_reservations } : {}),
-  };
+    const released_reservations = !transaktion && batchId === undefined && resolvedAgentId
+      ? await releasePlanlessReservationsAfterSingleWrite(project, resolvedAgentId)
+      : [];
+    return {
+      ...(warnings?.length ? { warnings } : {}),
+      ...(befunde.length ? { befunde } : {}),
+      ...(released_reservations.length ? { released_reservations } : {}),
+    };
+  });
 }
 
 async function releasePlanlessReservationsAfterSingleWrite(project: string, agentId: string) {
@@ -1051,11 +1076,10 @@ export async function snapshotFileVersion(
  */
 export async function softDeleteFile(
   project: string,
-  filePath: string
+  filePath: string,
+  client: Pick<PoolClient, 'query'> = getPool(),
 ): Promise<void> {
-  const pool = getPool();
-
-  await pool.query(
+  await client.query(
     `UPDATE code_files
      SET deleted_at = NOW()
      WHERE project = $1 AND file_path = $2`,

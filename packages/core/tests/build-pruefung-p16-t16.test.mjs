@@ -51,7 +51,7 @@ const check = async (name, fn) => { await fn(); ok++; console.log('OK ' + name);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // ─── Fixture: Monorepo mit a -> b, unabhaengigem c ────────────────────────────────────────────────────────────
-const TSCONFIG = JSON.stringify({ compilerOptions: { strict: true, rootDir: 'src', outDir: 'dist', module: 'NodeNext' }, include: ['src'] });
+const TSCONFIG = JSON.stringify({ compilerOptions: { strict: true, allowJs: true, rootDir: 'src', outDir: 'dist', module: 'NodeNext' }, include: ['src'] });
 const B_GUT = 'export function f(a: number): number { return a; }\n';
 const B_ZWEI = 'export function f(a: number, b: number): number { return a + b; }\n';
 const A_GUT = "import { f } from '@bp/b';\nexport const x: number = f(1);\nconst y = alt; // ALTFEHLER\n";
@@ -61,6 +61,9 @@ const FIXTURE = {
   'packages/b/package.json': '{"name":"@bp/b","type":"module","main":"dist/index.js","types":"dist/index.d.ts"}',
   'packages/b/tsconfig.json': TSCONFIG,
   'packages/b/src/index.ts': B_GUT,
+  'packages/b/src/helper.js': 'export const js = 1;\n',
+  'packages/b/src/helper.mjs': 'export const mjs = 2;\n',
+  'packages/b/src/helper.cjs': 'exports.cjs = 3;\n',
   'packages/a/package.json': '{"name":"@bp/a","type":"module","dependencies":{"@bp/b":"workspace:*"}}',
   'packages/a/tsconfig.json': TSCONFIG,
   'packages/a/src/index.ts': A_GUT,
@@ -188,6 +191,7 @@ try {
     assert.equal(bp.istBuildRelevant('docs/readme.md'), false);
     assert.equal(bp.istBuildRelevant('packages/a/tsconfig.base.json'), true);
     assert.equal(bp.istBuildRelevant('x/package.json'), true);
+    for (const ext of ['js', 'mjs', 'cjs']) assert.equal(bp.istBuildRelevant(`packages/b/src/helper.${ext}`), true);
   });
 
   // ─── Rechte und Validierung ────────────────────────────────────────────────────────────────────────────────
@@ -271,7 +275,11 @@ try {
     assert.deepEqual(wrapperA.compilerOptions.paths['@bp/b/*'], ['@@WURZEL@@/packages/b/src/*']);
     assert.equal(wrapperA.compilerOptions.skipLibCheck, true);
     assert.equal(wrapperA.compilerOptions.composite, false);
-    assert.equal(auftrag.dateien.some((d) => d.pfad === 'docs/readme.md'), false, 'nur TS/Konfig');
+    assert.equal(auftrag.dateien.some((d) => d.pfad === 'docs/readme.md'), false, 'nur Quellen und Konfiguration');
+    for (const ext of ['js', 'mjs', 'cjs']) {
+      const pfad = `packages/b/src/helper.${ext}`;
+      assert.equal(auftrag.dateien.find(d => d.pfad === pfad)?.inhalt, FIXTURE[pfad]);
+    }
     assert.ok(auftrag.heap_mb >= 128 && auftrag.zeitlimit_ms === 300000, JSON.stringify({ h: auftrag.heap_mb, z: auftrag.zeitlimit_ms }));
     fake.freigeben();
   });

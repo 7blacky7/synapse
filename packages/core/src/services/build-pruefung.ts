@@ -235,10 +235,10 @@ export function registriereBuildPruefer(a: BuildPrueferAnbindung | null): void {
 // ─── Hilfen ─────────────────────────────────────────────────────────────────────────────────────────────────────
 
 const sha = (s: string): string => createHash('sha256').update(s).digest('hex');
-const TS_DATEI = /\.(?:ts|tsx|mts|cts)$/;
+const TS_DATEI = /\.(ts|tsx|mts|cts|js|mjs|cjs)$/;
 // P16-T22: das Lockfile der Wurzel bestimmt den Typen-Bestand (build-typen.ts) und gilt wie eine gemeinsame Konfig.
 const KONFIG_DATEI = /(?:^|\/)(?:package\.json|tsconfig[^/]*\.json)$|^(?:pnpm-lock\.yaml|package-lock\.json)$/;
-/** Dateien, deren Aenderung eine Build-Pruefung ausloest (TypeScript-Quellen, package.json, tsconfig*.json, Lockfile). */
+/** Dateien, deren Änderung eine TypeScript-Build-Prüfung auslöst (Quellen und Konfiguration). */
 export const istBuildRelevant = (p: string): boolean => TS_DATEI.test(p) || KONFIG_DATEI.test(p);
 const WRAPPER_NAME = 'tsconfig.synapse-build.json';
 const WURZEL = '@@WURZEL@@';
@@ -476,14 +476,14 @@ export async function synchronisiereBuildBudget(frisch = false): Promise<boolean
 
 // ─── Schnappschuss, Pakete, Projekte ─────────────────────────────────────────────────────────────────────────────
 
-/** TS-Quellen + package.json + tsconfig*.json des Projekts aus PG (ohne node_modules), dazu das Lockfile der Wurzel. */
+/** TypeScript- und JavaScript-Quellen, Paket- und TS-Konfiguration aus PG sowie das Lockfile der Wurzel. */
 async function ladeQuellen(project: string): Promise<Map<string, string>> {
   const rows = (await getPool().query<{ file_path: string; content: string }>(
     `SELECT file_path, content FROM code_files
       WHERE project = $1 AND deleted_at IS NULL AND ignored = false AND content IS NOT NULL
         AND (file_path ~ $2 OR file_path ~ $3 OR file_path = ANY($5::text[])) AND file_path !~ $4
       ORDER BY file_path`,
-    [project, '\\.(ts|tsx|mts|cts)$', '(^|/)(package\\.json|tsconfig[^/]*\\.json)$', '(^|/)node_modules/', [...TYPEN_LOCKFILES]],
+    [project, TS_DATEI.source, '(^|/)(package\\.json|tsconfig[^/]*\\.json)$', '(^|/)node_modules/', [...TYPEN_LOCKFILES]],
   )).rows;
   return new Map(rows.map((r) => [r.file_path, r.content]));
 }

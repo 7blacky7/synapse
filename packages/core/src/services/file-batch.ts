@@ -52,7 +52,7 @@ import {
   softDeleteFile,
   getFileContentFromPg,
 } from './code-write.js';
-import type { BatchEdit } from './code-write.js';
+import type { BatchEdit, DateiSchreibTransaktion } from './code-write.js';
 import { enqueueParseAndEmbed } from './code.js';
 import { entmaskiereSensibleDatei, envHinweiseFuerBatch, istMaskierteDatei, maskiereDatei, maskiereEnvDiff, maskiereEnvOp, schwaerzeEnvWerteInAntwort } from './env-maske.js';
 import { performance } from 'node:perf_hooks';
@@ -6224,11 +6224,18 @@ async function commitBatchOnce(args: {
  * commit sieht 'committed'. Hat sich der Plan zwischen Laden und Sperre geaendert,
  * beginnt der commit neu (Routing wird neu entschieden).
  */
+type LegacyCommitTransaktion = DateiSchreibTransaktion & { committedAt?: string };
+
 async function commitLegacyLocked(
   args: { plan_id: string; agent_id?: string; task_id?: string; agent_note?: string; auto_commit?: boolean },
   plan: FileBatchPlanRow,
 ): Promise<CommitBatchResult> {
   const lockClient = await getPool().connect();
+  const transaktion: LegacyCommitTransaktion = { client: lockClient, nachCommit: [] };
+  let result: CommitBatchResult | null = null;
+  let commitVersucht = false;
+  let commitFehler: unknown;
+  let verbindungVerwerfen = false;
   try {
     await lockClient.query('BEGIN');
     const locked = await lockClient.query<{ status: FileBatchStatus; ops_count: number; ops: FileBatchOp[]; expected_hashes: Record<string,string> }>(
@@ -6238,33 +6245,69 @@ async function commitLegacyLocked(
     const row = locked.rows[0];
     if (!row || row.status !== 'open' || Number(row.ops_count) !== plan.ops.length || JSON.stringify([row.ops,row.expected_hashes]) !== JSON.stringify([plan.ops,plan.expected_hashes])) {
       await lockClient.query('ROLLBACK');
-      lockClient.release();
-      return commitBatchOnce(args);
+    } else {
+      await lockFilesForPlanning(lockClient, plan.project, Object.keys(plan.expected_hashes));
+      result = await commitLegacyBody(args, plan, transaktion);
+      commitVersucht = true;
+      const abschluss = await lockClient.query('COMMIT');
+      if (abschluss.command === 'ROLLBACK') throw new Error('Datenbank hat den Commit zurückgerollt');
     }
-    await lockFilesForPlanning(lockClient, plan.project, Object.keys(plan.expected_hashes));
-    const result = await commitLegacyBody(args, plan, lockClient);
-    await lockClient.query('COMMIT'); notifyPlanChange();
-    lockClient.release();
-    return result;
   } catch (error) {
-    await lockClient.query('ROLLBACK').catch(() => {});
-    lockClient.release();
-    throw error;
+    if (commitVersucht) {
+      verbindungVerwerfen = true;
+      commitFehler = error;
+    } else {
+      await lockClient.query('ROLLBACK').catch(() => { verbindungVerwerfen = true; });
+      throw error;
+    }
+  } finally {
+    lockClient.release(verbindungVerwerfen);
   }
+
+  if (!result) return commitBatchOnce(args);
+  if (verbindungVerwerfen) {
+    // Der Server kann COMMIT ausgeführt haben, bevor die Verbindung abbrach.
+    // Nur der in dieser Transaktion gesetzte Zeitstempel bestätigt unser Ergebnis.
+    const bestaetigt = result.success && transaktion.committedAt !== undefined &&
+      await getPool().query(
+        `SELECT 1 FROM file_batch_plans
+          WHERE id = $1::bigint AND project = $2 AND status = 'committed' AND committed_at = $3::timestamptz`,
+        [plan.id, plan.project, transaktion.committedAt],
+      ).then((r: { rowCount: number | null }) => r.rowCount === 1, () => false);
+    if (!bestaetigt) {
+      throw new Error(`Commit für Plan ${plan.id} konnte nicht bestätigt werden. Erst files(plan_status) prüfen.`, { cause: commitFehler });
+    }
+  }
+
+  notifyPlanChange();
+  for (const arbeit of transaktion.nachCommit) {
+    try { await arbeit(); }
+    catch (error) { console.error('[file-batch] Nacharbeit nach Commit fehlgeschlagen:', plan.id, (error as Error).message); }
+  }
+  return result;
 }
 
 async function commitLegacyBody(
   args: { plan_id: string; agent_id?: string; task_id?: string; agent_note?: string; auto_commit?: boolean },
   plan: FileBatchPlanRow,
-  lockClient: PoolClient,
+  transaktion: LegacyCommitTransaktion,
 ): Promise<CommitBatchResult> {
-  const pool = getPool();
+  const lockClient = transaktion.client;
 
   // Konsistenz-Check: Hash der Datei jetzt = expected_hash zum Plan-Zeitpunkt?
   const conflicts: CommitConflictDetail[] = [];
+  const aktuelleDateien = await lockClient.query<{ file_path: string; content: string | null }>(
+    `SELECT file_path, content FROM code_files
+      WHERE project = $1 AND file_path = ANY($2::text[]) AND deleted_at IS NULL
+      ORDER BY file_path FOR UPDATE`,
+    [plan.project, Object.keys(plan.expected_hashes)],
+  );
+  const aktuelleInhalte = new Map<string, string | null>(
+    aktuelleDateien.rows.map((row: { file_path: string; content: string | null }) => [row.file_path, row.content]),
+  );
   const currentBuffers = new Map<string, string>();
   for (const [filePath, expectedHash] of Object.entries(plan.expected_hashes)) {
-    const fileResult = await getFileContentFromPg(plan.project, filePath);
+    const fileResult = aktuelleInhalte.get(filePath) ?? null;
     const actualContent = fileResult ?? '';
     const actualHash = contentHash(actualContent);
     currentBuffers.set(filePath, actualContent);
@@ -6357,19 +6400,21 @@ async function commitLegacyBody(
         continue;
       }
       // softDelete + Marker-Snapshot mit ALTEM Inhalt fuer restore_batch.
-      await softDeleteFile(plan.project, filePath);
+      await softDeleteFile(plan.project, filePath, lockClient);
       const oldContent = currentBuffers.get(filePath) ?? '';
       const oldSize = Buffer.byteLength(oldContent, 'utf8');
-      const marker = await pool.query<{ id: string }>(
+      const marker = await lockClient.query<{ id: string }>(
         `INSERT INTO file_versions (project, file_path, content, content_hash, edit_action, agent_id, batch_id, size_bytes, reason, task_id, author_identity_id)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, ${fileIdentitySql(aktuelleAgentIdentityId(plan.project,args.agent_id))}) RETURNING id::text AS id`,
         [plan.project, filePath, oldContent, contentHash(oldContent), `batch:${args.plan_id}:delete`, resolveAgentId(args.agent_id), batchIdSafe ?? null, oldSize, effectiveReason ?? null, effectiveTaskId ?? null],
       );
-      for (const row of marker.rows) merkeFileTaskVersion({ id: row.id, file_path: filePath, task_id: effectiveTaskId ?? null });
+      for (const row of marker.rows) transaktion.nachCommit.push(() => {
+        merkeFileTaskVersion({ id: row.id, file_path: filePath, task_id: effectiveTaskId ?? null });
+      });
       writtenFiles.push({ file_path: filePath, size: 0, hash: EMPTY_CONTENT_HASH, created: false, deleted: true });
     } else if (!existedBefore) {
       // Datei wurde in dieser Batch erstellt (create | move-target | copy-target).
-      await createFileInPg(plan.project, filePath, buf.finalContent, args.agent_id, effectiveReason, batchIdSafe, `batch:${args.plan_id}:create`, effectiveTaskId ? { task_id: effectiveTaskId } : undefined);
+      await createFileInPg(plan.project, filePath, buf.finalContent, args.agent_id, effectiveReason, batchIdSafe, `batch:${args.plan_id}:create`, effectiveTaskId ? { task_id: effectiveTaskId } : undefined, undefined, transaktion);
       writtenFiles.push({
         file_path: filePath,
         size: Buffer.byteLength(buf.finalContent, 'utf8'),
@@ -6378,7 +6423,7 @@ async function commitLegacyBody(
       });
     } else if (buf.finalHash !== expectedHash) {
       // Bestehende Datei wurde im Plan editiert.
-      await updateFileInPg(plan.project, filePath, buf.finalContent, args.agent_id, `batch:${args.plan_id}`, batchIdSafe, effectiveReason, effectiveTaskId ? { task_id: effectiveTaskId } : undefined);
+      await updateFileInPg(plan.project, filePath, buf.finalContent, args.agent_id, `batch:${args.plan_id}`, batchIdSafe, effectiveReason, effectiveTaskId ? { task_id: effectiveTaskId } : undefined, undefined, transaktion);
       writtenFiles.push({
         file_path: filePath,
         size: Buffer.byteLength(buf.finalContent, 'utf8'),
@@ -6393,7 +6438,7 @@ async function commitLegacyBody(
 
   // IDEA-6: agent_note auf alle in dieser Batch geschriebenen file_versions-Rows propagieren.
   if (args.agent_note && batchIdSafe !== undefined) {
-    await pool.query(
+    await lockClient.query(
       `UPDATE file_versions SET agent_note = $1 WHERE batch_id = $2`,
       [args.agent_note, batchIdSafe],
     );
@@ -6401,9 +6446,9 @@ async function commitLegacyBody(
 
   // clock_timestamp statt NOW(): NOW() waere der Beginn der Sperr-Transaktion, bei grossen
   // Dateien Sekunden frueher — reservation_release vergleicht released_at mit committed_at.
-  await lockClient.query(
+  const abgeschlossen = await lockClient.query<{ committed_at: string }>(
     `UPDATE file_batch_plans SET status = 'committed', ${args.auto_commit === true ? 'auto_commit = true, ' : ''}committed_at = clock_timestamp(), committed_by_identity_id=${fileIdentitySql(aktuelleAgentIdentityId(plan.project,args.agent_id))},
-            reason = CONCAT_WS(' ', reason, $2::text), previews = $3::jsonb WHERE id = $1`,
+            reason = CONCAT_WS(' ', reason, $2::text), previews = $3::jsonb WHERE id = $1 RETURNING committed_at::text AS committed_at`,
     [
       args.plan_id,
       `[committed von ${resolveAgentId(args.agent_id) ?? 'unbekannt'}]`,
@@ -6418,10 +6463,11 @@ async function commitLegacyBody(
       )),
     ],
   );
+  transaktion.committedAt = abgeschlossen.rows[0]?.committed_at;
+  if (!transaktion.committedAt) throw new Error(`Commit-Status für Plan ${plan.id} fehlt`);
   const commitCaller = resolveAgentId(args.agent_id);
   const reservationTransfers = await rebaseCommitAuthorReservations(lockClient, plan, commitCaller);
   await notifyPlanCommitted(lockClient, plan, commitCaller, reservationTransfers);
-  await lockClient.query('COMMIT'); notifyPlanChange();
   const legacyParticipants = [...new Set([
     plan.owner_identity_id ? null : plan.owner_agent_id,
     ...plan.ops.filter(op=>!op.author_identity_id).map((op) => op.agent_id),
@@ -6431,7 +6477,7 @@ async function commitLegacyBody(
   if (legacyPaths.length > 0 && legacyParticipants.length > 0) {
     // released_at = committed_at des Plans und plan_id = Plan: reservation_release
     // erkennt die Freigabe danach eindeutig als already_released (reason "commit").
-    legacyReleased = (await pool.query<{ agent_id: string; file_path: string }>(
+    legacyReleased = (await lockClient.query<{ agent_id: string; file_path: string }>(
       `UPDATE file_reservations
           SET released_at = COALESCE((SELECT committed_at FROM file_batch_plans WHERE id = $4::bigint), NOW()),
               plan_id = COALESCE(plan_id, $4::bigint)
@@ -6442,18 +6488,17 @@ async function commitLegacyBody(
       [plan.project, legacyPaths, legacyParticipants, args.plan_id, [...reservationTransfers.keys()].filter(x=>!x.startsWith('identity:')).map(eventName)],
     )).rows;
   }
-  const ownPlanlessReleased = (await pool.query<{ agent_id: string; file_path: string }>(
+  const ownPlanlessReleased = (await lockClient.query<{ agent_id: string; file_path: string }>(
     `UPDATE file_reservations SET released_at = NOW()
       WHERE project = $1 AND ${fileCallerSql('agent_id','NULL::text','$2')} AND plan_id IS NULL AND released_at IS NULL
       RETURNING agent_id, file_path`,
     [plan.project, resolveAgentId(args.agent_id)],
   )).rows.map((reservation) => ({ ...reservation, reason: 'freigegeben nach eigenem Commit' }));
   legacyReleased.push(...ownPlanlessReleased);
-  legacyReleased.push(...await releaseIdentityCommitReservations(pool,plan.project,args.plan_id,legacyPaths,planIdentityIds(plan),[...reservationTransfers.keys()],aktuelleAgentIdentityId(plan.project,commitCaller)));
-  if (legacyReleased.length > 0) {
-    notifyPlanChange();
+  legacyReleased.push(...await releaseIdentityCommitReservations(lockClient,plan.project,args.plan_id,legacyPaths,planIdentityIds(plan),[...reservationTransfers.keys()],aktuelleAgentIdentityId(plan.project,commitCaller)));
+  if (legacyReleased.length > 0) transaktion.nachCommit.push(async () => {
     await replanUnblockedReservationWaits(plan.project, legacyReleased.map((r) => r.file_path));
-  }
+  });
 
   return {
     success: true,
