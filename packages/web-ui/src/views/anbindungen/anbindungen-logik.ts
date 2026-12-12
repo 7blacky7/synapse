@@ -10,6 +10,8 @@ export interface AnbindungContainer {
 export interface AnbindungModell {
   modell: string; name: string; kontext: number | null; preis_ein: number | null; preis_aus: number | null;
   frei: boolean; quelle: string; eintrag: boolean | null; waehlbar: boolean; grund_code: string | null; abhilfe: string | null;
+  /** Modellimport (P30-T4): seit wann der Anbieter das Modell nicht mehr listet; neu = beim letzten Import hinzugekommen. Fehlt bei aelteren Servern. */
+  anbieter_fehlt_seit?: string | null; neu?: boolean;
 }
 export interface AnbindungAnbieter {
   id: string; art: 'cli' | 'api'; name: string; eintrag: boolean | null; anmeldung: string; grund_code: string | null; stand: string | null;
@@ -106,7 +108,7 @@ export function abgleichHinweise(a: AbgleichStand | null, anbieter: string): str
   if (!z) return [];
   return [
     ...(z.status === 'fehler' ? ['Abgleich fehlgeschlagen: ' + (z.fehler ?? 'unbekannt')] : []),
-    ...(z.fehlen.length ? ['Beim Anbieter nicht mehr gelistet: ' + z.fehlen.join(', ')] : []),
+    ...(z.fehlen.length ? ['Beim Anbieter nicht mehr gelistet: ' + z.fehlen.slice(0, 4).join(', ') + (z.fehlen.length > 4 ? ' … (+' + (z.fehlen.length - 4) + ' weitere, siehe Modellliste)' : '')] : []),
     ...(z.neu.length ? ['Neu beim Anbieter: ' + z.neu.slice(0, 4).join(', ') + (z.neu.length > 4 ? ' …' : '')] : []),
   ];
 }

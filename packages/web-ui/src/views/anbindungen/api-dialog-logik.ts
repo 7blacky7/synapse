@@ -60,3 +60,25 @@ export function schluesselWarnung(s: SchluesselStand | null): string | null {
 }
 
 export const SCHLUESSEL_EINGABE_TEXT = 'Schlüsseleingabe in der Oberfläche';
+
+/** Stand „angebunden“ je Anbieter: true/false = bekannt, 'laedt' = Abruf läuft, 'fehler' = Abruf gescheitert oder Stand fehlt. */
+export type AngebundenStand = boolean | 'laedt' | 'fehler';
+/** anbieter = ohne Schlüssel (wählbar); fehler = Stand nicht lesbar (nur dieser Anbieter bekommt einen Hinweis, der Rest bleibt wählbar). */
+export interface HinzufuegenListe<T> { status: 'laedt' | 'bereit'; anbieter: T[]; fehler: T[] }
+
+/**
+ * Liste für „API hinzufügen“: nur Anbieter mit Schlüsseleingabe in der Oberfläche (Anthropic, Venice) OHNE Schlüssel; Anbieter, deren
+ * Schlüssel nur aus der Server-Umgebung kommt, erscheinen hier nie (nur über „Einstellungen“). Erst nach geladenem Stand: solange ein
+ * Stand lädt, ist die Liste leer und der Status 'laedt'; fehlt ein Stand oder ist der Abruf gescheitert, steht NUR dieser Anbieter in `fehler`
+ * (Hinweis statt falscher Auswahl), die übrigen bleiben wählbar.
+ */
+export function hinzufuegenListe<T extends { id: string }>(liste: readonly T[], angebunden: Readonly<Record<string, AngebundenStand>>): HinzufuegenListe<T> {
+  const kandidaten = liste.filter((a) => API_ANBIETER_INFO[a.id]?.art === 'oberflaeche');
+  const stand = (a: T): AngebundenStand => angebunden[a.id] ?? 'fehler';
+  if (kandidaten.some((a) => stand(a) === 'laedt')) return { status: 'laedt', anbieter: [], fehler: [] };
+  return {
+    status: 'bereit',
+    anbieter: sortiereApiAnbieter(kandidaten.filter((a) => stand(a) === false)),
+    fehler: sortiereApiAnbieter(kandidaten.filter((a) => stand(a) === 'fehler')),
+  };
+}

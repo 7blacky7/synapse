@@ -11,11 +11,12 @@ import { apiFetch } from '../../api/auth';
 import { ladeVeniceKey, sendeVeniceKey, testeVeniceKey } from '../../api/anbindungen';
 import { apiKeyFormOk, apiKeyTestText, type ApiKeyStand, type ApiKeyTest } from '../../components/api-budget-logik';
 import { veniceKeyFormOk, veniceKeyTestText, type VeniceKeyStand } from './venice-key-logik';
-import { API_ANBIETER_INFO, sortiereApiAnbieter, type ApiAnbieterInfo } from './api-dialog-logik';
+import { API_ANBIETER_INFO, hinzufuegenListe, sortiereApiAnbieter, type AngebundenStand, type ApiAnbieterInfo } from './api-dialog-logik';
 import type { AnbindungAnbieter } from './anbindungen-logik';
 import './api-dialog.css';
 
-type Senden = (pfad: string, methode: string, body: Record<string, unknown>, erfolg: string) => Promise<boolean>;
+/** Liefert null bei Erfolg, sonst den Fehlertext (wird im Dialog angezeigt). */
+type Senden = (pfad: string, methode: string, body: Record<string, unknown>, erfolg: string) => Promise<string | null>;
 type Ton = 'ok' | 'warn' | 'aus';
 interface Rueckmeldung { ton: 'ok' | 'fehler'; text: string }
 
@@ -35,8 +36,8 @@ function statusVon(info: ApiAnbieterInfo, s: Stand | null, anmeldung: string): {
   return { text: 'Verbunden', ton: 'ok' };
 }
 
-function Schluesselbereich({ info, stand, anmeldung, formOk, speichern, testen, entfernen, eingabeSchalten, erweitert }: {
-  info: ApiAnbieterInfo; stand: Stand | null; anmeldung: string;
+function Schluesselbereich({ info, stand, anmeldung, ladefehler, formOk, speichern, testen, entfernen, eingabeSchalten, erweitert }: {
+  info: ApiAnbieterInfo; stand: Stand | null; anmeldung: string; ladefehler?: boolean;
   formOk: (v: string) => boolean;
   speichern: (key: string) => Promise<string | null>;
   testen: () => Promise<Rueckmeldung>;
@@ -63,7 +64,11 @@ function Schluesselbereich({ info, stand, anmeldung, formOk, speichern, testen, 
       <p className="ad2-klein">Ändern auf dem Server über die Variable <code>{info.env}</code>.</p>
     </div>;
   }
-  if (!stand) return <div className="ad2-inhalt"><p className="ad2-klein">Stand wird gelesen …</p></div>;
+  if (!stand) {
+    return <div className="ad2-inhalt">{ladefehler
+      ? <p className="ad2-rueck fehler" role="alert">Der Schlüsselstand konnte nicht gelesen werden. Bitte später erneut versuchen.</p>
+      : <p className="ad2-klein">Stand wird gelesen …</p>}</div>;
+  }
 
   const gueltig = formOk(wert.trim());
   const speichernKnopf = async () => {
@@ -118,14 +123,16 @@ function Schluesselbereich({ info, stand, anmeldung, formOk, speichern, testen, 
 
 function Workspace({ k, senden }: { k: ApiKeyStand; senden: Senden }) {
   const [ws, setWs] = useState('');
+  const [rueck, setRueck] = useState<Rueckmeldung | null>(null);
   const ok = /^wrkspc_[A-Za-z0-9_-]{4,200}$/.test(ws.trim());
   if (!k.schalter.aktiv || k.workspace_quelle === undefined) return null;
   return <div className="ad2-reihe ad2-spalte">
     <span>Workspace-ID <small>({k.workspace_quelle === 'webui' ? 'hier eingetragen' : k.workspace_quelle === 'env' ? 'aus der Server-Umgebung' : 'nicht gesetzt'}) – nur für Schlüssel ohne eigenen Workspace</small></span>
-    <form className="ad2-eingabe" onSubmit={(e) => { e.preventDefault(); if (ok) void senden('/api/main-agent/api/key/workspace', 'PUT', { workspace_id: ws.trim() }, 'Workspace-ID gespeichert.').then((r) => { if (r) setWs(''); }); }}>
-      <input type="text" autoComplete="off" spellCheck={false} aria-label="Anthropic-Workspace-ID" placeholder="wrkspc_…" value={ws} onChange={(e) => setWs(e.target.value)} />
+    <form className="ad2-eingabe" onSubmit={(e) => { e.preventDefault(); if (ok) void senden('/api/main-agent/api/key/workspace', 'PUT', { workspace_id: ws.trim() }, 'Workspace-ID gespeichert.').then((r) => { if (r === null) { setWs(''); setRueck({ ton: 'ok', text: 'Workspace-ID gespeichert.' }); } else setRueck({ ton: 'fehler', text: r }); }); }}>
+      <input type="text" autoComplete="off" spellCheck={false} aria-label="Anthropic-Workspace-ID" placeholder="wrkspc_…" value={ws} onChange={(e) => { setWs(e.target.value); setRueck(null); }} />
       <button type="submit" className="ad2-zweit" disabled={!ok}>Speichern</button>
     </form>
+    {rueck && <p className={'ad2-rueck ' + rueck.ton} role="status">{rueck.text}</p>}
   </div>;
 }
 
@@ -134,17 +141,17 @@ function Workspace({ k, senden }: { k: ApiKeyStand; senden: Senden }) {
  * modus 'einstellungen': genau ein Anbieter (nur), sofort offen, ohne Akkordeon-Kopf.
  */
 export function ApiDialog({ anbieter, apiKey, senden, onGeaendert, modus = 'hinzufuegen', nur, onFertig }: {
-  anbieter: AnbindungAnbieter[]; apiKey: ApiKeyStand | null; busy: boolean; meldung: string; senden: Senden; onGeaendert?: () => void;
+  anbieter: AnbindungAnbieter[]; apiKey: ApiKeyStand | null; senden: Senden; onGeaendert?: () => void;
   modus?: 'hinzufuegen' | 'einstellungen'; nur?: string; onFertig?: (name: string) => void;
 }) {
   const [offen, setOffen] = useState<string | null>(modus === 'einstellungen' ? (nur ?? null) : null);
   const [venice, setVenice] = useState<VeniceKeyStand | null>(null);
-  const ladeVenice = useCallback(async () => { try { setVenice((await ladeVeniceKey()).venice_key); } catch { /* Stand bleibt leer */ } }, []);
+  const [veniceFehler, setVeniceFehler] = useState(false);
+  const ladeVenice = useCallback(async () => { try { setVenice((await ladeVeniceKey()).venice_key); setVeniceFehler(false); } catch { setVeniceFehler(true); } }, []);
   useEffect(() => { void ladeVenice(); }, [ladeVenice]);
 
-  /** senden() liefert true/false; fuer den Bereich brauchen wir eine Fehlermeldung oder null. */
-  const sende = async (pfad: string, methode: string, body: Record<string, unknown>, erfolg: string): Promise<string | null> =>
-    (await senden(pfad, methode, body, erfolg)) ? null : 'Aktion fehlgeschlagen – Details in der Meldung unten.';
+  /** senden() liefert null bei Erfolg, sonst den echten Fehlertext; der Bereich zeigt ihn direkt im Dialog. */
+  const sende = (pfad: string, methode: string, body: Record<string, unknown>, erfolg: string): Promise<string | null> => senden(pfad, methode, body, erfolg);
   const veniceTue = async (f: () => Promise<unknown>): Promise<string | null> => {
     try { await f(); await ladeVenice(); onGeaendert?.(); return null; } catch (e) { return text(e); }
   };
@@ -160,17 +167,21 @@ export function ApiDialog({ anbieter, apiKey, senden, onGeaendert, modus = 'hinz
   const eingabeSchalten = (an: boolean) => sende('/api/main-agent/api/key/schalter', 'PUT', { aktiv: an }, an ? 'Eingabe eingeschaltet.' : 'Eingabe ausgeschaltet.')
     .then(async (r) => { await ladeVenice(); return r; });
 
-  const angebunden = (a: AnbindungAnbieter) => a.id === 'anthropic-api' ? !!anthropicStand?.vorhanden
-    : a.id === 'venice-api' ? !!veniceStand?.vorhanden : a.anmeldung === 'authenticated';
-  const liste = sortiereApiAnbieter(anbieter).filter((a) => modus === 'einstellungen' ? a.id === nur : !angebunden(a));
+  const staende: Record<string, AngebundenStand> = {
+    'anthropic-api': anthropicStand ? anthropicStand.vorhanden : 'fehler',
+    'venice-api': veniceStand ? veniceStand.vorhanden : veniceFehler ? 'fehler' : 'laedt',
+  };
+  const hinzu = hinzufuegenListe<AnbindungAnbieter>(anbieter, staende);
+  const liste = modus === 'einstellungen' ? sortiereApiAnbieter(anbieter).filter((a) => a.id === nur) : hinzu.anbieter;
   /** Im Hinzufuegen-Modus: nach erfolgreichem Speichern melden, damit der Dialog schliesst. */
   const fertig = (name: string) => async (r: string | null): Promise<string | null> => { if (r === null && modus === 'hinzufuegen') onFertig?.(name); return r; };
 
-  if (modus === 'hinzufuegen' && liste.length === 0) {
-    return <div className="ad2"><p className="ad2-leer">Alle verfügbaren Anbieter sind bereits angebunden. Ändern kannst du sie über „Einstellungen“ in der Liste.</p></div>;
+  if (modus === 'hinzufuegen' && hinzu.status === 'laedt') return <div className="ad2"><p className="ad2-leer" role="status">Stand wird gelesen …</p></div>;
+  if (modus === 'hinzufuegen' && liste.length === 0 && hinzu.fehler.length === 0) {
+    return <div className="ad2"><p className="ad2-leer">Alle Anbieter mit Schlüsseleingabe sind bereits angebunden. Ändern kannst du sie über „Einstellungen“ in der Liste.</p></div>;
   }
   return <div className={'ad2' + (modus === 'einstellungen' ? ' ad2-einzeln' : '')} onKeyDown={(e) => { if (e.key === 'Escape' && offen && modus === 'hinzufuegen') { e.stopPropagation(); setOffen(null); } }}>
-    {modus === 'hinzufuegen' && <p className="ad2-hinweis">Wähle einen Anbieter und hinterlege seinen Schlüssel.</p>}
+    {modus === 'hinzufuegen' && hinzu.fehler.map((a) => <p key={'fehler-' + a.id} className="ad2-leer ad2-warn" role="alert">{API_ANBIETER_INFO[a.id]?.name ?? a.name}: Der Schlüsselstand konnte nicht gelesen werden.</p>)}
     {liste.map((a) => {
       const info = API_ANBIETER_INFO[a.id] ?? { id: a.id, name: a.name, art: 'umgebung' as const, env: '', platzhalter: '' };
       const stand = a.id === 'anthropic-api' ? anthropicStand : a.id === 'venice-api' ? veniceStand : null;
@@ -186,7 +197,7 @@ export function ApiDialog({ anbieter, apiKey, senden, onGeaendert, modus = 'hinz
         <div id={'ad2-' + a.id} className="ad2-klappe" aria-hidden={!auf}>
           <div className="ad2-klappe-innen">
             {auf && (a.id === 'anthropic-api'
-              ? <Schluesselbereich info={info} stand={stand} anmeldung={a.anmeldung} formOk={apiKeyFormOk}
+              ? <Schluesselbereich info={info} stand={stand} anmeldung={a.anmeldung} ladefehler={!apiKey} formOk={apiKeyFormOk}
                   speichern={async (key) => fertig(info.name)(await sende('/api/main-agent/api/key', 'PUT', { key }, 'Schlüssel gespeichert.'))}
                   entfernen={() => sende('/api/main-agent/api/key', 'DELETE', {}, 'Schlüssel entfernt.')}
                   testen={async () => {
@@ -197,7 +208,7 @@ export function ApiDialog({ anbieter, apiKey, senden, onGeaendert, modus = 'hinz
                   eingabeSchalten={eingabeSchalten}
                   erweitert={apiKey ? <Workspace k={apiKey} senden={senden} /> : undefined} />
               : a.id === 'venice-api'
-                ? <Schluesselbereich info={info} stand={stand} anmeldung={a.anmeldung} formOk={veniceKeyFormOk}
+                ? <Schluesselbereich info={info} stand={stand} anmeldung={a.anmeldung} ladefehler={veniceFehler} formOk={veniceKeyFormOk}
                     speichern={async (key) => fertig(info.name)(await veniceTue(() => sendeVeniceKey('PUT', { key })))}
                     entfernen={() => veniceTue(() => sendeVeniceKey('DELETE', {}))}
                     testen={async () => { const t = (await testeVeniceKey()).test; return { ton: t.ok ? 'ok' : 'fehler', text: veniceKeyTestText(t) }; }}

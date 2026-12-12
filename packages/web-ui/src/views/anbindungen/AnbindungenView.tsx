@@ -18,6 +18,8 @@ import { VeniceKeyFeld } from './VeniceKeyFeld';
 import { CliKatalogAbschnitt } from './CliKatalogAbschnitt';
 import { ContainerDialog } from './ContainerDialog';
 import { ApiDialog } from './ApiDialog';
+import { ModellListe } from './ModellListe';
+import { PREIS_HINWEIS, preisStatus } from './modell-liste-logik';
 import './anbindungen.css';
 
 type Dialog = { art: 'container' } | { art: 'api'; nur?: string; name?: string } | { art: 'logs'; name: string; text: string } | { art: 'budget'; anbieter: string; name: string; betrag: string; zeitraum: string } | null;
@@ -36,6 +38,7 @@ export function AnbindungenView() {
   const [busy, setBusy] = useState(false);
   const [dialog, setDialog] = useState<Dialog>(null);
   const [preise, setPreise] = useState<Record<string, boolean>>({});
+  const [preiseAlle, setPreiseAlle] = useState<Record<string, boolean>>({});
 
   const laden = useCallback(async () => {
     try {
@@ -61,8 +64,12 @@ export function AnbindungenView() {
 
   const umschalten = (a: AnbindungAnbieter, m: AnbindungModell) => {
     const an = chipAn(m, stand?.freigabenWirken === true);
-    if (!an && a.art === 'api' && !window.confirm(m.modell + ' für den ganzen Account freischalten?\nKostenpflichtig: '
-      + usdText(m.preis_ein) + ' Eingabe / ' + usdText(m.preis_aus) + ' Ausgabe je 1 Mio. Tokens, begrenzt durch das API-Budget.')) return;
+    const preis = preisStatus(m, a.art);
+    const frage = preis !== 'ok'
+      ? m.modell + ' für den ganzen Account freischalten?\n' + PREIS_HINWEIS[preis] + '\nDie Freigabe wirkt erst, wenn ein Preis vorliegt.'
+      : m.modell + ' für den ganzen Account freischalten?\nKostenpflichtig: '
+        + usdText(m.preis_ein) + ' Eingabe / ' + usdText(m.preis_aus) + ' Ausgabe je 1 Mio. Tokens, begrenzt durch das API-Budget.';
+    if (!an && a.art === 'api' && !window.confirm(frage)) return;
     void tue(() => setzeFreigabe(a.id, m.modell, !an), m.name + (an ? ' gesperrt.' : ' freigeschaltet.'));
   };
   const logs = async (c: AnbindungContainer) => {
@@ -81,6 +88,13 @@ export function AnbindungenView() {
     const grenze = budgetEingabe(dialog.betrag);
     if (grenze === undefined) { setMeldung('Bitte einen Betrag ab 0,01 $ eingeben oder das Feld leeren.'); return; }
     if (await tue(() => setzeBudget(dialog.anbieter, grenze, dialog.zeitraum), grenze === null ? 'Anbieter-Budget entfernt.' : 'Anbieter-Budget gespeichert.')) setDialog(null);
+  };
+  /** Für den API-Dialog: null bei Erfolg, sonst der echte Fehlertext (der Dialog zeigt ihn selbst an). */
+  const sendeMitText = async (pfad: string, methode: string, body: Record<string, unknown>, erfolg: string): Promise<string | null> => {
+    setBusy(true); setMeldung('');
+    try { await sendeApiKey(pfad, methode, body); setMeldung(erfolg); await laden(); return null; }
+    catch (e) { const t = text(e); setMeldung(t); return t; }
+    finally { setBusy(false); }
   };
   const dialogTitel = dialog?.art === 'container' ? 'Container hinzufügen' : dialog?.art === 'api' ? (dialog.nur ? 'Einstellungen · ' + (dialog.name ?? '') : 'API hinzufügen')
     : dialog?.art === 'budget' ? 'Budget · ' + dialog.name : dialog?.art === 'logs' ? 'Logs · ' + dialog.name : '';
@@ -115,8 +129,7 @@ export function AnbindungenView() {
           {a.modelle.length > 0 && <button type="button" className="an-link" aria-expanded={!!preise[a.id]} onClick={() => setPreise((p) => ({ ...p, [a.id]: !p[a.id] }))}>{preise[a.id] ? '▾ Preise ausblenden' : '▸ Preise je Modell'}</button>}
         </div>
         <div className="an-chips">
-          {a.modelle.map((m) => <button key={m.modell} type="button" className={'an-chip' + (chipAn(m, stand.freigabenWirken) ? ' an' : '')} disabled={busy}
-            aria-pressed={chipAn(m, stand.freigabenWirken)} title={m.grund_code && m.abhilfe ? m.abhilfe : m.name} onClick={() => umschalten(a, m)}>{a.art === 'api' ? m.modell : m.name}</button>)}
+          <ModellListe anbieter={a} an={(m) => chipAn(m, stand.freigabenWirken)} busy={busy} umschalten={(m) => umschalten(a, m)} />
           {!a.modelle.length && <small>{a.grund_code ? 'Keine Modellliste: ' + a.grund_code.replace(/_/g, ' ') + '.' : 'Keine Modelle.'}</small>}
         </div>
         <div className="an-kosten">
@@ -132,8 +145,9 @@ export function AnbindungenView() {
       </div>
       {preise[a.id] && <div className="an-preise">
         <div className="an-preiszeile kopf"><span>Modell</span><span>Eingabe</span><span>Ausgabe</span><span>Kontext</span><span>Seit letztem Abgleich</span><span>Status</span></div>
-        {a.modelle.map((m) => <div key={m.modell} className="an-preiszeile"><span><b>{m.modell}</b></span><span>{usdText(m.preis_ein)}</span><span>{usdText(m.preis_aus)}</span>
+        {(preiseAlle[a.id] ? a.modelle : a.modelle.slice(0, 20)).map((m) => <div key={m.modell} className="an-preiszeile"><span><b>{m.modell}</b></span><span>{usdText(m.preis_ein)}</span><span>{usdText(m.preis_aus)}</span>
           <span>{kontextText(m.kontext)}</span><span className={'an-' + aenderungText(stand.abgleich, a.id, m.modell).richtung}>{aenderungText(stand.abgleich, a.id, m.modell).text}</span><span>{chipAn(m, stand.freigabenWirken) ? <em>frei</em> : 'gesperrt'}</span></div>)}
+        {!preiseAlle[a.id] && a.modelle.length > 20 && <button type="button" className="an-link" onClick={() => setPreiseAlle((p) => ({ ...p, [a.id]: true }))}>Alle {a.modelle.length} Modelle anzeigen</button>}
         <p>{a.art === 'cli' ? 'Im Abo ohne Einzelabrechnung; die CLI nennt keine Preise.' : 'Preise je 1 Mio. Tokens laut Modell-Registry. Abgerechnet wird über deinen Schlüssel.'}</p>
       </div>}
     </div>;
@@ -211,10 +225,10 @@ export function AnbindungenView() {
               <AgentRuntimeControl runtime="claude" compact />
               <AgentRuntimeControl runtime="codex" compact />
             </>)}
-          {dialog.art === 'api' && stand.containerAnsicht && <ApiDialog anbieter={gruppe('api')} apiKey={stand.apiKey} busy={busy} meldung={meldung}
+          {dialog.art === 'api' && stand.containerAnsicht && <ApiDialog anbieter={gruppe('api')} apiKey={stand.apiKey}
             modus={dialog.nur ? 'einstellungen' : 'hinzufuegen'} nur={dialog.nur}
             onFertig={(name) => { setDialog(null); setMeldung('API hinzugefügt: ' + name + '.'); void laden(); }}
-            senden={(pfad, methode, body, erfolg) => tue(() => sendeApiKey(pfad, methode, body), erfolg)} onGeaendert={() => void laden()} />}
+            senden={sendeMitText} onGeaendert={() => void laden()} />}
           {dialog.art === 'api' && !stand.containerAnsicht && <>
             <p>Die Schlüssel für Anthropic und Venice werden hier hinterlegt und verschlüsselt auf dem Server gespeichert, nie im Chat. OpenRouter und DeepSeek lesen ihren Schlüssel aus der Server-Umgebung (SYNAPSE_OPENROUTER_API_KEY, SYNAPSE_DEEPSEEK_API_KEY).</p>
             {gruppe('api').map((a) => <div key={a.id} className="an-apizeile"><span className="an-kuerzel">{KUERZEL[a.id]}</span><strong>{a.name}</strong><small>{a.anmeldung === 'authenticated' ? 'angebunden' : 'kein Schlüssel'}</small></div>)}

@@ -1,0 +1,22 @@
+/* Modellliste je Anbieter: Suche, Filter, mehr anzeigen. Nur Theme-Variablen, hell und dunkel, eckig. */
+.ml-wurzel{display:grid;gap:8px;width:100%}
+.ml-leiste{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.ml-suche{flex:1 1 220px;min-width:0;height:32px;padding:0 10px;border:1px solid var(--border);border-radius:0;background:var(--soft);color:var(--text);font:12px "IBM Plex Mono",monospace;transition:border-color .15s ease,box-shadow .15s ease}
+.ml-suche::placeholder{color:var(--faint)}
+.ml-suche:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}
+.ml-filter{display:flex;gap:4px;flex-wrap:wrap}
+.ml-knopf{height:32px;padding:0 10px;border:1px solid var(--border);border-radius:0;background:transparent;color:var(--muted);font:700 10px "IBM Plex Mono",monospace;letter-spacing:.04em;text-transform:uppercase;cursor:pointer;transition:border-color .15s ease,color .15s ease}
+.ml-knopf small{margin-left:4px;color:var(--faint);font-size:10px}
+.ml-knopf:hover{border-color:var(--muted);color:var(--text)}
+.ml-knopf.auf{border-color:var(--accent);color:var(--accent)}
+.ml-knopf:focus-visible,.ml-mehr:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.ml-zaehler{margin:0;color:var(--faint);font:10px "IBM Plex Mono",monospace}
+.ml-leer{margin:0;padding:10px 12px;border-left:3px solid var(--border);background:var(--soft);color:var(--muted);font-size:11px}
+.ml-chips{display:flex;flex-wrap:wrap;gap:6px}
+.ml-mehr{justify-self:start}
+.ml-marke{margin-left:6px;padding:1px 5px;border:1px solid currentColor;font:700 8px "IBM Plex Mono",monospace;font-style:normal;letter-spacing:.06em;text-transform:uppercase}
+.ml-marke.neu{color:var(--success)}
+.ml-marke.weg{color:var(--danger)}
+.ml-marke.preis{color:var(--warning)}
+.anbindungen-page .an-chip.weg{opacity:.65;border-style:dashed}
+@media (prefers-reduced-motion:reduce){.ml-suche,.ml-knopf{transition:none}}
