@@ -237,7 +237,8 @@ export async function verifyTotp(code: unknown, direkteQuelle: string, weg: Totp
       epoch: Math.floor(stand.zeit.getTime() / SECOND),
       epochTolerance: TOTP_TOLERANCE_SEC,
     }) : null;
-    const schritt = pruefung?.valid && 'timeStep' in pruefung ? pruefung.timeStep : null;
+    const zeitSchritt = pruefung?.valid && 'timeStep' in pruefung ? pruefung.timeStep : undefined;
+    const schritt = typeof zeitSchritt === 'number' && Number.isSafeInteger(zeitSchritt) ? zeitSchritt : null;
     const schonVerbraucht = schritt !== null && stand.letzter_zeitschritt !== null && schritt <= Number(stand.letzter_zeitschritt);
     if (schritt !== null && !schonVerbraucht) {
       await client.query(
