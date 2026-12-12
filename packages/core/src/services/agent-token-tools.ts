@@ -338,13 +338,6 @@ export async function mitAgentToolAufruf<T>(
     const zpAufrufer = zwangsPinAufrufer(kontext.principal);
     const zpProjekt = typeof kontext.args.project === 'string' && kontext.args.project ? kontext.args.project : kontext.principal?.project ?? null;
     const zpAktion = typeof kontext.args.action === 'string' ? kontext.args.action : undefined;
-    if (!kontext.antwort && tool === 'shell' && (zpAktion === 'exec' || !zpAktion) && kontext.principal &&
-        typeof kontext.args.command === 'string') {
-      const { pruefeShellBuildSperre } = await import('./shell-build-sperre.js');
-      const p = kontext.principal;
-      const pruefung = await pruefeShellBuildSperre({ project: p.project, identity_id: p.identitaet.id, agent_id: p.agent_id }, kontext.args.command);
-      if (pruefung.sperre) kontext.antwort = pruefung.sperre;
-    }
     if (!kontext.antwort) {
       // Pflicht-Tags an Memories nur User/Koordinator (sonst Selbst-Freischaltung per memory update/write/delete).
       const schutz = await pruefePflichtTagSchutz({ tool, action: zpAktion, args: kontext.args, project: zpProjekt,

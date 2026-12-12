@@ -11,6 +11,18 @@
           }
         ]
       }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "^mcp__(synapse(-direkt)?|synapsen[-_]api)__chat$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"$CLAUDE_PROJECT_DIR/packages/mcp-server/hooks/pre-synapse-onboarding.sh\" --anmeldung-merken",
+            "timeout": 5
+          }
+        ]
+      }
     ]
   }
 }

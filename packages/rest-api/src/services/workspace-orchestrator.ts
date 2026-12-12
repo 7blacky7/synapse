@@ -29,7 +29,7 @@ import type { ShellLage,ShellBestaetigung,ShellSicherungsAntwort,SicherungsShell
 import {workspaceJobDatenbank} from './workspace-job-db.js';
 import {pruefeWorkspaceServerFreigabe} from './server-aus-schalter.js';
 import {schuetzeWorkspaceWurzel,pruefeWorkspaceQuellen,schreibeWorkspaceQuellen,workspaceExecProgramm} from './workspace-quellschutz.js';
-import {holeShellDbFreigabe,pruefeShellStart,holeShellStartKatalog,beginneShellSicherungsJob,beendeShellSicherungsJob,waehleShellStart,baueJobUmgebung}from'@synapse/core';
+import {holeShellDbFreigabe,pruefeShellStart,ladeShellBuildPolicyFuerAufruf,holeShellStartKatalog,beginneShellSicherungsJob,beendeShellSicherungsJob,waehleShellStart,baueJobUmgebung}from'@synapse/core';
 import type { ShellProbeAnfrage, ShellProbeAntwort } from '@synapse/core';
 
 /**
@@ -542,8 +542,8 @@ export class WorkspaceOrchestrator {
     });
     let lage=await ermittle();
     if(opts.onLage){await opts.onLage(await maskiereShellAntwort(project,lage));lage=await ermittle();}
-    const katalog=await holeShellStartKatalog();
-    const pruefung=pruefeShellStart({project,command,lage,workspace_testdateien:true,agent_id:opts.agent_id,bestaetigt:opts.bestaetigt,bestaetigung:opts.bestaetigung,
+    const [katalog, buildPolicy] = await Promise.all([holeShellStartKatalog(), ladeShellBuildPolicyFuerAufruf(project, opts.agent_id)]);
+    const pruefung=pruefeShellStart({project,command,lage,buildPolicy,workspace_testdateien:true,agent_id:opts.agent_id,bestaetigt:opts.bestaetigt,bestaetigung:opts.bestaetigung,
       rechner:context.rechner??containerId,geschuetzte_pids:context.prozesse?.pids,geschuetzte_namen:context.prozesse?.namen},katalog);
     let sicherungsJob=await beginneShellSicherungsJob({project,command,agent_id:opts.agent_id,entscheidung:pruefung,lage,
       ursprung:'workspace',rechner:context.rechner??containerId});

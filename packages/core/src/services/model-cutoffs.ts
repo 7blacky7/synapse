@@ -2,7 +2,7 @@
  * Model-Cutoffs: Wissensstand (knowledge cutoff) je Modell, datengetrieben.
  *
  * Quelle der Wahrheit ist die Tabelle model_cutoffs (Seed in db/schema.ts,
- * Aktualisierung per scripts/modelle-2026-09-aktualisieren.mjs). Ersetzt die
+ * Aktualisierung im P30-T4-Anbindungsabgleich). Ersetzt die
  * frueher hart codierte MODEL_CUTOFFS-Liste in chat.ts — die war veraltet und
  * ihr startsWith-Praefix traf falsch (gpt-5 matchte gpt-5.6-sol).
  *
@@ -22,13 +22,15 @@
  *      '.' ist keine Grenze: gpt-5.6-sol faellt nie auf gpt-5.
  * Unbekannt -> null. Wirft nie.
  *
- * Cache wie model-registry.ts: einmal laden, lebt fuer die Prozess-Lebensdauer.
+ * Kurzlebiger Cache; ein erfolgreicher Abgleich invalidiert ihn im eigenen Prozess.
  */
 
 import { getPool } from '../db/client.js';
 import { getModel } from './model-registry.js';
+import type { PoolClient } from 'pg';
+import { findeModel, type ModelsDevRegistry } from './models-dev.js';
 
-/** [model_id, cutoff_date (YYYY-MM-DD), quelle] — Stand 29.09.2026. Monatsangaben -> Tag 01. */
+/** [model_id, cutoff_date (YYYY-MM-DD), quelle]. Monatsangaben -> Tag 01. */
 export const MODEL_CUTOFF_SEED: ReadonlyArray<readonly [string, string, string]> = [
   // Claude — offiziell ("reliable knowledge cutoff")
   ['claude-fable-5-1', '2026-06-01', 'platform.claude.com'],
@@ -49,6 +51,8 @@ export const MODEL_CUTOFF_SEED: ReadonlyArray<readonly [string, string, string]>
   // OpenAI (Codex-Abo und API)
   ['gpt-6-astra', '2026-04-30', 'models.dev'],
   ['gpt-6-sol', '2026-04-20', 'models.dev'],
+  ['gpt-6.1-terra', '2026-06-01', 'developers.openai.com'],
+  ['gpt-6.2-sol', '2026-06-01', 'developers.openai.com'],
   ['gpt-6-luna', '2026-05-18', 'models.dev'],
   ['gpt-5.6', '2026-02-16', 'models.dev'],
   ['gpt-5.6-sol', '2026-02-16', 'models.dev'],
@@ -82,11 +86,84 @@ export const MODEL_CUTOFF_SEED: ReadonlyArray<readonly [string, string, string]>
   ['grok-4.6', '2026-02-01', 'models.dev'],
 ];
 
+/** Ergebnis für den gespeicherten Stand des Anbindungsabgleichs. */
+export interface CutoffAbgleich {
+  aktualisiert: number;
+  unbekannt: Array<{ anbieter: string; modell: string }>;
+  fehler: string | null;
+}
+
+const offizielleCutoffs = new Map<string, { datum: string; quelle: string }>(
+  MODEL_CUTOFF_SEED.filter(([, , quelle]) => !quelle.startsWith('models.dev'))
+    .map(([id, datum, quelle]) => [id, { datum, quelle }]),
+);
+
+function cutoffDatum(wert: unknown): string | null {
+  if (typeof wert !== 'string' || !/^[1-9]\d{3}-\d{2}(?:-\d{2})?$/.test(wert)) return null;
+  const datum = wert.length === 7 ? wert + '-01' : wert;
+  const zeit = new Date(datum + 'T00:00:00Z');
+  return Number.isFinite(zeit.getTime()) && zeit.toISOString().slice(0, 10) === datum ? datum : null;
+}
+
+const direktAnbieter: Record<string, string> = { claude: 'anthropic', codex: 'openai', gemini: 'google', antigravity: 'google' };
+
+function katalogCutoff(katalog: ModelsDevRegistry | null, anbieter: string, modell: string): string | null {
+  const direkt = direktAnbieter[anbieter] ?? anbieter.replace(/-api$/, '');
+  const id = modell.trim().toLowerCase();
+  const basis = normalisiereModell(id);
+  const kandidaten: Array<[string, string]> = [[direkt, id], [direkt, basis]];
+  if (direkt === 'openrouter' && id.includes('/')) {
+    const trenner = id.indexOf('/');
+    kandidaten.push([id.slice(0, trenner), id.slice(trenner + 1)]);
+  }
+  for (const [quelle, modelId] of kandidaten) {
+    const datum = cutoffDatum(findeModel(katalog, [quelle], modelId)?.knowledge);
+    if (datum) return datum;
+  }
+  return null;
+}
+
+export async function synchronisiereModellCutoffs(
+  db: Pick<PoolClient, 'query'>, katalog: ModelsDevRegistry | null, beobachtet: Record<string, string[]>,
+): Promise<CutoffAbgleich> {
+  const { rows }: { rows: CutoffAbgleich['unbekannt'] } = await db.query(
+    'SELECT DISTINCT provider AS anbieter, full_id AS modell FROM model_registry WHERE enabled AND anbieter_fehlt_seit IS NULL ORDER BY 1, 2');
+  const modelle = new Map(rows.map(m => [m.anbieter + '\n' + m.modell, m]));
+  for (const [anbieter, ids] of Object.entries(beobachtet)) {
+    for (const modell of ids) modelle.set(anbieter + '\n' + modell, { anbieter, modell });
+  }
+  const stand: { rows: Array<{ model_id: string }> } = await db.query('SELECT model_id FROM model_cutoffs');
+  const bekannt = new Set(stand.rows.map(m => m.model_id));
+  const werte = new Map<string, { model_id: string; datum: string; quelle: string }>();
+  for (const { anbieter, modell } of modelle.values()) {
+    const model_id = normalisiereModell(modell);
+    const offiziell = offizielleCutoffs.get(model_id);
+    const datum = offiziell?.datum ?? katalogCutoff(katalog, anbieter, modell);
+    if (!datum || !model_id || werte.has(model_id)) continue;
+    werte.set(model_id, { model_id, datum, quelle: offiziell?.quelle ?? 'models.dev' });
+  }
+  const unbekannt = [...modelle.values()].filter(m => {
+    const id = normalisiereModell(m.modell);
+    return id && !bekannt.has(id) && !werte.has(id);
+  });
+  const aenderungen = werte.size ? await db.query(
+    `INSERT INTO model_cutoffs (model_id, cutoff_date, quelle)
+     SELECT k.model_id, k.datum, k.quelle FROM jsonb_to_recordset($1::jsonb) AS k(model_id text, datum date, quelle text)
+     ON CONFLICT (model_id) DO UPDATE SET cutoff_date = EXCLUDED.cutoff_date, quelle = EXCLUDED.quelle, aktualisiert_am = NOW()
+     WHERE model_cutoffs.quelle LIKE 'models.dev%'
+       AND (model_cutoffs.cutoff_date, model_cutoffs.quelle) IS DISTINCT FROM (EXCLUDED.cutoff_date, EXCLUDED.quelle)`,
+    [JSON.stringify([...werte.values()])],
+  ) : null;
+  return { aktualisiert: aenderungen?.rowCount ?? 0, unbekannt, fehler: katalog ? null : 'models_dev_nicht_verfuegbar' };
+}
+
+const CACHE_TTL_MS = 60_000;
 let cache: Map<string, string> | null = null;
+let cacheBis = 0;
 let rueckfallGemeldet = false;
 
 async function ladeCutoffs(): Promise<Map<string, string>> {
-  if (cache) return cache;
+  if (cache && Date.now() < cacheBis) return cache;
   try {
     // ::text statt DATE: pg macht aus DATE ein lokales Date-Objekt, toISOString
     // verschiebt das oestlich von UTC auf den Vortag.
@@ -94,6 +171,7 @@ async function ladeCutoffs(): Promise<Map<string, string>> {
       `SELECT model_id, cutoff_date::text AS cutoff_date FROM model_cutoffs`,
     );
     cache = new Map(result.rows.map(r => [r.model_id.toLowerCase(), String(r.cutoff_date).slice(0, 10)]));
+    cacheBis = Date.now() + CACHE_TTL_MS;
     return cache;
   } catch (err) {
     // Nicht cachen: sobald die Tabelle da ist, gilt sie.
@@ -103,7 +181,7 @@ async function ladeCutoffs(): Promise<Map<string, string>> {
         `[model-cutoffs] model_cutoffs nicht lesbar, nutze eingebaute Liste: ${err instanceof Error ? err.message : String(err)}`,
       );
     }
-    return new Map(MODEL_CUTOFF_SEED.map(([id, datum]) => [id, datum]));
+    return cache ?? new Map(MODEL_CUTOFF_SEED.map(([id, datum]) => [id, datum]));
   }
 }
 

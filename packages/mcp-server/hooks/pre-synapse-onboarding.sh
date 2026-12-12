@@ -11,12 +11,20 @@ if ! command -v jq &>/dev/null; then exit 0; fi
 
 HOOK_EVENT=$(echo "$INPUT" | jq -r '.hook_event_name // empty')
 case "$HOOK_EVENT" in
-    PreToolUse|SubagentStart) ;;
+    PreToolUse|PostToolUse|SubagentStart) ;;
     *) exit 0 ;;
 esac
 
-# Der Projekt-Matcher startet diesen Zweig fuer native Tools. Der bisherige globale
-# Onboarding-Hook bleibt davon getrennt. API-Zugang und Ausweis kommen aus dem Starttransport.
+if [ "$HOOK_EVENT" = "PostToolUse" ]; then
+    if [ "${1:-}" = "--anmeldung-merken" ] && command -v node &>/dev/null; then
+        HOOK_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+        node "$HOOK_DIR/claude-tool-pfade.cjs" --anmeldung-merken <<< "$INPUT"
+    fi
+    exit 0
+fi
+
+# Projekt-Hook fuer native Tools. Der API-Zugang kommt aus dem Starttransport
+# oder der lokalen Konfiguration, der Ausweis aus der laufenden Claude-Sitzung.
 if [ "$HOOK_EVENT" = "PreToolUse" ] && [ "${1:-}" = "--werkzeug-regeln" ]; then
     melde_inaktiv() {
         local sitzung marker
@@ -41,18 +49,21 @@ if [ "$HOOK_EVENT" = "PreToolUse" ] && [ "${1:-}" = "--werkzeug-regeln" ]; then
 
     API_BASIS=$(normalisiere_api "${SYNAPSE_AGENT_MCP_URL:-${SYNAPSE_API_URL:-}}")
     API_ZUGANG="${SYNAPSE_AGENT_MCP_TOKEN:-${SYNAPSE_API_TOKEN:-}}"
-    AUSWEIS="${SYNAPSE_AGENT_KENNUNG:-${SYNAPSE_AGENT_TOKEN:-}}"
-    if [ -z "$API_BASIS" ] || [ -z "$API_ZUGANG" ] || [ -z "$AUSWEIS" ]; then
+    HOOK_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+    SITZUNGS_AUSWEIS=''
+    if command -v node &>/dev/null; then
+        SITZUNGS_AUSWEIS=$(node "$HOOK_DIR/claude-tool-pfade.cjs" --anmeldung-lesen <<< "$INPUT") || SITZUNGS_AUSWEIS=''
+    fi
+    AUSWEIS="${SITZUNGS_AUSWEIS:-${SYNAPSE_AGENT_KENNUNG:-${SYNAPSE_AGENT_TOKEN:-}}}"
+    if [ -z "$API_BASIS" ] || [ -z "$API_ZUGANG" ]; then
         KONFIG="${SYNAPSE_KONFIG_DIR:-$HOME/.synapse}"
         for DATEI in "$KONFIG/config.json" "$KONFIG/file-watcher/config.json"; do
             [ -r "$DATEI" ] || continue
             LOKAL_URL=$(jq -r '.synapse_api_url // .api_url // empty | strings' "$DATEI" 2>/dev/null) || continue
             LOKAL_TOKEN=$(jq -r '.synapse_api_token // .api_token // empty | strings' "$DATEI" 2>/dev/null) || continue
-            LOKAL_AUSWEIS=$(jq -r '.agent_kennung // .agent_token // empty | strings' "$DATEI" 2>/dev/null) || continue
             LOKAL_URL=$(normalisiere_api "$LOKAL_URL")
             if [ -z "$API_BASIS" ]; then API_BASIS="$LOKAL_URL"; fi
             if [ -z "$API_ZUGANG" ] && [ -n "$LOKAL_URL" ] && [ "${API_BASIS%/}" = "${LOKAL_URL%/}" ]; then API_ZUGANG="$LOKAL_TOKEN"; fi
-            if [ -z "$AUSWEIS" ]; then AUSWEIS="$LOKAL_AUSWEIS"; fi
         done
     fi
     if [ -z "$API_BASIS" ] || [ -z "$API_ZUGANG" ] || [[ "$AUSWEIS" != sai_* ]]; then
@@ -77,7 +88,6 @@ if [ "$HOOK_EVENT" = "PreToolUse" ] && [ "${1:-}" = "--werkzeug-regeln" ]; then
     if [ ! -f "$ROOT/.synapse/status.json" ]; then exit 0; fi
     PROJEKT=$(jq -r '.project // empty' "$ROOT/.synapse/status.json")
     if [ -z "$PROJEKT" ]; then exit 0; fi
-    HOOK_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
     DATEN=$(node "$HOOK_DIR/claude-tool-pfade.cjs" "$ROOT" <<< "$INPUT") || exit 0
     if [ -z "$DATEN" ]; then exit 0; fi
     ANFRAGE=$(jq -c --arg project "$PROJEKT" '. + {project: $project}' <<< "$DATEN")

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -136,26 +136,85 @@ try {
   assert.equal(runHook(ohneConfig, lokalesEnv, ['--werkzeug-regeln']), null)
   mkdirSync(konfig)
   writeFileSync(join(konfig, 'config.json'), JSON.stringify({
-    synapse_api_url: 'http://127.0.0.1:1', synapse_api_token: 'test-zugang', agent_kennung: 'sai_test',
+    synapse_api_url: 'http://127.0.0.1:1', synapse_api_token: 'test-zugang', agent_kennung: 'sai_falsche_sitzung',
   }))
+  const anmeldung = {
+    hook_event_name: 'PostToolUse',
+    session_id: ohneConfig.session_id,
+    tool_name: 'mcp__synapsen-api__chat',
+    tool_input: { action: 'anmelden', agent_kennung: 'sai_test' },
+  }
+  assert.equal(runHook({ ...anmeldung, tool_response: { success: false } }, lokalesEnv, ['--anmeldung-merken']), null)
+  assert.equal(runHook(ohneConfig, lokalesEnv, ['--werkzeug-regeln']), null)
+  assert.equal(runHook({ ...anmeldung, tool_response: { content: [{ type: 'text', text: '{"success":true}' }] } },
+    lokalesEnv, ['--anmeldung-merken']), null)
   assert.equal(runHook(ohneConfig, lokalesEnv, ['--werkzeug-regeln'])?.hookSpecificOutput?.permissionDecision, 'deny')
+  const andereSitzung = { ...input, session_id: 'regel-hook-andere-sitzung' }
+  assert.match(runHook(andereSitzung, lokalesEnv, ['--werkzeug-regeln'])?.hookSpecificOutput?.additionalContext ?? '', /Regel-Hook inaktiv/)
+  assert.equal(runHook({ ...anmeldung, session_id: andereSitzung.session_id, tool_name: 'mcp__synapse-direkt__chat',
+    tool_response: { success: true } }, lokalesEnv, ['--anmeldung-merken']), null)
+  assert.equal(runHook(andereSitzung, lokalesEnv, ['--werkzeug-regeln'])?.hookSpecificOutput?.permissionDecision, 'deny')
+  const matcher = JSON.parse(readFileSync(resolve(root, '.claude/settings.json'), 'utf8')).hooks.PostToolUse[0].matcher
+  assert.match('mcp__synapse-direkt__chat', new RegExp(matcher))
   const mitBuild = { ...input, tool_input: { command: 'pnpm -C packages/web-ui build' } }
-  const policy = { shell_build_lokal: { muster: [{ regex: '^pnpm\\s' }], message: 'Prüfcontainer prüft' } }
+  const policy = { shell_build_lokal: { version: 2, befehlsmuster: null, message: 'Prüfcontainer prüft' } }
   const buildHinweis = execFileSync(process.execPath, [
     resolve(root, 'packages/mcp-server/hooks/claude-tool-pfade.cjs'), '--build-sperre',
   ], { input: JSON.stringify(mitBuild) + '\0' + JSON.stringify(policy), encoding: 'utf8' })
   assert.equal(buildHinweis, 'Prüfcontainer prüft')
-  const { shellBuildMuster } = await import(pathToFileURL(resolve(root, 'packages/core/dist/services/shell-build-sperre.js')).href)
-  const trifft = (command, muster = shellBuildMuster()) => muster.some(m => new RegExp(m.regex, 'iu').test(command))
+  const prueferPfad = resolve(root, 'packages/core/dist/services/shell-build-befehle.cjs')
+  const { findeShellBuildTreffer } = await import(pathToFileURL(prueferPfad).href)
+  const parserPfad = resolve(root, 'packages/core/dist/services/shell-sicherung-parser.cjs')
+  const { parseShellText } = await import(pathToFileURL(parserPfad).href)
+  const trifft = (command, muster) => Boolean(findeShellBuildTreffer(parseShellText(command).kommandos, muster))
   for (const command of ['pnpm build', 'pnpm -C packages/web-ui build:prod', 'pnpm exec tsc --noEmit',
-    'vite build', 'node --test', 'node packages/core/tests/example.test.mjs', 'mise run test', 'mise run lint']) {
+    'vite build', 'node --test', 'node packages/core/tests/example.test.mjs', 'mise run test', 'mise run lint',
+    'mr build', 'mise r test', 'mise-run lint', 'timeout 60 pnpm build', 'nohup pnpm test',
+    'time -p pnpm build', 'env -i CI=1 pnpm build', "bash -lc 'pnpm build'",
+    'node node_modules/typescript/bin/tsc --noEmit']) {
     assert.equal(trifft(command), true, command)
   }
-  for (const command of ['rg build packages', 'git diff', 'pnpm install', 'node scripts/maintenance.mjs']) {
+  for (const command of ['rg build packages', 'git diff', 'pnpm install', 'node scripts/maintenance.mjs',
+    'pnpm why tsc', 'pnpm list jest', 'echo "fertig; pnpm build lief"']) {
     assert.equal(trifft(command), false, command)
   }
-  assert.equal(trifft('pnpm build', shellBuildMuster(['pnpm * lint'])), false)
-  assert.equal(trifft('pnpm -C packages/web-ui lint', shellBuildMuster(['pnpm * lint'])), true)
+  assert.equal(trifft('pnpm build', ['pnpm * lint']), false)
+  assert.equal(trifft('pnpm -C packages/web-ui lint', ['pnpm * lint']), true)
+  const zuweisungen = Array.from({ length: 200 }, (_, i) => 'VAR_' + i + '="wert"').join(' ')
+  const langeKette = execFileSync(process.execPath, ['-e',
+    "const { findeShellBuildTreffer } = require(process.argv[1]); " +
+    "const { parseShellText } = require(process.argv[2]); " +
+    "const trifft = (text, muster) => findeShellBuildTreffer(parseShellText(text).kommandos, muster); " +
+    "const text = require('node:fs').readFileSync(0, 'utf8'); " +
+    "console.log(JSON.stringify([trifft(text), Boolean(trifft(text + ' pnpm build')), " +
+    "trifft(text, ['pnpm * lint']), Boolean(trifft(text + ' pnpm -C core lint', ['pnpm * lint']))]));",
+    prueferPfad, parserPfad], { input: zuweisungen, encoding: 'utf8', timeout: 1500 })
+  assert.deepEqual(JSON.parse(langeKette), [null, true, null, true])
+  const coreDienste = resolve(root, 'packages/core/dist/services')
+  const { ermittleShellLage } = await import(pathToFileURL(join(coreDienste, 'shell-lage.js')).href)
+  const { pruefeShellStart } = await import(pathToFileURL(join(coreDienste, 'shell-start-sicherung.js')).href)
+  const { SHELL_SICHERUNG_SEED } = await import(pathToFileURL(join(coreDienste, 'shell-sicherung-seed.js')).href)
+  const { schlankeShellRueckfrage } = await import(pathToFileURL(join(coreDienste, 'tool-antworten-schlank.js')).href)
+  const command = 'pnpm build'
+  const lage = await ermittleShellLage(command, {
+    cwd: projectRoot, project_root: projectRoot, shell: 'bash', os: 'linux', env: {}, inspect: false,
+  })
+  const buildPolicy = { version: 2, befehlsmuster: null, message: 'Regel-Volltext für Builds' }
+  const start = { project: 'p7-t39', command, lage, buildPolicy, agent_id: 'p7-t39-agent', agent_identity_id: 'p7-t39-id' }
+  const abgewiesen = pruefeShellStart(start, SHELL_SICHERUNG_SEED)
+  assert.equal(abgewiesen.darf_starten, false)
+  assert.equal(abgewiesen.antwort.stufe, 'rueckfrage')
+  assert.equal(abgewiesen.antwort.error, 'shell_build_gesperrt')
+  assert.match(abgewiesen.antwort.risiko, /Regel-Volltext für Builds/)
+  const bestaetigt = {
+    ...schlankeShellRueckfrage(abgewiesen.antwort).bestaetigungsdaten,
+    grund: 'Einmalige Prüfung durch die Koordination',
+  }
+  const beauftragt = { ...start, bestaetigt, agent_koordination_erlaubt: true }
+  assert.equal(pruefeShellStart({ ...start, bestaetigt }, SHELL_SICHERUNG_SEED).antwort.error, 'nur_koordinator')
+  assert.equal(pruefeShellStart(beauftragt, SHELL_SICHERUNG_SEED).audit.entscheidung, 'bestaetigt')
+  const geaendert = { ...beauftragt, buildPolicy: { ...buildPolicy, message: 'Geänderte Regel' } }
+  assert.equal(pruefeShellStart(geaendert, SHELL_SICHERUNG_SEED).antwort.error, 'bestaetigung_veraltet')
   const read = runHook({ ...input, tool_name: 'Read', tool_input: { file_path: join(projectRoot, 'README.md') } },
     hookEnv, ['--werkzeug-regeln'])
   assert.match(read?.hookSpecificOutput?.additionalContext ?? '', /Pfadregel\nVoller Text/)

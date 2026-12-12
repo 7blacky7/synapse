@@ -78,7 +78,12 @@ try{
   ]});
   return new Response('x',{status:404});};
  const {abgleichQuellen}=await load('packages/rest-api/dist/services/anbindung-abgleich-quellen.js');
- const quellen=abgleichQuellen({holen});
+ let modelsDev = {
+  deepseek: { models: { 'deepseek-x': { knowledge: '2026-02' }, 'deepseek-neu': { knowledge: '2026-02-31' } } },
+  openrouter: { models: { 'acme/a': { knowledge: '2026-05-22' } } },
+  venice: { models: { 'venice-chat': { knowledge: '2026-04-15' } } },
+ };
+ const quellen=abgleichQuellen({holen, modellMetadaten: async () => modelsDev});
 
  await section('A rein: faellig und Preisaenderung',async()=>{
   const jetzt=Date.parse('2026-12-11T12:00:00Z');
@@ -173,6 +178,29 @@ try{
   const danach=(await C.leseApiModelle()).find(m=>m.alias===freigabe.modell);
   check(danach?.eingabe===1&&danach.ausgabe===2&&C.bewerteAnbindung(await C.leseAnbindungZeilen(), 'anthropic-api', freigabe.modell, false).frei,
     'E Manuelle Preise bleiben beim Abgleich ohne Anbieterpreis erhalten und Freigabe greift',danach);
+ });
+ await section('F Cutoffs aus dem Modellabgleich', async () => {
+  const zusatz = {
+   ...quellen,
+   anbieter: (kataloge, beobachtet) => {
+    beobachtet.codex = ['gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6-terra'];
+    return quellen.anbieter(kataloge, beobachtet);
+   },
+  };
+  const vorher = await C.fuehreAbgleichAus(zusatz, 'user');
+  const s = await C.leseAbgleichStand();
+  check(s.cutoffs.unbekannt.some(m => m.modell === 'gpt-6-terra') &&
+    s.cutoffs.unbekannt.some(m => m.modell === 'deepseek-neu'), 'F fehlende und ungültige Cutoffs sind unbekannt', s.cutoffs);
+  check(await C.resolveCutoff('ds-x') === '2026-02-01' && await C.resolveCutoff('or-a') === '2026-05-22' &&
+    await C.resolveCutoff('vn-venice-chat') === '2026-04-15', 'F Agenten-Aliase übernehmen Cutoffs der Anbieter-Modell-ID');
+  check(await C.resolveCutoff('gpt-6.2-sol') === '2026-06-01' && await C.resolveCutoff('gpt-6.1-terra') === '2026-06-01',
+    'F bestätigte OpenAI-Daten auch für neue CLI-Modelle');
+  const wieder = await C.fuehreAbgleichAus(zusatz, 'user');
+  check(vorher.cutoffs.fehler === null && wieder.cutoffs.aktualisiert === 0, 'F unveränderter Abgleich ist idempotent', wieder.cutoffs);
+  modelsDev = null;
+  const ohne = await C.fuehreAbgleichAus(zusatz, 'user');
+  check(ohne.cutoffs.fehler === 'models_dev_nicht_verfuegbar' && await C.resolveCutoff('ds-x') === '2026-02-01',
+    'F ausgefallene Quelle löscht keinen gespeicherten Cutoff', ohne.cutoffs);
  });
 }finally{
  if(pool)await pool.end().catch(()=>{});

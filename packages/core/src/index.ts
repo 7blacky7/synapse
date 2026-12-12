@@ -352,7 +352,7 @@ export type { SchemaModus, SchemaPruefung, SchemaStandArt, SchemaSicherErgebnis 
 
 // Typen
 export { ProjectRestoreService,ProjectRestoreError } from './services/project-restore.js';
-export { pruefeShellBuildSperre } from './services/shell-build-sperre.js';
+export { pruefeShellBuildSperre, ladeShellBuildPolicyFuerAufruf } from './services/shell-build-sperre.js';
 export type { RestoreCodeEntry,RestoreJob } from './services/project-restore.js';
 // P9-T30: virtuelle API-Projekte nie an einen PC binden + Host-Bindung gezielt loesen.
 export { VIRTUELLE_SYSTEMPROJEKTE, VIRTUELLER_HOST, virtuelleProjekte, istVirtuellesProjekt, istVirtuellerRegistryPfad, VirtuellesProjektFehler, pruefeNichtVirtuell } from './services/virtuelle-projekte.js';

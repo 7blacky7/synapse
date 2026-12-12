@@ -8,6 +8,9 @@
  * DEBUG: GET /api/anbindungen/abgleich (Schalter mit Quelle, letzter Lauf, je Anbieter Status/Fehler).
  */
 import { getPool } from '../db/client.js';
+import { getModelsDev, type ModelsDevRegistry } from './models-dev.js';
+import { invalidateCutoffCache, synchronisiereModellCutoffs, type CutoffAbgleich } from './model-cutoffs.js';
+import { invalidateCache as invalidateModellRegistry } from './model-registry.js';
 import { leseProfilProduktSchalter } from './agent-profil-schalter.js';
 import { ANBINDUNG_API_ANBIETER, type AnbindungSchalterStand } from './anbindung-freigaben.js';
 import { synchronisiereAbgleichKatalog, type AbgleichKataloge } from './anbindung-modellimport.js';
@@ -28,7 +31,8 @@ export interface AbgleichAnbieter {
 export interface AbgleichQuellen {
   /** Preise in die Registry schreiben (OpenRouter); Fehler landen im Ergebnis, sie brechen den Lauf nicht ab. */
   preise: () => Promise<unknown>;
-  anbieter: (kataloge?: AbgleichKataloge) => Promise<AbgleichAnbieter[]>;
+  anbieter: (kataloge?: AbgleichKataloge, beobachtet?: Record<string, string[]>) => Promise<AbgleichAnbieter[]>;
+  modellMetadaten?: () => Promise<ModelsDevRegistry | null>;
 }
 export interface Preis { anbieter: string; modell: string; eingabe: number | null; ausgabe: number | null; context_window: number | null }
 export interface PreisAenderung { anbieter: string; modell: string; eingabe_alt: number | null; eingabe: number | null; ausgabe_alt: number | null; ausgabe: number | null; prozent: number }
@@ -63,7 +67,7 @@ async function leseModellimportSchalter(): Promise<AnbindungSchalterStand> {
 const kurz = (e: unknown): string => (e instanceof Error ? e.message : String(e)).slice(0, 200);
 
 /** Ein Lauf. null = ein anderer Prozess gleicht gerade ab (Advisory-Lock). */
-export async function fuehreAbgleichAus(quellen: AbgleichQuellen, ausloeser: string): Promise<{ id: string; anbieter: AbgleichAnbieter[]; preise_fehler: string | null } | null> {
+export async function fuehreAbgleichAus(quellen: AbgleichQuellen, ausloeser: string): Promise<{ id: string; anbieter: AbgleichAnbieter[]; preise_fehler: string | null; cutoffs: CutoffAbgleich } | null> {
   const c = await getPool().connect();
   try {
     const frei = (await c.query<{ ok: boolean }>("SELECT pg_try_advisory_lock(hashtext('anbindung-abgleich')) AS ok")).rows[0]?.ok;
@@ -72,7 +76,11 @@ export async function fuehreAbgleichAus(quellen: AbgleichQuellen, ausloeser: str
       const modellimport_schalter = await leseModellimportSchalter();
       const kataloge: AbgleichKataloge | undefined = modellimport_schalter.aktiv ? {} : undefined;
       const preise_fehler = kataloge ? null : await quellen.preise().then(() => null, kurz);
-      const anbieter = await quellen.anbieter(kataloge);
+      const beobachtet: Record<string, string[]> = {};
+      const [anbieter, modellMetadaten] = await Promise.all([
+        quellen.anbieter(kataloge, beobachtet),
+        (quellen.modellMetadaten ?? getModelsDev)().catch(() => null),
+      ]);
       await c.query('BEGIN');
       for (const name of ANBINDUNG_API_ANBIETER) {
         const katalog = kataloge?.[name];
@@ -89,19 +97,30 @@ export async function fuehreAbgleichAus(quellen: AbgleichQuellen, ausloeser: str
         }
         await c.query('RELEASE SAVEPOINT modellimport_anbieter');
       }
+      let cutoffs: CutoffAbgleich;
+      await c.query('SAVEPOINT modell_cutoffs');
+      try {
+        cutoffs = await synchronisiereModellCutoffs(c, modellMetadaten, beobachtet);
+      } catch (e) {
+        await c.query('ROLLBACK TO SAVEPOINT modell_cutoffs');
+        cutoffs = { aktualisiert: 0, unbekannt: [], fehler: kurz(e) };
+      }
+      await c.query('RELEASE SAVEPOINT modell_cutoffs');
       const id = (await c.query<{ id: string }>('INSERT INTO anbindung_abgleiche (ausloeser, ergebnis) VALUES ($1, $2::jsonb) RETURNING id::text AS id',
-        [ausloeser, JSON.stringify({ anbieter, preise_fehler })])).rows[0].id;
+        [ausloeser, JSON.stringify({ anbieter, preise_fehler, cutoffs })])).rows[0].id;
       await c.query(
         `INSERT INTO anbindung_preis_verlauf (abgleich_id, anbieter, modell, eingabe_usd_mtok, ausgabe_usd_mtok, context_window)
          SELECT $1::bigint, provider, alias, pricing_input_usd_per_mtok, pricing_output_usd_per_mtok, context_window FROM model_registry WHERE provider LIKE '%-api'`, [id]);
       await c.query('COMMIT');
+      if (cutoffs.aktualisiert) invalidateCutoffCache();
+      if (anbieter.some(stand => stand.modellimport?.angelegt)) invalidateModellRegistry();
       // P30-T5: Hinweis an den User bei Preisaenderung ueber der Schwelle (Schalter anbindungen_budget). Wirft nie.
       await leseAbgleichStand().then(async (s) => (await import('./anbindung-budget.js')).meldePreisAenderungen(id, s.aenderungen))
         .catch((e) => console.error('[anbindung-abgleich] Preishinweis fehlgeschlagen:', kurz(e)));
       // P30-T11: Warnung bei niedrigem Anbieter-Guthaben (Schalter anbindungen_budget). Wirft nie.
       await import('./anbindung-budget.js').then((m) => m.meldeGuthaben(anbieter))
         .catch((e) => console.error('[anbindung-abgleich] Guthabenwarnung fehlgeschlagen:', kurz(e)));
-      return { id, anbieter, preise_fehler };
+      return { id, anbieter, preise_fehler, cutoffs };
     } catch (e) {
       await c.query('ROLLBACK').catch(() => undefined);
       throw e;
@@ -123,15 +142,16 @@ export async function leseAbgleichStand(): Promise<{
   schalter: Awaited<ReturnType<typeof leseAbgleichSchalter>>; zeitpunkt: string | null; ausloeser: string | null; anbieter: AbgleichAnbieter[];
   preise_fehler: string | null; aenderungen: PreisAenderung[]; naechster_ab: string | null;
   modellimport_schalter: AnbindungSchalterStand;
+  cutoffs: CutoffAbgleich | null;
 }> {
   const [schalter, modellimport_schalter] = await Promise.all([leseAbgleichSchalter(), leseModellimportSchalter()]);
-  const r = await getPool().query<{ id: string; zeitpunkt: Date; ausloeser: string; ergebnis: { anbieter?: AbgleichAnbieter[]; preise_fehler?: string | null } }>(
+  const r = await getPool().query<{ id: string; zeitpunkt: Date; ausloeser: string; ergebnis: { anbieter?: AbgleichAnbieter[]; preise_fehler?: string | null; cutoffs?: CutoffAbgleich } }>(
     'SELECT id::text AS id, zeitpunkt, ausloeser, ergebnis FROM anbindung_abgleiche ORDER BY anbindung_abgleiche.id DESC LIMIT 2');
   const [neu, alt] = r.rows;
   const aenderungen = neu && alt ? preisAenderungen(await preiseVon(alt.id), await preiseVon(neu.id)) : [];
   return {
     schalter, modellimport_schalter, zeitpunkt: neu?.zeitpunkt.toISOString() ?? null, ausloeser: neu?.ausloeser ?? null, anbieter: neu?.ergebnis.anbieter ?? [],
-    preise_fehler: neu?.ergebnis.preise_fehler ?? null, aenderungen,
+    preise_fehler: neu?.ergebnis.preise_fehler ?? null, cutoffs: neu?.ergebnis.cutoffs ?? null, aenderungen,
     naechster_ab: neu && schalter.aktiv ? new Date(neu.zeitpunkt.getTime() + ABGLEICH_ABSTAND_STUNDEN * 3_600_000).toISOString() : null,
   };
 }

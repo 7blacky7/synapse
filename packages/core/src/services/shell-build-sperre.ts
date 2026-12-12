@@ -1,26 +1,14 @@
 import { getPool } from '../db/client.js';
+import { aktuelleAgentIdentityId, aktuellerAgentPrincipal } from './agent-bezug.js';
 
 export const SHELL_BUILD_SPERRE_FUNKTION = 'shell_build_sperre' as const;
 const REGEL = 'regel-tests-gebuendelt-nach-plan';
 const ABHILFE = 'Prüfcontainer prüft, Plan-Schatten per code_intel prüfen.';
-const BEFEHLSANFANG = String.raw`(?:^|[;&|\n(]|\b(?:bash|sh|zsh)\s+-[a-z]*c\s+['"])\s*(?:(?:[A-Za-z_]\w*=(?:"[^"]*"|'[^']*'|[^\s;&|]+)|command|exec|env)\s+)*(?:[^\s;&|()]+\/)?`;
-const BEFEHLSENDE = String.raw`(?=$|[\s;&|()<>:'"])`;
-const STANDARD_MUSTER = [
-  { name: 'pnpm: Build, Test, Typprüfung oder Lint',
-    quelle: String.raw`(?:pnpm|npm|yarn)\s+(?:[^\n;&|()<>]+\s+)?(?:build|test|typecheck|type-check|lint)(?=$|[\s;&|()<>:'"])` },
-  { name: 'mise: Build, Test oder Prüfung',
-    quelle: String.raw`mise\s+(?:run|r)\s+(?:--[^\s;&|]+\s+)*(?:build|test|typecheck|type-check|lint|check)[\w:-]*` },
-  { name: 'Typprüfer oder Test-Runner',
-    quelle: String.raw`(?:(?:pnpm|npm|yarn|npx|uv|bun|mise)\s+(?:[^\n;&|()<>]+\s+)?)?(?:tsc|vue-tsc|svelte-check|vitest|jest|pytest|mypy|pyright|eslint|unit-test)` },
-  { name: 'Vite und andere Frontend-Builds',
-    quelle: String.raw`(?:(?:pnpm|npm|yarn|npx|bun)\s+(?:[^\n;&|()<>]+\s+)?)?(?:vite|next|astro|webpack)\s+(?:build|typecheck|check)` },
-  { name: 'Node- oder Python-Tests',
-    quelle: String.raw`(?:(?:pnpm|uv|mise)\s+(?:[^\n;&|()<>]+\s+)?)?(?:node\s+(?:--[^\s;&|]+\s+)*--test(?:-[\w-]+)?|python(?:3)?\s+-m\s+(?:pytest|unittest|mypy|build))` },
-  { name: 'Direkter Node-Testlauf',
-    quelle: String.raw`(?:(?:pnpm|mise|bun)\s+(?:[^\n;&|()<>]+\s+)?)?node\s+(?:--[^\s;&|]+\s+)*(?:[^\s;&|]*\/)?(?:tests\/[^\s;&|]+|test-[^\s;&|]+|[^\s;&|]+\.test\.[cm]?[jt]s)` },
-  { name: 'Cargo, Go, Make oder Dotnet',
-    quelle: String.raw`(?:cargo\s+(?:build|check|test|clippy)|go\s+(?:build|test|vet)|make\s+(?:build|test|check|lint)|dotnet\s+(?:build|test))` },
-] as const;
+export interface ShellBuildPolicy {
+  version: 2;
+  befehlsmuster: string[] | null;
+  message: string;
+}
 
 export interface ShellBuildEinstellung {
   befehlsmuster?: string[] | null;
@@ -53,17 +41,6 @@ export function validiereShellBuildEinstellung(
   return erg;
 }
 
-function kompiliereGlob(glob: string): string {
-  return glob.split(/\s+/).map(wort => wort.split('*')
-    .map(teil => teil.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('[^;&|\\n()<>]*'))
-    .join('\\s+');
-}
-
-export function shellBuildMuster(eigene?: readonly string[] | null) {
-  const muster = eigene ? eigene.map(name => ({ name, quelle: kompiliereGlob(name) })) : STANDARD_MUSTER;
-  return muster.map(({ name, quelle }) => ({ name, regex: new RegExp(BEFEHLSANFANG + '(?:' + quelle + ')' + BEFEHLSENDE, 'iu').source }));
-}
-
 async function volltext(project: string): Promise<string | null> {
   const r = await getPool().query<{ content: string }>(
     "SELECT content FROM memories WHERE name=$1 AND category='rules' AND project=ANY($2::text[]) ORDER BY (project=$3) DESC, updated_at DESC LIMIT 1",
@@ -72,7 +49,7 @@ async function volltext(project: string): Promise<string | null> {
 }
 
 export async function pruefeShellBuildSperre(
-  aufrufer: { project: string; identity_id: string; agent_id: string }, befehl?: string,
+  aufrufer: { project: string; identity_id: string; agent_id: string },
 ) {
   const { leseProfilProduktSchalter } = await import('./agent-profil-schalter.js');
   const schalter = await leseProfilProduktSchalter(SHELL_BUILD_SPERRE_FUNKTION, aufrufer.project, { identity_id: aufrufer.identity_id });
@@ -103,14 +80,18 @@ export async function pruefeShellBuildSperre(
     }
   }
   if (werte.befehlsmuster) debug.muster_quelle = 'identitaet';
-  const muster = shellBuildMuster(werte.befehlsmuster);
-  const treffer = befehl === undefined ? undefined : muster.find(m => new RegExp(m.regex, 'iu').test(befehl));
-  if (befehl !== undefined && !treffer) return { debug };
-
+  const befehlsmuster = werte.befehlsmuster ?? null;
   const regel = await volltext(aufrufer.project).catch(() => null);
   const message = (regel ? regel + '\n\n' : '') + ABHILFE;
-  if (!treffer) return { debug, lokal: { muster, message } };
-  return { debug, sperre: { success: false, error: 'shell_build_gesperrt', message,
-    werkzeug_regeln: regel ? [{ name: REGEL, content: regel }] : [],
-    shell_build_sperre: { ...debug, getroffenes_muster: treffer.name } } };
+  const lokal: ShellBuildPolicy = { version: 2, befehlsmuster, message };
+  return { debug, lokal };
+}
+
+export async function ladeShellBuildPolicyFuerAufruf(
+  project: string, agent_id?: string | null,
+): Promise<ShellBuildPolicy | undefined> {
+  const identity_id = aktuelleAgentIdentityId(project, agent_id);
+  const principal = aktuellerAgentPrincipal();
+  if (!identity_id || !principal) return undefined;
+  return (await pruefeShellBuildSperre({ project, identity_id, agent_id: principal.agent_id })).lokal;
 }

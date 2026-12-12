@@ -13,6 +13,8 @@ import {parseShellText,type SicherungsShell}from'./shell-sicherung-parser.js';
 import type{ShellLage,ShellLageZiel}from'./shell-lage.js';
 import{darfKoordinatorOderUser}from'./rollen-pruefung.js';
 import{LIVE_SCHREIBEND}from'./shell-db-zuordnung.js';
+import { findeShellBuildTreffer } from './shell-build-befehle.cjs';
+import type { ShellBuildPolicy } from './shell-build-sperre.js';
 export interface ShellBestaetigung {
   grund:string; befehl_hash:string; lage_hash:string; regelversion:string;
 }
@@ -23,6 +25,7 @@ export interface ShellStartEingabe {
   /** Nur trusted interne Metadaten, niemals öffentliche Client-Argumente. */
   agent_identity_id?:string|null; agent_koordination_erlaubt?:boolean;
   rechner?:string; bestaetigt?:ShellBestaetigung|null;
+  buildPolicy?: ShellBuildPolicy;
   /** P10-T73: Bestaetigung einer Rueckfrage durch den aufrufenden Agenten selbst. */
   bestaetigung?:ShellBestaetigungEingabe|null;
   geschuetzte_pids?:number[]; geschuetzte_namen?:string[];
@@ -161,14 +164,18 @@ function vorschau(a:ShellAntwortEintrag|undefined,o:ShellStartEingabe,k:ShellSic
   return check.stufe==='laeuft'&&!check.risiko_verb&&!check.ungeklaert.length?text:fallback;
 }
 export function pruefeShellStart(o:ShellStartEingabe,k:ShellSicherungsKatalog):ShellStartEntscheidung{
-  const eigeneDb=!!lageKommandos(o)&&o.lage.datenbank_zuordnung?.project===o.project&&o.lage.sicher_aufloesbar;
-  const text=pruefeShellText(o.command,{workspace_testdateien:o.workspace_testdateien,projekt_eigene_db:eigeneDb,projekt_db_geprueft:o.lage.datenbank_pruefung,shell:o.lage.shell,project:o.project,os:o.lage.os,rechner:o.rechner,katalog:k,kommandos:lageKommandos(o),cwd:o.lage.cwd,testprojekt:o.lage.testprojekt,inline_pfade:o.lage.inline_pfade,scratchpad_roots:o.lage.scratchpad_roots,projekt_root:o.lage.project_root});
+  const kommandos = lageKommandos(o);
+  const eigeneDb=!!kommandos&&o.lage.datenbank_zuordnung?.project===o.project&&o.lage.sicher_aufloesbar;
+  const text=pruefeShellText(o.command,{workspace_testdateien:o.workspace_testdateien,projekt_eigene_db:eigeneDb,projekt_db_geprueft:o.lage.datenbank_pruefung,shell:o.lage.shell,project:o.project,os:o.lage.os,rechner:o.rechner,katalog:k,kommandos,cwd:o.lage.cwd,testprojekt:o.lage.testprojekt,inline_pfade:o.lage.inline_pfade,scratchpad_roots:o.lage.scratchpad_roots,projekt_root:o.lage.project_root});
   const hard=selbstschaden(o)??(o.lage.datenbank_live?'Der Befehl veraendert direkt die Synapse-Produktionsdatenbank. Schreibender Shell-Zugriff darauf ist gesperrt (Lesen ist frei); Daten nur ueber die Synapse-Tools aendern.':undefined);
   // P10-T73: Ortsbedingungen gefaehrlicher Treffer gegen die Lage pruefen; ohne Gefahr gilt die Regelstufe.
   const treffer=text.treffer.flatMap(t=>!t.gefahr||gefahrGilt(t.gefahr,o.lage)?[t]:
     t.basis_stufe&&t.basis_stufe!=='rueckfrage'?[{regel_id:t.regel_id,antwort_id:t.antwort_id,stufe:t.basis_stufe}]:[]);
   const textStufe=treffer.reduce<ShellStufe>((s,t)=>strengereShellStufe(s,t.stufe),'laeuft');
-  let stufe:ShellStufe=textStufe;
+  const buildTreffer = o.buildPolicy && (text.ungeklaert.includes('parser_grenze')
+    ? 'Prüfgrenze der Shell-Zerlegung erreicht'
+    : findeShellBuildTreffer(kommandos ?? parseShellText(o.command, o.lage.shell).kommandos, o.buildPolicy.befehlsmuster));
+  let stufe:ShellStufe=buildTreffer ? strengereShellStufe(textStufe, 'rueckfrage') : textStufe;
   if(text.ungeklaert.includes('parser_grenze')&&/^\s*(?:node|python[\d.]*)(?:\.exe)?\b/.test(o.command))stufe=strengereShellStufe(stufe,'anleitung');
   // P10-T71: datenbank_abgewiesen ist keine Startbedingung mehr (nur Prod-DB ist gesperrt, siehe hard).
   if(hard)stufe='sperre';
@@ -176,7 +183,11 @@ export function pruefeShellStart(o:ShellStartEingabe,k:ShellSicherungsKatalog):S
   // User-Vorgabe 14.10.2026: ausser Sperren nur Warnhinweise, nichts wartet auf Bestaetigung.
   if(stufe==='anleitung')stufe='hinweis';
   const befehl_hash=createHash('sha256').update(JSON.stringify([o.project,o.command])).digest('hex');
-  const bindings={befehl_hash,lage_hash:o.lage.hash,regelversion:regelVersion(k)};
+  const katalogVersion = regelVersion(k);
+  const regelversion = buildTreffer
+    ? createHash('sha256').update(JSON.stringify([katalogVersion, o.buildPolicy, buildTreffer])).digest('hex')
+    : katalogVersion;
+  const bindings={befehl_hash,lage_hash:o.lage.hash,regelversion};
   let allow=stufe==='laeuft'||stufe==='hinweis',confirmed=false,error:string|undefined;
   if(o.bestaetigt&&stufe!=='laeuft'&&stufe!=='hinweis'){
     if(!(o.agent_identity_id ? o.agent_koordination_erlaubt===true || aktuelleAgentIdentityId(o.project,o.agent_id)===o.agent_identity_id && darfKoordinatorOderUser(o.agent_id) : darfKoordinatorOderUser(o.agent_id))){allow=false;error='nur_koordinator';}
@@ -187,7 +198,7 @@ export function pruefeShellStart(o:ShellStartEingabe,k:ShellSicherungsKatalog):S
   }
   // P10-T73: Rueckfrage. Der AUFRUFENDE Agent bestaetigt selbst mit ID + Grund; sonst neue fluechtige ID.
   let bestaetigungId:string|undefined,rueckfrage:{bestaetigung_id:string;gueltig_bis:string}|undefined;
-  if(stufe==='rueckfrage'&&!confirmed){
+  if(stufe==='rueckfrage'&&!confirmed&&!buildTreffer){
     const bindung={art:'befehl' as const,agent_id:o.agent_id??null,identity_id:o.agent_identity_id!==undefined?o.agent_identity_id:aktuelleAgentIdentityId(o.project,o.agent_id),project:o.project,...bindings};
     if(o.bestaetigung){
       const r=loeseShellRueckfrageEin(o.bestaetigung.id,o.bestaetigung.grund,bindung);
@@ -204,7 +215,8 @@ export function pruefeShellStart(o:ShellStartEingabe,k:ShellSicherungsKatalog):S
   if(stufe==='laeuft'&&allow)return {darf_starten:true,audit};
   const strongest=treffer.filter(t=>t.stufe===textStufe).sort((a,b)=>a.regel_id.localeCompare(b.regel_id))[0];
   const answer=k.antworten.find(a=>a.id===strongest?.antwort_id&&a.status==='aktiv');
-  const risiko=hard??answer?.risiko??'Die Wirkung ist ohne sicher aufgelöste Lage nicht verlässlich bestimmbar.';
+  const buildRisiko = buildTreffer ? `Build-/Testregel getroffen (${buildTreffer}).\n\n${o.buildPolicy?.message}` : undefined;
+  const risiko=(buildRisiko ? [hard, buildRisiko].filter(Boolean).join('\n\n') : hard)??answer?.risiko??'Die Wirkung ist ohne sicher aufgelöste Lage nicht verlässlich bestimmbar.';
   // User-Vorgabe 14.10.2026: Aenderungen an Projekt-/Test-DBs gehoeren in den Code, nicht direkt per Shell.
   const adhocSql=!!o.lage.datenbank_pruefung&&LIVE_SCHREIBEND.test(o.command);
   if(stufe==='hinweis'&&allow)return {darf_starten:true,audit,
@@ -212,7 +224,7 @@ export function pruefeShellStart(o:ShellStartEingabe,k:ShellSicherungsKatalog):S
       ?{stufe:'hinweis',risiko:'Veraendernder SQL direkt auf einer Datenbank per Shell.',
         danach:'Laeuft. Zum Ausprobieren in Ordnung; soll die Aenderung bleiben, gehoert sie in den Code (Migration oder Testcode im Projekt).',sicher:vorschau(answer,o,k)}
       :{stufe:'hinweis',risiko,danach:answer?.danach??'Ziel und Wirkung pruefen.',sicher:vorschau(answer,o,k)}};
-  const fehler=error??(rueckfrage?'shell_rueckfrage':undefined);
+  const fehler=error??(!allow&&buildTreffer?'shell_build_gesperrt':rueckfrage?'shell_rueckfrage':undefined);
   const antwort:ShellSicherungsAntwort={ausgefuehrt:allow,stufe:stufe==='laeuft'?'anleitung':stufe,...(fehler?{error:fehler}:{}),
     risiko,lage:o.lage,sicher:vorschau(answer,o,k),
     danach:hard??answer?.danach??'Ziel und Wirkung mit einer harmlosen Vorschau klären.',

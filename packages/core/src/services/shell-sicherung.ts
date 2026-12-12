@@ -23,6 +23,7 @@ import type { Pool } from 'pg';
 import { aktuelleAgentIdentityId, aktuellerAgentPrincipal } from './agent-bezug.js';
 import{skriptFakten,type InlineKontext}from'./shell-inline-pruefung.js';
 import { parseShellText, type SicherungsShell, type ShellTextKommando } from './shell-sicherung-parser.js';
+import { normalisiereShellKommando as normalisiere } from './shell-sicherung-parser.cjs';
 import { SHELL_SICHERUNG_SEED } from './shell-sicherung-seed.js';
 export interface ShellMuster {
   command: string[]; argv_any?: string[]; argv_all?: string[]; argv_none?: string[];
@@ -244,59 +245,6 @@ function textZieleSicher(g: ShellGefahr, kandidaten: string[], commands: ShellTe
     if (g.ziel === 'ausserhalb_sicherer_orte' && !teile.some(t => segmente.some(s => regex(s, t)))) return false;
   }
   return true;
-}
-const base = (s: string) => s.replace(/\\/g, '/').split('/').pop() ?? s;
-/**
- * P10-T73 H2: Programme, die ein weiteres Programm starten. wert = Optionen mit getrenntem Wert,
- * position = feste Positionsargumente vor dem eigentlichen Programm (timeout DAUER, chroot WURZEL ...).
- */
-const STARTER: Record<string, { wert?: RegExp; position?: number }> = {
-  sudo: { wert: /^(?:-u|-g|-h|-p|-C|-D|-r|-t|-U|-T|--user|--group|--host|--prompt|--chdir|--role|--type|--other-user|--command-timeout)$/ },
-  doas: { wert: /^(?:-u|-C)$/ },
-  env: { wert: /^(?:-u|--unset|--chdir|-C|-S|--split-string)$/ },
-  command: {}, exec: { wert: /^-a$/ }, nohup: {}, setsid: {}, busybox: {},
-  time: { wert: /^(?:-f|--format|-o|--output)$/ },
-  timeout: { wert: /^(?:-s|--signal|-k|--kill-after)$/, position: 1 },
-  nice: { wert: /^(?:-n|--adjustment)$/ },
-  ionice: { wert: /^(?:-c|--class|-n|--classdata|-p|--pid|-P|--pgid|-u|--uid)$/ },
-  stdbuf: { wert: /^(?:-i|-o|-e|--input|--output|--error)$/ },
-  xargs: { wert: /^(?:-n|-I|-d|-P|-L|-s|-E|-a|--max-args|--max-procs|--delimiter|--arg-file|--max-lines|--max-chars|--eof|--process-slot-var)$/ },
-  chroot: { wert: /^(?:--userspec|--groups)$/, position: 1 },
-  chrt: { position: 1 }, taskset: { position: 1 },
-  flock: { wert: /^(?:-w|--wait|--timeout|-E|--conflict-exit-code)$/, position: 1 },
-  unbuffer: {}, catchsegv: {}, faketime: { wert: /^-f$/, position: 1 }, builtin: {},
-  proxychains: { wert: /^-f$/ }, proxychains4: { wert: /^-f$/ },
-};
-function normalisiere(k: ShellTextKommando): ShellTextKommando {
-  let argv = k.argv.slice();
-  let ausStdin = k.argumente_aus_stdin === true;
-  for (let tiefe = 0; tiefe < 8; tiefe++) {
-    const wrapper = base(argv[0]?.text ?? '').toLowerCase().replace(/\.exe$/, '');
-    const s = Object.hasOwn(STARTER, wrapper) ? STARTER[wrapper] : undefined;
-    if (!s) break;
-    if (wrapper === 'xargs') ausStdin = true;
-    argv.shift();
-    while (argv.length) {
-      const a = argv[0].text;
-      if (a === '--') { argv.shift(); break; }
-      if (wrapper === 'env' && /^[A-Za-z_]\w*=/.test(a)) { argv.shift(); continue; }
-      if (!a.startsWith('-') || a === '-') break;
-      argv.shift();
-      if (s.wert?.test(a)) argv.shift();
-    }
-    for (let p = 0; p < (s.position ?? 0) && argv.length; p++) argv.shift();
-  }
-  if (argv[0]) argv[0] = { ...argv[0], text: base(argv[0].text) };
-  if (argv[0]?.text === 'git') {
-    const head = argv.shift()!;
-    while (argv[0]?.text.startsWith('-')) {
-      const a = argv.shift()!.text;
-      if (/^(?:-c|--config-env)(?:=|$)/.test(a)) head.dynamisch = true;
-      if (/^(?:-C|-c|--git-dir|--work-tree|--namespace|--config-env)$/.test(a)) argv.shift();
-    }
-    argv.unshift(head);
-  }
-  return { argv, umleitungen: k.umleitungen,...(k.nach?{nach:k.nach}:{}),...(ausStdin?{argumente_aus_stdin:true}:{}),...(k.umgebungsquelle?{umgebungsquelle:k.umgebungsquelle}:{}),...(k.inline_skript?{inline_skript:k.inline_skript}:{}),...(k.skript_operation?{skript_operation:k.skript_operation}:{}) };
 }
 export function normalisiereShellKommando(k:ShellTextKommando):ShellTextKommando{return normalisiere(k);}
 const gilt = (g: ShellGeltung, o: ShellPruefOptionen): boolean =>

@@ -16,6 +16,7 @@ import {shellNulText} from './shell-ausgabe-nul.js';
 import {ladeShellWerte,leseShellWerteVomFs,maskiereShellDaten,maskiereShellText} from './shell-maske.js';
 // P9-T27 Welle 2: Kontext-Weg des Daemons (API statt eigener PG-Lesewege)
 import {verworfenHinweis,type ShellExecKontext} from './shell-exec-kontext.js';
+import { ladeShellBuildPolicyFuerAufruf } from './shell-build-sperre.js';
 import path from 'node:path';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -267,8 +268,10 @@ export async function execShellInProject(
   const prozesse = /\b(?:kill|pkill|killall|taskkill|stop-process)\b/i.test(args.command)
     ? await geschuetzteShellProzesse()
     : {pids:[process.pid,process.ppid],namen:[path.basename(process.execPath).toLowerCase()]};
-  const katalog = kontext ? kontext.katalog : await holeShellStartKatalog();
-  const pruefung = pruefeShellStart({project:args.project,command:args.command,lage,
+  const [katalog, buildPolicy] = kontext
+    ? [kontext.katalog, kontext.buildPolicy] as const
+    : await Promise.all([holeShellStartKatalog(), ladeShellBuildPolicyFuerAufruf(args.project, args.agent_id)]);
+  const pruefung = pruefeShellStart({project:args.project,command:args.command,lage,buildPolicy,
     agent_id:args.agent_id,agent_identity_id:args.agent_identity_id,
     agent_koordination_erlaubt:args.agent_koordination_erlaubt??kontext?.agent_koordination_erlaubt,bestaetigt:args.bestaetigt,bestaetigung:args.bestaetigung,rechner:os.hostname(),
     geschuetzte_pids:prozesse.pids,geschuetzte_namen:prozesse.namen},katalog);

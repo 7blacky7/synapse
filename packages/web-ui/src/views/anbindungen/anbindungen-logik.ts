@@ -65,6 +65,7 @@ export interface AbgleichStand {
   schalter: { aktiv: boolean }; zeitpunkt: string | null; naechster_ab: string | null; preise_fehler: string | null;
   anbieter: Array<{ anbieter: string; status: string; fehler: string | null; neu: string[]; fehlen: string[]; guthaben_usd: number | null; hinweis: string | null }>;
   aenderungen: Array<{ anbieter: string; modell: string; prozent: number }>;
+  cutoffs?: { aktualisiert: number; unbekannt: Array<{ anbieter: string; modell: string }>; fehler: string | null } | null;
   /** P30-T11: Warnschwelle fuers Anbieter-Guthaben in USD. */
   guthaben_schwelle_usd?: number;
 }
@@ -106,8 +107,13 @@ export function aenderungText(a: AbgleichStand | null, anbieter: string, modell:
 export function abgleichHinweise(a: AbgleichStand | null, anbieter: string): string[] {
   const z = a?.anbieter.find((x) => x.anbieter === anbieter);
   if (!z) return [];
+  const nativeAnbieter = anbieter === 'claude' ? 'anthropic' : anbieter === 'codex' ? 'openai' : anbieter;
+  const unbekannt = [...new Set(a?.cutoffs?.unbekannt
+    .filter(m => m.anbieter === anbieter || m.anbieter === nativeAnbieter).map(m => m.modell) ?? [])];
   return [
     ...(z.status === 'fehler' ? ['Abgleich fehlgeschlagen: ' + (z.fehler ?? 'unbekannt')] : []),
+    ...(unbekannt.length ? ['Cutoff unbekannt: ' + unbekannt.slice(0, 4).join(', ') +
+      (unbekannt.length > 4 ? ' (+' + (unbekannt.length - 4) + ' weitere)' : '')] : []),
     ...(z.fehlen.length ? ['Beim Anbieter nicht mehr gelistet: ' + z.fehlen.slice(0, 4).join(', ') + (z.fehlen.length > 4 ? ' … (+' + (z.fehlen.length - 4) + ' weitere, siehe Modellliste)' : '')] : []),
     ...(z.neu.length ? ['Neu beim Anbieter: ' + z.neu.slice(0, 4).join(', ') + (z.neu.length > 4 ? ' …' : '')] : []),
   ];

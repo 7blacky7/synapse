@@ -28,6 +28,7 @@ import { dbZielAusUrl, type ShellDbFreigabe } from './shell-db-zuordnung.js';
 import { holeShellDbFreigabe } from './shell-db-freigabe.js';
 import { holeShellStartKatalog, beginneShellSicherungsJob, type ShellPruefSpeicher } from './shell-sicherungs-lauf.js';
 import type { ShellSicherungsKatalog } from './shell-sicherung.js';
+import { pruefeShellBuildSperre, type ShellBuildPolicy } from './shell-build-sperre.js';
 import { lokalerProjektpfadFuerHost } from './daemon-jobs-vertrag.js';
 
 /** Daten, die die API fuer einen geclaimten Shell-Job liefert (JSON). */
@@ -47,6 +48,7 @@ export interface ShellExecKontextDaten {
   system_db_url?: string;
   datenbank_freigabe: ShellDbFreigabe;
   katalog: ShellSicherungsKatalog;
+  buildPolicy?: ShellBuildPolicy;
 }
 
 /** Was execShellInProject im Kontext-Weg braucht: Daten + Schreibweg fuer das Audit. */
@@ -116,7 +118,12 @@ export async function ladeShellExecKontextFuerDaemon(
     const p=profil.rows[0];
     agent_koordination_erlaubt=!!p && p.status==='aktiv' && /^(koordinator|coordinator)$/i.test(p.rolle);
   }
-  const [datenbank_freigabe, katalog] = await Promise.all([holeShellDbFreigabe(job.project), holeShellStartKatalog()]);
+  const [datenbank_freigabe, katalog, build] = await Promise.all([
+    holeShellDbFreigabe(job.project), holeShellStartKatalog(),
+    job.owner_identity_id && job.agent_id
+      ? pruefeShellBuildSperre({ project: job.project, identity_id: job.owner_identity_id, agent_id: job.agent_id })
+      : undefined,
+  ]);
   return {
     ok: true,
     kontext: {
@@ -128,6 +135,7 @@ export async function ladeShellExecKontextFuerDaemon(
       ...(passwortfreieDbUrl(systemUrl) ? { system_db_url: passwortfreieDbUrl(systemUrl) } : {}),
       datenbank_freigabe,
       katalog,
+      ...(build?.lokal ? { buildPolicy: build.lokal } : {}),
     },
   };
 }

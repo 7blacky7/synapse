@@ -2072,6 +2072,8 @@ INSERT INTO model_cutoffs (model_id, cutoff_date, quelle) VALUES
   ('claude-fable-5',         '2026-01-31', 'models.dev (vertex)'),
   ('gpt-6-astra',            '2026-04-30', 'models.dev'),
   ('gpt-6-sol',              '2026-04-20', 'models.dev'),
+  ('gpt-6.1-terra',          '2026-06-01', 'developers.openai.com'),
+  ('gpt-6.2-sol',            '2026-06-01', 'developers.openai.com'),
   ('gpt-6-luna',             '2026-05-18', 'models.dev'),
   ('gpt-5.6',                '2026-02-16', 'models.dev'),
   ('gpt-5.6-sol',            '2026-02-16', 'models.dev'),

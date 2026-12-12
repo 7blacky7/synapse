@@ -35,12 +35,12 @@ const RUECKFRAGE_DETAILFELDER = ['lage', 'sicher', 'danach', 'trotzdem', 'bestae
  * bestaetigt. Andere Antworten bleiben unveraendert. Aendert das Eingabeobjekt nicht.
  */
 export function schlankeShellRueckfrage<T extends Record<string, unknown>>(antwort: T): T {
-  if (!antwort || antwort.stufe !== 'rueckfrage') return antwort;
+  if (!antwort || antwort.stufe !== 'rueckfrage' || typeof antwort.bestaetigung_id !== 'string') return antwort;
   const aus: Record<string, unknown> = { ...antwort };
   for (const feld of RUECKFRAGE_DETAILFELDER) delete aus[feld];
   // P23-T9: der Aufruf ist zur bestaetigung_id gespeichert, bestaetigt wird nur per ID + Grund.
   aus.bestaetigen = 'Nicht ausgefuehrt, der Aufruf ist gespeichert. Bestaetigen: '
-    + kurzerBestaetigungsAufruf(typeof antwort.bestaetigung_id === 'string' ? antwort.bestaetigung_id : '<bestaetigung_id>')
+    + kurzerBestaetigungsAufruf(antwort.bestaetigung_id)
     + ' bis gueltig_bis - den Befehl NICHT erneut senden.'
     + (typeof antwort.id === 'string' && antwort.id ? ' Lage und Details: shell(action:"get", id, detail:"full").' : '');
   return aus as T;
