@@ -105,11 +105,11 @@ export async function registerLoeschRoutes(f: FastifyInstance, o: LoeschRoutesDe
     const h = await eigenerHost(auth);
     const login = typeof req.body?.login_code === 'string' ? req.body.login_code.replace(/\s+/g, '') : '';
     // B3: Rechnergrenze zusätzlich zum gemeinsamen Login-TOTP-Schutz.
-    const loginOk = await pruefeLoeschLoginMitSperre(h, async () => /^\d{6}$/.test(login) && (await loginTotp(login, req.socket.remoteAddress ?? 'unbekannt', 'loesch_token')));
+    const loginOk = await pruefeLoeschLoginMitSperre(h, async () => /^\d{6}$/.test(login) && (await loginTotp(login, req.socket.remoteAddress ?? 'unbekannt', 'loesch_token', auth.account_id ?? null)));
     if (!loginOk) {
       throw new LoeschTokenFehler('login_code_ungueltig', 'Login-Code (Synapse-Anmeldung) falsch — Einrichtung abgelehnt.', 403);
     }
-    const e = await loeschTokenEinrichten(h, { von: 'tray:' + h });
+    const e = await loeschTokenEinrichten(h, { von: 'tray:' + h, accountId: auth.account_id ?? undefined });
     return {
       success: true,
       hostname: h,

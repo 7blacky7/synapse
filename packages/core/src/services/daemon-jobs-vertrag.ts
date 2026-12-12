@@ -200,14 +200,14 @@ export async function holeShellJobsFuerDaemon(o: DaemonAbrufOptionen & { frei: n
     const abbrueche = await shellAbbruchWuensche(o.daemonId);
     const jobs: ShellJobRow[] = [];
     if (frei > 0) {
-      // Host-Filter je Durchlauf: nur Projekte, die auf o.host liegen (claimPendingShellJob kennt keinen Host).
+      // Host aus dem authentifizierten Daemon-Abruf an die Queue weitergeben.
       const projekte = await projekteDesHosts(o.projekte, o.host);
       let weiter = true;
       while (weiter && jobs.length < frei && !o.istGeschlossen()) {
         weiter = false;
         for (const projekt of projekte) {
           if (jobs.length >= frei || o.istGeschlossen()) break;
-          const job = await claimPendingShellJob(projekt, o.daemonId);
+          const job = await claimPendingShellJob(projekt, o.daemonId, o.host);
           if (job) { jobs.push(job); weiter = true; }
         }
       }
@@ -254,11 +254,11 @@ export async function schliesseShellJobFuerDaemon(
 
 /** Wie lokalerProjektpfad (wrapper-prozess.ts), aber fuer den Host des anfragenden Daemons. */
 export async function lokalerProjektpfadFuerHost(project: string, host: string): Promise<string | null> {
-  const { rows } = await getPool().query<{ path: string; hostname: string }>(
-    "SELECT DISTINCT path,hostname FROM projects WHERE name=$1 AND path NOT LIKE '/virtual/%'",
-    [project],
+  const { rows } = await getPool().query<{ path: string }>(
+    "SELECT path FROM projects WHERE name=$1 AND hostname=$2 AND enabled AND path NOT LIKE '/virtual/%'",
+    [project, host],
   );
-  return rows.length === 1 && rows[0].hostname === host ? rows[0].path : null;
+  return rows[0]?.path ?? null;
 }
 
 export type SpecialistDaemonJob = SpecialistJobRow & { lokaler_projektpfad: string | null };

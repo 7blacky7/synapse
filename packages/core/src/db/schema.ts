@@ -97,6 +97,7 @@ import {HEX_ANALYSEN_SCHEMA_SQL} from './hex-analysen-schema.js';
 import { MAIN_WARTESCHLANGE_SCHEMA_SQL } from './main-warteschlange-schema.js';
 import { AGENT_IDENTITAET_SCHEMA_SQL } from './agent-identitaet-schema.js';
 import { AUTH_ACCOUNT_SCHEMA_SQL } from './auth-account-schema.js';
+import { AUTH_ACCOUNT_TOTP_SCHEMA_SQL } from './auth-account-totp-schema.js';
 import {COMPUTE_POLICY_SCHEMA_SQL} from './compute-policy-schema.js';
 import { HINWEIS_SCHEMA_SQL } from './ausloeser-hinweise-schema.js';
 import { WORK_JOBS_SCHEMA_SQL } from './work-jobs-schema.js';
@@ -119,6 +120,7 @@ import { PROJECT_RESTORE_SCHEMA_SQL } from './project-restore-schema.js';
 import { PLAN_TASK_SCHEMA_SQL } from './plan-task-schema.js';
 import { ASSET_UPLOAD_SCHEMA_SQL } from './asset-upload-schema.js';
 import { ASSET_MANIFEST_SCHEMA_SQL } from './asset-manifest-schema.js';
+import { BLENDER_SCHEMA_SQL } from './blender-schema.js';
 import { ASSET_INSPEKTIONS_SCHEMA_SQL } from './asset-inspektions-schema.js';
 import {ASSET_KONFLIKT_SCHEMA_SQL} from './asset-konflikt-schema.js';
 // P22-T237: Zustellung Share -> Projektordner (asset_host_checkpoints-Spalten, daemon_heartbeats.asset_sync_aktiv).
@@ -1427,6 +1429,8 @@ CREATE TABLE IF NOT EXISTS shell_jobs (
 ALTER TABLE shell_jobs ADD COLUMN IF NOT EXISTS message TEXT;
 ALTER TABLE shell_jobs ADD COLUMN IF NOT EXISTS output TEXT;
 ALTER TABLE shell_jobs ADD COLUMN IF NOT EXISTS log_strom TEXT;
+ALTER TABLE shell_jobs ADD COLUMN IF NOT EXISTS target_hostname TEXT;
+CREATE INDEX IF NOT EXISTS idx_shell_jobs_pending_zielhost ON shell_jobs (project, target_hostname, created_at) WHERE status = 'pending';
 ALTER TABLE shell_jobs ADD COLUMN IF NOT EXISTS output_truncated BOOLEAN DEFAULT false;
 -- agent_id: echte Attribution des dispatchenden Agenten (Multi-Agenten-Aufsicht).
 --   Cloud: aus Header abgeleitet (deriveAgentIdFromHeaders); Spezialist: SYNAPSE_AGENT_NAME;
@@ -2333,6 +2337,14 @@ CREATE TABLE IF NOT EXISTS daemon_heartbeats (
 CREATE INDEX IF NOT EXISTS idx_daemon_heartbeats_last_seen
   ON daemon_heartbeats(last_seen DESC);
 
+CREATE TABLE IF NOT EXISTS daemon_host_heartbeats (
+  project TEXT NOT NULL,
+  hostname TEXT NOT NULL,
+  daemon_pid INTEGER,
+  last_seen TIMESTAMPTZ NOT NULL,
+  PRIMARY KEY (project, hostname)
+);
+
 -- NOTIFY-Trigger fuer code_files Aenderungen → WorkspaceOrchestrator hoert
 -- per LISTEN und materialisiert geaenderte Datei in aktive Container.
 -- Pattern: "PG ist Source-of-Truth, Container ist live-Mirror der relevanten Files."
@@ -2850,6 +2862,7 @@ ${ASSET_UPLOAD_SCHEMA_SQL}
 
 -- P13-T25/A7: konsistente Seiten, Pfadmutationen und historische Deltametadaten.
 ${ASSET_MANIFEST_SCHEMA_SQL}
+${BLENDER_SCHEMA_SQL}
 ${ASSET_INSPEKTIONS_SCHEMA_SQL}
 ${ASSET_KONFLIKT_SCHEMA_SQL}
 ${ASSET_PC_ZUSTELLUNG_SCHEMA_SQL}
@@ -2922,6 +2935,8 @@ CREATE INDEX IF NOT EXISTS idx_auth_tokens_kind_expires ON auth_tokens(kind, exp
 CREATE INDEX IF NOT EXISTS idx_auth_tokens_client ON auth_tokens(client_id);
 
 ${AUTH_ACCOUNT_SCHEMA_SQL}
+
+${AUTH_ACCOUNT_TOTP_SCHEMA_SQL}
 
 -- GPU-1: Registry externer Ollama-Compute-Knoten. ollama_url ist reine
 -- Information und wird serverseitig niemals abgerufen.

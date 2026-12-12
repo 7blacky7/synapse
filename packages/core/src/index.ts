@@ -21,6 +21,7 @@ export {CACHE_WAECHTER_SCHEMA_SQL} from './db/cache-waechter-schema.js';
 // P22-T191: gemeinsame Artefakt-Datei-/Katalogvertraege.
 export * from './services/artefakt-katalog.js';
 export * from './services/shell-log-strom.js';
+export { DaemonZielhostFehler } from './services/daemon-zielhost.js';
 // P22-T243 (+P22-T208): volle Shell-Ausgabe in Teilen, gedeckelte Abrufe (Schalter shell_ausgabe_voll).
 export * from './services/shell-ausgabe.js';
 // P27-T7: letzter Stand des Parser-Workers fuer den Stau-Waechter (statt eigener PG-Abfragen je Takt).
@@ -940,6 +941,7 @@ export { API_AGENT_FREIGABEN_SCHEMA_SQL } from './db/api-agent-freigaben-schema.
 export { ANBINDUNG_FREIGABEN_SCHEMA_SQL } from './db/anbindung-freigaben-schema.js';
 export * from './services/anbindung-freigaben.js';
 export * from './services/asset-paket.js';
+export * from './services/blender-bruecke.js';
 export * from './services/anbindung-abgleich.js';
 export * from './services/anbindung-budget.js';
 export { ANBINDUNG_BUDGET_SCHEMA_SQL } from './db/anbindung-budget-schema.js';

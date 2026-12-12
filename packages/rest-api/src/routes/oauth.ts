@@ -26,9 +26,10 @@
 
 import { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
 import { randomUUID } from 'node:crypto';
-import { getPool, BESTANDS_ACCOUNT_ID, accountsErzwungen } from '@synapse/core';
+import { getPool, accountsErzwungen } from '@synapse/core';
 import {
   verifyTotp,
+  findeTotpAccount,
   isTotpConfirmed,
   verifyPkceS256,
   issueAccessToken,
@@ -163,6 +164,7 @@ function renderConsentPage(params: {
   state: string;
   code_challenge: string;
   resource: string;
+  konto?: string;
   error?: string;
 }): string {
   const hidden = (name: string, value: string) =>
@@ -199,6 +201,9 @@ function renderConsentPage(params: {
     <p class="sub"><span class="client">${escapeHtml(params.clientName)}</span> moechte sich mit deinem Synapse-Server verbinden. Gib deinen 6-stelligen Code aus der Authenticator-App ein.</p>
     ${errorBlock}
     <form method="POST" action="/authorize">
+      ${accountsErzwungen() ? `<label for="konto">Kontoname</label>
+      <input id="konto" name="konto" type="text" autocomplete="username" maxlength="64" required
+             value="${escapeHtml(params.konto ?? '')}" />` : ''}
       <label for="totp_code">Authenticator-Code</label>
       <input id="totp_code" name="totp_code" type="text" inputmode="numeric" autocomplete="one-time-code"
              pattern="[0-9]*" maxlength="6" autofocus placeholder="000000" />
@@ -408,6 +413,7 @@ export async function oauthRoutes(fastify: FastifyInstance): Promise<void> {
   fastify.post<{
     Body: {
       totp_code?: string;
+      konto?: string;
       client_id?: string;
       redirect_uri?: string;
       scope?: string;
@@ -418,6 +424,7 @@ export async function oauthRoutes(fastify: FastifyInstance): Promise<void> {
   }>('/authorize', async (request, reply) => {
     const {
       totp_code = '',
+      konto = '',
       client_id = '',
       redirect_uri = '',
       scope = DEFAULT_SCOPE,
@@ -442,8 +449,8 @@ export async function oauthRoutes(fastify: FastifyInstance): Promise<void> {
     }
 
     // TOTP-Gate.
-    const ok = await verifyTotp(totp_code, request.socket.remoteAddress ?? 'unbekannt', 'oauth');
-    if (!ok) {
+    const accountId = await findeTotpAccount(konto);
+    if (!accountId || !(await verifyTotp(totp_code, request.socket.remoteAddress ?? 'unbekannt', 'oauth', accountId))) {
       reply.header('Content-Type', 'text/html; charset=utf-8');
       return reply.status(401).send(
         renderConsentPage({
@@ -454,13 +461,14 @@ export async function oauthRoutes(fastify: FastifyInstance): Promise<void> {
           state,
           code_challenge,
           resource,
-          error: 'Code ungueltig oder abgelaufen. Bitte erneut versuchen.',
+          konto: typeof konto === 'string' ? konto.slice(0, 64) : '',
+          error: 'Kontoname oder Code ungueltig. Bitte erneut versuchen.',
         }),
       );
     }
 
     // Auth-Code ausstellen (speichert code_challenge + redirect_uri).
-    const issued = await issueAuthCode(client_id, redirect_uri, scope, code_challenge, undefined, BESTANDS_ACCOUNT_ID);
+    const issued = await issueAuthCode(client_id, redirect_uri, scope, code_challenge, undefined, accountId);
 
     request.log.info(`[OAuth] Auth-Code (TOTP-bestaetigt) fuer ${client_id}`);
 

@@ -46,7 +46,7 @@ export async function registerProjectRestoreRoutes(f:FastifyInstance,o:ProjectRe
   const bestehend=await service.daemonHost(auth.token_hash);
   if(!bestehend){
    const code=typeof req.body?.code==='string'?req.body.code.trim():'';
-   if(!code||!(await pruefeTotp(code,req.socket.remoteAddress??'unbekannt','daemon_host')))throw new ProjectRestoreError('totp_erforderlich',403);
+   if(!code||!(await pruefeTotp(code,req.socket.remoteAddress??'unbekannt','daemon_host',auth.account_id??null)))throw new ProjectRestoreError('totp_erforderlich',403);
   }
   return {success:true,hostname:await service.bindDaemonHost(auth.token_hash,req.body?.hostname)};
  }));

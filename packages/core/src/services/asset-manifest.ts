@@ -8,6 +8,7 @@ import {AssetSpeicher,normalisiereSpeicherPfad} from './asset-speicher.js';
 import type {AssetAdresse,AssetOperation,AssetPfadOperation} from './asset-speicher.js';
 import {AssetUploadFehler} from './asset-upload.js';
 import type {AssetUploadKontext,AssetUploadDb} from './asset-upload.js';
+import {BLENDER_ERGEBNIS_PRAEFIX,istBlenderErgebnisPfad} from './blender-pfade.js';
 
 type Zeile=Record<string,unknown>;
 export type AssetMutationArt='verschieben'|'loeschen'|'wiederherstellen';
@@ -43,6 +44,10 @@ export class AssetManifestKern {
     if(ctx.bereich!=='projekt'||!ctx.host_id||ctx.host_id.length>200)return fail('scope_verboten',403,'Projekt/Hostkontext erforderlich.');
     const p=normalisiereSpeicherPfad(ctx.ziel_ref);if(p.includes('/')||p!==ctx.ziel_ref||p.startsWith('_'))return fail('scope_verboten',403,'Projektidentität ungültig.');
   }
+  /** P32-T9: PCs duerfen im Ergebnisbereich des Blender-Dienstes (assets/_blender/) nichts aendern oder aufloesen. */
+  private sperreBlenderPfad(p:string){
+    if(this.quelle==='pc'&&istBlenderErgebnisPfad(p))fail('pfad_reserviert',403,'Der Ergebnisbereich des Blender-Dienstes (assets/_blender/) ist fuer PCs gesperrt.');
+  }
   private async tx<T>(fn:(db:AssetUploadDb)=>Promise<T>,snapshot=false):Promise<T>{
     const db=await this.db.connect();
     try{await db.query(snapshot?'BEGIN ISOLATION LEVEL REPEATABLE READ':'BEGIN');await db.query("SELECT set_config('statement_timeout',$1,true)",[String(this.cfg.speicher.timeoutMs)]);
@@ -65,7 +70,11 @@ export class AssetManifestKern {
         const stand=await this.stand(ctx.ziel_ref,db);
         await db.query("INSERT INTO asset_manifest_sitzungen(id,project,host_id,stand,lease_bis) VALUES($1,$2,$3,$4,clock_timestamp()+$5*interval '1 millisecond')",[id,ctx.ziel_ref,ctx.host_id,stand,this.cfg.speicher.timeoutMs]);
         // All pages are materialized under ONE MVCC snapshot; only metadata is persisted.
-        await db.query('INSERT INTO asset_manifest_eintraege(manifest_id,asset_id,metadaten) SELECT $1,a.id,'+META_SQL+' FROM asset_files a WHERE a.project=$2',[id,ctx.ziel_ref]);
+        // P32-T9 (ahorn C4/E3): fuer PCs bleibt assets/_blender/ aus dem Manifest. Es wird gar nicht erst materialisiert, der Seitencursor
+        // (nach asset_id) laeuft daher ohne Luecke weiter; der Share-/Servereigene Kern ('share') sieht alles.
+        const ohneBlender=this.quelle==='pc';
+        await db.query('INSERT INTO asset_manifest_eintraege(manifest_id,asset_id,metadaten) SELECT $1,a.id,'+META_SQL+' FROM asset_files a WHERE a.project=$2'+(ohneBlender?' AND NOT starts_with(lower(a.file_path),$3)':''),
+          ohneBlender?[id,ctx.ziel_ref,BLENDER_ERGEBNIS_PRAEFIX]:[id,ctx.ziel_ref]);
       },true);
     }
     const snapshot=(await this.db.query('SELECT *,lease_bis>clock_timestamp() AS aktiv FROM asset_manifest_sitzungen WHERE id=$1 AND project=$2 AND host_id=$3',[id,ctx.ziel_ref,ctx.host_id])).rows[0];
@@ -83,13 +92,19 @@ export class AssetManifestKern {
     if(c.art!=='delta'||c.project!==ctx.ziel_ref||typeof c.stand!=='string'||!REV.test(c.stand))return fail('cursor_ungueltig',400,'Delta-Cursor ungültig.');
     const upper=await this.stand(ctx.ziel_ref);
     if(BigInt(c.stand)>BigInt(upper))return fail('cursor_ungueltig',409,'Cursor liegt vor bestätigtem Projektstand.');
-    const rows=(await this.db.query('SELECT stand::text,asset_id::text,revision::text,art,metadaten FROM asset_aenderungen WHERE project=$1 AND stand>$2 AND stand<=$3 ORDER BY stand LIMIT $4',[ctx.ziel_ref,c.stand,upper,limit+1])).rows;
+    // P32-T9 (ahorn C4/E3): fuer PCs werden Aenderungen im Ergebnisbereich assets/_blender/ ausgelassen. Zeilen ohne metadaten bleiben
+    // sichtbar (sie loesen unten den Vollabgleich aus). Der Cursor laeuft ueber die ausgelassenen Staende weiter: 'next' ist der Stand der
+    // letzten gelieferten Zeile bzw. der bestaetigte Projektstand, ausgelassene Staende werden bei der naechsten Abfrage erneut ausgefiltert.
+    const ohneBlender=this.quelle==='pc';
+    const rows=(await this.db.query('SELECT stand::text,asset_id::text,revision::text,art,metadaten FROM asset_aenderungen WHERE project=$1 AND stand>$2 AND stand<=$3'
+      +(ohneBlender?" AND (metadaten IS NULL OR NOT starts_with(lower(coalesce(metadaten->>'pfad','')),$5))":'')+' ORDER BY stand LIMIT $4',
+      ohneBlender?[ctx.ziel_ref,c.stand,upper,limit+1,BLENDER_ERGEBNIS_PRAEFIX]:[ctx.ziel_ref,c.stand,upper,limit+1])).rows;
     if(rows.some(r=>!r.metadaten))return {stand:upper,eintraege:[],cursor:cursor(c),vollstaendig:false,fullscan_erforderlich:true};
     const more=rows.length>limit,page=rows.slice(0,limit),next=more?String(page.at(-1)!.stand):upper;
     return {stand:upper,eintraege:page,cursor:cursor({art:'delta',project:ctx.ziel_ref,stand:next}),vollstaendig:!more};
   }
   async assetNachPfad(ctx:AssetUploadKontext,pfad:string,event_id?:string):Promise<string>{
-    this.gate(ctx);const logical=normalisiereSpeicherPfad(pfad);
+    this.gate(ctx);const logical=normalisiereSpeicherPfad(pfad);this.sperreBlenderPfad(logical);
     const prior=event_id?(await this.db.query('SELECT asset_id::text FROM asset_mutationen WHERE project=$1 AND host_id=$2 AND event_id=$3',[ctx.ziel_ref,ctx.host_id,event_id])).rows[0]:undefined;
     if(prior)return String(prior.asset_id);
     const row=(await this.db.query('SELECT id::text FROM asset_files WHERE project=$1 AND file_path=$2',[ctx.ziel_ref,logical])).rows[0];
@@ -109,6 +124,8 @@ export class AssetManifestKern {
   private async aktuell(ctx:AssetUploadKontext,e:AssetMutationEingang,art:AssetMutationArt,db=this.db,lock=false):Promise<Zeile>{
     const a=(await db.query('SELECT *,restore_until>clock_timestamp() AS wiederherstellbar FROM asset_files WHERE id=$1 AND project=$2'+(lock?' FOR UPDATE':''),[e.asset_id,ctx.ziel_ref])).rows[0];
     if(!a)return fail('asset_fehlt',404,'Asset im Projekt fehlt.');
+    // P32-T9: PC-Mutationen (verschieben/loeschen/wiederherstellen) weder auf Ergebnisse noch in den Ergebnisbereich hinein.
+    this.sperreBlenderPfad(String(a.file_path));if(e.pfad)this.sperreBlenderPfad(normalisiereSpeicherPfad(e.pfad));
     if(String(a.transport_revision)!==e.basis_revision||a.prepared_upload_id||a.prepared_mutation_id||a.prepared_konflikt_id||a.storage_status!=='ready'||!a.storage_key||!a.transport_sha256)return fail('revision_konflikt',409,'Basisrevision nicht unverändert verfügbar.');
     if(art==='wiederherstellen'?!a.deleted_at||!a.wiederherstellbar:Boolean(a.deleted_at))return fail('revision_konflikt',409,'Lösch-/Wiederherstellungszustand oder Fenster unpassend.');
     if(art==='verschieben'&&(typeof e.alter_pfad!=='string'||normalisiereSpeicherPfad(e.alter_pfad)!==a.file_path))return fail('revision_konflikt',409,'Expliziter alter Pfad stimmt nicht.');

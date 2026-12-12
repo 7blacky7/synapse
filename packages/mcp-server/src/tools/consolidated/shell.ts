@@ -20,6 +20,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   execShellInProject,
+  enqueueShellJob,
+  waitForShellJob,
+  DaemonZielhostFehler,
   getShellStream,
   getShellJobs,
   getShellJobById,
@@ -182,6 +185,7 @@ export const shellTool: ConsolidatedTool = {
         cwd_relative: { type: 'string', description: 'Unterpfad innerhalb des Projekt-Roots' },
         agent_id: { type: 'string', description: 'exec: Attribution — welcher Agent den Job absetzt. Taucht in shell(history) + shell(activity) auf. Optional; Spezialisten via SYNAPSE_AGENT_NAME automatisch.' },
         target: { type: 'string', enum: ['auto', 'local', 'workspace'], description: 'exec: "auto" (Default, Heartbeat-basiert) | "local" (Daemon erzwingen) | "workspace" (Docker-Container erzwingen)' },
+        hostname: { type: 'string', description: 'exec: gebundener PC als Ausführungsziel' },
         isolated: { type: 'boolean', description: 'exec: Kurzform fuer target="workspace" — fuer isolierte Tests im Docker-Container (Default false)' },
         workspace: { type: 'string', description: 'exec: WS3 — benannter Ziel-Workspace im Container-Modus (Default "main"). Max 3 pro Projekt; alle teilen /workspace, eigenes Home/Caps/Image; DNS synapse-ws-<projekt>-<name> (main ohne Suffix). Wirkt nur bei target=workspace/isolated.' },
         since_last_read: {
@@ -358,11 +362,33 @@ export const shellTool: ConsolidatedTool = {
     // Auto-Routing local ↔ workspace (siehe Tool-Description)
     const targetArg = (str(args, 'target') ?? 'auto').toLowerCase();
     const isolated = bool(args, 'isolated') === true;
+    if (args.hostname !== undefined) {
+      let antwort: Record<string, unknown>;
+      if (typeof args.hostname !== 'string') {
+        antwort = { success: false, error: 'hostname_ungueltig' };
+      } else if (isolated || targetArg === 'workspace') {
+        antwort = { success: false, error: 'zielhost_widerspruch' };
+      } else {
+        try {
+          const job = await enqueueShellJob({
+            project, command, hostname: args.hostname, heartbeatPruefen: true, agent_id: actor, ...sicherung,
+            cwd_relative: cwdRel, timeout_ms: timeoutMs, tail_lines: tailLines,
+            target: 'local', force: bool(args, 'force') === true,
+          });
+          const lauf = await waitForShellJob(job.id, DETACH_AFTER_MS, { agentId: actor });
+          antwort = { success: !lauf.error, ...lauf, ...job, executed_via: 'local' };
+        } catch (error) {
+          if (!(error instanceof DaemonZielhostFehler)) throw error;
+          antwort = { success: false, error: error.code, message: error.message };
+        }
+      }
+      return { content: [{ type: 'text', text: JSON.stringify(await schlankeShellRueckfrageWennAktiv(project, antwort), null, 2) }] };
+    }
     let target: 'local' | 'workspace';
     if (isolated || targetArg === 'workspace') target = 'workspace';
     else if (targetArg === 'local') target = 'local';
     else {
-      const alive = await isDaemonAliveForProject(project).catch(() => false);
+      const alive = await isDaemonAliveForProject(project, os.hostname()).catch(() => false);
       // P16-T24: auto startet nie einen Workspace als Ersatzweg (Regel regel-container-pruefcontainer-ein-container-workspace-nur-auf-anweisung).
       if (!alive) {
         return { content: [{ type: 'text', text: JSON.stringify({

@@ -20,6 +20,7 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
 import { getPool } from '../db/client.js';
+import { BESTANDS_ACCOUNT_ID } from './auth-account.js';
 
 export const LOESCH_TOTP_PERIODE_S = 30;
 export const LOESCH_TOTP_STELLEN = 6;
@@ -167,13 +168,16 @@ function otpauthUri(hostname: string, geheimnis: string): string {
  */
 export async function loeschTokenEinrichten(
   hostname: string,
-  o: { von?: string; db?: Pool } = {},
+  o: { von?: string; db?: Pool; accountId?: string } = {},
 ): Promise<{ hostname: string; otpauth_uri: string; ersetzt_bestehendes: boolean }> {
   pruefeLoeschHost(hostname);
   const db = o.db ?? getPool();
   const geheimnis = base32Kodieren(randomBytes(20));
   // Sicherheitsnetz: nie identisch mit dem Login-TOTP (praktisch ausgeschlossen, aber billig geprueft).
-  const login = await db.query<{ secret: string }>('SELECT secret FROM auth_totp WHERE id = 1').catch(() => ({ rows: [] as Array<{ secret: string }> }));
+  const accountId = o.accountId ?? BESTANDS_ACCOUNT_ID;
+  const login = accountId === BESTANDS_ACCOUNT_ID
+    ? await db.query<{ secret: string }>('SELECT secret FROM auth_totp WHERE id = 1').catch(() => ({ rows: [] }))
+    : await db.query<{ secret: string }>('SELECT secret FROM auth_account_totp WHERE account_id=$1', [accountId]);
   if (login.rows[0]?.secret && login.rows[0].secret.toUpperCase() === geheimnis) {
     fail('geheimnis_kollision', 'Neues Loesch-Geheimnis kollidiert mit dem Login-TOTP — bitte erneut einrichten.', 500);
   }

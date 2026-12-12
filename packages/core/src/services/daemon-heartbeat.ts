@@ -26,24 +26,32 @@ export async function upsertDaemonHeartbeat(
 ): Promise<void> {
   const pool = getPool();
   await pool.query(
-    `INSERT INTO daemon_heartbeats (project, hostname, daemon_pid, last_seen)
+    `WITH host_signal AS (
+       INSERT INTO daemon_host_heartbeats (project, hostname, daemon_pid, last_seen)
+       VALUES ($1, $2, $3, NOW())
+       ON CONFLICT (project, hostname) DO UPDATE
+         SET daemon_pid=EXCLUDED.daemon_pid, last_seen=EXCLUDED.last_seen
+     )
+     INSERT INTO daemon_heartbeats (project, hostname, daemon_pid, last_seen)
        VALUES ($1, $2, $3, NOW())
      ON CONFLICT (project) DO UPDATE
-       SET hostname = EXCLUDED.hostname,
-           daemon_pid = EXCLUDED.daemon_pid,
-           last_seen = NOW()`,
+       SET hostname=EXCLUDED.hostname, daemon_pid=EXCLUDED.daemon_pid, last_seen=EXCLUDED.last_seen`,
     [project, hostname, daemonPid],
   );
 }
 
 /** Prueft: ist Heartbeat fuer Projekt frischer als ALIVE_WINDOW_SEC? */
-export async function isDaemonAliveForProject(project: string): Promise<boolean> {
+export async function isDaemonAliveForProject(project: string, hostname?: string): Promise<boolean> {
   const pool = getPool();
   const r = await pool.query<{ alive: boolean }>(
-    `SELECT (last_seen > NOW() - ($2 || ' seconds')::interval) AS alive
-       FROM daemon_heartbeats
-      WHERE project = $1`,
-    [project, ALIVE_WINDOW_SEC],
+    `SELECT EXISTS (
+       SELECT 1 FROM daemon_host_heartbeats WHERE project=$1 AND ($3::text IS NULL OR hostname=$3)
+         AND last_seen > NOW() - ($2 || ' seconds')::interval
+       UNION ALL
+       SELECT 1 FROM daemon_heartbeats WHERE project=$1 AND ($3::text IS NULL OR hostname=$3)
+         AND last_seen > NOW() - ($2 || ' seconds')::interval
+     ) AS alive`,
+    [project, ALIVE_WINDOW_SEC, hostname ?? null],
   );
   return r.rows[0]?.alive ?? false;
 }
@@ -60,7 +68,15 @@ export async function getDaemonHeartbeat(project: string): Promise<DaemonHeartbe
 }
 
 /** Heartbeat-Eintrag entfernen — bei graceful shutdown des Daemons. */
-export async function clearDaemonHeartbeat(project: string): Promise<void> {
+export async function clearDaemonHeartbeat(project: string, hostname?: string, daemonPid?: number): Promise<void> {
   const pool = getPool();
-  await pool.query(`DELETE FROM daemon_heartbeats WHERE project = $1`, [project]);
+  await pool.query(
+    `WITH host_signal AS (
+       DELETE FROM daemon_host_heartbeats WHERE project=$1 AND ($2::text IS NULL OR hostname=$2)
+         AND ($3::integer IS NULL OR daemon_pid=$3)
+     )
+     DELETE FROM daemon_heartbeats WHERE project=$1 AND ($2::text IS NULL OR hostname=$2)
+       AND ($3::integer IS NULL OR daemon_pid=$3)`,
+    [project, hostname ?? null, daemonPid ?? null],
+  );
 }

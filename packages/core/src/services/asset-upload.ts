@@ -9,6 +9,7 @@ import {standardRegistry} from '../asset-intel/registry.js';
 import type {AssetKonfiguration} from '../config/asset-konfig.js';
 import {AssetSpeicher,AssetSpeicherFehler,normalisiereSpeicherPfad} from './asset-speicher.js';
 import type {AssetAdresse,AssetStaging,AssetOperation} from './asset-speicher.js';
+import {istBlenderErgebnisPfad} from './blender-pfade.js';
 
 export interface AssetUploadKontext {bereich:'projekt'|'reverse';ziel_ref:string;host_id:string;}
 export interface AssetUploadEingang {
@@ -143,6 +144,8 @@ export class AssetUploadKern {
     this.gate(ctx);
     if(!eingang||typeof eingang!=='object'||Array.isArray(eingang)||typeof eingang.logischer_pfad!=='string'||typeof eingang.sha256!=='string'||typeof eingang.basis_revision!=='string'||eingang.format!==undefined&&typeof eingang.format!=='string'||eingang.mime_type!==undefined&&typeof eingang.mime_type!=='string')return fail('eingang_ungueltig',400,'Uploadmetadaten haben ungültige Typen.');
     const a=adresse(ctx,eingang);
+    // P32-T9 (ahorn C4/E3): PCs duerfen nichts in den Ergebnisbereich des Blender-Dienstes hochladen (niemand ueberschreibt Ergebnisse).
+    if(this.quelle==='pc'&&ctx.bereich==='projekt'&&istBlenderErgebnisPfad(a.logischer_pfad))return fail('pfad_reserviert',403,'Der Ergebnisbereich des Blender-Dienstes (assets/_blender/) ist fuer PC-Uploads gesperrt.');
     const limit=await this.grenzen(ctx),max=limit.maxDateiBytes;
     // P22-T238: Formate ohne Inspector nur mit Schalter asset_transfer_generisch (projekt > global, Standard AUS = Altverhalten).
     const bereichsPolicy=this.finalisierer.get(ctx.bereich)?.formatErlaubt;

@@ -31,6 +31,7 @@ import {
   generateQrDataUrl,
   confirmTotp,
   verifyTotp,
+  findeTotpAccount,
   issueSessionToken,
   issueServiceToken,
   validateToken,
@@ -217,7 +218,7 @@ export async function authRoutes(fastify: FastifyInstance): Promise<void> {
    * Cookie 'synapse_session' gesetzt, damit der Browser-EventSource den SSE-
    * Stream same-origin (ohne ?sse_token) erreicht (siehe AUTH-4).
    */
-  fastify.post<{ Body: { code?: string } }>('/api/auth/verify', async (request, reply) => {
+  fastify.post<{ Body: { code?: string; konto?: string } }>('/api/auth/verify', async (request, reply) => {
     const code = (request.body?.code ?? '').toString().trim();
     if (!code) {
       return reply.code(400).send({
@@ -226,15 +227,15 @@ export async function authRoutes(fastify: FastifyInstance): Promise<void> {
       });
     }
 
-    const valid = await verifyTotp(code, request.socket.remoteAddress ?? 'unbekannt', 'session');
-    if (!valid) {
+    const accountId = await findeTotpAccount(request.body?.konto);
+    if (!accountId || !(await verifyTotp(code, request.socket.remoteAddress ?? 'unbekannt', 'session', accountId))) {
       return reply.code(401).send({
         success: false,
         error: { code: 'invalid_code', message: 'TOTP-Code ungueltig' },
       });
     }
 
-    const issued = await issueSessionToken(null, SESSION_TTL_MS, BESTANDS_ACCOUNT_ID);
+    const issued = await issueSessionToken(null, SESSION_TTL_MS, accountId);
     setSessionCookie(reply, request, issued.token, Math.floor(SESSION_TTL_MS / 1000));
 
     return reply.send({
@@ -260,7 +261,7 @@ export async function authRoutes(fastify: FastifyInstance): Promise<void> {
    * der Rechner bei der Ausstellung gebunden. Ein gebundener Daemon kann
    * weiterhin Zugänge für GPU-Knoten und Wrapper ausstellen.
    */
-  fastify.post<{ Body: { code?: string; label?: string; node_id?: string; wrapper_agent?: string; hostname?: string } }>(
+  fastify.post<{ Body: { code?: string; konto?: string; label?: string; node_id?: string; wrapper_agent?: string; hostname?: string } }>(
     '/api/auth/service-token',
     async (request, reply) => {
       const code = (request.body?.code ?? '').toString().trim();
@@ -299,8 +300,10 @@ export async function authRoutes(fastify: FastifyInstance): Promise<void> {
       }
 
       if (code) {
-        const valid = await verifyTotp(code, request.socket.remoteAddress ?? 'unbekannt', 'service_token');
-        if (!valid) {
+        const loginAccount = await findeTotpAccount(request.body?.konto);
+        // Bestehende Host-Schlüssel dürfen noch nicht für fremde Accounts ausgestellt werden.
+        if (loginAccount !== BESTANDS_ACCOUNT_ID ||
+            !(await verifyTotp(code, request.socket.remoteAddress ?? 'unbekannt', 'service_token', loginAccount))) {
           return reply.code(401).send({
             success: false,
             error: { code: 'invalid_code', message: 'TOTP-Code ungueltig' },

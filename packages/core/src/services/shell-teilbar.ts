@@ -105,6 +105,7 @@ export function execKeyFuer(args: {
   cwd_relative?: string | null;
   target?: string | null;
   workspace?: string | null;
+  hostname?: string | null;
 }): string {
   const teile = [
     args.project,
@@ -113,5 +114,5 @@ export function execKeyFuer(args: {
     args.target ?? 'local',
     args.workspace ?? 'main',
   ].join(' ');
-  return crypto.createHash('sha256').update(teile).digest('hex').slice(0, 32);
+  return crypto.createHash('sha256').update(teile).update(args.hostname ? '\0' + args.hostname : '').digest('hex').slice(0, 32);
 }

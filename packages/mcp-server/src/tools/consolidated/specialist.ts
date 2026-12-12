@@ -106,6 +106,7 @@ export const specialistTool: ConsolidatedTool = {
         },
 
         // P22-T116 runtime_* (Schalter runtime_agenten_uebersicht lesend, runtime_agenten_steuerung aendernd; nur Main/Koordinator/User)
+        hostname: { type: 'string', description: 'Optionaler gebundener PC für Spezialisten-Aufträge' },
         ...RUNTIME_TOOL_PROPERTIES,
         // status parameters
         // name, project_path: siehe oben
@@ -178,6 +179,35 @@ export const specialistTool: ConsolidatedTool = {
 
   handler: async (args: Record<string, unknown>) => {
     const action = reqStr(args, 'action');
+    if (args.hostname !== undefined) {
+      if (typeof args.hostname !== 'string') return { success: false, error: 'hostname_ungueltig' };
+      if (args.ort === 'container') return { success: false, error: 'zielhost_widerspruch' };
+      if (action !== 'spawn' && action !== 'spawn_batch' && action !== 'stop' && action !== 'purge' && action !== 'update_skill') {
+        return { success: false, error: 'hostname_fuer_aktion_ungueltig' };
+      }
+      const core = await import('@synapse/core');
+      const project = reqStr(args, 'project');
+      try {
+        let jobArgs = args;
+        if (action === 'spawn' || action === 'spawn_batch') {
+          const gebaut = core.baueSpawnJobArgs(action, args, {
+            project,
+            projectPath: str(args, 'project_path') ?? '',
+            keepAliveStandard: true,
+          });
+          if (!gebaut.ok) return { success: false, error: 'invalid_spawn_args', message: gebaut.fehler };
+          jobArgs = gebaut.args;
+        }
+        const { id, hostname } = await core.enqueueSpecialistJob({ project, action, args: jobArgs, hostname: args.hostname });
+        const lauf = await core.waitForSpecialistJob(id, action === 'stop' ? 135_000 : 60_000);
+        return lauf.status === 'done'
+          ? { ...(lauf.result ?? { success: true }), hostname }
+          : { success: false, status: lauf.status, error: lauf.error, message: lauf.message, hostname };
+      } catch (error) {
+        if (!(error instanceof core.DaemonZielhostFehler)) throw error;
+        return { success: false, error: error.code, message: error.message };
+      }
+    }
     // P22-T116: Runtime-Agenten-Uebersicht/-Steuerung (Schalter runtime_agenten_uebersicht/_steuerung, Standard AUS).
     if (action.startsWith('runtime_')) {
       const core = await import('@synapse/core');

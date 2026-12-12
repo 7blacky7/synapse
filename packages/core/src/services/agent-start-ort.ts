@@ -41,11 +41,11 @@ async function schalterAn(project: string): Promise<boolean> {
 }
 
 /** Merkt den Startort. extern ueberschreibt nie einen Daemon-/Container-Ort. Liefert true, wenn eine Zeile geschrieben wurde. */
-export async function merkeStartOrt(e: StartOrtEingabe): Promise<boolean> {
+export async function merkeStartOrt(e: StartOrtEingabe, belegterPcClaim = false): Promise<boolean> {
   try {
     const project = text(e?.project, 256);
     if (!project || !(START_ORTE as readonly string[]).includes(e.ort)) return false;
-    if (!(await schalterAn(project))) return false;
+    if (!belegterPcClaim && !(await schalterAn(project))) return false;
     const id = text(e.identity_id, 64);
     const name = text(e.name, 256);
     if (!id && !name) return false;
@@ -55,7 +55,9 @@ export async function merkeStartOrt(e: StartOrtEingabe): Promise<boolean> {
         WHERE project = $1 AND (CASE WHEN $2::text IS NOT NULL THEN id::text = $2 ELSE agent_id = $6 END)
           AND ($3 <> 'extern' OR start_ort IS NULL OR start_ort = 'extern')
           AND NOT ($4::text IS NULL AND start_ort = $3 AND start_ziel IS NOT NULL)
-          AND (NOT $7::boolean OR start_ort IS NULL OR start_ort = 'extern' OR start_ort = $3)`,
+          AND (NOT $7::boolean OR start_ort IS NULL OR start_ort = 'extern' OR start_ort = $3)
+          AND NOT ($5='specialist_jobs:auftrag' AND $3='daemon'
+            AND start_ort_quelle IS NOT DISTINCT FROM 'specialist_jobs:claim' AND start_ort IS NOT DISTINCT FROM 'daemon')`,
       [project, id, e.ort, text(e.ziel), text(e.quelle, 80) ?? 'unbekannt', name, e.nur_ergaenzen === true]);
     return (r.rowCount ?? 0) > 0;
   } catch { return false; }
@@ -89,7 +91,7 @@ export async function merkeStartOrtAusJob(j: { project: string; action: string; 
     quelle: j.quelle,
     // Abnahme R1: wake ohne Ziel loescht keinen bekannten Host/Ort (Guard im UPDATE: ziel null + gleicher Ort = unveraendert).
     nur_ergaenzen: j.action === 'wake',
-  });
+  }, j.quelle === 'specialist_jobs:claim' && !!text(j.hostname) && !runtime);
 }
 
 export async function leseStartOrt(identity_id: string): Promise<StartOrtStand | null> {

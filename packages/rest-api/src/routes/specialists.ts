@@ -10,6 +10,7 @@ import {
   baueSpawnJobArgs,
   pruefeSpawnEffort,
   enqueueSpecialistJob,
+  DaemonZielhostFehler,
   waitForSpecialistJob,
   postToInbox,
   getPool,
@@ -147,7 +148,7 @@ export async function specialistRoutes(fastify: FastifyInstance): Promise<void> 
     Body: {
       name: string; model: string; expertise?: string; task?: string; channel?: string;
       cwd?: string; allowed_tools?: string[]; allowedTools?: string[];
-      keep_alive?: boolean; keepAlive?: boolean; effort?: string;
+      keep_alive?: boolean; keepAlive?: boolean; effort?: string; hostname?: string;
     };
   }>('/api/projects/:name/specialists/spawn', async (request, reply) => {
     const project = request.params.name;
@@ -205,24 +206,29 @@ export async function specialistRoutes(fastify: FastifyInstance): Promise<void> 
         });
       }
 
-      const { id } = await enqueueSpecialistJob({
+      const { id, hostname } = await enqueueSpecialistJob({
         project,
+        hostname: request.body?.hostname,
         action: 'spawn',
         args: gebaut.args,
       });
 
       const result = await waitForSpecialistJob(id, 60_000);
       if (result.status === 'done') {
-        return result.result ?? { success: true, message: `Spezialist "${specName}" gestartet` };
+        return { ...(result.result ?? { success: true, message: `Spezialist "${specName}" gestartet` }), ...(hostname ? { hostname } : {}) };
       }
 
       return reply.status(400).send({
         success: false,
         status: result.status,
         error: result.error,
+        ...(hostname ? { hostname } : {}),
         message: result.message ?? `Spawn für Spezialist "${specName}" fehlgeschlagen.`,
       });
     } catch (error) {
+      if (error instanceof DaemonZielhostFehler) {
+        return reply.status(error.statusCode).send({ success: false, error: error.code, message: error.message });
+      }
       return reply.status(500).send({
         success: false,
         error: { message: String(error) },
@@ -236,13 +242,15 @@ export async function specialistRoutes(fastify: FastifyInstance): Promise<void> 
    */
   fastify.post<{
     Params: { name: string; specName: string };
+    Body: { hostname?: string };
   }>('/api/projects/:name/specialists/:specName/stop', async (request, reply) => {
     const project = request.params.name;
     const specName = request.params.specName;
 
     try {
-      const { id } = await enqueueSpecialistJob({
+      const { id, hostname } = await enqueueSpecialistJob({
         project,
+        hostname: request.body?.hostname,
         action: 'stop',
         args: { name: specName },
       });
@@ -264,16 +272,20 @@ export async function specialistRoutes(fastify: FastifyInstance): Promise<void> 
         error: result.error ?? null,
       });
       if (result.status === 'done') {
-        return result.result ?? { success: true, message: `Spezialist "${specName}" gestoppt` };
+        return { ...(result.result ?? { success: true, message: `Spezialist "${specName}" gestoppt` }), ...(hostname ? { hostname } : {}) };
       }
 
       return reply.status(400).send({
         success: false,
         status: result.status,
         error: result.error,
+        ...(hostname ? { hostname } : {}),
         message: result.message ?? `Stoppen von Spezialist "${specName}" fehlgeschlagen.`,
       });
     } catch (error) {
+      if (error instanceof DaemonZielhostFehler) {
+        return reply.status(error.statusCode).send({ success: false, error: error.code, message: error.message });
+      }
       return reply.status(500).send({
         success: false,
         error: { message: String(error) },
@@ -287,13 +299,15 @@ export async function specialistRoutes(fastify: FastifyInstance): Promise<void> 
    */
   fastify.post<{
     Params: { name: string; specName: string };
+    Body: { hostname?: string };
   }>('/api/projects/:name/specialists/:specName/purge', async (request, reply) => {
     const project = request.params.name;
     const specName = request.params.specName;
 
     try {
-      const { id } = await enqueueSpecialistJob({
+      const { id, hostname } = await enqueueSpecialistJob({
         project,
+        hostname: request.body?.hostname,
         action: 'purge',
         args: { name: specName },
       });
@@ -313,16 +327,20 @@ export async function specialistRoutes(fastify: FastifyInstance): Promise<void> 
         error: result.error ?? null,
       });
       if (result.status === 'done') {
-        return result.result ?? { success: true, message: `Spezialist "${specName}" bereinigt` };
+        return { ...(result.result ?? { success: true, message: `Spezialist "${specName}" bereinigt` }), ...(hostname ? { hostname } : {}) };
       }
 
       return reply.status(400).send({
         success: false,
         status: result.status,
         error: result.error,
+        ...(hostname ? { hostname } : {}),
         message: result.message ?? `Bereinigung von Spezialist "${specName}" fehlgeschlagen.`,
       });
     } catch (error) {
+      if (error instanceof DaemonZielhostFehler) {
+        return reply.status(error.statusCode).send({ success: false, error: error.code, message: error.message });
+      }
       return reply.status(500).send({
         success: false,
         error: { message: String(error) },

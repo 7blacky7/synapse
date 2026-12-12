@@ -29,6 +29,8 @@ import type{SicherungsShell}from'./shell-sicherung-parser.js';
 import {maskiereShellAntwort,maskiereShellVorSpeichern} from './shell-maske.js';
 import { getPool } from '../db/index.js';
 import { istTeilbar, execKeyFuer } from './shell-teilbar.js';
+import { daemonProjektZiel } from './daemon-zielhost.js';
+import { accountsErzwungen } from './auth-account.js';
 import {
   CHANNEL_NOTIFY_KANAL, pruefeUnterbrechung, unterbrechungsMeldung,
   type ChannelUnterbrechung,
@@ -47,6 +49,8 @@ export interface EnqueueArgs {
   project: string;
   command: string;
   cwd_relative?: string;
+  hostname?: string;
+  heartbeatPruefen?: boolean;
   timeout_ms?: number;
   tail_lines?: number;
   /** Echte Attribution: welcher Agent den Job abgesetzt hat (NULL = unbekannt). */
@@ -63,6 +67,7 @@ export interface ShellJobRow {
   sicherung?:ShellJobSicherung|null;
   id: string;
   project: string;
+  target_hostname?: string | null;
   agent_id: string | null;
   owner_identity_id?: string | null;
   cancelled_by_identity_id?: string | null;
@@ -211,8 +216,14 @@ export async function aktuellerDateistand(project: string): Promise<Date | null>
  */
 export async function enqueueShellJob(
   args: EnqueueArgs,
-): Promise<{ id: string; stream_id: string; attached?: boolean; attached_to?: string | null; reused?: boolean; message?: string }> {
+): Promise<{ id: string; stream_id: string; attached?: boolean; attached_to?: string | null; reused?: boolean; message?: string; hostname?: string }> {
   const pool = getPool();
+  const ziel = await daemonProjektZiel(args.project, {
+    hostname: args.hostname,
+    heartbeatPruefen: args.heartbeatPruefen,
+    actorIdentityId: aktuelleAgentIdentityId(args.project, args.agent_id),
+  });
+  const zielAntwort = ziel ? { hostname: ziel.hostname } : {};
   const streamId = randomUUID().replace(/-/g, '').slice(0, 16);
   const logStrom=args.log_strom === undefined ? null : pruefeLogStromName(args.log_strom);
   if(logStrom && !(await logStromSchalter(args.project)).aktiv) throw new Error('log_strom_funktion_aus');
@@ -238,6 +249,7 @@ export async function enqueueShellJob(
         cwd_relative: args.cwd_relative ?? null,
         target: args.target ?? null,
         workspace: args.workspace ?? null,
+        hostname: ziel?.hostname,
       })
     : null;
 
@@ -276,6 +288,7 @@ export async function enqueueShellJob(
       return {
         id: alt.id,
         stream_id: alt.stream_id ?? streamId,
+        ...zielAntwort,
         reused: true,
         message:
           `Nicht erneut ausgefuehrt: derselbe Befehl lief bereits erfolgreich ` +
@@ -291,7 +304,7 @@ export async function enqueueShellJob(
     // sonst beide "laeuft noch nicht" sehen und beide starten. Der UNIQUE-Teil-
     // index entscheidet das Rennen; der Verlierer haengt sich unten an.
     const eingereiht = await pool.query<{ id: string }>(
-      `INSERT INTO shell_jobs (project, command, cwd_relative, timeout_ms, tail_lines, stream_id, agent_id, exec_key, project_state_at, owner_identity_id)
+      `INSERT INTO shell_jobs (project, command, cwd_relative, timeout_ms, tail_lines, stream_id, agent_id, exec_key, project_state_at, owner_identity_id, target_hostname)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8,
                -- ⚠️ DEN STAND IN SQL SETZEN, NICHT ALS JS-DATE DURCHREICHEN. Ein Date
                -- kann nur Millisekunden, PostgreSQL speichert Mikrosekunden: der Wert
@@ -302,7 +315,7 @@ export async function enqueueShellJob(
                -- Rundung liefen — ein Fehler, der sich selbst versteckte, solange ihn
                -- niemand von aussen gegen den echten Wert hielt.
                (SELECT MAX(updated_at) FROM code_files
-                WHERE project = $1 AND deleted_at IS NULL), $9)
+                WHERE project = $1 AND deleted_at IS NULL), $9, $10)
        ON CONFLICT DO NOTHING
        RETURNING id`,
       [
@@ -313,11 +326,11 @@ export async function enqueueShellJob(
         args.tail_lines ?? 5,
         streamId,
         args.agent_id ?? null,
-        execKey, aktuelleAgentIdentityId(args.project, args.agent_id),
+        execKey, aktuelleAgentIdentityId(args.project, args.agent_id), ziel?.hostname ?? null,
       ],
     );
     if (eingereiht.rows.length > 0) {
-      return { id: eingereiht.rows[0].id, stream_id: streamId };
+      return { id: eingereiht.rows[0].id, stream_id: streamId, ...zielAntwort };
     }
 
     // Konflikt: derselbe Lauf ist schon unterwegs. Anhaengen und dessen ID melden.
@@ -343,6 +356,7 @@ export async function enqueueShellJob(
       return {
         id: job.id,
         stream_id: job.stream_id ?? streamId,
+        ...zielAntwort,
         attached: true,
         attached_to: job.agent_id,
         message:
@@ -357,8 +371,8 @@ export async function enqueueShellJob(
   }
 
   const res = await pool.query<{ id: string }>(
-    `INSERT INTO shell_jobs (project, command, cwd_relative, timeout_ms, tail_lines, stream_id, agent_id, sicherung, owner_identity_id, log_strom)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10)
+    `INSERT INTO shell_jobs (project, command, cwd_relative, timeout_ms, tail_lines, stream_id, agent_id, sicherung, owner_identity_id, log_strom, target_hostname)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, $11)
      RETURNING id`,
     [
       args.project,
@@ -370,10 +384,10 @@ export async function enqueueShellJob(
       args.tail_lines ?? 5,
       streamId,
       args.agent_id ?? null,
-      anfrage?JSON.stringify(anfrage):null, aktuelleAgentIdentityId(args.project, args.agent_id), logStrom,
+      anfrage?JSON.stringify(anfrage):null, aktuelleAgentIdentityId(args.project, args.agent_id), logStrom, ziel?.hostname ?? null,
     ],
   );
-  return { id: res.rows[0].id, stream_id: streamId };
+  return { id: res.rows[0].id, stream_id: streamId, ...zielAntwort };
 }
 
 /**
@@ -385,6 +399,7 @@ export async function enqueueShellJob(
 export async function claimPendingShellJob(
   project: string,
   daemonId: string,
+  hostname?: string,
 ): Promise<ShellJobRow | null> {
   const pool = getPool();
   const client = await pool.connect();
@@ -399,13 +414,22 @@ export async function claimPendingShellJob(
     // und stillschweigend verschwunden. Die Altersgrenze gehoert an genau eine
     // Stelle, und das ist expirePendingShellJobs.
     const res = await client.query<ShellJobRow>(
-      `SELECT * FROM shell_jobs
-       WHERE project = $1
-         AND status = 'pending'
-       ORDER BY created_at ASC
+      `WITH lokale_hosts AS (
+         SELECT hostname FROM projects WHERE name=$1 AND enabled AND path NOT LIKE '/virtual/%'
+       ), einziger_host AS (
+         SELECT CASE WHEN count(*)=1 THEN min(hostname) END AS hostname FROM lokale_hosts
+       ), ausfuehrer AS (
+         SELECT COALESCE($2::text, (SELECT hostname FROM einziger_host)) AS hostname
+       )
+       SELECT j.* FROM shell_jobs j CROSS JOIN ausfuehrer a
+       WHERE j.project = $1 AND j.status = 'pending'
+         AND ((j.target_hostname = a.hostname AND EXISTS (SELECT 1 FROM lokale_hosts WHERE hostname=a.hostname))
+           OR (j.target_hostname IS NULL AND NOT $3::boolean
+             AND (($2::text IS NULL AND NOT EXISTS (SELECT 1 FROM lokale_hosts)) OR a.hostname=(SELECT hostname FROM einziger_host))))
+       ORDER BY j.created_at ASC
        LIMIT 1
-       FOR UPDATE SKIP LOCKED`,
-      [project],
+       FOR UPDATE OF j SKIP LOCKED`,
+      [project, hostname ?? null, accountsErzwungen()],
     );
     if (res.rows.length === 0) {
       await client.query('ROLLBACK');

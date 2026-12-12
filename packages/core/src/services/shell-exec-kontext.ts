@@ -75,16 +75,16 @@ export function passwortfreieDbUrl(url: string | undefined): string | undefined 
 
 export type ShellKontextFehler = 'job_unbekannt' | 'nicht_eigener_job' | 'job_nicht_laufend' | 'projekt_nicht_auf_diesem_host';
 
-async function eigenerLaufenderJob(id: string, daemonId: string): Promise<{ ok: true; project: string; command: string; owner_identity_id:string|null; agent_id:string|null } | { ok: false; error: ShellKontextFehler }> {
-  const { rows } = await getPool().query<{ project: string; command: string; owner_identity_id:string|null; agent_id:string|null; claimed_by: string | null; status: string }>(
-    'SELECT project, command, claimed_by, status,owner_identity_id,agent_id FROM shell_jobs WHERE id::text = $1',
+async function eigenerLaufenderJob(id: string, daemonId: string): Promise<{ ok: true; project: string; command: string; target_hostname: string | null; owner_identity_id:string|null; agent_id:string|null } | { ok: false; error: ShellKontextFehler }> {
+  const { rows } = await getPool().query<{ project: string; command: string; target_hostname: string | null; owner_identity_id:string|null; agent_id:string|null; claimed_by: string | null; status: string }>(
+    'SELECT project, command, target_hostname, claimed_by, status,owner_identity_id,agent_id FROM shell_jobs WHERE id::text = $1',
     [id],
   );
   const job = rows[0];
   if (!job) return { ok: false, error: 'job_unbekannt' };
   if (job.claimed_by !== daemonId) return { ok: false, error: 'nicht_eigener_job' };
   if (job.status !== 'running') return { ok: false, error: 'job_nicht_laufend' };
-  return { ok: true, project: job.project, command: job.command,owner_identity_id:job.owner_identity_id,agent_id:job.agent_id };
+  return { ok: true, project: job.project, command: job.command,target_hostname:job.target_hostname,owner_identity_id:job.owner_identity_id,agent_id:job.agent_id };
 }
 
 /**
@@ -98,6 +98,7 @@ export async function ladeShellExecKontextFuerDaemon(
 ): Promise<{ ok: true; kontext: ShellExecKontextDaten } | { ok: false; error: ShellKontextFehler }> {
   const job = await eigenerLaufenderJob(id, daemonId);
   if (!job.ok) return job;
+  if (job.target_hostname && job.target_hostname !== host) return { ok: false, error: 'projekt_nicht_auf_diesem_host' };
   const project_root = await lokalerProjektpfadFuerHost(job.project, host);
   if (!project_root) return { ok: false, error: 'projekt_nicht_auf_diesem_host' };
   const systemUrl = process.env.SYNAPSE_DATABASE_URL ?? getConfig().database.url;

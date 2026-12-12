@@ -327,7 +327,7 @@ export interface FremderLauf {
  * kein Treffer, eigener Job oder Lesefehler -> {} (kein Feld).
  */
 export async function fremderLaufFeld(o: {
-  project: string; command: string; cwd_relative?: string | null; agent_id?: string | null; ausser_job_id?: string | null;
+  project: string; command: string; cwd_relative?: string | null; hostname?: string | null; agent_id?: string | null; ausser_job_id?: string | null;
 }): Promise<{ fremder_lauf?: FremderLauf }> {
   if (!o.project || !o.command) return {};
   try {
@@ -341,6 +341,7 @@ export async function fremderLaufFeld(o: {
               FLOOR(EXTRACT(EPOCH FROM (NOW() - completed_at)) / 60)::int AS vor_min
          FROM shell_jobs
         WHERE project = $1 AND command = $2 AND COALESCE(cwd_relative, '') = COALESCE($3::text, '')
+          AND target_hostname IS NOT DISTINCT FROM $8::text
           AND status IN ('done', 'failed', 'timeout')
           AND error IS DISTINCT FROM 'daemon_restart' AND error IS DISTINCT FROM 'cancelled'
           AND completed_at > NOW() - ($4::integer * interval '1 minute')
@@ -349,7 +350,7 @@ export async function fremderLaufFeld(o: {
                         ELSE agent_id IS NOT DISTINCT FROM $7::text END)
         ORDER BY completed_at DESC
         LIMIT 1`,
-      [o.project, o.command, o.cwd_relative ?? null, fenster, ausser, identityId, o.agent_id ?? null],
+      [o.project, o.command, o.cwd_relative ?? null, fenster, ausser, identityId, o.agent_id ?? null, o.hostname ?? null],
     );
     const z = rows[0];
     if (!z) return {};

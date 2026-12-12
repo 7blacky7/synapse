@@ -80,6 +80,7 @@ export type ShellExecArgs = {
    */
   kontext?: ShellExecKontext;
   project: string;
+  hostname?: string;
   command: string;
   cwd_relative?: string;
   /** P10-T36: native Shellwahl; Windows standardmäßig cmd, POSIX sh. */
@@ -212,7 +213,7 @@ export async function execShellInProject(
   const tailN = args.tail_lines ?? DEFAULT_TAIL_LINES;
 
   const kontext = args.kontext;
-  const projectRoot = kontext ? kontext.project_root : await getProjectRoot(args.project);
+  const projectRoot = kontext ? kontext.project_root : await getProjectRoot(args.project, args.hostname);
   if (!projectRoot) {
     return {
       error: 'unknown_project',

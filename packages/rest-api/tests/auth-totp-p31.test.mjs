@@ -116,4 +116,44 @@ test('P31-T7: gemeinsamer TOTP-Schutz für REST, OAuth und Setup', { skip: !test
     const count = await original('SELECT count(*)::int AS n FROM auth_tokens');
     assert.equal(count.rows[0].n, 1);
   });
+
+  await t.test('Konto vor TOTP wählen: keine Prüfung gegen fremde Secrets oder Versuchssperren', async () => {
+    const vorher = process.env.SYNAPSE_ACCOUNTS_ENABLED;
+    process.env.SYNAPSE_ACCOUNTS_ENABLED = '1';
+    try {
+      const accountSql = await readFile(new URL('../../core/src/db/schema-sql/194_auth_account_totp.sql', import.meta.url), 'utf8');
+      await original(accountSql);
+      await reset();
+      await original('UPDATE auth_totp SET letzter_zeitschritt=NULL WHERE id=1');
+      const zweitkonto = randomUUID();
+      const epoch = Math.floor(Date.now() / 1000);
+      const adminCode = otp.generateSync({ secret, epoch });
+      let fremdSecret = otp.generateSecret();
+      while (otp.verifySync({ secret: fremdSecret, token: adminCode, epoch, epochTolerance: 60 }).valid) {
+        fremdSecret = otp.generateSecret();
+      }
+      await original("INSERT INTO auth_accounts (id,name,rolle,login_name) VALUES ($1,'Fixture','account_nutzer','fixture')", [zweitkonto]);
+      await original('INSERT INTO auth_account_totp (account_id, secret, confirmed_at) VALUES ($1,$2,NOW())', [zweitkonto,fremdSecret]);
+      const login = (konto, code) => app.inject({ method:'POST', url:'/api/auth/verify',
+        remoteAddress:'192.0.2.77', payload:{ konto, code } });
+      assert.equal((await login(undefined, adminCode)).statusCode, 401);
+      assert.equal((await login('fixture', adminCode)).statusCode, 401);
+      for (let i=0; i<3; i++) assert.equal((await login('fixture', 'ungueltig')).statusCode, 401);
+      assert.equal((await login('fixture', 'ungueltig')).statusCode, 429);
+      const adm = await login('admin', adminCode);
+      assert.equal(adm.statusCode, 200);
+      const { validateToken } = await import('../dist/services/auth.js');
+      assert.equal((await validateToken(adm.json().token)).account_id,core.BESTANDS_ACCOUNT_ID);
+
+      await reset();
+      const fremdCode = otp.generateSync({ secret: fremdSecret });
+      const antwort = await login('fixture', fremdCode);
+      assert.equal(antwort.statusCode, 200);
+      assert.equal((await validateToken(antwort.json().token)).account_id,zweitkonto);
+      assert.equal((await login('fixture', fremdCode)).statusCode, 401,'Zeitschritt je Konto nur einmal');
+    } finally {
+      if (vorher === undefined) delete process.env.SYNAPSE_ACCOUNTS_ENABLED;
+      else process.env.SYNAPSE_ACCOUNTS_ENABLED = vorher;
+    }
+  });
 });

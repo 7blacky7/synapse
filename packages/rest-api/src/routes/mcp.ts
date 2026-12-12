@@ -7,7 +7,7 @@
  */
 
 import { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
-import { accountsErzwungen } from '@synapse/core';
+import { accountsErzwungen, DaemonZielhostFehler } from '@synapse/core';
 import { accountMcpErlaubt, accountPrincipal } from '../services/account-autorisation.js';
 import { registriereClaudePreToolRoute } from './claude-pre-tool.js';
 import {mitShellAufrufPerId,mitShellAusgabe,SHELL_SICHERUNGS_PARAMETER,shellSicherungsParameter,shellSicherungsAntwortAus} from '@synapse/core';
@@ -899,6 +899,7 @@ export const MCP_TOOLS = [
           enum: ['spawn', 'spawn_batch', 'stop', 'purge', 'status', 'wake', 'update_skill', 'capabilities', 'heartbeat', 'selbst', ...RUNTIME_TOOL_AKTIONEN],
           description: 'Die auszufuehrende Aktion. selbst = Selbstauskunft eines Spezialisten (agent_id Pflicht, project optional): Modell, Effort, Kontext, Tokens, Schwellen, Cutoff — nur aus DB/Registry, nichts geschaetzt.',
         },
+        hostname: { type: 'string', description: 'Optionaler gebundener PC für Spezialisten-Aufträge' },
         ...RUNTIME_TOOL_PROPERTIES,
         name: {
           oneOf: [
@@ -1427,6 +1428,7 @@ export const MCP_TOOLS = [
         cwd_relative: { type: 'string', description: 'Unterpfad innerhalb des Projekt-Roots' },
         agent_id: { type: 'string', description: 'exec: Attribution — welcher Agent den Job absetzt. Taucht in shell(history) + shell(activity) auf. Optional: Cloud leitet es aus dem Header ab, Spezialisten aus SYNAPSE_AGENT_NAME.' },
         target: { type: 'string', enum: ['auto', 'local', 'workspace'], description: 'exec: "auto" (Default, Heartbeat-basiert) | "local" (Daemon erzwingen) | "workspace" (Docker-Container erzwingen)' },
+        hostname: { type: 'string', description: 'exec: gebundener PC als Ausführungsziel' },
         isolated: { type: 'boolean', description: 'exec: Kurzform fuer target="workspace" — fuer isolierte Tests im Docker-Container (Default false)' },
         force: { type: 'boolean', description: 'exec: erzwingt einen EIGENEN Lauf, auch wenn derselbe Befehl gerade schon laeuft. Normalerweise haengst du dich automatisch an den laufenden Job an (Antwort: attached:true) — zwei gleiche Builds wuerden sich sonst im selben dist/ ins Gehege kommen. Nur setzen wenn du wirklich einen unabhaengigen zweiten Lauf brauchst.' },
         workspace: { type: 'string', description: 'exec: WS3 — benannter Ziel-Workspace im Container-Modus (Default "main"). Mit workspace:"server" laeuft das Kommando im server-Container des Projekts (DNS synapse-ws-<projekt>-server). Wirkt nur bei target=workspace/isolated.' },
@@ -4395,17 +4397,19 @@ async function handleToolCallKern(
 
       const actionStr = String(action ?? '');
       const queueableActions = ['spawn', 'spawn_batch', 'stop', 'purge', 'update_skill'];
+      const agentHost = args.hostname;
+      if (agentHost !== undefined && typeof agentHost !== 'string') return { success: false, error: 'hostname_ungueltig' };
 
       // P22-T82: ort 'container' -> Spawn im Runtime-Container ueber core (dieselbe Stelle wie stdio); ohne ort bzw. 'pc' unveraendert.
       // P22-T183 B7a: API-Modell + Schalter api_agenten_lauf_intern EIN -> Lauf IM API-Prozess (core, derselbe Weg wie stdio); sonst Bestand.
-      if (actionStr === 'spawn') {
+      if (actionStr === 'spawn' && agentHost === undefined) {
         const { spawneAlsApiLauf } = await import('@synapse/core');
         const a = args as Record<string, unknown>;
         const apiLauf = await spawneAlsApiLauf({ ...a, project, agent_id: effectiveAgentId ?? a.agent_id } as Parameters<typeof spawneAlsApiLauf>[0]);
         if (apiLauf) return apiLauf;
       }
       // P22-T183 B7d: stop fuer einen Agenten mit API-Lauf -> Status gestoppt; ohne Lauf Bestand (Daemon).
-      if (actionStr === 'stop') {
+      if (actionStr === 'stop' && agentHost === undefined) {
         const { stoppeAlsApiLauf } = await import('@synapse/core');
         const a = args as Record<string, unknown>;
         const apiStop = await stoppeAlsApiLauf(project, a.name, effectiveAgentId ?? a.agent_id);
@@ -4420,7 +4424,8 @@ async function handleToolCallKern(
         const roh = args as Record<string, unknown>;
         let ort: string | null;
         try { ort = leseSpawnOrt(roh.ort); } catch { return { success: false, error: 'ort_ungueltig', message: "ort: 'pc' (Standard) oder 'container'" }; }
-        if (ort === null) {
+        if (ort === 'container' && agentHost !== undefined) return { success: false, error: 'zielhost_widerspruch' };
+        if (ort === null && agentHost === undefined) {
           spawnOrtWahl = await waehleSpawnOrt({ project, action: actionStr, name: roh.name, model: roh.model, specialists: roh.specialists });
           if (spawnOrtWahl?.ort === 'container') ort = 'container';
           else if (spawnOrtWahl) {
@@ -4476,10 +4481,11 @@ async function handleToolCallKern(
         jobArgs = gebaut.args;
       }
       try {
-        const { id } = await enqueueSpecialistJob({
+        const { id, hostname } = await enqueueSpecialistJob({
           project,
           action: actionStr as 'spawn' | 'spawn_batch' | 'stop' | 'purge' | 'update_skill',
           args: jobArgs,
+          hostname: agentHost,
         });
         const result = await waitForSpecialistJob(id, actionStr === 'stop' ? 135_000 : 60_000);
         const fertig = result.status === 'done'
@@ -4491,8 +4497,10 @@ async function handleToolCallKern(
             message: result.message ?? 'Spezialist-Aktion fehlgeschlagen oder timeout. Pruefe ob FileWatcher-Daemon laeuft und das Projekt aktiv ist.',
           };
         // P22-T334 K4: gewaehlter Ort (spawn_ort_ableiten) in der Antwort; ohne Wahl unveraendert.
-        return spawnOrtWahl ? await (await import('@synapse/core')).mitSpawnOrt(fertig, spawnOrtWahl) : fertig;
+        const antwort = { ...fertig, ...(hostname ? { hostname } : {}) };
+        return spawnOrtWahl ? await (await import('@synapse/core')).mitSpawnOrt(antwort, spawnOrtWahl) : antwort;
       } catch (err) {
+        if (err instanceof DaemonZielhostFehler) return { success: false, error: err.code, message: err.message };
         return { success: false, error: 'queue_failure', message: String(err) };
       }
     }
@@ -5944,26 +5952,14 @@ async function handleToolCallKern(
       // frischer Heartbeat (<30s) → local (shell-queue), sonst → workspace (Docker).
       const targetArg = (str(args, 'target') ?? 'auto').toLowerCase();
       const isolated = bool(args, 'isolated') === true;
-      let target: 'local' | 'workspace';
-      if (isolated || targetArg === 'workspace') {
-        target = 'workspace';
-      } else if (targetArg === 'local') {
-        target = 'local';
-      } else {
-        const alive = await isDaemonAliveForProject(project).catch(() => false);
-        // P16-T24 (memory regel-container-pruefcontainer-ein-container-workspace-nur-auf-anweisung, User 08.11.2026):
-        // auto startet NIE einen Workspace als Ersatzweg. Ohne PC-Daemon klare Meldung; Workspace nur explizit
-        // (target:"workspace" / isolated:true) auf Anweisung des Users.
-        if (!alive) {
-          return {
-            success: false,
-            executed_via: 'keiner',
-            error: 'kein_pc_daemon',
-            message: 'Kein PC-Daemon erreichbar. Synapse startet keinen Workspace als Ersatz; ein Workspace nur auf Anweisung des Users (workspace start), danach target:"workspace".',
-          };
-        }
-        target = 'local';
+      const angefragterHost = args.hostname;
+      if (angefragterHost !== undefined && typeof angefragterHost !== 'string') {
+        return { success: false, error: 'hostname_ungueltig' };
       }
+      if (angefragterHost !== undefined && (isolated || targetArg === 'workspace')) {
+        return { success: false, error: 'zielhost_widerspruch' };
+      }
+      const target = isolated || targetArg === 'workspace' ? 'workspace' : 'local';
 
       if (target === 'workspace') {
         const { getWorkspaceOrchestrator } = await import('../services/workspace-orchestrator.js');
@@ -6030,11 +6026,13 @@ async function handleToolCallKern(
       }
 
       // target === 'local' — bestehender Queue-Pfad
-      const { id, stream_id, attached, attached_to, reused, message: anhaengMeldung } = await enqueueShellJob({
+      const einreihung = await enqueueShellJob({
         project,
         command,
         ...shellSicherungsParameter(args),
         cwd_relative: cwdRel,
+        hostname: angefragterHost,
+        heartbeatPruefen: true,
         timeout_ms: timeoutMs,
         tail_lines: await begrenzeShellTailLines(project, tailLines),
         // SH-4: gehoert in den Schluessel — derselbe Build im Container und auf
@@ -6047,7 +6045,12 @@ async function handleToolCallKern(
         // befuellt (deriveAgentIdFromHeaders) bzw. vom Caller gesetzt; Spezialist
         // faellt ueber resolveAgentId auf SYNAPSE_AGENT_NAME zurueck.
         agent_id: resolveAgentId(str(args, 'agent_id')),
+      }).catch((error: unknown) => {
+        if (error instanceof DaemonZielhostFehler) return { fehler: error } as const;
+        throw error;
       });
+      if ('fehler' in einreihung) return { success: false, error: einreihung.fehler.code, message: einreihung.fehler.message };
+      const { id, hostname, stream_id, attached, attached_to, reused, message: anhaengMeldung } = einreihung;
 
       // SH-1: Wir warten nur bis zur Abloesegrenze. Danach kehrt der Call mit
       // status 'running_background' zurueck — der Job laeuft weiter und das
@@ -6060,6 +6063,7 @@ async function handleToolCallKern(
       return await schlankeShellRueckfrageWennAktiv(project, {
         success: !result.error,
         executed_via: 'local',
+        ...(hostname ? { hostname } : {}),
         ...shellSicherungsAntwortAus(result as unknown as Record<string,unknown>),
         id, // Job-UUID fuer shell(get)/shell(log) — DX-Befund 2
         status: result.status,
@@ -6079,7 +6083,7 @@ async function handleToolCallKern(
         ...(reused ? { reused: true } : {}),
         ...(result.unterbrochen_durch ? { unterbrochen_durch: result.unterbrochen_durch } : {}),
         // P23-T3 Punkt 6b (Schalter shell_fremde_ergebnisse): gleicher beendeter Lauf eines anderen Agenten -> Abrufweg.
-        ...(attached || reused ? {} : await fremderLaufFeld({ project, command, cwd_relative: cwdRel, agent_id: resolveAgentId(str(args, 'agent_id')), ausser_job_id: id })),
+        ...(attached || reused ? {} : await fremderLaufFeld({ project, command, cwd_relative: cwdRel, hostname, agent_id: resolveAgentId(str(args, 'agent_id')), ausser_job_id: id })),
       });
     }
 

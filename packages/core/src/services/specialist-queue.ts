@@ -20,6 +20,8 @@
 import { getPool } from '../db/index.js';
 import { aktuelleAgentIdentityId, aktuellerAgentAufruf, leseAgentBezugModus, loeseAgentZiel } from './agent-bezug.js';
 import { WRAPPER_ZIEL_SQL, runtimeProjektPfad } from './runtime-daemon-zugang.js';
+import { daemonProjektZiel, DaemonZielhostFehler } from './daemon-zielhost.js';
+import { accountsErzwungen } from './auth-account.js';
 
 export type SpecialistAction =
   | 'spawn'
@@ -93,7 +95,7 @@ function formatResult(row: SpecialistJobRow): SpecialistJobResult {
  * automatisch via Trigger.
  */
 // P22-T202: serialisiert gegen die explizite API-Wahl; Stop/Zustellung bleiben unveraendert.
-export async function enqueueSpecialistJob(args: { project: string; action: SpecialistAction; args: Record<string, unknown> }): Promise<{ id: string }> {
+export async function enqueueSpecialistJob(args: { project: string; action: SpecialistAction; args: Record<string, unknown>; hostname?: unknown }): Promise<{ id: string; hostname?: string }> {
   const { mitCliStartSperre } = await import('./api-agent-auswahl.js');
   return mitCliStartSperre(args.project, args.action, args.args, () => reiheSpecialistJobEin(args));
 }
@@ -102,7 +104,8 @@ async function reiheSpecialistJobEin(args: {
   project: string;
   action: SpecialistAction;
   args: Record<string, unknown>;
-}): Promise<{ id: string }> {
+  hostname?: unknown;
+}): Promise<{ id: string; hostname?: string }> {
   const pool = getPool();
   let jobArgs = args.args;
   const bezug = aktuellerAgentAufruf()?.bezug ?? await leseAgentBezugModus();
@@ -134,21 +137,32 @@ async function reiheSpecialistJobEin(args: {
     && (typeof jobArgs.target_runtime !== 'string' || !(SPECIALIST_ZIEL_RUNTIMES as readonly string[]).includes(jobArgs.target_runtime))) {
     throw new Error('specialist_ziel_runtime_ungueltig');
   }
-  // P22-T6: Container-Ziel (target_runtime) braucht keinen PC-Zielhost; der Pfad kommt vom Aufrufer.
-  if (args.action === 'stop' && jobArgs.target_runtime === undefined) {
-    const pfad = typeof jobArgs.project_path === 'string' ? jobArgs.project_path : null;
-    const { rows } = await pool.query<{ hostname: string; path: string }>(
-      "SELECT DISTINCT hostname,path FROM projects WHERE name=$1 AND path NOT LIKE '/virtual/%' AND ($2::text IS NULL OR path=$2)",
-      [args.project, pfad]);
-    if (rows.length !== 1) throw new Error('Stop-Zielhost nicht eindeutig registriert');
-    jobArgs = { ...jobArgs, project: args.project, project_path: rows[0].path, target_hostname: rows[0].hostname };
+  if (args.hostname !== undefined && jobArgs.target_runtime !== undefined) {
+    throw new DaemonZielhostFehler('zielhost_widerspruch', 400);
   }
+  if (args.hostname !== undefined && jobArgs.target_hostname !== undefined && args.hostname !== jobArgs.target_hostname) {
+    throw new DaemonZielhostFehler('zielhost_widerspruch', 400);
+  }
+  const steuerung = ['stop', 'rotate', 'wake', 'zustellen', 'update_skill', 'purge'].includes(args.action);
+  const zielAgent = steuerung ? { identityId: targetIdentity,
+    name: typeof jobArgs.name === 'string' ? jobArgs.name : undefined } : undefined;
+  const ziel = jobArgs.target_runtime === undefined ? await daemonProjektZiel(args.project, {
+    hostname: args.hostname === undefined ? jobArgs.target_hostname : args.hostname,
+    actorIdentityId: aktuelleAgentIdentityId(args.project),
+    zielAgent,
+  }) : null;
+  if (ziel) {
+    jobArgs = { ...jobArgs, project: args.project, project_path: ziel.path, target_hostname: ziel.hostname };
+  } else if (args.action === 'stop' && jobArgs.target_runtime === undefined) {
+    throw new DaemonZielhostFehler('projekt_nicht_auf_diesem_host', 409);
+  }
+  const zielAntwort = ziel ? { hostname: ziel.hostname } : {};
   if (bezug.modus !== 'alt') {
     const res = await pool.query<{ id: string }>(
       'INSERT INTO specialist_jobs(project,action,args,actor_identity_id,target_identity_id) VALUES($1,$2,$3::jsonb,$4,$5) RETURNING id',
       [args.project,args.action,JSON.stringify(jobArgs),aktuelleAgentIdentityId(args.project),targetIdentity]);
     await merkeStartOrtAusJobSicher(args.project, args.action, jobArgs, null, 'specialist_jobs:auftrag');
-    return { id: res.rows[0].id };
+    return { id: res.rows[0].id, ...zielAntwort };
   }
   const res = await pool.query<{ id: string }>(
     `INSERT INTO specialist_jobs (project, action, args)
@@ -157,7 +171,7 @@ async function reiheSpecialistJobEin(args: {
     [args.project, args.action, JSON.stringify(jobArgs)],
   );
   await merkeStartOrtAusJobSicher(args.project, args.action, jobArgs, null, 'specialist_jobs:auftrag');
-  return { id: res.rows[0].id };
+  return { id: res.rows[0].id, ...zielAntwort };
 }
 
 /** P22-T113: Startort aus dem Job merken (Schalter agent_start_ort; lazy gegen Importzyklen, wirft nie). */
@@ -192,17 +206,25 @@ export async function claimPendingSpecialistJob(
   try {
     await client.query('BEGIN');
     const res = await client.query<SpecialistJobRow>(
-      `SELECT * FROM specialist_jobs
-       WHERE project = $1
-         AND status = 'pending'
-         AND (($3::text IS NULL AND args->>'target_runtime' IS NULL
-               AND (args->>'target_hostname' IS NULL OR args->>'target_hostname'=$2::text))
-           OR ($3::text IS NOT NULL AND args->>'target_runtime'=$3::text))
-         AND created_at > NOW() - interval '30 seconds'
-       ORDER BY created_at ASC
+      `WITH lokale_hosts AS (
+         SELECT hostname FROM projects WHERE name=$1 AND enabled AND path NOT LIKE '/virtual/%'
+       ), einziger_host AS (
+         SELECT CASE WHEN count(*)=1 THEN min(hostname) END AS hostname FROM lokale_hosts
+       ), ausfuehrer AS (
+         SELECT COALESCE($2::text, (SELECT hostname FROM einziger_host)) AS hostname
+       )
+       SELECT j.* FROM specialist_jobs j CROSS JOIN ausfuehrer a
+       WHERE j.project = $1 AND j.status = 'pending'
+         AND (($3::text IS NULL AND j.args->>'target_runtime' IS NULL
+               AND ((j.args->>'target_hostname'=a.hostname AND EXISTS (SELECT 1 FROM lokale_hosts WHERE hostname=a.hostname))
+                 OR (j.args->>'target_hostname' IS NULL AND NOT $4::boolean
+                   AND (($2::text IS NULL AND NOT EXISTS (SELECT 1 FROM lokale_hosts)) OR a.hostname=(SELECT hostname FROM einziger_host)))))
+           OR ($3::text IS NOT NULL AND j.args->>'target_runtime'=$3::text))
+         AND j.created_at > NOW() - interval '30 seconds'
+       ORDER BY j.created_at ASC
        LIMIT 1
-       FOR UPDATE SKIP LOCKED`,
-      [project, hostname ?? null, runtime ?? null],
+       FOR UPDATE OF j SKIP LOCKED`,
+      [project, hostname ?? null, runtime ?? null, accountsErzwungen()],
     );
     if (res.rows.length === 0) {
       await client.query('ROLLBACK');

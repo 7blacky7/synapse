@@ -448,7 +448,7 @@ export async function daemonJobsRoutes(fastify: FastifyInstance, optionen: Daemo
       if (body.aktion === 'loeschen') {
         // P27-T6: bewusst gestoppter Daemon -> Telemetrie verwerfen (kein 'meldet nicht', kein 'behoben').
         vergissWarteschlangenTelemetrie(d.host);
-        for (const p of projekte) { try { await clearDaemonHeartbeat(p); } catch { /* wie im Daemon: ignorieren */ } }
+        for (const p of projekte) { try { await clearDaemonHeartbeat(p, d.host, Number(d.daemonId.slice(`daemon-${d.host}-`.length))); } catch { /* wie im Daemon: ignorieren */ } }
         return { success: true, aktion: 'loeschen', projekte };
       }
       return reply.code(400).send({ success: false, error: 'aktion_unbekannt', erlaubt: ['melden', 'loeschen'] });

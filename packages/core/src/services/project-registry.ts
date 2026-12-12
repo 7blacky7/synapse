@@ -55,15 +55,17 @@ export async function registerProject(
  * Gibt den absoluten Projekt-Root-Pfad fuer den aktuellen Host zurueck.
  * Fallback: Pfad von einem anderen Host (fuer Szenarien wo Hostname wechselt).
  */
-export async function getProjectRoot(name: string): Promise<string | null> {
+export async function getProjectRoot(name: string, hostname?: string): Promise<string | null> {
   const pool = getPool();
 
   // Erst: Pfad fuer aktuellen Host
   const local = await pool.query<{ path: string }>(
-    `SELECT path FROM projects WHERE name = $1 AND hostname = $2`,
-    [name, HOSTNAME]
+    `SELECT path FROM projects WHERE name = $1 AND hostname = $2
+      AND (NOT $3::boolean OR (enabled AND path NOT LIKE '/virtual/%'))`,
+    [name, hostname ?? HOSTNAME, hostname !== undefined]
   );
   if (local.rows.length > 0) return local.rows[0].path;
+  if (hostname !== undefined) return null;
 
   // Fallback: beliebiger Host (nuetzlich bei erstem Init auf neuem Rechner)
   const any = await pool.query<{ path: string }>(

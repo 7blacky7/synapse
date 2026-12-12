@@ -16,6 +16,7 @@
 import { FastifyInstance } from 'fastify';
 import {
   enqueueShellJob,
+  DaemonZielhostFehler,
   shellSicherungsParameter,shellSicherungsAntwortAus,resolveAgentId,schlankeShellRueckfrageWennAktiv,fremderLaufFeld,
   waitForShellJob,
   DETACH_AFTER_MS,
@@ -49,6 +50,7 @@ interface ShellBody {
   force?: boolean;
   tail_lines?: number;
   cwd_relative?: string;
+  hostname?: string;
   since_last_read?: boolean;
 }
 
@@ -130,12 +132,14 @@ export async function shellRoutes(fastify: FastifyInstance): Promise<void> {
         // verhalten wie der MCP-Pfad in routes/mcp.ts — zwei Aufrufer, ein System.
         const hardLimitMs = Math.min(body.timeout_ms ?? HARD_LIMIT_MS, HARD_LIMIT_MS);
         // SH-4: identisch zum MCP-Pfad — zwei Aufrufer, ein Verhalten.
-        const { id, stream_id, attached, attached_to, reused, message: anhaengMeldung } = await enqueueShellJob({
+        const { id, hostname, stream_id, attached, attached_to, reused, message: anhaengMeldung } = await enqueueShellJob({
           project: body.project,
           command: body.command,
           agent_id:resolveAgentId(body.agent_id),
           ...shellSicherungsParameter(body as unknown as Record<string,unknown>),
           cwd_relative: body.cwd_relative,
+          hostname: body.hostname,
+          heartbeatPruefen: true,
           timeout_ms: hardLimitMs,
           tail_lines: body.tail_lines,
           force: body.force === true,
@@ -147,6 +151,7 @@ export async function shellRoutes(fastify: FastifyInstance): Promise<void> {
         // P23-T3: stufe rueckfrage ohne Lage-Baum (Schalter tool_antworten_schlank).
         return reply.status(statusFor(result as unknown as Record<string, unknown>)).send(await schlankeShellRueckfrageWennAktiv(body.project, {
           success: !result.error,
+          ...(hostname ? { hostname } : {}),
           ...shellSicherungsAntwortAus(result as unknown as Record<string,unknown>),
           status: result.status,
           stream_id: result.stream_id ?? stream_id,
@@ -157,12 +162,15 @@ export async function shellRoutes(fastify: FastifyInstance): Promise<void> {
           ...(attached ? { attached: true, attached_to } : {}),
           ...(reused ? { reused: true } : {}),
           // P23-T3 Punkt 6b (Schalter shell_fremde_ergebnisse): gleicher beendeter Lauf eines anderen Agenten -> Abrufweg.
-          ...(attached || reused ? {} : await fremderLaufFeld({ project: body.project, command: body.command, cwd_relative: body.cwd_relative, agent_id: resolveAgentId(body.agent_id), ausser_job_id: id })),
+          ...(attached || reused ? {} : await fremderLaufFeld({ project: body.project, command: body.command, cwd_relative: body.cwd_relative, hostname, agent_id: resolveAgentId(body.agent_id), ausser_job_id: id })),
         }));
       }
 
       return reply.status(400).send({ error: 'unknown_action', message: `action: ${action}` });
     } catch (err) {
+      if (err instanceof DaemonZielhostFehler) {
+        return reply.status(err.statusCode).send({ success: false, error: err.code, message: err.message });
+      }
       fastify.log.error({ err, body }, '/api/shell failed');
       return reply.status(500).send({ error: 'internal', message: (err as Error).message });
     }

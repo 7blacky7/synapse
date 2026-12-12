@@ -203,31 +203,69 @@ function naechsterTotpFehler(alt: TotpVersuche | undefined, grenze: number, jetz
   return { fehlversuche, fenster: imFenster ? alt.fenster_ab : jetzt, stufe, sperre, bis: sperre ? new Date(ms + sperre) : null };
 }
 
-/**
- * Gemeinsamer Login-TOTP für alle Eingänge. Die Sperre der Secret-Zeile
- * serialisiert Fehlversuche, Bestätigung und Verbrauch desselben Zeitschritts
- * über alle Serverprozesse. Bei Konkurrenz wartet kein zweiter DB-Client.
- */
-export async function verifyTotp(code: unknown, direkteQuelle: string, weg: TotpWeg): Promise<boolean> {
-  const quelle = hashToken(direkteQuelle.replace(/^::ffff:/i, ''));
+interface TotpStand {
+  secret: string;
+  letzter_zeitschritt: string | null;
+  zeit: Date;
+}
+
+export async function findeTotpAccount(konto: unknown): Promise<string | null> {
+  if (!accountsErzwungen()) return BESTANDS_ACCOUNT_ID;
+  if (typeof konto !== 'string') return null;
+  const login = konto.trim().toLowerCase();
+  if (!/^[a-z0-9][a-z0-9._-]{1,63}$/.test(login)) return null;
+  const r = await getPool().query<{ id: string }>(
+    'SELECT id::text FROM auth_accounts WHERE login_name=$1 AND NOT gesperrt',
+    [login],
+  );
+  return r.rows[0]?.id ?? null;
+}
+
+/** Prüft und verbraucht einen TOTP-Zeitschritt in einer Kontotransaktion. */
+export async function verifyTotp(
+  code: unknown, direkteQuelle: string, weg: TotpWeg, accountId: string | null = BESTANDS_ACCOUNT_ID,
+): Promise<boolean> {
+  const strikt = accountsErzwungen();
+  const ziel = accountId ?? (strikt ? null : BESTANDS_ACCOUNT_ID);
+  if (!ziel || (!strikt && ziel !== BESTANDS_ACCOUNT_ID)) return false;
+  const bestand = ziel === BESTANDS_ACCOUNT_ID;
+  const peerschluessel = hashToken(direkteQuelle.replace(/^::ffff:/i, ''));
+  const gesamtQuelle = bestand ? TOTP_GLOBALE_QUELLE : 'konto:' + ziel;
+  const quelle = bestand ? peerschluessel : gesamtQuelle + ':' + peerschluessel;
   const client = await getPool().connect();
   let audit: { grund: 'ungueltig' | 'wiederverwendet'; sperre_sekunden: number } | undefined;
   try {
     await client.query('BEGIN');
-    const liesStand = () => client.query<{ secret: string; letzter_zeitschritt: string | null; zeit: Date }>(
+    const liesBestand = () => client.query<TotpStand>(
       'SELECT secret, letzter_zeitschritt, clock_timestamp() AS zeit FROM auth_totp WHERE id = 1 FOR UPDATE NOWAIT',
     );
-    let stand = (await liesStand()).rows[0];
+    let stand: TotpStand | undefined;
+    if (bestand) {
+      stand = (await liesBestand()).rows[0];
+      if (!stand) {
+        await getOrCreateTotpSecret(client);
+        stand = (await liesBestand()).rows[0];
+      }
+    } else {
+      const r = await client.query<TotpStand>(
+        `SELECT t.secret, t.letzter_zeitschritt, clock_timestamp() AS zeit
+           FROM auth_account_totp t JOIN auth_accounts a ON a.id=t.account_id
+          WHERE t.account_id=$1 AND NOT a.gesperrt AND (t.confirmed_at IS NOT NULL OR $2)
+          FOR UPDATE OF t NOWAIT`,
+        [ziel, weg === 'confirm'],
+      );
+      stand = r.rows[0];
+    }
     if (!stand) {
-      await getOrCreateTotpSecret(client);
-      stand = (await liesStand()).rows[0];
+      await client.query('ROLLBACK');
+      return false;
     }
 
     const { rows } = await client.query<TotpVersuche>(
       'SELECT quelle, fehlversuche, fenster_ab, sperre_bis, stufe FROM auth_totp_versuche WHERE quelle IN ($1, $2)',
-      [TOTP_GLOBALE_QUELLE, quelle],
+      [gesamtQuelle, quelle],
     );
-    const global = rows.find((row: TotpVersuche) => row.quelle === TOTP_GLOBALE_QUELLE);
+    const global = rows.find((row: TotpVersuche) => row.quelle === gesamtQuelle);
     const lokal = rows.find((row: TotpVersuche) => row.quelle === quelle);
     const warteMs = Math.max(global?.sperre_bis?.getTime() ?? 0, lokal?.sperre_bis?.getTime() ?? 0) - stand.zeit.getTime();
     if (warteMs > 0) throw new TotpSperre(Math.ceil(warteMs / SECOND));
@@ -243,11 +281,13 @@ export async function verifyTotp(code: unknown, direkteQuelle: string, weg: Totp
     const schritt = typeof zeitSchritt === 'number' && Number.isSafeInteger(zeitSchritt) ? zeitSchritt : null;
     const schonVerbraucht = schritt !== null && stand.letzter_zeitschritt !== null && schritt <= Number(stand.letzter_zeitschritt);
     if (schritt !== null && !schonVerbraucht) {
-      await client.query(
-        'UPDATE auth_totp SET letzter_zeitschritt = $1, confirmed_at = CASE WHEN $2 THEN COALESCE(confirmed_at, NOW()) ELSE confirmed_at END WHERE id = 1',
-        [schritt, weg === 'confirm'],
-      );
-      await client.query('DELETE FROM auth_totp_versuche WHERE quelle IN ($1, $2)', [TOTP_GLOBALE_QUELLE, quelle]);
+      const speichern = 'SET letzter_zeitschritt = $1, confirmed_at = CASE WHEN $2 THEN COALESCE(confirmed_at, NOW()) ELSE confirmed_at END';
+      if (bestand) {
+        await client.query('UPDATE auth_totp ' + speichern + ' WHERE id=1', [schritt, weg === 'confirm']);
+      } else {
+        await client.query('UPDATE auth_account_totp ' + speichern + ' WHERE account_id=$3', [schritt, weg === 'confirm', ziel]);
+      }
+      await client.query('DELETE FROM auth_totp_versuche WHERE quelle IN ($1, $2)', [gesamtQuelle, quelle]);
       await client.query('COMMIT');
       return true;
     }
@@ -260,7 +300,7 @@ export async function verifyTotp(code: unknown, direkteQuelle: string, weg: Totp
        ON CONFLICT (quelle) DO UPDATE SET fehlversuche = EXCLUDED.fehlversuche,
          fenster_ab = EXCLUDED.fenster_ab, sperre_bis = EXCLUDED.sperre_bis,
          stufe = EXCLUDED.stufe, zuletzt = EXCLUDED.zuletzt`,
-      [TOTP_GLOBALE_QUELLE, g.fehlversuche, g.fenster, g.bis, g.stufe, stand.zeit, quelle, l.fehlversuche, l.fenster, l.bis, l.stufe],
+      [gesamtQuelle, g.fehlversuche, g.fenster, g.bis, g.stufe, stand.zeit, quelle, l.fehlversuche, l.fenster, l.bis, l.stufe],
     );
     await client.query('DELETE FROM auth_totp_versuche WHERE zuletzt < $1', [new Date(stand.zeit.getTime() - DAY)]);
     await client.query('COMMIT');
@@ -281,8 +321,8 @@ export async function verifyTotp(code: unknown, direkteQuelle: string, weg: Totp
 }
 
 /** Bestätigt die Einrichtung und verbraucht den Code in derselben Transaktion. */
-export function confirmTotp(code: string, direkteQuelle: string): Promise<boolean> {
-  return verifyTotp(code, direkteQuelle, 'confirm');
+export function confirmTotp(code: string, direkteQuelle: string, accountId?: string): Promise<boolean> {
+  return verifyTotp(code, direkteQuelle, 'confirm', accountId);
 }
 
 /** True, wenn TOTP eingerichtet UND bestaetigt wurde. */
