@@ -79,3 +79,6 @@
 .ad2-knoepfe { display: inline-flex; gap: 10px; align-items: center; }
 
 @media (prefers-reduced-motion: reduce) { .ad2 * { transition: none !important; animation: none !important; } }
+.ad2-hinweis, .ad2-leer { margin: 0 0 4px; font-size: 13px; color: var(--muted); }
+.ad2-einzeln .ad2-anbieter { border: 0; background: transparent; box-shadow: none; }
+.ad2-einzeln .ad2-inhalt { padding: 4px 0 0; }

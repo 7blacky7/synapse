@@ -129,10 +129,15 @@ function Workspace({ k, senden }: { k: ApiKeyStand; senden: Senden }) {
   </div>;
 }
 
-export function ApiDialog({ anbieter, apiKey, senden, onGeaendert }: {
+/**
+ * modus 'hinzufuegen': nur Anbieter ohne Schluessel; nach erfolgreichem Speichern onFertig(name) (Dialog schliesst, Anbieter verschwindet hier).
+ * modus 'einstellungen': genau ein Anbieter (nur), sofort offen, ohne Akkordeon-Kopf.
+ */
+export function ApiDialog({ anbieter, apiKey, senden, onGeaendert, modus = 'hinzufuegen', nur, onFertig }: {
   anbieter: AnbindungAnbieter[]; apiKey: ApiKeyStand | null; busy: boolean; meldung: string; senden: Senden; onGeaendert?: () => void;
+  modus?: 'hinzufuegen' | 'einstellungen'; nur?: string; onFertig?: (name: string) => void;
 }) {
-  const [offen, setOffen] = useState<string | null>(null);
+  const [offen, setOffen] = useState<string | null>(modus === 'einstellungen' ? (nur ?? null) : null);
   const [venice, setVenice] = useState<VeniceKeyStand | null>(null);
   const ladeVenice = useCallback(async () => { try { setVenice((await ladeVeniceKey()).venice_key); } catch { /* Stand bleibt leer */ } }, []);
   useEffect(() => { void ladeVenice(); }, [ladeVenice]);
@@ -155,25 +160,34 @@ export function ApiDialog({ anbieter, apiKey, senden, onGeaendert }: {
   const eingabeSchalten = (an: boolean) => sende('/api/main-agent/api/key/schalter', 'PUT', { aktiv: an }, an ? 'Eingabe eingeschaltet.' : 'Eingabe ausgeschaltet.')
     .then(async (r) => { await ladeVenice(); return r; });
 
-  const liste = sortiereApiAnbieter(anbieter);
-  return <div className="ad2" onKeyDown={(e) => { if (e.key === 'Escape' && offen) { e.stopPropagation(); setOffen(null); } }}>
+  const angebunden = (a: AnbindungAnbieter) => a.id === 'anthropic-api' ? !!anthropicStand?.vorhanden
+    : a.id === 'venice-api' ? !!veniceStand?.vorhanden : a.anmeldung === 'authenticated';
+  const liste = sortiereApiAnbieter(anbieter).filter((a) => modus === 'einstellungen' ? a.id === nur : !angebunden(a));
+  /** Im Hinzufuegen-Modus: nach erfolgreichem Speichern melden, damit der Dialog schliesst. */
+  const fertig = (name: string) => async (r: string | null): Promise<string | null> => { if (r === null && modus === 'hinzufuegen') onFertig?.(name); return r; };
+
+  if (modus === 'hinzufuegen' && liste.length === 0) {
+    return <div className="ad2"><p className="ad2-leer">Alle verfügbaren Anbieter sind bereits angebunden. Ändern kannst du sie über „Einstellungen“ in der Liste.</p></div>;
+  }
+  return <div className={'ad2' + (modus === 'einstellungen' ? ' ad2-einzeln' : '')} onKeyDown={(e) => { if (e.key === 'Escape' && offen && modus === 'hinzufuegen') { e.stopPropagation(); setOffen(null); } }}>
+    {modus === 'hinzufuegen' && <p className="ad2-hinweis">Wähle einen Anbieter und hinterlege seinen Schlüssel.</p>}
     {liste.map((a) => {
       const info = API_ANBIETER_INFO[a.id] ?? { id: a.id, name: a.name, art: 'umgebung' as const, env: '', platzhalter: '' };
       const stand = a.id === 'anthropic-api' ? anthropicStand : a.id === 'venice-api' ? veniceStand : null;
       const st = statusVon(info, stand, a.anmeldung);
       const auf = offen === a.id;
       return <section key={a.id} className={'ad2-anbieter' + (auf ? ' auf' : '')}>
-        <button type="button" className="ad2-kopf" aria-expanded={auf} aria-controls={'ad2-' + a.id} onClick={() => setOffen(auf ? null : a.id)}>
+        {modus === 'hinzufuegen' && <button type="button" className="ad2-kopf" aria-expanded={auf} aria-controls={'ad2-' + a.id} onClick={() => setOffen(auf ? null : a.id)}>
           <span className="ad2-kuerzel" aria-hidden="true">{KUERZEL[a.id] ?? a.name.slice(0, 2).toUpperCase()}</span>
           <span className="ad2-name"><strong>{info.name}</strong><small>{a.modelle.length} Modelle{info.art === 'umgebung' ? ' · Server-Umgebung' : ''}</small></span>
           <span className={'ad2-punkt ' + st.ton}>{st.text}</span>
           <span className="ad2-pfeil" aria-hidden="true" />
-        </button>
+        </button>}
         <div id={'ad2-' + a.id} className="ad2-klappe" aria-hidden={!auf}>
           <div className="ad2-klappe-innen">
             {auf && (a.id === 'anthropic-api'
               ? <Schluesselbereich info={info} stand={stand} anmeldung={a.anmeldung} formOk={apiKeyFormOk}
-                  speichern={(key) => sende('/api/main-agent/api/key', 'PUT', { key }, 'Schlüssel gespeichert.')}
+                  speichern={async (key) => fertig(info.name)(await sende('/api/main-agent/api/key', 'PUT', { key }, 'Schlüssel gespeichert.'))}
                   entfernen={() => sende('/api/main-agent/api/key', 'DELETE', {}, 'Schlüssel entfernt.')}
                   testen={async () => {
                     const r = await apiFetch('/api/main-agent/api/key/testen', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
@@ -184,7 +198,7 @@ export function ApiDialog({ anbieter, apiKey, senden, onGeaendert }: {
                   erweitert={apiKey ? <Workspace k={apiKey} senden={senden} /> : undefined} />
               : a.id === 'venice-api'
                 ? <Schluesselbereich info={info} stand={stand} anmeldung={a.anmeldung} formOk={veniceKeyFormOk}
-                    speichern={(key) => veniceTue(() => sendeVeniceKey('PUT', { key }))}
+                    speichern={async (key) => fertig(info.name)(await veniceTue(() => sendeVeniceKey('PUT', { key })))}
                     entfernen={() => veniceTue(() => sendeVeniceKey('DELETE', {}))}
                     testen={async () => { const t = (await testeVeniceKey()).test; return { ton: t.ok ? 'ok' : 'fehler', text: veniceKeyTestText(t) }; }}
                     eingabeSchalten={eingabeSchalten} />

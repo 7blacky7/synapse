@@ -20,7 +20,7 @@ import { ContainerDialog } from './ContainerDialog';
 import { ApiDialog } from './ApiDialog';
 import './anbindungen.css';
 
-type Dialog = { art: 'container' } | { art: 'api' } | { art: 'logs'; name: string; text: string } | { art: 'budget'; anbieter: string; name: string; betrag: string; zeitraum: string } | null;
+type Dialog = { art: 'container' } | { art: 'api'; nur?: string; name?: string } | { art: 'logs'; name: string; text: string } | { art: 'budget'; anbieter: string; name: string; betrag: string; zeitraum: string } | null;
 interface Stand {
   container: AnbindungContainer[]; anbieter: AnbindungAnbieter[]; freigabenWirken: boolean; aktionenAn: boolean; containerAnsicht: boolean;
   kosten: ApiKosten | null; budget: ApiBudgetStand | null; apiKey: ApiKeyStand | null; abgleich: AbgleichStand | null; anbieterBudgets: BudgetStandAnbieter | null;
@@ -82,7 +82,7 @@ export function AnbindungenView() {
     if (grenze === undefined) { setMeldung('Bitte einen Betrag ab 0,01 $ eingeben oder das Feld leeren.'); return; }
     if (await tue(() => setzeBudget(dialog.anbieter, grenze, dialog.zeitraum), grenze === null ? 'Anbieter-Budget entfernt.' : 'Anbieter-Budget gespeichert.')) setDialog(null);
   };
-  const dialogTitel = dialog?.art === 'container' ? 'Container hinzufügen' : dialog?.art === 'api' ? 'API hinzufügen'
+  const dialogTitel = dialog?.art === 'container' ? 'Container hinzufügen' : dialog?.art === 'api' ? (dialog.nur ? 'Einstellungen · ' + (dialog.name ?? '') : 'API hinzufügen')
     : dialog?.art === 'budget' ? 'Budget · ' + dialog.name : dialog?.art === 'logs' ? 'Logs · ' + dialog.name : '';
 
   const kopf = <PageHeader eyebrow="Für alle Projekte" title="Anbindungen"
@@ -123,6 +123,7 @@ export function AnbindungenView() {
           {a.art === 'cli' ? <><span>Im Abo</span><small>keine Einzelabrechnung</small></>
             : <><span><b>{usdText(verbraucht)}</b> diesen Monat</span><small>{stand.budget?.gesetzt ? 'Budget ' + usdText(stand.budget.grenze_usd) + ' je ' + (stand.budget.zeitraum === 'tag' ? 'Tag' : stand.budget.zeitraum === 'woche' ? 'Woche' : 'Monat') + ' (alle APIs)' : 'kein Budget: keine kostenpflichtigen Aufrufe'}</small>{guthabenText(stand.abgleich, a.id) && <small className={guthabenText(stand.abgleich, a.id)?.warnung ? 'an-warnung' : undefined}>{guthabenText(stand.abgleich, a.id)?.text}</small>}
               {eigenes && <><span className={'an-balken ' + eigenes.stufe}><i style={{ width: Math.min(100, eigenes.prozent) + '%' }} /></span><small>{budgetZeileAnbieter(eigenes, wirksam)}</small></>}
+              <button type="button" className="an-link" onClick={() => setDialog({ art: 'api', nur: a.id, name: a.name })}>Einstellungen</button>
               {stand.anbieterBudgets && <button type="button" className="an-link" onClick={() => setDialog({ art: 'budget', anbieter: a.id, name: a.name, betrag: eigenes ? String(eigenes.grenze_usd).replace('.', ',') : '', zeitraum: eigenes?.zeitraum ?? 'monat' })}>{eigenes ? 'Anbieter-Budget ändern' : '+ Anbieter-Budget'}</button>}</>}
           {abgleichHinweise(stand.abgleich, a.id).map((h) => <small key={h} className="an-warnung">{h}</small>)}
         </div>
@@ -211,6 +212,8 @@ export function AnbindungenView() {
               <AgentRuntimeControl runtime="codex" compact />
             </>)}
           {dialog.art === 'api' && stand.containerAnsicht && <ApiDialog anbieter={gruppe('api')} apiKey={stand.apiKey} busy={busy} meldung={meldung}
+            modus={dialog.nur ? 'einstellungen' : 'hinzufuegen'} nur={dialog.nur}
+            onFertig={(name) => { setDialog(null); setMeldung('API hinzugefügt: ' + name + '.'); void laden(); }}
             senden={(pfad, methode, body, erfolg) => tue(() => sendeApiKey(pfad, methode, body), erfolg)} onGeaendert={() => void laden()} />}
           {dialog.art === 'api' && !stand.containerAnsicht && <>
             <p>Die Schlüssel für Anthropic und Venice werden hier hinterlegt und verschlüsselt auf dem Server gespeichert, nie im Chat. OpenRouter und DeepSeek lesen ihren Schlüssel aus der Server-Umgebung (SYNAPSE_OPENROUTER_API_KEY, SYNAPSE_DEEPSEEK_API_KEY).</p>
