@@ -19,7 +19,7 @@
 import { randomBytes, createHash } from 'node:crypto';
 import { OTP } from 'otplib';
 import * as QRCode from 'qrcode';
-import { getPool, logToolCall } from '@synapse/core';
+import { getPool, logToolCall, BESTANDS_ACCOUNT_ID, accountsErzwungen, aktuellerAccountZugang, type AccountRolle } from '@synapse/core';
 
 /**
  * otplib v13 ist klassenbasiert (kein `authenticator`-Singleton mehr wie v12).
@@ -80,6 +80,8 @@ export interface AuthTokenRow {
   created_at: Date;
   expires_at: Date | null;
   last_used_at: Date | null;
+  account_id?: string | null;
+  account_rolle?: AccountRolle | null;
 }
 
 /** Rueckgabe beim Ausstellen eines Tokens: Klartext (einmalig!) + Metadaten. */
@@ -324,6 +326,7 @@ export function verifyPkceS256(codeVerifier: string, codeChallenge: string): boo
  */
 async function insertToken(params: {
   kind: TokenKind;
+  accountId?: string;
   clientId?: string | null;
   scope?: string | null;
   label?: string | null;
@@ -337,17 +340,22 @@ async function insertToken(params: {
   const token = generateToken();
   const tokenHash = hashToken(token);
   const pool = getPool();
+  const accountId = params.accountId ?? aktuellerAccountZugang()?.accountId;
+  if (!accountId && accountsErzwungen()) {
+    throw new Error('Token-Ausgabe erfordert einen geprüften Account.');
+  }
   const insert = `INSERT INTO auth_tokens
-       (token_hash, kind, client_id, scope, label, redirect_uri, code_challenge, parent_token, expires_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`;
+       (token_hash, kind, client_id, scope, label, redirect_uri, code_challenge, parent_token, expires_at, account_id)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`;
   const values = [
     tokenHash, params.kind, params.clientId ?? null, params.scope ?? null, params.label ?? null,
     params.redirectUri ?? null, params.codeChallenge ?? null, params.parentToken ?? null, params.expiresAt,
+    accountId ?? BESTANDS_ACCOUNT_ID,
   ];
   if (params.daemonHost) {
     await pool.query(
       `WITH token AS (${insert} RETURNING token_hash)
-       INSERT INTO daemon_restore_host_bindings (token_hash, hostname) SELECT token_hash, $10 FROM token`,
+       INSERT INTO daemon_restore_host_bindings (token_hash, hostname) SELECT token_hash, $11 FROM token`,
       [...values, params.daemonHost],
     );
   } else {
@@ -368,9 +376,11 @@ export async function issueAccessToken(
   scope: string | null = null,
   ttlMs: number = ACCESS_TTL_MS,
   parentToken: string | null = null,
+  accountId?: string,
 ): Promise<IssuedToken> {
   return insertToken({
     kind: 'access',
+    accountId,
     clientId,
     scope,
     parentToken,
@@ -386,9 +396,11 @@ export async function issueRefreshToken(
   clientId: string,
   scope: string | null = null,
   ttlMs: number = REFRESH_TTL_MS,
+  accountId?: string,
 ): Promise<IssuedToken> {
   return insertToken({
     kind: 'refresh',
+    accountId,
     clientId,
     scope,
     expiresAt: new Date(Date.now() + ttlMs),
@@ -405,9 +417,11 @@ export async function issueAuthCode(
   scope: string | null,
   codeChallenge: string | null,
   ttlMs: number = AUTHCODE_TTL_MS,
+  accountId?: string,
 ): Promise<IssuedToken> {
   return insertToken({
     kind: 'authcode',
+    accountId,
     clientId,
     scope,
     redirectUri,
@@ -423,9 +437,11 @@ export async function issueAuthCode(
 export async function issueSessionToken(
   scope: string | null = null,
   ttlMs: number = SESSION_TTL_MS,
+  accountId?: string,
 ): Promise<IssuedToken> {
   return insertToken({
     kind: 'session',
+    accountId,
     scope,
     expiresAt: new Date(Date.now() + ttlMs),
   });
@@ -437,14 +453,26 @@ export async function issueServiceToken(
   label: string | null = null,
   ttlMs: number = SERVICE_TOKEN_TTL_MS,
   daemonHost?: string,
+  accountId?: string,
 ): Promise<IssuedToken> {
   return insertToken({
     kind: 'service',
+    accountId,
     scope,
     label,
     daemonHost,
     expiresAt: new Date(Date.now() + ttlMs),
   });
+}
+
+const ACCOUNT_FELDER = `account_id::text AS account_id,
+  (SELECT a.rolle FROM auth_accounts a WHERE a.id = auth_tokens.account_id AND NOT a.gesperrt) AS account_rolle`;
+
+function aktiverTokenAccount(row: AuthTokenRow | undefined): AuthTokenRow | null {
+  if (!row) return null;
+  if (!row.account_id) return accountsErzwungen() ? null : row;
+  if (!row.account_rolle || (!accountsErzwungen() && row.account_id !== BESTANDS_ACCOUNT_ID)) return null;
+  return row;
 }
 
 /**
@@ -463,10 +491,10 @@ export async function validateToken(token: string): Promise<AuthTokenRow | null>
       WHERE token_hash = $1
         AND (expires_at IS NULL OR expires_at > NOW())
       RETURNING token_hash, kind, client_id, scope, label, redirect_uri,
-                code_challenge, parent_token, created_at, expires_at, last_used_at`,
+                code_challenge, parent_token, created_at, expires_at, last_used_at, ${ACCOUNT_FELDER}`,
     [tokenHash],
   );
-  return res.rows[0] ?? null;
+  return aktiverTokenAccount(res.rows[0]);
 }
 
 /**
@@ -480,11 +508,11 @@ export async function getTokenRow(token: string): Promise<AuthTokenRow | null> {
   const pool = getPool();
   const res = await pool.query<AuthTokenRow>(
     `SELECT token_hash, kind, client_id, scope, label, redirect_uri,
-            code_challenge, parent_token, created_at, expires_at, last_used_at
+            code_challenge, parent_token, created_at, expires_at, last_used_at, ${ACCOUNT_FELDER}
        FROM auth_tokens WHERE token_hash = $1`,
     [tokenHash],
   );
-  return res.rows[0] ?? null;
+  return aktiverTokenAccount(res.rows[0]);
 }
 
 /**
@@ -506,13 +534,13 @@ export async function rotateRefresh(refreshToken: string): Promise<RotatedTokens
     await client.query('BEGIN');
     // Zeile sperren (FOR UPDATE) damit parallele Rotation desselben Tokens nicht doppelt feuert.
     const sel = await client.query<AuthTokenRow>(
-      `SELECT token_hash, kind, client_id, scope, expires_at
+      `SELECT token_hash, kind, client_id, scope, expires_at, ${ACCOUNT_FELDER}
          FROM auth_tokens
         WHERE token_hash = $1 AND kind = 'refresh'
         FOR UPDATE`,
       [oldHash],
     );
-    const row = sel.rows[0];
+    const row = aktiverTokenAccount(sel.rows[0]);
     if (!row || (row.expires_at != null && row.expires_at.getTime() <= Date.now())) {
       await client.query('ROLLBACK');
       return null;
@@ -526,6 +554,7 @@ export async function rotateRefresh(refreshToken: string): Promise<RotatedTokens
     const absoluteExpiry = row.expires_at; // urspruengliches absolutes 120d-Datum erben
     const scope = row.scope ?? null;
     const clientId = row.client_id;
+    const accountId = row.account_id ?? BESTANDS_ACCOUNT_ID;
 
     // Altes Refresh-Token sofort invalidieren (Single-Use).
     await client.query('DELETE FROM auth_tokens WHERE token_hash = $1', [oldHash]);
@@ -533,17 +562,17 @@ export async function rotateRefresh(refreshToken: string): Promise<RotatedTokens
     // Neues Access-Token (24h).
     const accessPlain = generateToken();
     await client.query(
-      `INSERT INTO auth_tokens (token_hash, kind, client_id, scope, expires_at)
-       VALUES ($1, 'access', $2, $3, $4)`,
-      [hashToken(accessPlain), clientId, scope, new Date(Date.now() + ACCESS_TTL_MS)],
+      `INSERT INTO auth_tokens (token_hash, kind, client_id, scope, expires_at, account_id)
+       VALUES ($1, 'access', $2, $3, $4, $5)`,
+      [hashToken(accessPlain), clientId, scope, new Date(Date.now() + ACCESS_TTL_MS), accountId],
     );
 
     // Neues Refresh-Token mit GLEICHEM absolutem Ablauf.
     const refreshPlain = generateToken();
     await client.query(
-      `INSERT INTO auth_tokens (token_hash, kind, client_id, scope, expires_at)
-       VALUES ($1, 'refresh', $2, $3, $4)`,
-      [hashToken(refreshPlain), clientId, scope, absoluteExpiry],
+      `INSERT INTO auth_tokens (token_hash, kind, client_id, scope, expires_at, account_id)
+       VALUES ($1, 'refresh', $2, $3, $4, $5)`,
+      [hashToken(refreshPlain), clientId, scope, absoluteExpiry, accountId],
     );
 
     await client.query('COMMIT');
@@ -580,7 +609,7 @@ export async function revokeByClient(clientId: string): Promise<number> {
  * Listet Tokens (Metadaten, KEIN Klartext/Hash-Leak fuer UI noetig — wir geben
  * den Hash mit, damit die UI gezielt revoken kann). Optional nach kind/client gefiltert.
  */
-export async function listTokens(filter?: { kind?: TokenKind; clientId?: string }): Promise<AuthTokenRow[]> {
+export async function listTokens(filter?: { kind?: TokenKind; clientId?: string; accountId?: string }): Promise<AuthTokenRow[]> {
   const pool = getPool();
   const conds: string[] = [];
   const args: unknown[] = [];
@@ -591,6 +620,10 @@ export async function listTokens(filter?: { kind?: TokenKind; clientId?: string 
   if (filter?.clientId) {
     args.push(filter.clientId);
     conds.push(`client_id = $${args.length}`);
+  }
+  if (filter?.accountId) {
+    args.push(filter.accountId);
+    conds.push(`account_id = $${args.length}`);
   }
   const where = conds.length > 0 ? `WHERE ${conds.join(' AND ')}` : '';
   const res = await pool.query<AuthTokenRow>(

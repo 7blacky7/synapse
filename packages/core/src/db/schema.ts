@@ -96,6 +96,7 @@ import { HEX_SCHEMA_SQL } from './hex-schema.js';
 import {HEX_ANALYSEN_SCHEMA_SQL} from './hex-analysen-schema.js';
 import { MAIN_WARTESCHLANGE_SCHEMA_SQL } from './main-warteschlange-schema.js';
 import { AGENT_IDENTITAET_SCHEMA_SQL } from './agent-identitaet-schema.js';
+import { AUTH_ACCOUNT_SCHEMA_SQL } from './auth-account-schema.js';
 import {COMPUTE_POLICY_SCHEMA_SQL} from './compute-policy-schema.js';
 import { HINWEIS_SCHEMA_SQL } from './ausloeser-hinweise-schema.js';
 import { WORK_JOBS_SCHEMA_SQL } from './work-jobs-schema.js';
@@ -2919,6 +2920,8 @@ CREATE TABLE IF NOT EXISTS auth_tokens (
 );
 CREATE INDEX IF NOT EXISTS idx_auth_tokens_kind_expires ON auth_tokens(kind, expires_at);
 CREATE INDEX IF NOT EXISTS idx_auth_tokens_client ON auth_tokens(client_id);
+
+${AUTH_ACCOUNT_SCHEMA_SQL}
 
 -- GPU-1: Registry externer Ollama-Compute-Knoten. ollama_url ist reine
 -- Information und wird serverseitig niemals abgerufen.

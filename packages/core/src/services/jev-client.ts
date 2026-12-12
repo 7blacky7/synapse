@@ -15,6 +15,7 @@
  */
 
 import { jevWirksam, type JevFunktion, type JevWirkung } from './jev-schalter.js';
+import { instanzJevErlaubt } from './auth-account.js';
 import { bucheJevAufruf, bucheJevBudget, jevKostenAusUsage, reserviereJevBudget, type JevUsdQuelle } from './jev-kosten.js';
 
 export const JEV_STANDARD_URL = 'https://openrouter.ai/api/v1/systemone';
@@ -88,6 +89,7 @@ const zahlOderNull = (x: unknown): number | null => (typeof x === 'number' && Nu
 
 /** Der eine Jev-Aufruf. Wirft nur, wenn der Antwort-Body kein JSON ist (wie bisher). */
 export async function rufeJev(a: JevAnfrage, deps: { fetch?: typeof fetch } = {}): Promise<JevErgebnis> {
+  if (!instanzJevErlaubt()) return { ok: false, grund: 'aus', message: 'Jev ist für diesen Account ausgeschaltet.' };
   const k = jevKonfig();
   if (typeof a.timeout_ms === 'number' && Number.isFinite(a.timeout_ms) && a.timeout_ms > 0) k.timeoutMs = a.timeout_ms;
   if (!k.key) {

@@ -22,11 +22,12 @@
  */
 
 import { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
-import { validateToken } from '../services/auth.js';
+import { validateToken, type AuthTokenRow } from '../services/auth.js';
+import { accountPrincipal, accountRouteErlaubt, accountZugang, istAccountBootstrap, speichereAccountPrincipal } from '../services/account-autorisation.js';
 import { DAEMON_HOSTBINDUNG_PFAD, daemonHostFuerToken, istPcDaemonScope } from '../services/daemon-host-auth.js';
 import { merkeAuthScope, registriereAuthScopeBeobachtung } from './auth-scope-beobachtung.js';
 import { mainScopePasst, agentScopeAusweisPasst } from '../services/agent-runtime/main-tool-profile.js';
-import { istOeffentlicherAnsichtPfad, logToolCall } from '@synapse/core';
+import { accountsErzwungen, ausweisPasstZumAccount, istOeffentlicherAnsichtPfad, logToolCall, mitAccountZugang } from '@synapse/core';
 
 /**
  * Ermittelt die externe Basis-URL (HTTPS hinter Reverse-Proxy beachten) —
@@ -213,7 +214,27 @@ function sendDaemonHost403(reply: FastifyReply) {
  * Registriert den globalen Bearer-Auth-Hook. MUSS frueh in createServer
  * registriert werden (vor den Routen-Handlern wirkt onRequest ohnehin global).
  */
+async function bindeAccount(request: FastifyRequest, row: AuthTokenRow): Promise<boolean> {
+  if (!accountsErzwungen()) return true;
+  const zugang = accountZugang(row);
+  if (!zugang || !accountRouteErlaubt(request, row)) return false;
+  const ausweis = request.headers['x-synapse-agent-token'];
+  if (ausweis !== undefined && (typeof ausweis !== 'string' || !ausweis ||
+      !(await mitAccountZugang(zugang, () => ausweisPasstZumAccount(ausweis))))) return false;
+  speichereAccountPrincipal(request, row);
+  return true;
+}
+
+function accountAblehnung(reply: FastifyReply) {
+  return reply.code(403).send({ success: false, error: {
+    code: 'account_zugriff_verboten', message: 'Der Account ist für diesen Zugriff nicht berechtigt.',
+  } });
+}
+
 export function registerAuthHook(fastify: FastifyInstance): void {
+  if (accountsErzwungen() && process.env.SYNAPSE_AUTH_DISABLED === '1') {
+    throw new Error('Der Kontobetrieb erfordert aktive Authentifizierung.');
+  }
   registriereAuthScopeBeobachtung(fastify);
   authHookInstanzen++;
   fastify.addHook('onClose', async () => {
@@ -224,14 +245,14 @@ export function registerAuthHook(fastify: FastifyInstance): void {
   });
   fastify.addHook('onRequest', async (request, reply) => {
     // ENV-Notausgang / Bootstrap-Generalschluessel.
-    if (process.env.SYNAPSE_AUTH_DISABLED === '1') return;
+    if (!accountsErzwungen() && process.env.SYNAPSE_AUTH_DISABLED === '1') return;
 
     const method = request.method.toUpperCase();
     // request.url enthaelt evtl. Query-String -> Pfad isolieren.
     const pathname = request.url.split('?')[0];
 
     // 1) Allowlist (kein Auth) -> durchlassen.
-    if (isAllowlisted(method, pathname)) return;
+    if (accountsErzwungen() ? istAccountBootstrap(request, pathname) : isAllowlisted(method, pathname)) return;
 
     // 2) SSE-Sonderbehandlung: EventSource kann keinen Bearer setzen.
     //    -> ?sse_token= ODER httpOnly-Cookie synapse_session. Validiert via PG.
@@ -254,12 +275,13 @@ export function registerAuthHook(fastify: FastifyInstance): void {
       if (!row || (row.kind !== 'access' && row.kind !== 'session' && row.kind !== 'service')) {
         return send401(reply, request, pathname, 'SSE: ungueltiges/abgelaufenes Token');
       }
+      if (!(await bindeAccount(request, row))) return accountAblehnung(reply);
       return; // SSE authentifiziert -> Handler laeuft (setzt selbst SSE-Header).
     }
 
     // 3) Bearer-Zwang nur fuer /api/* + /mcp/*. Alles andere ist via Allowlist
     //    schon raus; defensiv hier durchlassen wenn es kein gated-Prefix ist.
-    if (!requiresBearer(method, pathname)) return;
+    if (!accountsErzwungen() && !requiresBearer(method, pathname)) return;
 
     const token = extractBearer(request);
     if (!token) {
@@ -296,6 +318,11 @@ export function registerAuthHook(fastify: FastifyInstance): void {
     if (!allowedKinds) {
       return send401(reply, request, pathname, 'Token-Typ nicht fuer API/MCP zugelassen');
     }
-    // Gueltig -> next (request.authToken anhaengen waere optional; nicht noetig).
+    if (!(await bindeAccount(request, row))) return accountAblehnung(reply);
+  });
+  fastify.addHook('onRequest', (request: FastifyRequest, _reply: FastifyReply, done: () => void) => {
+    const zugang = accountZugang(accountPrincipal(request));
+    if (zugang) mitAccountZugang(zugang, done);
+    else done();
   });
 }

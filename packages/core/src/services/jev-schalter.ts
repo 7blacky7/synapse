@@ -30,6 +30,7 @@
 import { aktuelleAgentAkteurIdentityId } from './agent-bezug.js';
 import { getPool } from '../db/client.js';
 import { jevBudgetPause } from './jev-kosten.js';
+import { instanzJevErlaubt } from './auth-account.js';
 
 export const JEV_FUNKTIONEN = ['empfehlung', 'entscheidung', 'plan_einordnen', 'erklaerungstopf', 'entscheidungstopf', 'tool', 'skill_rerank', 'skill_rerank_probe', 'katalog_rerank'] as const;
 export type JevFunktion = (typeof JEV_FUNKTIONEN)[number];
@@ -153,6 +154,9 @@ function wirkungsText(ebene: 'global' | 'projekt', project: string | null, funkt
 
 /** Ist Jev fuer (project, funktion) an? project null = nur globale Ebene. Wirft nie. */
 export async function jevWirksam(project: string | null | undefined, funktion: JevFunktion): Promise<JevWirkung> {
+  if (!instanzJevErlaubt()) return {
+    an: false, ebene: 'standard', funktion, grund: 'account', text: 'Jev ist für diesen Account ausgeschaltet.',
+  };
   const zeilen = await leseZeilen();
   const pruefe: Array<[string, string, 'global' | 'projekt']> = [
     [JEV_ALLE, JEV_ALLE, 'global'],

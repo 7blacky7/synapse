@@ -54,7 +54,9 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import {
   agentPrincipalAusAnmeldung, fuehreW1bAdminAus, leseAgentBezugModus, mitUserHerkunft, pruefeAgentToken, w1bFehlerStatus, getPool, leseProfilProduktSchalter, type W1bAkteur,
 } from '@synapse/core';
+import { accountsErzwungen } from '@synapse/core';
 import { validateToken } from '../services/auth.js';
+import { istInteraktiverInstanzAdmin } from '../services/account-autorisation.js';
 import {reverseErkenntnisseRoutes} from './reverse-erkenntnisse.js';
 
 export interface AgentProfilRoutesDeps { validateToken?: typeof validateToken }
@@ -145,7 +147,10 @@ export async function registerAgentProfilRoutes(f: FastifyInstance, o: AgentProf
     const text = /^Bearer\s+(.+)$/i.exec(String(req.headers.authorization ?? ''))?.[1];
     const auth = text ? await validate(text) : null;
     if (!auth) throw new RouteFehler('unauthorized', 401);
-    if (auth.kind === 'session' && auth.scope === null) return { akteur: { art: 'user' }, user: true };
+    if (auth.kind === 'session' && auth.scope === null &&
+        (!accountsErzwungen() || istInteraktiverInstanzAdmin(auth))) {
+      return { akteur: { art: 'user' }, user: true };
+    }
     const ausweis = req.headers['x-synapse-agent-token'];
     if (typeof ausweis !== 'string' || !ausweis) throw new RouteFehler('nur_user_oder_koordinator', 403);
     try {

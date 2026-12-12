@@ -1,6 +1,8 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import {leseCacheWaechterStand,CacheWaechterFehler} from '@synapse/core';
 import { validateToken, type TokenKind } from '../services/auth.js';
+import { accountsErzwungen } from '@synapse/core';
+import { istInteraktiverInstanzAdmin } from '../services/account-autorisation.js';
 import { getAgentRuntimeManager, shutdownAgentRuntimeManager } from '../services/agent-runtime/manager.js';
 import { setzeRuntimeOrt } from '../services/agent-runtime/knoten-zugriff.js';
 import type { MainAgentSession, RuntimeName, RuntimeStreamEvent } from '../services/agent-runtime/types.js';
@@ -198,10 +200,11 @@ function requestToken(request: FastifyRequest): string | null {
 
 /** P22-T116/T117: Akteur 'user' NUR fuer eine gepruefte interaktive User-Session (gleiche Regel wie der Guard), sonst null (recht_fehlt). */
 async function userAkteur(request: FastifyRequest): Promise<{ art: 'user' } | null> {
-  if (process.env.SYNAPSE_AUTH_DISABLED === '1') return { art: 'user' };
+  if (!accountsErzwungen() && process.env.SYNAPSE_AUTH_DISABLED === '1') return { art: 'user' };
   const token = requestToken(request);
   const principal = token ? await validateToken(token) : null;
-  return principal && runtimeTokenAllowed(principal.kind) ? { art: 'user' } : null;
+  return principal && runtimeTokenAllowed(principal.kind) &&
+    (!accountsErzwungen() || istInteraktiverInstanzAdmin(principal)) ? { art: 'user' } : null;
 }
 
 async function guardInteractiveRuntimeRequest(request: FastifyRequest, reply: FastifyReply): Promise<void> {
@@ -222,7 +225,7 @@ async function guardInteractiveRuntimeRequest(request: FastifyRequest, reply: Fa
   if (pathname.startsWith('/api/anbindungen/') && await apiAuswahlAgentAkteur(request)) return;
   // P29-T2: Runtime-Konfiguration auch mit Agenten-Ausweis; die Route laesst nur den Koordinator von synapse und nur die Uebernahme zu.
   if (request.method === 'PUT' && /^\/api\/agent-runtimes\/(claude|codex)\/config$/.test(pathname) && await apiAuswahlAgentAkteur(request)) return;
-  if (!runtimeTokenAllowed(principal.kind)) {
+  if (!runtimeTokenAllowed(principal.kind) || (accountsErzwungen() && !istInteraktiverInstanzAdmin(principal))) {
     await reply.code(403).send({ success: false, error: { code: 'service_token_forbidden', message: 'Service-/Daemon-/Wrapper-Tokens duerfen Agent-Runtimes nicht bedienen' } });
   }
 }

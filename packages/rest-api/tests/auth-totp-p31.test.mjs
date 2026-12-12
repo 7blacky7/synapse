@@ -38,6 +38,8 @@ test('P31-T7: gemeinsamer TOTP-Schutz für REST, OAuth und Setup', { skip: !test
   assert.equal(rows[0].name, schema);
   const sql = await readFile(new URL('../../core/src/db/schema-sql/70_auth.sql', import.meta.url), 'utf8');
   await original(sql.replaceAll('public.', ''));
+  await original('CREATE TABLE agent_identitaeten (id text PRIMARY KEY)');
+  await original(core.AUTH_ACCOUNT_SCHEMA_SQL);
   await original('INSERT INTO auth_totp (id, secret) VALUES (1, $1)', [secret]);
   pool.query = async (abfrage, args) => {
     if (typeof abfrage === 'string' && abfrage.includes('INSERT INTO tool_calls')) {

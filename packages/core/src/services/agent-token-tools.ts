@@ -20,6 +20,7 @@ import {
 } from './agent-identitaet.js';
 import { registerAgent } from './chat.js';
 import { getPool } from '../db/client.js';
+import { accountsErzwungen, ausweisPasstZumAccount } from './auth-account.js';
 import { holeAgentOnboarding } from './agent-onboarding.js';
 import { pruefeUnbekannteParameter } from './unbekannte-parameter.js';
 import { logToolCall } from './tool-call-log.js';
@@ -513,6 +514,16 @@ export async function bereiteAgentToolAufrufVor(
   tool: string, eingabe: Record<string, unknown>, serverInstanceId: string, transportToken?: string, erlaubteParameter?: Set<string>,
   optionen?: AgentToolAufrufOptionen,
 ): Promise<AgentToolKontext> {
+  if (accountsErzwungen()) {
+    const ausweis = Object.hasOwn(eingabe, 'agent_kennung') ? feld(eingabe, 'agent_kennung')
+      : Object.hasOwn(eingabe, 'token') ? feld(eingabe, 'token') : transportToken;
+    if (!ausweis || (transportToken !== undefined && transportToken !== ausweis) ||
+        (Object.hasOwn(eingabe, 'token') && eingabe.token !== ausweis) ||
+        !(await ausweisPasstZumAccount(ausweis))) {
+      return { aktiv: true, args: {}, antwort: { success: false, error: 'ausweis_account_verboten',
+        message: 'Ein Ausweis des angemeldeten Accounts ist erforderlich.' } };
+    }
+  }
   // P22-T334 K10 (Schalter aufruf_hilfen, Std AUS): Projektname ohne Gross-/Kleinschreibung aufloesen, BEVOR Heimat/Visum/Main-Sicht
   // geprueft werden (Befund: Main 01.11. 'siedler-realoadet' -> projekt_unbekannt). Hinweis im Feld ausweis_projekte_hinweis.
   const { loeseProjektnameAuf } = await import('./agenten-anlage-hilfen.js');

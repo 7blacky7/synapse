@@ -23,7 +23,7 @@
  */
 
 import { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
-import { getPool, istGueltigerHost } from '@synapse/core';
+import { getPool, istGueltigerHost, BESTANDS_ACCOUNT_ID, accountsErzwungen } from '@synapse/core';
 import { validateNodeId } from '../services/embedding-nodes.js';
 import {
   isTotpConfirmed,
@@ -45,6 +45,7 @@ import { daemonHostFuerToken, istPcDaemonScope } from '../services/daemon-host-a
 import { merkeAuthAusgabe, merkeAuthScope } from '../middleware/auth-scope-beobachtung.js';
 
 const SESSION_COOKIE = 'synapse_session';
+const sitzungsAccounts = new WeakMap<FastifyRequest, string>();
 
 /** Liest den Bearer-Token aus dem Authorization-Header (oder null). */
 function extractBearer(request: FastifyRequest): string | null {
@@ -133,12 +134,16 @@ async function requireUserSession(request: FastifyRequest, reply: FastifyReply) 
     });
   }
   merkeAuthScope(request, session);
+  if (accountsErzwungen() && !session.account_id) {
+    return reply.code(403).send({ success: false, error: { code: 'account_fehlt', message: 'Account-Bindung erforderlich.' } });
+  }
   if (session.kind !== 'session' || session.scope !== null || session.client_id !== null) {
     return reply.code(403).send({
       success: false,
       error: { code: 'forbidden', message: 'Session-Verwaltung ist nur für User-Sessions erlaubt.' },
     });
   }
+  sitzungsAccounts.set(request, session.account_id ?? BESTANDS_ACCOUNT_ID);
 }
 
 export async function authRoutes(fastify: FastifyInstance): Promise<void> {
@@ -229,7 +234,7 @@ export async function authRoutes(fastify: FastifyInstance): Promise<void> {
       });
     }
 
-    const issued = await issueSessionToken(null, SESSION_TTL_MS);
+    const issued = await issueSessionToken(null, SESSION_TTL_MS, BESTANDS_ACCOUNT_ID);
     setSessionCookie(reply, request, issued.token, Math.floor(SESSION_TTL_MS / 1000));
 
     return reply.send({
@@ -262,10 +267,14 @@ export async function authRoutes(fastify: FastifyInstance): Promise<void> {
 
       // Bestehende GPU- und Wrapper-Ausstellung bleibt für gebundene Daemons erreichbar.
       let ausweisScope: string | null = null;
+      let accountId: string | undefined;
       if (!code) {
         const bearer = extractBearer(request);
         const row = bearer ? await validateToken(bearer) : null;
-        if (row) merkeAuthScope(request, row);
+        if (row) {
+          merkeAuthScope(request, row);
+          accountId = row.account_id ?? undefined;
+        }
         if (row && istPcDaemonScope(row.scope)) {
           if (row.kind !== 'service' || !(await daemonHostFuerToken(row.token_hash))) {
             return reply.code(403).send({ success: false, error: {
@@ -350,7 +359,8 @@ export async function authRoutes(fastify: FastifyInstance): Promise<void> {
       if (hostname !== undefined && (!code || !istPcDaemonScope(scope) || !istGueltigerHost(hostname))) {
         return reply.code(400).send({ success: false, error: { code: 'host_ungueltig', message: 'Ein gültiger hostname ist nur bei TOTP-Ausstellung eines Daemon-Zugangs erlaubt.' } });
       }
-      const issued = await issueServiceToken(scope, label || rawNodeId || null, SERVICE_TOKEN_TTL_MS, hostname);
+      const issued = await issueServiceToken(scope, label || rawNodeId || null, SERVICE_TOKEN_TTL_MS, hostname,
+        code ? BESTANDS_ACCOUNT_ID : accountId);
       merkeAuthAusgabe(request, scope);
 
       return reply.send({
@@ -387,8 +397,10 @@ export async function authRoutes(fastify: FastifyInstance): Promise<void> {
    * Listet aktive Tokens als Metadaten (KEIN Klartext-Token, token_hash nur als
    * opaque id). Fuer die Session-/Geraete-Verwaltung im Web-UI.
    */
-  fastify.get('/api/auth/sessions', { onRequest: requireUserSession }, async (_request, reply) => {
-    const rows = await listTokens();
+  fastify.get('/api/auth/sessions', { onRequest: requireUserSession }, async (request, reply) => {
+    const accountId = sitzungsAccounts.get(request);
+    if (!accountId) return reply.code(403).send({ success: false, error: { code: 'account_fehlt' } });
+    const rows = await listTokens({ accountId });
     return reply.send({
       success: true,
       sessions: rows.map(toSessionMeta),
@@ -411,8 +423,10 @@ export async function authRoutes(fastify: FastifyInstance): Promise<void> {
       });
     }
 
+    const accountId = sitzungsAccounts.get(request);
+    if (!accountId) return reply.code(403).send({ success: false, error: { code: 'account_fehlt' } });
     const pool = getPool();
-    const result = await pool.query('DELETE FROM auth_tokens WHERE token_hash = $1', [id]);
+    const result = await pool.query('DELETE FROM auth_tokens WHERE token_hash = $1 AND account_id = $2', [id, accountId]);
     const removed = result.rowCount ?? 0;
 
     if (removed === 0) {

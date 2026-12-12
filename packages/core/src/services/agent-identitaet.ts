@@ -15,6 +15,7 @@ import { AUSWEIS_FORMAT, ausweisPraefix, erzeugeAusweis } from './agent-ausweis-
 export { erzeugeAusweis as erzeugeAgentAusweis } from './agent-ausweis-format.js';
 import type { PoolClient } from 'pg';
 import { getPool } from '../db/client.js';
+import { accountsErzwungen, BESTANDS_ACCOUNT_ID, aktuellerAccountZugang } from './auth-account.js';
 import { internToolAktiv } from './intern-tool-aktiv.js';
 import { ausweisTokenAktiv } from './agent-profil-schalter.js';
 // P22-T45: Erstnutzungsfrist aus der EINEN Lesestelle (Einstellung erstnutzung_minuten); kein Importzyklus mehr.
@@ -245,6 +246,9 @@ export async function stelleOderHoleAusweisTx(
 
 /** User27698: exakte Koordinatornamen duerfen sich selbst registrieren; sonst subagent. */
 export async function stelleAgentTokenAus(e: AgentTokenAusstellen, principal?: AgentIdentitaetPrincipal, bezugsStand?: AgentBezugStand): Promise<AgentTokenAusgabe> {
+  const zugang = aktuellerAccountZugang();
+  if (accountsErzwungen() && !zugang) throw new AgentIdentitaetFehler('identitaet_recht_fehlt');
+  const accountId = zugang?.accountId ?? BESTANDS_ACCOUNT_ID;
   await freigabe(typeof e.project === 'string' ? e.project : null);
   const bezug = bezugsStand ?? aktuellerAgentAufruf()?.bezug ?? await leseAgentBezugModus();
   if (!text(e.project) || !text(e.name) || e.name.includes('#')) throw new AgentIdentitaetFehler('identitaet_parameter_ungueltig');
@@ -265,8 +269,9 @@ export async function stelleAgentTokenAus(e: AgentTokenAusstellen, principal?: A
     let neuAngelegt = false;
     if (e.identity_id) {
       const r = await c.query<AgentIdentitaet>(
-        `SELECT ${SPALTEN} FROM agent_identitaeten WHERE id=$1 AND project=$2 AND status='aktiv' FOR UPDATE`,
-        [e.identity_id, e.project],
+        `SELECT ${SPALTEN} FROM agent_identitaeten WHERE id=$1 AND project=$2 AND status='aktiv'
+         ${accountsErzwungen() ? 'AND account_id=$3 AND EXISTS (SELECT 1 FROM auth_accounts WHERE id=$3 AND NOT gesperrt)' : ''} FOR UPDATE`,
+        accountsErzwungen() ? [e.identity_id, e.project, accountId] : [e.identity_id, e.project],
       );
       if (!r.rows[0]) throw new AgentIdentitaetFehler('identitaet_nicht_aktiv');
       identitaet = r.rows[0];
@@ -291,10 +296,11 @@ export async function stelleAgentTokenAus(e: AgentTokenAusstellen, principal?: A
       const id = randomUUID();
       const r = await c.query<AgentIdentitaet>(
         `INSERT INTO agent_identitaeten (id, project, name, instanz_nr, agent_id, rolle,
-          modell_bestaetigt, modell_selbstauskunft, erstellt_von, erstellt_von_identity_id)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,(SELECT id FROM agent_identitaeten WHERE id=$9)) RETURNING ${SPALTEN}`,
+          modell_bestaetigt, modell_selbstauskunft, erstellt_von, erstellt_von_identity_id, account_id)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,(SELECT id FROM agent_identitaeten WHERE id=$9),$10) RETURNING ${SPALTEN}`,
         [id, e.project, name, instanz, agentId, privilegiert ? (e.rolle ?? (koordinatorSelbst ? 'koordinator' : 'subagent')) : (koordinatorSelbst ? 'koordinator' : 'subagent'),
-          privilegiert ? (e.modell_bestaetigt ?? null) : null, e.modell_selbstauskunft ?? null, recht.wer],
+          privilegiert ? (e.modell_bestaetigt ?? null) : null, e.modell_selbstauskunft ?? null, recht.wer,
+          accountId],
       );
       identitaet = r.rows[0];
       neuAngelegt = true;
@@ -317,6 +323,9 @@ export async function stelleAgentTokenAus(e: AgentTokenAusstellen, principal?: A
 
 /** Validiert den Ausweis bei JEDEM Aufruf; erhoeht nur bei anmelden die Epoch. */
 async function tokenIdentitaet(token: string, project: string | undefined, anmelden: boolean, bezugsStand?: AgentBezugStand, selbst?: Selbstangaben): Promise<AgentTokenAnmeldung> {
+  const strikt = accountsErzwungen();
+  const zugang = aktuellerAccountZugang();
+  if (strikt && !zugang) throw new AgentIdentitaetFehler('agent_token_ungueltig');
   await freigabe(project ?? null, token);
   const bezug = bezugsStand ?? aktuellerAgentAufruf()?.bezug ?? await leseAgentBezugModus();
   if (typeof token !== 'string' || !AUSWEIS_FORMAT.test(token)) throw new AgentIdentitaetFehler('agent_token_ungueltig');
@@ -325,7 +334,8 @@ async function tokenIdentitaet(token: string, project: string | undefined, anmel
     const r = await c.query<AgentIdentitaet>(
       `SELECT ${SPALTEN.split(',').map(s => 'i.' + s.trim()).join(',')}
        FROM agent_identitaeten i WHERE i.id=(SELECT identity_id FROM agent_identitaet_tokens WHERE token_offen=$1)
-       FOR UPDATE`, [token],
+       ${strikt ? 'AND i.account_id=$2 AND EXISTS (SELECT 1 FROM auth_accounts WHERE id=$2 AND NOT gesperrt)' : ''}
+       FOR UPDATE`, strikt ? [token, zugang?.accountId] : [token],
     );
     let i = r.rows[0];
     if (!i || i.status !== 'aktiv') throw new AgentIdentitaetFehler('agent_token_ungueltig');

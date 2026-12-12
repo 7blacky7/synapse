@@ -26,7 +26,7 @@
 
 import { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
 import { randomUUID } from 'node:crypto';
-import { getPool } from '@synapse/core';
+import { getPool, BESTANDS_ACCOUNT_ID, accountsErzwungen } from '@synapse/core';
 import {
   verifyTotp,
   isTotpConfirmed,
@@ -437,6 +437,10 @@ export async function oauthRoutes(fastify: FastifyInstance): Promise<void> {
       return reply.status(400).send({ error: 'invalid_request', error_description: 'redirect_uri not allowed' });
     }
 
+    if (accountsErzwungen() && (typeof scope !== 'string' || scope.split(/\s+/).some(s => !SUPPORTED_SCOPES.includes(s)))) {
+      return reply.status(400).send({ error: 'invalid_scope' });
+    }
+
     // TOTP-Gate.
     const ok = await verifyTotp(totp_code, request.socket.remoteAddress ?? 'unbekannt', 'oauth');
     if (!ok) {
@@ -456,7 +460,7 @@ export async function oauthRoutes(fastify: FastifyInstance): Promise<void> {
     }
 
     // Auth-Code ausstellen (speichert code_challenge + redirect_uri).
-    const issued = await issueAuthCode(client_id, redirect_uri, scope, code_challenge);
+    const issued = await issueAuthCode(client_id, redirect_uri, scope, code_challenge, undefined, BESTANDS_ACCOUNT_ID);
 
     request.log.info(`[OAuth] Auth-Code (TOTP-bestaetigt) fuer ${client_id}`);
 
@@ -565,8 +569,8 @@ export async function oauthRoutes(fastify: FastifyInstance): Promise<void> {
       const scope = codeRow.scope ?? DEFAULT_SCOPE;
 
       // Access (24h) + Refresh (120d absolut) ausstellen.
-      const access = await issueAccessToken(client_id!, scope);
-      const refresh = await issueRefreshToken(client_id!, scope);
+      const access = await issueAccessToken(client_id!, scope, undefined, null, codeRow.account_id ?? undefined);
+      const refresh = await issueRefreshToken(client_id!, scope, undefined, codeRow.account_id ?? undefined);
 
       request.log.info(`[OAuth] Access+Refresh ausgestellt fuer ${client_id}`);
 

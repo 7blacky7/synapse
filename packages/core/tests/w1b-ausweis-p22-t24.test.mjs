@@ -17,7 +17,7 @@ const require=createRequire(join(root,'packages/core/package.json'));
 const url=new URL(process.env.DATABASE_URL||'http://invalid');
 assert.equal(url.port,'5433');assert.equal(url.pathname,'/synapse_test');
 for(const k of ['SYNAPSE_DATABASE_URL','SYNAPSE_AGENT_TOKEN','SYNAPSE_AUTH_DISABLED','SYNAPSE_W1B_DURCHSETZUNG',
- 'SYNAPSE_W1B_ANTWORTANPASSUNG','SYNAPSE_AGENT_TOKEN_SCHLUESSEL','SYNAPSE_MAIN_SYNAPSE'])delete process.env[k];
+ 'SYNAPSE_W1B_ANTWORTANPASSUNG','SYNAPSE_AGENT_TOKEN_SCHLUESSEL','SYNAPSE_MAIN_SYNAPSE','SYNAPSE_ACCOUNTS_ENABLED'])delete process.env[k];
 Object.assign(process.env,{SYNAPSE_SHELL_JOB:'1',SYNAPSE_SKIP_EMBEDDINGS:'1',PARSER_LOOP_DISABLED:'1',
  SYNAPSE_INTERN_TOOL:'0',SYNAPSE_TOKEN_IDENTITAET:'1',SYNAPSE_W1B_ANMELDUNG:'1',SYNAPSE_ONBOARDING_RUHE_MIN:'0',
  SYNAPSE_AGENT_BEZUG_MODUS:'beide',
@@ -59,6 +59,8 @@ try{
   const module=await load('packages/core/dist/db/'+file+'.js');
   const sql=Object.values(module).find(v=>typeof v==='string');await pool.query(sql);await pool.query(sql);
  }
+ await pool.query(core.AUTH_ACCOUNT_SCHEMA_SQL);
+ await assert.rejects(pool.query('UPDATE auth_accounts SET gesperrt=true WHERE id=$1',[core.BESTANDS_ACCOUNT_ID]),{code:'23514'});
  await pool.query("INSERT INTO auth_tokens(token_hash,kind,scope,expires_at) VALUES($1,'access','mcp:tools',NOW()+INTERVAL '1 hour')",[createHash('sha256').update(bearer).digest('hex')]);
 
  const C=core,USER={art:'user'},DAEMON={art:'daemon'},V=C.W12_DIENSTE.ausweis;
@@ -234,6 +236,8 @@ try{
   check(ab.token===z[0].token_offen&&ab.zustand==='aktiv'&&ab.ausweis_weg==='schatten_bestaetigt','Abruf: aktiv, Weg A');
   const p=await C.pruefeAgentToken(z[0].token_offen,P,bz);
   check(p.agent_id==='t24-a-legacy','Ausweis aus Weg A identifiziert den Agenten');
+  const konto=(await pool.query('SELECT account_id::text FROM agent_identitaeten WHERE id=$1',[b.identity_id])).rows[0];
+  assert.equal(konto.account_id,C.BESTANDS_ACCOUNT_ID,'Bestaetigte Schattenprofile bleiben bei Kontobetrieb AUS zugeordnet');
   const b2=await C.W1B_DIENSTE.schatten.bestaetigeSchattenprofil({schattenprofil_id:sh.id,erwartete_revision:sh.revision,user_zustimmung:'Test-Zustimmung',grund:'Test Weg A'},USER);
   check(b2.identity_id===b.identity_id&&(await zeilen(b.identity_id)).length===1,'Doppelbestaetigung: kein zweiter Ausweis');
  });

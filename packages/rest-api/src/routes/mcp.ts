@@ -7,6 +7,8 @@
  */
 
 import { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
+import { accountsErzwungen } from '@synapse/core';
+import { accountMcpErlaubt, accountPrincipal } from '../services/account-autorisation.js';
 import { registriereClaudePreToolRoute } from './claude-pre-tool.js';
 import {mitShellAufrufPerId,mitShellAusgabe,SHELL_SICHERUNGS_PARAMETER,shellSicherungsParameter,shellSicherungsAntwortAus} from '@synapse/core';
 // P23-T3: schlanke Tool-Antworten (Schalter tool_antworten_schlank, Standard AUS).
@@ -1844,7 +1846,7 @@ function generateTempId(): string {
 }
 
 // SSE Verbindungen speichern
-const sseConnections = new Map<string, FastifyReply>();
+const sseConnections = new Map<string, { reply: FastifyReply; tokenHash?: string }>();
 
 /**
  * Sendet SSE Nachricht
@@ -6787,7 +6789,7 @@ export async function mcpRoutes(fastify: FastifyInstance): Promise<void> {
       'Access-Control-Allow-Headers': '*',
     });
 
-    sseConnections.set(sessionId, reply);
+    sseConnections.set(sessionId, { reply, tokenHash: accountPrincipal(request)?.token_hash });
 
     const baseUrl = getBaseUrl(request);
     sendSSEMessage(reply, {
@@ -6817,6 +6819,10 @@ export async function mcpRoutes(fastify: FastifyInstance): Promise<void> {
   }>('/mcp/messages', async (request, reply) => {
     const { jsonrpc, id, method, params } = request.body;
     const sessionId = request.query.sessionId;
+    const sse = sessionId ? sseConnections.get(sessionId) : undefined;
+    if (accountsErzwungen() && sessionId && (!sse?.tokenHash || sse.tokenHash !== accountPrincipal(request)?.token_hash)) {
+      return reply.code(403).send({ jsonrpc: '2.0', id, error: { code: -32003, message: 'SSE-Sitzung gehört einem anderen Zugang.' } });
+    }
 
     reply.header('Access-Control-Allow-Origin', '*');
     reply.header('Access-Control-Allow-Headers', '*');
@@ -6825,6 +6831,12 @@ export async function mcpRoutes(fastify: FastifyInstance): Promise<void> {
 
     if (jsonrpc !== '2.0') {
       return reply.status(400).send({ jsonrpc: '2.0', id, error: { code: -32600, message: 'Invalid JSON-RPC version' } });
+    }
+
+    if (!(await accountMcpErlaubt(request, method, params))) {
+      return reply.code(403).send({ jsonrpc: '2.0', id, error: {
+        code: -32003, message: 'Der Account ist für diese MCP-Aktion nicht berechtigt.',
+      } });
     }
 
     const derivedAgentId = leiteAgentIdAusHeaders(request.headers as Record<string, unknown>);
@@ -6848,7 +6860,7 @@ export async function mcpRoutes(fastify: FastifyInstance): Promise<void> {
 
         case 'tools/list':
           // Siehe toolsListeErgebnis (Hauptagent, Jev, P22-T56 je Verbindung).
-          result = await toolsListeErgebnis(request.headers as Record<string, unknown>, mainAccess);
+          result = accountsErzwungen() ? { tools: [] } : await toolsListeErgebnis(request.headers as Record<string, unknown>, mainAccess);
           break;
 
         case 'tools/call': {
@@ -6884,9 +6896,7 @@ export async function mcpRoutes(fastify: FastifyInstance): Promise<void> {
 
       const response = { jsonrpc: '2.0', id, result };
 
-      if (sessionId && sseConnections.has(sessionId)) {
-        sendSSEMessage(sseConnections.get(sessionId)!, response);
-      }
+      if (sse) sendSSEMessage(sse.reply, response);
 
       return response;
     } catch (error) {
@@ -6915,6 +6925,12 @@ export async function mcpRoutes(fastify: FastifyInstance): Promise<void> {
       return reply.status(400).send({ jsonrpc: '2.0', id, error: { code: -32600, message: 'Invalid JSON-RPC version' } });
     }
 
+    if (!(await accountMcpErlaubt(request, method, params))) {
+      return reply.code(403).send({ jsonrpc: '2.0', id, error: {
+        code: -32003, message: 'Der Account ist für diese MCP-Aktion nicht berechtigt.',
+      } });
+    }
+
     const derivedAgentId = leiteAgentIdAusHeaders(request.headers as Record<string, unknown>);
     // Hauptagenten-Kontext: der Runtime-Container schickt seine Session-ID im
     // Header mit (buildHauptagentMcpConfig im claude-driver). Nur der SERVER
@@ -6939,7 +6955,7 @@ export async function mcpRoutes(fastify: FastifyInstance): Promise<void> {
 
         case 'tools/list':
           // Siehe toolsListeErgebnis (Hauptagent, Jev, P22-T56 je Verbindung).
-          result = await toolsListeErgebnis(request.headers as Record<string, unknown>, mainAccess);
+          result = accountsErzwungen() ? { tools: [] } : await toolsListeErgebnis(request.headers as Record<string, unknown>, mainAccess);
           break;
 
         case 'tools/call': {

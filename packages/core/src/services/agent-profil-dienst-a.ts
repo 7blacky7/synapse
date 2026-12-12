@@ -24,6 +24,7 @@ import { randomUUID } from 'node:crypto';
 import { AUSWEIS_IM_TEXT, ausweisPraefix, erzeugeAusweis, neuesAusweisImTextMuster } from './agent-ausweis-format.js';
 import type { PoolClient } from 'pg';
 import { getPool } from '../db/client.js';
+import { accountsErzwungen, aktuellerAccountZugang, BESTANDS_ACCOUNT_ID } from './auth-account.js';
 import { rolleFuerAgent } from './agent-rollen.js';
 import { leseProfilProduktSchalter, leseAusweisKern, ausweisSchattenAktiv, type ProfilProduktFunktion } from './agent-profil-schalter.js';
 // P22-T45: Schattenfrist aus der EINEN Lesestelle (Einstellung schatten_stunden).
@@ -447,6 +448,9 @@ async function bestaetigeSchattenprofil(b: SchattenBestaetigung, akteur: Ausweis
   const id = pflichtText(b?.schattenprofil_id, 'schattenprofil_id_fehlt', 128);
   const zustimmung = pflichtText(b.user_zustimmung, 'user_zustimmung_fehlt');
   const grund = pflichtText(b.grund, 'grund_fehlt');
+  const zugang = aktuellerAccountZugang();
+  if (accountsErzwungen() && !zugang) throw new ProfilDienstFehler('recht_fehlt');
+  const accountId = zugang?.accountId ?? BESTANDS_ACCOUNT_ID;
   const project = await projektVonSchatten(id);
   await schalterEin('agenten_ausweis', project);
   if (b.korrektur !== undefined) pruefeProfilInhalt(b.korrektur);
@@ -496,10 +500,10 @@ async function bestaetigeSchattenprofil(b: SchattenBestaetigung, akteur: Ausweis
     const identityId = randomUUID();
     const selbstModell = typeof row.selbstangaben?.modell === 'string' ? row.selbstangaben.modell : null;
     await einmalig(() => c.query(`INSERT INTO agent_identitaeten (id, project, name, instanz_nr, agent_id, rolle, modell_bestaetigt, modell_selbstauskunft,
-        profil, startrezept, erstellt_von, erstellt_von_identity_id, profil_revision, typ_id, typ_revision)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10::jsonb,$11,$12,1,$13,$14)`,
+        profil, startrezept, erstellt_von, erstellt_von_identity_id, profil_revision, typ_id, typ_revision, account_id)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10::jsonb,$11,$12,1,$13,$14,$15)`,
       [identityId, project, name, instanz, agentId, rolle, modell, selbstModell, JSON.stringify(profil), JSON.stringify(startrezept),
-        v.wer, v.actor, typ?.id ?? null, typ?.aktuelle_revision ?? null]), 'identitaet_existiert');
+        v.wer, v.actor, typ?.id ?? null, typ?.aktuelle_revision ?? null, accountId]), 'identitaet_existiert');
     // W12 V2 Weg A: erst mit der Bestaetigung entsteht der Ausweis - offen gespeichert, sofort 'aktiv' (ausweis_weg schatten_bestaetigt).
     const klar = await erzeugeAusweis(c);
     const tokenId = randomUUID();
