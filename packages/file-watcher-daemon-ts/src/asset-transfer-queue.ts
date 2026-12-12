@@ -1,5 +1,6 @@
 /** A8 persistent scoped transfer state. Bytes are streamed through the API, never PG/debug. */
 import * as fs from 'node:fs/promises';
+import process from 'node:process';
 import {constants} from 'node:fs';
 import * as path from 'node:path';
 import {createHash,randomUUID} from 'node:crypto';
@@ -33,6 +34,8 @@ interface Auftrag {
  upload?:string;sha256?:string;groesse?:number;signatur?:string;beobachtet_ms?:number;basis?:string;versuche:number;naechster:number;fehler?:string;gesperrt?:boolean;
  /** P22-T240: geparkt nach maxVersuche (Download/Loeschen): kein Cursor-Block, seltener Retry, sichtbar in status(). */
  geparkt?:boolean;geparkt_seit?:string;fehler_code?:string;
+ /** P22-T348: Event-ID, für die die blockierte Löschung bereits zur Wiederprüfung eingeplant wurde. */
+ mutation_retry_event?:string;
 }
 interface Zustand {
  version:1;scope:string;auftraege:Auftrag[];bekannt:Record<string,AssetSyncMeta>;marker:Record<string,{sha256:string;revision:string;phase:'installieren'|'fertig'}>;
@@ -149,8 +152,27 @@ export class AssetTransferQueue {
    this.state=raw;
    this.state.bekannt=Object.assign(Object.create(null),raw.bekannt);this.state.marker=Object.assign(Object.create(null),raw.marker);
    this.state.konflikte=Object.assign(Object.create(null),raw.konflikte??{});
-   for(const job of this.state.auftraege){normalisiereSpeicherPfad(job.pfad);if(!UUID.test(job.id)||job.upload!==undefined&&!UUID.test(job.upload)||!['upload','download','loeschen'].includes(job.art))throw new Error('Ungültiger persistierter Transferauftrag.');}
+   for(const job of this.state.auftraege){
+    normalisiereSpeicherPfad(job.pfad);
+    if(!UUID.test(job.id)||job.upload!==undefined&&!UUID.test(job.upload)||!['upload','download','loeschen'].includes(job.art)) {
+     throw new Error('Ungültiger persistierter Transferauftrag.');
+    }
+   }
   }catch(e){if(!missing(e))throw e;this.state={version:1,scope,auftraege:[],bekannt:Object.create(null),marker:Object.create(null)};await this.save();}
+  if (this.scope.bereich === 'projekt' && process.env.SYNAPSE_ASSET_MUTATION_FEHLER_RETRY !== '0') {
+   // Der Server prüft dieselbe Event-ID und Basisrevision. Eine echte, noch
+   // offene Mutation wird nach der einmaligen Wiederprüfung erneut gesperrt.
+   const jetzt = Date.now();
+   let abstand = 0;
+   for (const job of this.state.auftraege) {
+    if (job.art !== 'loeschen' || !job.gesperrt || job.fehler_code !== 'mutation_laeuft' || job.mutation_retry_event === job.id) continue;
+    job.mutation_retry_event = job.id;
+    job.gesperrt = false;
+    job.naechster = Math.max(job.naechster, jetzt + abstand);
+    abstand += this.optionen.retryMs;
+   }
+   if (abstand > 0) await this.save();
+  }
  }
  // P22-T338 (10.12.2026): save() serialisierte bei JEDEM Auftragsschritt den ganzen Zustand (~1 MB, 1000+ Auftraege) und
  // rief zweimal fsync auf -> 51 % CPU + 9 % GC im Profil (thought f5900f2f). Haeufige Schritte (Chunk-Offset, Statbeobachtung,

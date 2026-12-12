@@ -76,6 +76,61 @@ async function fake({bytes=png(200),onChunk,onBytes,onFinal,extra}={}){
  return {state,base,api:new Transport(fetch,()=>({token:'fixture-only',basen:[base]}))};
 }
 async function settled(q){await until(async()=>!(await q.status()).auftraege.length,'queue drain');}
+test('P22-T348: alte mutation_laeuft-Löschung wird mit derselben Event-ID genau einmal neu geprüft', async (t) => {
+ const vorher = process.env.SYNAPSE_ASSET_MUTATION_FEHLER_RETRY;
+ process.env.SYNAPSE_ASSET_MUTATION_FEHLER_RETRY = '1';
+ t.after(() => {
+  if (vorher === undefined) delete process.env.SYNAPSE_ASSET_MUTATION_FEHLER_RETRY;
+  else process.env.SYNAPSE_ASSET_MUTATION_FEHLER_RETRY = vorher;
+ });
+ const p = await dir();
+ const localQueue = join(p, '.synapse', 'asset-sync');
+ await fs.mkdir(localQueue, { recursive: true });
+ const scopedKey = sha(Buffer.from('projekt\0p13_a8\0daemon_fixture'));
+ const weg = 'fehler-weg.png';
+ const nochAktiv = 'mutation-noch-aktiv.png';
+ const konflikt = 'anderer-konflikt.png';
+ const eventWeg = randomUUID();
+ const eventAktiv = randomUUID();
+ const eventKonflikt = randomUUID();
+ const alt = (pfad, id, fehler_code) => ({ art: 'loeschen', pfad, id, fehler_code, gesperrt: true, versuche: 1, naechster: 0 });
+ const bytes = png(200);
+ await fs.writeFile(join(localQueue, scopedKey + '.json'), JSON.stringify({
+  version: 1, scope: 'projekt:p13_a8:daemon_fixture', marker: {},
+  bekannt: { [weg]: { ...meta(bytes, weg), asset_id: '1' }, [nochAktiv]: { ...meta(bytes, nochAktiv), asset_id: '2' } },
+  auftraege: [alt(weg, eventWeg, 'mutation_laeuft'), alt(nochAktiv, eventAktiv, 'mutation_laeuft'), alt(konflikt, eventKonflikt, 'konflikt')],
+ }));
+ const versucht = [];
+ const api = {
+  async json(route, body, method) {
+   assert.equal(route, '/api/projects/p13_a8/assets/loeschen');
+   assert.equal(method, 'POST');
+   assert.equal(body.basis_revision, '1');
+   versucht.push(body.event_id);
+   if (body.event_id === eventAktiv) throw new ApiError(409, 'mutation_laeuft', 'Recovery erforderlich');
+   assert.equal(body.event_id, eventWeg);
+   return { asset: { ...meta(bytes, weg, '2'), asset_id: '1', deleted_at: 'jetzt' } };
+  },
+ };
+ const q = queue(p, api);
+ q.start();
+ await until(async () => {
+  const { auftraege } = await q.status();
+  return auftraege.length === 2 && auftraege.some((job) => job.id === eventAktiv && job.gesperrt);
+ }, 'Wiederprüfung abgeschlossen');
+ await q.stop();
+ assert.deepEqual(versucht, [eventWeg, eventAktiv]);
+
+ const neu = queue(p, api);
+ neu.start();
+ await neu.abarbeiten();
+ const { auftraege } = await neu.status();
+ await neu.stop();
+ assert.equal(auftraege.length, 2);
+ assert.ok(auftraege.every((job) => job.gesperrt));
+ assert.deepEqual(versucht, [eventWeg, eventAktiv]);
+});
+
 test('A8-Module vorhanden: rote Altstand-Positivkontrolle',()=>{assert.equal(typeof Queue,'function');assert.equal(typeof Sync,'function');assert.equal(typeof Transport,'function');});
 test('synapse_test:5433 eigener Bereich tatsächlich geöffnet',async()=>assert.equal((await db.query('SELECT id FROM '+schema+'.test_run')).rows[0].id,'p13_a8'));
 test('Transport 401/403/409/302 nie Basisfallback, bestehender Vertragheader',async()=>{
