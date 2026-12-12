@@ -135,7 +135,7 @@ export async function holeWerkzeugRegeln(
   try {
     const { normalisierePinPfad, sammleZwangsPinPfade, stammPasst } = await import('./zwangs-pin.js');
     const werkzeugPfade = optionen?.pfade ?? (optionen?.argumente
-      ? await sammleZwangsPinPfade(toolName, action, optionen.argumente, projekt).catch(() => []) : []);
+      ? await sammleZwangsPinPfade(toolName, action ?? undefined, optionen.argumente, projekt).catch(() => []) : []);
     const cwd = toolName === 'shell' && typeof optionen?.argumente?.cwd_relative === 'string'
       ? normalisierePinPfad(optionen.argumente.cwd_relative) : '';
     const pfade = cwd ? [...werkzeugPfade, cwd] : werkzeugPfade;
