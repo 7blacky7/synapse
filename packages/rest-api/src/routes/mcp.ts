@@ -1428,7 +1428,7 @@ export const MCP_TOOLS = [
         cwd_relative: { type: 'string', description: 'Unterpfad innerhalb des Projekt-Roots' },
         agent_id: { type: 'string', description: 'exec: Attribution — welcher Agent den Job absetzt. Taucht in shell(history) + shell(activity) auf. Optional: Cloud leitet es aus dem Header ab, Spezialisten aus SYNAPSE_AGENT_NAME.' },
         target: { type: 'string', enum: ['auto', 'local', 'workspace'], description: 'exec: "auto" (Default, Heartbeat-basiert) | "local" (Daemon erzwingen) | "workspace" (Docker-Container erzwingen)' },
-        hostname: { type: 'string', description: 'exec: gebundener PC als Ausführungsziel' },
+        hostname: { type: 'string', description: 'Optionaler Hostname eines gebundenen Zielrechners für exec mit auto/local. Bei projekt_host_uneindeutig angeben.' },
         isolated: { type: 'boolean', description: 'exec: Kurzform fuer target="workspace" — fuer isolierte Tests im Docker-Container (Default false)' },
         force: { type: 'boolean', description: 'exec: erzwingt einen EIGENEN Lauf, auch wenn derselbe Befehl gerade schon laeuft. Normalerweise haengst du dich automatisch an den laufenden Job an (Antwort: attached:true) — zwei gleiche Builds wuerden sich sonst im selben dist/ ins Gehege kommen. Nur setzen wenn du wirklich einen unabhaengigen zweiten Lauf brauchst.' },
         workspace: { type: 'string', description: 'exec: WS3 — benannter Ziel-Workspace im Container-Modus (Default "main"). Mit workspace:"server" laeuft das Kommando im server-Container des Projekts (DNS synapse-ws-<projekt>-server). Wirkt nur bei target=workspace/isolated.' },

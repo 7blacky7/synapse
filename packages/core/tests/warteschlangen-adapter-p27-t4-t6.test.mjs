@@ -29,7 +29,8 @@ const hier = dirname(fileURLToPath(import.meta.url));
 const repo = join(hier, '..', '..', '..');
 const imp = (p) => import(pathToFileURL(join(repo, p)).href);
 const schema = 'p27_t5_' + process.pid;
-const mitDb = /synapse_test/.test(process.env.DATABASE_URL ?? '');
+const testDbUrl = process.env.DATABASE_URL ? new URL(process.env.DATABASE_URL) : null;
+const mitDb = testDbUrl?.pathname === '/synapse_test' && testDbUrl.port === '5433';
 if (mitDb) process.env.PGOPTIONS = `-c search_path=${schema},public`;
 
 const U = await imp('packages/core/dist/services/runtime-ueberwachung.js');
@@ -149,13 +150,13 @@ await pruefe('S1 Statusmapping und Transportvertrag', () => {
 
 // ---------------------------------------------------------------- B (nur synapse_test)
 if (!mitDb) {
-  console.log('SKIP K1 (DATABASE_URL ohne synapse_test)');
+  console.log('SKIP K1/K2 (DATABASE_URL ohne synapse_test:5433)');
 } else {
   const pg = (await import('pg')).default;
   const admin = new pg.Pool({ connectionString: process.env.DATABASE_URL, options: '' });
   await admin.query(`CREATE SCHEMA ${schema}`);
   try {
-    await admin.query(`CREATE TABLE ${schema}.work_jobs (id uuid PRIMARY KEY, project text, state text, deadline timestamptz, lease_until timestamptz,
+    await admin.query(`CREATE TABLE ${schema}.work_jobs (id uuid PRIMARY KEY, project text, kind text NOT NULL DEFAULT 'test-job', state text, deadline timestamptz, lease_until timestamptz,
       created_at timestamptz DEFAULT now(), claimed_at timestamptz, attempt int DEFAULT 0, fortschritt jsonb)`);
     await pruefe('K1 work_jobs: Abschluss zaehlt, Lease-Verlaengerung nicht, Teilfortschritt ja', async () => {
       const def = A.STAU_KOHORTEN.find((d) => d.name === 'work_jobs');
@@ -179,6 +180,30 @@ if (!mitDb) {
       await admin.query(`UPDATE ${schema}.work_jobs SET state='failed' WHERE id=$1`, [b]);
       s = await z();
       assert.equal(s.fehler_zaehler, 1, 'failed = Fehler, kein Fortschritt'); assert.equal(s.fortschritt_zaehler, 2);
+    });
+    await pruefe('K2 Reverse AUS stellt nur Reverse-WorkJobs zurück', async () => {
+      const vorher = process.env.SYNAPSE_REVERSE_ENABLED;
+      try {
+        process.env.SYNAPSE_REVERSE_ENABLED = '0';
+        const pauseAdapter = await import(new URL('../dist/services/warteschlangen-adapter.js?reverse-aus', import.meta.url).href);
+        const def = pauseAdapter.STAU_KOHORTEN.find((d) => d.name === 'work_jobs');
+        const z = pauseAdapter.kohortenZustand(def);
+        const reverse = '00000000-0000-4000-8000-00000000000c';
+        const embedding = '00000000-0000-4000-8000-00000000000d';
+        await admin.query(`INSERT INTO ${schema}.work_jobs(id,project,state,kind) VALUES ($1,'p','pending','reverse-leser')`, [reverse]);
+        let s = await z();
+        assert.equal(s.wartend, 0);
+        assert.equal(s.zurueckgestellt, 1);
+        assert.equal(s.aktivierung, 'pausiert');
+        await admin.query(`INSERT INTO ${schema}.work_jobs(id,project,state,kind) VALUES ($1,'p','pending','embedding')`, [embedding]);
+        s = await z();
+        assert.equal(s.wartend, 1);
+        assert.equal(s.zurueckgestellt, 1);
+        assert.notEqual(s.aktivierung, 'pausiert');
+      } finally {
+        if (vorher === undefined) delete process.env.SYNAPSE_REVERSE_ENABLED;
+        else process.env.SYNAPSE_REVERSE_ENABLED = vorher;
+      }
     });
   } finally {
     await admin.query(`DROP SCHEMA ${schema} CASCADE`).catch(() => undefined);

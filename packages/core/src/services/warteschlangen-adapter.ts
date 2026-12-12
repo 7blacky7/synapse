@@ -23,6 +23,7 @@
  *   agent_zustellungen ohne Quittungsstufe.
  */
 
+import { env } from 'node:process';
 import type { QueryConfig } from 'pg';
 import { getPool, dbPoolZustaende } from '../db/client.js';
 import { getParserFortschritt } from '../parser/worker-pool.js';
@@ -54,6 +55,8 @@ type Q = QueryConfig & { query_timeout: number };
 export const STAU_ABFRAGE_MS = 4000;
 const ZAEHL_MAX = 10_000;
 const KOHORTE = 50;
+const REVERSE_AUS = env.SYNAPSE_REVERSE_ENABLED === '0';
+const REVERSE_WORK_JOB_SQL = "t.kind LIKE 'reverse-%'";
 
 async function abfrage<T>(text: string, values: unknown[] = []): Promise<T[]> {
   const r = await getPool().query({ text, values, query_timeout: STAU_ABFRAGE_MS } as Q);
@@ -209,6 +212,7 @@ export interface KohortenDef {
   laufend?: string;
   /** absichtlich wartend (Retry in der Zukunft, kein zustaendiger Verbraucher, gueltiges Warten) */
   zurueck?: string;
+  pauseBeiNurZurueckgestellt?: boolean;
   /** laufend mit ueberschrittener verbindlicher Frist/Lease */
   frist?: string;
   wartAb: string;
@@ -226,6 +230,10 @@ export interface KohortenDef {
 }
 
 interface KohortenAgg { faellig: number; laufend: number; zurueck: number; frist: number; wart_s: number | null; lauf_s: number | null; versuche_max: number | null; teil: number; n: number }
+
+function kohortePausiert(d: KohortenDef, a: KohortenAgg): boolean {
+  return d.pauseBeiNurZurueckgestellt === true && a.n <= ZAEHL_MAX && a.zurueck > 0 && a.zurueck === a.n;
+}
 
 function aggSql(d: KohortenDef): string {
   const w = (s?: string): string => s ?? 'false';
@@ -276,6 +284,7 @@ export function kohortenZustand(d: KohortenDef): () => Promise<WarteschlangenZus
         frist_ueberschritten: a.frist, zurueckgestellt: a.zurueck, fortschritt_zuletzt: letzterErfolg,
         fortschritt_zaehler: erfolg + teilZaehler, fehler_zaehler: fehler, wiederholung_zaehler: a.versuche_max,
         betriebsart: d.betriebsart, pipeline: d.pipeline ?? null, ...(d.stau_text ? { stau_text: d.stau_text } : {}),
+        ...(kohortePausiert(d, a) ? { aktivierung: 'pausiert' as const } : {}),
         details: { offen_gesamt: a.n, gekappt: a.n > ZAEHL_MAX },
       };
     } catch (err) {
@@ -297,7 +306,8 @@ export function kohortenWarteschlange(d: KohortenDef): PgWarteschlange {
       try {
         const [a] = await abfrage<KohortenAgg>(agg);
         return { anzahl: a.faellig + a.laufend, faellig: a.faellig, laufend: a.laufend, zurueckgestellt: a.zurueck, frist_ueberschritten: a.frist,
-          aeltester_wartend_s: a.wart_s, aeltester_laufend_s: a.lauf_s, ...(project ? { hinweis: 'Zaehlung ueber alle Projekte' } : {}) };
+          aeltester_wartend_s: a.wart_s, aeltester_laufend_s: a.lauf_s,
+          ...(kohortePausiert(d, a) ? { aktivierung: 'pausiert' } : {}), ...(project ? { hinweis: 'Zaehlung ueber alle Projekte' } : {}) };
       } catch (err) {
         if (tabelleFehlt(err)) return { anzahl: 0, nicht_zutreffend: 'tabelle_oder_spalte_fehlt' };
         throw err;
@@ -368,7 +378,9 @@ export const STAU_KOHORTEN: readonly KohortenDef[] = [
   {
     name: 'work_jobs', beschreibung: 'P20-WorkJobs (u. a. Reverse-Auftraege)', tabelle: 'work_jobs', idSpalte: 'id', idTyp: 'uuid',
     projektSql: 't.project', statusSql: 't.state', offen: "t.state IN ('pending','leased','staged')",
-    faellig: "t.state = 'pending' AND (t.deadline IS NULL OR t.deadline > now())", laufend: "t.state IN ('leased','staged')",
+    faellig: `t.state = 'pending' AND (t.deadline IS NULL OR t.deadline > now())${REVERSE_AUS ? ` AND NOT (${REVERSE_WORK_JOB_SQL})` : ''}`,
+    ...(REVERSE_AUS ? { zurueck: `t.state = 'pending' AND ${REVERSE_WORK_JOB_SQL}`, pauseBeiNurZurueckgestellt: true } : {}),
+    laufend: "t.state IN ('leased','staged')",
     frist: "t.state IN ('leased','staged') AND t.lease_until < now()", wartAb: 't.created_at', laufAb: 't.claimed_at', ordnung: 't.created_at, t.id',
     erfolg: "t.state = 'completed'", fehler: "t.state IN ('failed','expired')", versuche: 't.attempt',
     // Reverse-Fortschritt (reverse-fortschritt.ts): Dateien/Bytes wachsen = Teilfortschritt; empfangen_at allein ist nur Lebenszeichen.
@@ -490,7 +502,7 @@ const REVERSE_LESER_NACHZUG: PgWarteschlange = {
   async uebersicht() {
     try {
       const [a] = await abfrage<{ offen: number; geprueft: number }>("SELECT count(*) FILTER (WHERE status = 'offen')::int AS offen, COALESCE(sum(geprueft), 0)::float8 AS geprueft FROM reverse_leser_nachzug");
-      return { anzahl: a.offen, geprueft: a.geprueft };
+      return { anzahl: a.offen, geprueft: a.geprueft, ...(REVERSE_AUS ? { aktivierung: 'pausiert' } : {}) };
     } catch (err) { if (tabelleFehlt(err)) return { anzahl: 0, nicht_zutreffend: 'tabelle_fehlt' }; throw err; }
   },
   async liste(f) {
@@ -504,7 +516,8 @@ const REVERSE_LESER_NACHZUG: PgWarteschlange = {
       const [a] = await abfrage<{ offen: number; geprueft: number; alter_s: number | null }>(
         "SELECT count(*) FILTER (WHERE status = 'offen')::int AS offen, COALESCE(sum(geprueft), 0)::float8 AS geprueft, EXTRACT(EPOCH FROM (now() - min(created_at) FILTER (WHERE status = 'offen')))::int AS alter_s FROM reverse_leser_nachzug");
       return { wartend: a.offen, aeltester_wartend_s: a.alter_s, laufend: 0, aeltester_laufend_s: null, fortschritt_zuletzt: null,
-        fortschritt_zaehler: a.geprueft, betriebsart: 'periodisch', stau_text: 'Leser-Nachzug: Cursor steht' };
+        fortschritt_zaehler: a.geprueft, betriebsart: 'periodisch', stau_text: 'Leser-Nachzug: Cursor steht',
+        ...(REVERSE_AUS ? { aktivierung: 'pausiert' as const } : {}) };
     } catch (err) { if (tabelleFehlt(err)) return { ...LEER, nicht_zutreffend: 'tabelle_fehlt' }; throw err; }
   },
 };

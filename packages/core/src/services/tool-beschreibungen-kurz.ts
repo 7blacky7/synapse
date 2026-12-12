@@ -734,6 +734,7 @@ export const KURZ_BESCHREIBUNGEN: Record<string, KurzBeschreibung> = {
       since: 'activity: ab Zeitpunkt.',
       cwd_relative: 'Unterpfad im Projekt.',
       target: 'exec: auto|local|workspace (fall-shell-routing).',
+      hostname: 'Optionaler gebundener Zielrechner bei exec mit auto/local (fall-shell-routing).',
       isolated: 'exec: Container erzwingen.',
       force: 'exec: eigener Lauf statt Anhaengen (fall-shell-angehaengt).',
       workspace: 'exec: benannter Workspace.',

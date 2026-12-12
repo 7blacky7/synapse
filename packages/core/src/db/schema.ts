@@ -117,6 +117,7 @@ import {REVERSE_AUFTRAEGE_VORGABEN_SCHEMA_SQL} from './reverse-auftraege-vorgabe
 import {REVERSE_F3_BEREINIGUNG_SCHEMA_SQL} from './reverse-f3-bereinigung-schema.js';
 import {REVERSE_PIPELINE_SCHEMA_SQL} from './reverse-pipeline-schema.js';
 import { PROJECT_RESTORE_SCHEMA_SQL } from './project-restore-schema.js';
+import { TEILPROJEKT_FREIGABE_SCHEMA_SQL } from './teilprojekt-freigabe-schema.js';
 import { PLAN_TASK_SCHEMA_SQL } from './plan-task-schema.js';
 import { ASSET_UPLOAD_SCHEMA_SQL } from './asset-upload-schema.js';
 import { ASSET_MANIFEST_SCHEMA_SQL } from './asset-manifest-schema.js';
@@ -155,6 +156,9 @@ export const MODELL_KONTEXT_1M_NACHZUG_SQL = `UPDATE model_registry
  WHERE context_window = 200000 AND alias IN ('opus', 'opus-5', 'opus-4.8', 'opus-4.7', 'sonnet-5')`;
 
 const SCHEMA_SQL = `
+CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public;
+CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA public;
+
 CREATE TABLE IF NOT EXISTS memories (
   id TEXT PRIMARY KEY,
   project TEXT NOT NULL,
@@ -1249,15 +1253,6 @@ CREATE TABLE IF NOT EXISTS specialist_inbox (
   project TEXT
 );
 ALTER TABLE specialist_inbox ADD COLUMN IF NOT EXISTS project TEXT;
-WITH kandidaten AS (
-  SELECT agent_name AS agent, project FROM wrapper_status
-  UNION
-  SELECT id AS agent, project FROM agent_sessions
-), eindeutig AS (
-  SELECT agent, MIN(project) AS project FROM kandidaten GROUP BY agent HAVING COUNT(DISTINCT project) = 1
-)
-UPDATE specialist_inbox i SET project = e.project
-  FROM eindeutig e WHERE i.to_agent = e.agent AND i.project IS NULL;
 
 -- Performance Indices (Channels + Inbox)
 CREATE INDEX IF NOT EXISTS idx_specialist_inbox_unprocessed
@@ -1803,7 +1798,6 @@ CREATE TABLE IF NOT EXISTS skill_hook_deliveries (
 -- "scarlett", "phaser gamedev" mit Leerzeichen, Tippfehler. Sie laeuft VOR dem Embedding;
 -- die semantische Suche bleibt daneben bestehen und findet weiterhin Themen, die niemand
 -- beim Namen nennt.
-CREATE EXTENSION IF NOT EXISTS pg_trgm;
 CREATE TABLE IF NOT EXISTS skill_names (
   skill_name TEXT PRIMARY KEY,
   section_count INTEGER NOT NULL DEFAULT 0,
@@ -2142,6 +2136,17 @@ CREATE INDEX IF NOT EXISTS idx_wrapper_status_project ON wrapper_status(project)
 CREATE INDEX IF NOT EXISTS idx_wrapper_status_last_activity ON wrapper_status(last_activity);
 -- Reaper-Query-Index: WHERE status='running' AND last_activity < NOW() - INTERVAL '3 min'
 CREATE INDEX IF NOT EXISTS idx_wrapper_status_status ON wrapper_status(status, last_activity);
+
+-- P7-T52: Inbox-Bestand erst nach Anlage von wrapper_status zuordnen.
+WITH kandidaten AS (
+  SELECT agent_name AS agent, project FROM wrapper_status
+  UNION
+  SELECT id AS agent, project FROM agent_sessions
+), eindeutig AS (
+  SELECT agent, MIN(project) AS project FROM kandidaten GROUP BY agent HAVING COUNT(DISTINCT project) = 1
+)
+UPDATE specialist_inbox i SET project = e.project
+  FROM eindeutig e WHERE i.to_agent = e.agent AND i.project IS NULL;
 
 -- Heartbeat-Steuerung je Spezialist (02.08.2026).
 -- Vorher war der Takt fest in packages/agents/src/heartbeat-state.ts verdrahtet und
@@ -2934,10 +2939,6 @@ CREATE TABLE IF NOT EXISTS auth_tokens (
 CREATE INDEX IF NOT EXISTS idx_auth_tokens_kind_expires ON auth_tokens(kind, expires_at);
 CREATE INDEX IF NOT EXISTS idx_auth_tokens_client ON auth_tokens(client_id);
 
-${AUTH_ACCOUNT_SCHEMA_SQL}
-
-${AUTH_ACCOUNT_TOTP_SCHEMA_SQL}
-
 -- GPU-1: Registry externer Ollama-Compute-Knoten. ollama_url ist reine
 -- Information und wird serverseitig niemals abgerufen.
 CREATE TABLE IF NOT EXISTS embedding_knoten (
@@ -3279,6 +3280,10 @@ CREATE INDEX IF NOT EXISTS idx_free_pool_events_ref
 ${PROJECT_RESTORE_SCHEMA_SQL}
 ${PLAN_TASK_SCHEMA_SQL}
 ${AGENT_IDENTITAET_SCHEMA_SQL}
+-- P31-Kontozuordnung und Teilprojekt-Freigaben brauchen beide Identitätstabellen.
+${AUTH_ACCOUNT_SCHEMA_SQL}
+${AUTH_ACCOUNT_TOTP_SCHEMA_SQL}
+${TEILPROJEKT_FREIGABE_SCHEMA_SQL}
 ${AGENT_BEZUG_SCHEMA_SQL}
 ${AGENT_PROFIL_SCHEMA_SQL}
 ${AGENT_AUSWEIS_SCHEMA_SQL}
@@ -3397,11 +3402,11 @@ ${ANBINDUNG_ABGLEICH_SCHEMA_SQL}
 ${ANBINDUNG_BUDGET_SCHEMA_SQL}
 ${ANBINDUNG_ROUTER_SCHEMA_SQL}
 ${AGENT_MELDUNGEN_SCHEMA_SQL}
-${VENICE_SCHEMA_SQL}
 ${SPEICHER_AEHNLICHKEIT_SCHEMA_SQL}
 ${PLAN_WIEDERKEHR_SCHEMA_SQL}
 ${COEDIT_OHNE_GATE_SCHEMA_SQL}
 ${API_AGENT_LAUF_SCHEMA_SQL}
+${VENICE_SCHEMA_SQL}
 ${HEX_SCHEMA_SQL}
 ${HEX_ANALYSEN_SCHEMA_SQL}
 ${HEX_FORMATE_SCHEMA_SQL}

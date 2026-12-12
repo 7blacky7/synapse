@@ -150,6 +150,7 @@ async function reiheSpecialistJobEin(args: {
     hostname: args.hostname === undefined ? jobArgs.target_hostname : args.hostname,
     actorIdentityId: aktuelleAgentIdentityId(args.project),
     zielAgent,
+    heartbeatPruefen: true,
   }) : null;
   if (ziel) {
     jobArgs = { ...jobArgs, project: args.project, project_path: ziel.path, target_hostname: ziel.hostname };

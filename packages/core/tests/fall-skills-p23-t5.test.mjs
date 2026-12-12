@@ -76,6 +76,12 @@ try{
      const a=d.inputSchema?.properties?.[p]?.description,b=k.inputSchema?.properties?.[p]?.description;
      if(a!==undefined)check(a===b,name+'/'+d.name+'.'+p+': Text unveraendert (P22-T55)');
     }
+    if (d.name==='shell'){
+     const schema=k.inputSchema;
+     const hostname=schema?.properties?.hostname;
+     check(hostname?.type==='string'&&!schema.required?.includes('hostname'),name+'/shell: hostname als optionaler String in der Kurzliste');
+     check(hostname?.description?.includes('fall-shell-routing'),name+'/shell: hostname verweist auf Routing-Skill');
+    }
     vor+=JSON.stringify(d).length;nach+=JSON.stringify(k).length;
    }
    check(nach<vor*0.65,name+': mindestens 35 % kleiner',{vor,nach});

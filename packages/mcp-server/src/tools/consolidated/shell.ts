@@ -185,7 +185,7 @@ export const shellTool: ConsolidatedTool = {
         cwd_relative: { type: 'string', description: 'Unterpfad innerhalb des Projekt-Roots' },
         agent_id: { type: 'string', description: 'exec: Attribution — welcher Agent den Job absetzt. Taucht in shell(history) + shell(activity) auf. Optional; Spezialisten via SYNAPSE_AGENT_NAME automatisch.' },
         target: { type: 'string', enum: ['auto', 'local', 'workspace'], description: 'exec: "auto" (Default, Heartbeat-basiert) | "local" (Daemon erzwingen) | "workspace" (Docker-Container erzwingen)' },
-        hostname: { type: 'string', description: 'exec: gebundener PC als Ausführungsziel' },
+        hostname: { type: 'string', description: 'Optionaler Hostname eines gebundenen Zielrechners für exec mit auto/local. Bei projekt_host_uneindeutig angeben.' },
         isolated: { type: 'boolean', description: 'exec: Kurzform fuer target="workspace" — fuer isolierte Tests im Docker-Container (Default false)' },
         workspace: { type: 'string', description: 'exec: WS3 — benannter Ziel-Workspace im Container-Modus (Default "main"). Max 3 pro Projekt; alle teilen /workspace, eigenes Home/Caps/Image; DNS synapse-ws-<projekt>-<name> (main ohne Suffix). Wirkt nur bei target=workspace/isolated.' },
         since_last_read: {

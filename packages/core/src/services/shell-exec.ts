@@ -124,6 +124,21 @@ export type ShellExecArgs = {
    * keinen Zugriff auf den Kindprozess — er ist in dieser Funktion gekapselt.
    */
   onStarted?: (ctl: { pid?: number; stream_id: string; kill: () => void }) => void;
+  /**
+   * V1 (codex/ahorn 38865 F2): wird UNMITTELBAR vor dem Spawn gefragt, nach dem letzten await (Lage, Pruefung, Sicherung/Audit koennen beim Stopp noch warten).
+   * false = nicht starten: kein Prozess, keine Nebenwirkung, Ergebnis error 'daemon_stopp'. Ohne Angabe wird immer gestartet.
+   */
+  vorSpawn?: () => boolean;
+  /**
+   * V3 (codex 38865): Gnadenfrist zwischen SIGTERM und SIGKILL beim Abbruch ueber onStarted.kill. Standard KILL_GRACE_MS (10 s) passt nicht zum 5-s-Notlimit des Daemon-Shutdowns;
+   * der Daemon liefert beim Stopp eine kurze Frist. undefined = Standard.
+   */
+  killGnadenfristMs?: () => number | undefined;
+  /**
+   * Koordinator/ahorn 12.12.2026: wird UNMITTELBAR vor dem harten Beenden gerufen (SIGKILL bzw. unter Windows taskkill /f = TerminateProcess), damit der Aufrufer es mit seiner Job-ID loggen kann.
+   * grund: 'abbruch' = onStarted.kill nach der Gnadenfrist, 'hard_limit' = harte Obergrenze. Nur ein Hinweis: Fehler im Rueckruf werden verschluckt, am Verhalten aendert er nichts.
+   */
+  onHartBeendet?: (info: { stream_id: string; pid?: number; grund: 'abbruch' | 'hard_limit' }) => void;
 };
 
 export type ShellGetStreamArgs = {
@@ -287,6 +302,10 @@ export async function execShellInProject(
     return maskiereShellDaten({status:'rejected',error:pruefung.antwort?.error??'shell_anleitung',
       ...pruefung.antwort,...(sicherungsJob?{id:sicherungsJob}:{})},werte,true).daten;
   }
+  // V1 (codex/ahorn 38865 F2): Stopp-Gate an der ECHTEN Spawn-Grenze, nach dem letzten await. Kein Prozess, keine Nebenwirkung; der Aufrufer schliesst den Job als daemon_stopp ab.
+  if (args.vorSpawn && !args.vorSpawn()) {
+    return maskiereShellDaten({ error: 'daemon_stopp', message: 'nicht gestartet: Der Daemon wird beendet, bitte das Kommando erneut schicken', ...(sicherungsJob ? { id: sicherungsJob } : {}) }, werte, true).daten;
+  }
   // P10-T71: keine SYNAPSE_SHELL_DB_FREIGABE-Injektion mehr; Test-DBs oeffnen DATABASE_URL direkt.
   let rohAusgabe:string|undefined;
   const result = await new Promise<Record<string,unknown>>((resolve) => {
@@ -388,18 +407,22 @@ export async function execShellInProject(
     // niemand einen Job beenden, der stundenlang laeuft — der Prozess ist in
     // dieser Funktion gekapselt.
     let cancelled = false;
+    // D2 t308 Befund 2: true, sobald beenden() gelaufen ist (Promise aufgeloest, Timer geloescht). Danach darf kill() nichts mehr tun: ein neuer Kill-Timer wuerde nie geloescht und spaeter
+    // SIGKILL an -child.pid eines laengst beendeten Prozesses schicken (PID-Wiederverwendung). Eigene Variable VOR dem onStarted-Block, weil 'fertig' erst weiter unten deklariert ist (TDZ bei synchronem kill()).
+    let abgeschlossen = false;
     let cancelKillTimer: NodeJS.Timeout | null = null;
     try {
       args.onStarted?.({
         pid: child.pid,
         stream_id: streamId,
         kill: () => {
-          if (cancelled) return;
+          if (cancelled || abgeschlossen) return;
           cancelled = true;
           beendeGruppe('SIGTERM');
           cancelKillTimer = setTimeout(() => {
+            try { args.onHartBeendet?.({ stream_id: streamId, pid: child.pid, grund: 'abbruch' }); } catch { /* nur Log-Hinweis */ }
             beendeGruppe('SIGKILL');
-          }, KILL_GRACE_MS);
+          }, args.killGnadenfristMs?.() ?? KILL_GRACE_MS);
           cancelKillTimer.unref?.();
         },
       });
@@ -433,6 +456,7 @@ export async function execShellInProject(
       hardLimitHit = true;
       beendeGruppe('SIGTERM');
       killTimer = setTimeout(() => {
+        try { args.onHartBeendet?.({ stream_id: streamId, pid: child.pid, grund: 'hard_limit' }); } catch { /* nur Log-Hinweis */ }
         beendeGruppe('SIGKILL');
       }, KILL_GRACE_MS);
       killTimer.unref?.();
@@ -455,6 +479,7 @@ export async function execShellInProject(
     const beenden = (code: number | null, error?: Error): void => {
       if (fertig) return;
       fertig = true;
+      abgeschlossen = true;
       if (drainTimer) clearTimeout(drainTimer);
       clearTimers();
       flush();

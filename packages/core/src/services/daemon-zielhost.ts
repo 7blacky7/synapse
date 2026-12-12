@@ -52,8 +52,8 @@ export async function daemonProjektZiel(project: string, o: {
   if (o.zielAgent && belegterHost && explizit !== undefined && belegterHost !== explizit) {
     throw new DaemonZielhostFehler('zielhost_widerspruch', 409, 'Der Zielagent läuft auf einem anderen gebundenen Rechner.');
   }
-  if (o.zielAgent && !belegterHost && rows.length > 1) {
-    throw new DaemonZielhostFehler('agent_zielhost_unbekannt', 409, 'Der Rechner des Zielagenten ist nicht belegt.');
+  if (o.zielAgent && !belegterHost && explizit === undefined && rows.length > 1) {
+    throw new DaemonZielhostFehler('agent_zielhost_unbekannt', 409, 'Der Rechner des Zielagenten ist nicht belegt. Gib hostname an.');
   }
   const zielHost = belegterHost ?? explizit ?? (rows.length === 1 ? rows[0].hostname : undefined);
   if (!zielHost) {
