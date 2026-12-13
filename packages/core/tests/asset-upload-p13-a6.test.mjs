@@ -1,4 +1,5 @@
-/** P13-T24/A6: eigenes synapse_test:5433-Schema, DSN und DB vor jeder Testverbindung geprüft. */
+/** P22-T361 / P22-T252: asset-upload.ts, AssetUploadKern.teil und status, kein Browser.
+ * P13-T24/A6: eigenes synapse_test:5433-Schema, DSN und DB vor jeder Testverbindung geprüft. */
 import {test,before,after} from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs/promises';
@@ -304,17 +305,23 @@ run('Configured transfer concurrency across instances, stream timeout and immuta
  await assert.rejects(b.teil(ctx,second.id,0,1,[Buffer.from('y')]),e=>e.code==='transfer_limit');
  release();await pending;
  await b.teil(ctx,second.id,0,1,[Buffer.from('y')]);
- // A new independent session times out while waiting for input, then can safely resume after lease renewal.
+ // P22-T361: Nur der Stream soll auslaufen. Bei abgelaufener Sitzung beendet
+ // status() den Upload endgültig (P22-T252, eigene Ablauftests oben).
  const third=await a.erstellen(ctx,input('timeout.png',Buffer.from('z'),randomUUID()));
  let abort;const blocker=new Promise(r=>abort=r);
  async function* stuck(){await blocker;yield Buffer.from('z');}
+ await pool.query("UPDATE asset_upload_sitzungen SET lease_bis=clock_timestamp()+interval '5 seconds' WHERE id=$1",[third.id]);
  const work=a.teil(ctx,third.id,0,1,stuck());
  // Keep an explicit timer alive because production deadline timers are correctly unref'd.
  const keep=setTimeout(()=>{},1500);
  try{await assert.rejects(work,e=>e.code==='transfer_timeout');}finally{abort();clearTimeout(keep);}
- assert.equal((await a.status(ctx,third.id)).offset,0);
- await pool.query("UPDATE asset_upload_sitzungen SET lease_bis=clock_timestamp()+interval '5 seconds' WHERE id=$1",[third.id]);
- await a.teil(ctx,third.id,0,1,[Buffer.from('z')]);assert.equal((await a.status(ctx,third.id)).offset,1);
+ const nachTimeout=await a.status(ctx,third.id);
+ const label='P22-T361 asset-upload.ts teil/status id='+third.id;
+ assert.deepEqual([nachTimeout.status,nachTimeout.offset],['offen',0],
+   label+' nach transfer_timeout erwartet=offen/0 tatsächlich='+nachTimeout.status+'/'+nachTimeout.offset);
+ await a.teil(ctx,third.id,0,1,[Buffer.from('z')]);
+ const fortgesetzt=await a.status(ctx,third.id);
+ assert.equal(fortgesetzt.offset,1,label+' nach Fortsetzung erwartet=1 tatsächlich='+fortgesetzt.offset);
 });
 run('Reverse adapter serves revision bytes through the same download protocol',async()=>{
  const a=kern(),r={bereich:'reverse',ziel_ref:'rev-download',host_id:'daemon_fixture'},bytes=Buffer.from('archive');

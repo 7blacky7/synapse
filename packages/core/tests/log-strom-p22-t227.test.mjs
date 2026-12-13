@@ -1,5 +1,6 @@
 /**
  * P22-T228 / P22-T227: benannte Shell-Log-Stroeme und Artefaktquelle.
+ * P22-T362: daemon-heartbeat.ts liefert den Zielhost für die Shell-Queue.
  * Quellen: shell-log-strom.ts, shell-queue.ts, artefakt-vorlagen.ts,
  * shell-log-strom-schema.ts und schema-sql/169_shell_log_strom.sql.
  * NUR synapse_test:5433, privates temporaeres PG-Schema, kein Browser/Docker.
@@ -19,6 +20,7 @@ process.env.DATABASE_URL=db;
 process.env.SYNAPSE_W1B_GATE_TTL_MS='0';
 process.env.SYNAPSE_SECRETS_ENV='/nicht-vorhanden/p22-t228-secrets';
 const C=await import('../dist/db/client.js');
+const {upsertDaemonHeartbeat}=await import('../dist/services/daemon-heartbeat.js');
 const Q=await import('../dist/services/shell-queue.js');
 const S=await import('../dist/services/shell-log-strom.js');
 const V=await import('../dist/services/artefakt-vorlagen.js');
@@ -46,7 +48,7 @@ const check=(label,expected,actual)=>{try{assert.deepEqual(actual,expected);cons
 const sql=await readFile(new URL('../src/db/schema-sql/169_shell_log_strom.sql',import.meta.url),'utf8');
 try{
  await real.query('CREATE SCHEMA '+schema);
- for(const t of ['shell_jobs','agent_profil_schalter','agent_identitaeten','projects','code_files','artefakt_vorlagen_einstellungen','artefakt_renderungen','agent_artifacts','shell_demaskierungen','agent_sessions','ausloeser_hinweis_profile','hinweis_optionen','ausloeser_hinweis_aufrufe','ausloeser_hinweis_zustellungen','ausloeser_hinweis_metriken','tool_calls'])
+ for(const t of ['shell_jobs','daemon_host_heartbeats','daemon_heartbeats','agent_profil_schalter','agent_identitaeten','projects','code_files','artefakt_vorlagen_einstellungen','artefakt_renderungen','agent_artifacts','shell_demaskierungen','agent_sessions','ausloeser_hinweis_profile','hinweis_optionen','ausloeser_hinweis_aufrufe','ausloeser_hinweis_zustellungen','ausloeser_hinweis_metriken','tool_calls'])
   await pool.query('CREATE TABLE '+schema+'.'+t+' (LIKE public.'+t+' INCLUDING DEFAULTS INCLUDING INDEXES)');
  // Die ausfuehrbare Spiegeldatei muss bei wiederholtem Schemaaufbau funktionieren.
  await pool.query(sql);await pool.query(sql);
@@ -96,10 +98,12 @@ try{
  await listener.query('UNLISTEN *');listener.release();
  // P22-T225 B2: echte MCP-Dispatcher-Aufrufe mit Fake-Daemon/echtem, harmlosen printf; kein Dienst wird gestartet.
  const ausfuehren=async(command,stdio=false)=>{
+  // P22-T362 (e9614e10): pro Aufruf frisches Signal, beide Tabellen im privaten Schema.
+  await mit(()=>upsertDaemonHeartbeat(project,'fixture',process.pid));
   const args={action:'exec',project,command,target:'local',log_strom:'ausfuehrung',agent_id:'p22-t228-agent'};
   const antwort=mit(()=>stdio?shellTool.handler(args):R.handleToolCall('shell',args,'p22-t228-agent'));
-  let j=null;for(let i=0;i<100&&!j;i++){j=await mit(()=>Q.claimPendingShellJob(project,'fixture-worker'));if(!j)await new Promise(r=>setTimeout(r,20));}
-  check('shell-queue.ts exec legt eigenen Job an',true,!!j);
+  let j=null;for(let i=0;i<100&&!j;i++){j=await mit(()=>Q.claimPendingShellJob(project,'fixture-worker','fixture'));if(!j)await new Promise(r=>setTimeout(r,20));}
+  check('P22-T362 shell-queue.ts claimPendingShellJob host=fixture '+(stdio?'stdio':'MCP')+' exec legt eigenen Job an',true,!!j);
   const teile=[];
   const result=await mit(()=>runShell({project,command:j.command,agent_id:'p22-t228-agent',onMaskierteAusgabe:t=>teile.push(t)}));
   check('shell-exec.ts printf tatsaechlich ausgefuehrt','done',result.status);
