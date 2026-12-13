@@ -8,7 +8,8 @@
   "bin": {
     "synapse-file-watcher-daemon": "./dist/main.js",
     "synapse-runtime-daemon": "./dist/runtime-main.js",
-    "synapse-runtime": "./dist/runtime-cli.js"
+    "synapse-runtime": "./dist/runtime-cli.js",
+    "synapse-teilprojekt": "./dist/teilprojekt-cli.js"
   },
   "scripts": {
     "build": "tsc",

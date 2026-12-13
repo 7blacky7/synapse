@@ -1,5 +1,7 @@
 /** P10-T36: fester read-only Helfer, auch als Node-Programm im Container/Windows. */
 export interface ShellProbePfad {
+  /** P22-T357: ausschließlich aus der nativen Probe des ausführenden Rechners. */
+  teilprojekt_wurzel?: string;
   pfad: string; kanonisch?: string; existiert?: boolean; verzeichnis?: boolean;
   naechster_elternpfad?: string; links: Array<{pfad:string;ziel:string}>;
   mount?: string; dev?: string; fehler?: string;eigener_benutzer?:boolean;
@@ -76,6 +78,23 @@ export async function probeShellLage(input: ShellProbeAnfrage): Promise<ShellPro
       }
     }
     if(!found && !r.fehler)r.fehler='elternpfad_grenze';
+    // V5: Nur für mögliche Treffer die feste Wurzel nachweisen. Weder HOME
+    // im Befehl noch das Home des API-Rechners bestimmt das Verzeichnis.
+    if (!r.fehler && r.kanonisch && !r.links.length && pfad.split(p.sep).includes('synapse-teile')) {
+      try {
+        const {homedir: home, uid} = (await import('node:os')).userInfo();
+        if (home && p.isAbsolute(home)) {
+          const wurzel = p.join(home, 'synapse-teile');
+          const rel = p.relative(wurzel, pfad);
+          if (rel && !p.isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + p.sep)) {
+            const st = await fs.lstat(wurzel);
+            if (st.isDirectory() && !st.isSymbolicLink() && String(st.dev) === r.dev &&
+                (windows || (st.uid === uid && !(st.mode & 0o022))) &&
+                p.relative(wurzel, await fs.realpath(wurzel)) === '') r.teilprojekt_wurzel = wurzel;
+          }
+        }
+      } catch { /* Fehlender oder nicht prüfbarer Ordner erhält keine Ausnahme. */ }
+    }
     records.push(r);
   }
   let umgebungsdatei:ShellProbeAntwort['umgebungsdatei'];

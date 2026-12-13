@@ -22,6 +22,7 @@ export interface ShellLageKontext {
   inspect?: boolean; probe?: (input:ShellProbeAnfrage)=>Promise<ShellProbeAntwort>;
 }
 export interface ShellLageZiel {
+  teilprojekt_geprueft?: true;
   ausdruck: string; rolle: 'ziel'|'quelle'; expandiert?: string; pfad?: string;
   kanonisch?: string; existiert?: boolean; naechster_elternpfad?: string;
   links: Array<{pfad:string;ziel:string}>; mount?: string;
@@ -162,6 +163,21 @@ function targets(k:ShellTextKommando):Array<{word:ShellWort;rolle:'ziel'|'quelle
     found.push({word,rolle:'ziel',literal:false});
   return found;
 }
+// P22-T357 V5: Nur echte Nachfahren. Kein Rückfall auf rein lexikalische
+// Ziele, keine Pfade mit Links, Globs, Laufwerkswechsel oder Rücksprüngen.
+function teilprojektZiel(n: ShellProbeAntwort['pfade'][number], ziel: string, roh: string, p: typeof path.posix): boolean {
+  const basis = n.teilprojekt_wurzel;
+  if (!basis || p.basename(basis) !== 'synapse-teile' || !p.isAbsolute(basis) ||
+      !n.kanonisch || n.fehler || n.links.length || n.pfad !== ziel ||
+      p.relative(ziel, n.kanonisch) !== '' || roh.split(/[\\/]/).includes('..') || /[*?\[]/.test(roh)) return false;
+  const rel = p.relative(basis, ziel);
+  if (!rel || p.isAbsolute(rel)) return false;
+  // M1: Nur Arbeitsdateien im Auszug, nie dessen Inventar, Sperren oder Zwischenablagen.
+  const [projekt, id, inhalt, kind] = rel.split(p.sep);
+  return !!projekt && !projekt.startsWith('.') && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id ?? '')
+    && inhalt === 'inhalt' && !!kind;
+}
+
 export async function ermittleShellLage(command:string,ctx:ShellLageKontext):Promise<ShellLage>{
   const shell=ctx.shell??(winOs(ctx)?'cmd':'sh'),p=pArt(ctx);
   const buildLog=await gebundeneBuildLogFakten(command,{...ctx,shell},ctx.probe??probeShellLage);
@@ -339,6 +355,7 @@ export async function ermittleShellLage(command:string,ctx:ShellLageKontext):Pro
           const n=native.pfade[0],root=native.pfade[1]?.kanonisch??ctx.project_root;
           if(n?.fehler)errors.push('dateisystem:'+n.fehler);
           if(n){r.kanonisch=n.kanonisch;r.existiert=glob?undefined:n.existiert;r.naechster_elternpfad=n.naechster_elternpfad;r.links=n.links;r.mount=n.mount;
+            if(!glob && val.wert && !errors.length && teilprojektZiel(n,base,val.wert,p))r.teilprojekt_geprueft=true;
             if(n.kanonisch)r.im_projekt=innerhalb(root,n.kanonisch,p,winOs(ctx));}
         }
       }

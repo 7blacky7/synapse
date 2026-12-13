@@ -57,6 +57,8 @@ function zielSicher(pfad:string|undefined,lage:ShellLage,g:ShellTrefferGefahr,z?
   // Testordner = Temp-Verzeichnis des pruefenden Rechners (Windows-Temp nur, wenn auch hier Windows laeuft).
   const temp=[...(win?(process.platform==='win32'?[os.tmpdir()]:[]):[os.tmpdir(),'/tmp']),...(lage.scratchpad_roots??[])];
   if(temp.some(t=>{const r=rel(t);return r!==undefined&&r!=='';}))return true;
+  // P22-T357 V5: Die native Probe bindet den Nachweis an genau dieses Ziel.
+  if(z?.teilprojekt_geprueft && !z.glob && !z.links.length && z.kanonisch===pfad)return true;
   const imProjekt=rel(lage.project_root);
   if(imProjekt===undefined)return false;
   if(g.ziel==='ausserhalb_projekt')return true;

@@ -159,6 +159,8 @@ export function istToolLogGeheimSchluessel(name: string): boolean {
   const kompakt = norm.replace(/_/g, '');
   // P10-T73 H3: Rueckfrage-IDs sind Einmal-Berechtigungen und duerfen nicht dauerhaft lesbar sein.
   if (kompakt === 'bestaetigungid' || kompakt === 'bestaetigung') return true;
+  // P22-T357 E5: auch vor dem Kürzen der Vorschau und bei verschachtelten Aufrufen.
+  if (kompakt === 'freigabeid' || kompakt === 'teilprojektfreigabeid') return true;
   // P9-T31: Loesch-Code des Users (TOTP) nie dauerhaft lesbar.
   if (kompakt === 'loeschcode') return true;
   if (GEHEIM_TEIL.test(kompakt)) return true;

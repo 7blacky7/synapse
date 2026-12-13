@@ -51,6 +51,8 @@ import {
   meldeShellSicherungApi,
 } from './daemon-jobs-api.js';
 import type { ShellExecKontext } from '@synapse/core';
+import {starteTeilprojektAbruf} from './teilprojekt-abruf.js';
+import {anfrage, DAEMON_HOST} from './daemon-jobs-api.js';
 // P22-T243 (+P22-T208): volle Ausgabe blockweise als Teile (Schalter shell_ausgabe_voll prueft der Server beim ersten Teil).
 import { ShellAusgabeUebertragung } from './shell-ausgabe-uebertragung.js';
 
@@ -313,6 +315,36 @@ async function processJob(project: string): Promise<void> {
 
 /** Fuehrt einen bereits geclaimten Job aus und schreibt sein Ergebnis. */
 export async function runClaimedJob(project: string, job: ShellJobRow): Promise<void> {
+  // P22-T357: Diese Kennung wird nie als Shell-Zeile oder über PATH ausgeführt.
+  const teil = (job as ShellJobRow & {teilprojekt_abruf?:boolean}).teilprojekt_abruf;
+  if (teil || job.teilprojekt_freigabe_id || /^\s*synapse-teilprojekt\s+(?:holen|vorschau)\b/.test(job.command)) {
+    if (jobWeg !== 'api' || !teil || job.command !== 'synapse-teilprojekt holen' ||
+        job.target_hostname !== DAEMON_HOST || job.project !== project || !(job.timeout_ms > 0)) {
+      await abschluesse.complete(job.id,{status:'rejected',error:'teilprojekt_auftrag_ungueltig'});
+      return;
+    }
+    const steuerung = new AbortController();
+    const timer = setTimeout(()=>steuerung.abort('hard_limit'),job.timeout_ms);
+    const signal = steuerung.signal;
+    laufendeJobs.set(job.id,()=>steuerung.abort('cancelled'));
+    try {
+      const daten = await starteTeilprojektAbruf({id:job.id,daemonId:DAEMON_ID,signal,
+        lesen:pfad=>anfrage('/api/daemon/shell/teilprojekt',{method:'POST',
+          body:{host:DAEMON_HOST,daemon_id:DAEMON_ID,id:job.id,pfad}},job.timeout_ms,signal)});
+      const output = JSON.stringify(daten);
+      await abschluesse.complete(job.id,{status:'done',exit_code:0,tail:[output],output});
+    } catch (e) {
+      const text = e instanceof Error ? e.message : '';
+      const grund = (e as {code?:string})?.code;
+      // Keine Servertexte, HTTP-Bodies oder Belege im Joblog.
+      const error = signal.aborted ? String(signal.reason) :
+        grund === 'freigabe_verboten' ? 'freigabe_verboten' :
+        /^teilprojekt_[a-z_]+(: benoetigt=\d+ frei=\d+)?$/.test(text) ? text : 'teilprojekt_abruf_fehlgeschlagen';
+      await abschluesse.complete(job.id,{status:error==='hard_limit'?'timeout':'failed',error,
+        message:error==='freigabe_verboten'?'Freigabe entzogen oder abgelaufen. Rechte prüfen und neue Vorschau erstellen.':error});
+    } finally { clearTimeout(timer); laufendeJobs.delete(job.id); }
+    return;
+  }
   console.error(`[shell-worker] Job ${job.id} (${project}) gestartet: ${job.command}`);
 
   let result: Record<string, unknown>;

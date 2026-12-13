@@ -825,6 +825,8 @@ export type { RespawnDecision } from './services/specialist-respawn.js';
 
 // Agent-ID Resolver (zentrale Fallback-Logik fuer audit-relevante Schreib-Ops)
 export { resolveAgentId } from './services/agent-id-resolver.js';
+export { bereiteTeilprojektVor, holeTeilprojektDaten } from './services/teilprojekt-anschluss.js';
+export { TeilprojektFreigabeFehler } from './services/teilprojekt-freigabe.js';
 
 export { mitAgentToolAufruf, bereiteAgentToolAufrufVor, ergaenzeAgentTokenParameter, beworbeneAgentTools, AGENT_TOKEN_PARAMETER, absenderFuerAbweisung } from './services/agent-token-tools.js';
 export type { AgentToolKontext, AgentToolAufrufOptionen, BestaetigterAufrufKontext } from './services/agent-token-tools.js';

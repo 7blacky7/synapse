@@ -20,7 +20,7 @@
 import { aktuelleAgentIdentityId, loeseAgentZiel, aktuellerAgentAufruf } from './agent-bezug.js';
 import { randomUUID } from 'node:crypto';
 import type { PoolClient } from 'pg';
-import { bindeTeilprojektFreigabeAnJob, TeilprojektFreigabeFehler, type TeilprojektAkteur } from './teilprojekt-freigabe.js';
+import { bindeTeilprojektFreigabeAnJob, pruefeTeilprojektVertrag, TeilprojektFreigabeFehler, type TeilprojektAkteur } from './teilprojekt-freigabe.js';
 import { leseProfilProduktSchalter } from './agent-profil-schalter.js';
 import { shellJobAnzeige, shellHistoryAnzeige, type ShellJobAnzeige } from './shell-job-anzeige.js';
 import {pruefeShellEinreihung,type ShellJobSicherung}from'./shell-einreihung-sicherung.js';
@@ -409,6 +409,7 @@ export async function enqueueShellJob(
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+    await pruefeTeilprojektVertrag(client, teilprojekt.freigabeId, teilprojekt.akteur);
     const res = await eintragen(client);
     const id = res.rows[0].id;
     await bindeTeilprojektFreigabeAnJob(client, { ...teilprojekt, jobId: id });
@@ -1168,7 +1169,8 @@ export async function getShellJobById(id: string, optionen?: { anzeige: 'kompakt
   const row = rows[0];
   if(!row.owner_identity_id) delete row.owner_identity_id;
   if(!row.cancelled_by_identity_id) delete row.cancelled_by_identity_id;
-  const {sicherung:gespeichert,...normal}=row;
+  // E5: Die Bindung gehört zum Claim, nie zur Jobanzeige (auch nicht "full").
+  const {sicherung:gespeichert,teilprojekt_freigabe_id:_intern,...normal}=row;
   // P10-T73 H3: eine offene Rueckfrage-ID sieht nur der Agent, der sie ausgeloest hat (Bindung bleibt agent_id).
   const sicherung=gespeichert&&!(optionen?.betrachter && (aktuelleAgentIdentityId(row.project,optionen.betrachter) ? aktuelleAgentIdentityId(row.project,optionen.betrachter)===row.owner_identity_id : !row.owner_identity_id && optionen.betrachter===row.agent_id))?ohneRueckfrageId(gespeichert):gespeichert;
   const sichtbar=sicherung?.antwort||sicherung?.anfrage?.bestaetigt||sicherung?.anfrage?.shell||(sicherung as {demaskierung?:unknown}|null|undefined)?.demaskierung;
@@ -1298,12 +1300,19 @@ export async function expirePendingShellJobs(maxAgeSec: number = EXPIRE_PENDING_
   const res = await pool.query<{ id: string }>(
     `UPDATE shell_jobs
      SET status = 'rejected',
-         error = 'expired',
-         message = 'Job wurde nie ausgefuehrt und ist nach ' || ROUND($1::numeric / 3600, 1)::text || ' h verfallen. Haeufigste Ursache: das Projekt war auf dem Ziel-PC nicht aktiv (im Tray aktivieren). Kommando danach erneut schicken.',
+         error = CASE WHEN teilprojekt_freigabe_id IS NOT NULL THEN 'freigabe_abgelaufen' ELSE 'expired' END,
+         message = CASE WHEN teilprojekt_freigabe_id IS NOT NULL THEN
+           'Freigabe des Teilprojekts abgelaufen oder entzogen. Bitte eine neue Vorschau erstellen.'
+         ELSE 'Job wurde nie ausgefuehrt und ist nach ' || ROUND($1::numeric / 3600, 1)::text || ' h verfallen. Haeufigste Ursache: das Projekt war auf dem Ziel-PC nicht aktiv (im Tray aktivieren). Kommando danach erneut schicken.' END,
          completed_at = NOW(),
          updated_at = NOW()
      WHERE status = 'pending'
-       AND created_at < NOW() - ($1::integer * interval '1 second')
+       AND ((teilprojekt_freigabe_id IS NULL AND created_at < NOW() - ($1::integer * interval '1 second'))
+         OR (teilprojekt_freigabe_id IS NOT NULL AND NOT EXISTS (
+           SELECT 1 FROM teilprojekt_freigaben f
+            WHERE f.id = shell_jobs.teilprojekt_freigabe_id AND f.shell_job_id = shell_jobs.id
+              AND f.gueltig_bis > statement_timestamp()
+         )))
      RETURNING id`,
     [maxAgeSec],
   );

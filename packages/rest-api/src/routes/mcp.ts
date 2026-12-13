@@ -223,7 +223,7 @@ import {
   postToInbox,
   checkInbox,
   // Shell-Queue
-  enqueueShellJob,
+  enqueueShellJob, bereiteTeilprojektVor, TeilprojektFreigabeFehler,
   waitForShellJob,
   cancelShellJob,
   hideShellJobHints,
@@ -1429,6 +1429,9 @@ export const MCP_TOOLS = [
         agent_id: { type: 'string', description: 'exec: Attribution — welcher Agent den Job absetzt. Taucht in shell(history) + shell(activity) auf. Optional: Cloud leitet es aus dem Header ab, Spezialisten aus SYNAPSE_AGENT_NAME.' },
         target: { type: 'string', enum: ['auto', 'local', 'workspace'], description: 'exec: "auto" (Default, Heartbeat-basiert) | "local" (Daemon erzwingen) | "workspace" (Docker-Container erzwingen)' },
         hostname: { type: 'string', description: 'Optionaler Hostname eines gebundenen Zielrechners für exec mit auto/local. Bei projekt_host_uneindeutig angeben.' },
+        teilprojekt: {type:'object', additionalProperties:false, description:'exec local + hostname: synapse-teilprojekt vorschau mit quellprojekt und dateien/ordner, danach synapse-teilprojekt holen nur mit freigabe_id.', properties:{
+          quellprojekt:{type:'string'}, dateien:{type:'array',items:{type:'string'}}, ordner:{type:'array',items:{type:'string'}}, freigabe_id:{type:'string'},
+        }},
         isolated: { type: 'boolean', description: 'exec: Kurzform fuer target="workspace" — fuer isolierte Tests im Docker-Container (Default false)' },
         force: { type: 'boolean', description: 'exec: erzwingt einen EIGENEN Lauf, auch wenn derselbe Befehl gerade schon laeuft. Normalerweise haengst du dich automatisch an den laufenden Job an (Antwort: attached:true) — zwei gleiche Builds wuerden sich sonst im selben dist/ ins Gehege kommen. Nur setzen wenn du wirklich einen unabhaengigen zweiten Lauf brauchst.' },
         workspace: { type: 'string', description: 'exec: WS3 — benannter Ziel-Workspace im Container-Modus (Default "main"). Mit workspace:"server" laeuft das Kommando im server-Container des Projekts (DNS synapse-ws-<projekt>-server). Wirkt nur bei target=workspace/isolated.' },
@@ -5933,6 +5936,9 @@ async function handleToolCallKern(
 
       const project = reqStr(args, 'project');
       const command = reqStr(args, 'command');
+      // E2: Die Vorschau bleibt vollständig im API-Prozess. Nur der feste Abruf gelangt in die lokale Queue.
+      const auszug = await bereiteTeilprojektVor(project, command, args);
+      if (auszug && 'antwort' in auszug) return auszug.antwort;
       const strom = str(args, 'log_strom');
       if(strom !== undefined){
         try{pruefeLogStromName(strom);}catch{return {success:false,error:'log_strom_name_ungueltig'};}
@@ -6029,6 +6035,7 @@ async function handleToolCallKern(
       const einreihung = await enqueueShellJob({
         project,
         command,
+        ...(auszug ? {teilprojekt: auszug.teilprojekt} : {}),
         ...shellSicherungsParameter(args),
         cwd_relative: cwdRel,
         hostname: angefragterHost,
@@ -6046,7 +6053,7 @@ async function handleToolCallKern(
         // faellt ueber resolveAgentId auf SYNAPSE_AGENT_NAME zurueck.
         agent_id: resolveAgentId(str(args, 'agent_id')),
       }).catch((error: unknown) => {
-        if (error instanceof DaemonZielhostFehler) return { fehler: error } as const;
+        if (error instanceof DaemonZielhostFehler || error instanceof TeilprojektFreigabeFehler) return { fehler: error } as const;
         throw error;
       });
       if ('fehler' in einreihung) return { success: false, error: einreihung.fehler.code, message: einreihung.fehler.message };

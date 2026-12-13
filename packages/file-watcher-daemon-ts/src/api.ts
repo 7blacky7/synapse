@@ -25,12 +25,15 @@ import os from 'node:os';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import Fastify, { type FastifyInstance, type FastifyReply } from 'fastify';
+import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
 import { loeseAgentZiel, type AgentZiel, getPool, listChannels, getChannelMessages, postChannelMessage, listActiveAgents, listWrapperStatus, getWrapperStatus, removeWrapperStatus, resetProjectParse, reparseProject } from '@synapse/core';
 import type { WrapperStatusRow } from '@synapse/core';
 import { readStatus, removeSpecialist } from '@synapse/agents';
 import type { WatcherManager } from './manager.js';
 import { registriereSkillsProxy,istLoopback } from './skills-proxy.js';
+import {TeilprojektConfigFehler, teilprojektProjektPfade} from './config.js';
+import {meldeTeilprojektDienst, verbraucheTeilprojektBeleg} from './teilprojekt-abruf.js';
+import {pruefeTeilprojektWurzel, teilprojektWurzel} from './teilprojekt-inventar.js';
 import { registriereModInbox } from './mod-inbox.js';
 import type { ApiWeiterleitung } from './api-weiterleitung.js';
 // P9-T27 letzter Schritt: im API-Weg (Daemon ohne DATABASE_URL) holen die Tray-Endpunkte alles ueber die API.
@@ -103,6 +106,9 @@ export function buildApi(opts: BuildApiOptions): FastifyInstance {
   const app = Fastify({
     logger: false,
     disableRequestLogging: true,
+    // W1 (ahorn 06b79956): Der Tray haelt dauerhaft GET /events (SSE) offen. Ohne diese Einstellung schliesst app.close() nur ruhende Verbindungen und wartet auf den Tray, bis die Notbremse
+    // (DaemonKern hardExitMs) nach 5 s mit Exit 1 greift und alle weiteren Stopp-Schritte (Worker, Manager, Puffer, PID-Dateien) nie laufen. Alle Verbindungen beim Schliessen kappen.
+    forceCloseConnections: true,
   });
 
   // Fastify kennt ab Werk nur application/json. Der Tray schickt den Dateipfad
@@ -136,6 +142,56 @@ export function buildApi(opts: BuildApiOptions): FastifyInstance {
       port: agg.port,
       synapse_api_url: agg.synapse_api_url,
     };
+  });
+
+  // Die tatsächliche Listener-Adresse stammt vom eigenen Server, nicht aus einer Portdatei.
+  let abmelden: (()=>void) | undefined;
+  app.addHook('onListen', async () => {
+    const a = app.server.address();
+    if (apiWeg && a && typeof a !== 'string') {
+      abmelden = meldeTeilprojektDienst(a.port,()=>[
+        ...teilprojektProjektPfade(), ...manager.statusAll().projekte.map(p=>p.pfad),
+      ]);
+    }
+  });
+  app.addHook('onClose',async()=>{ abmelden?.(); });
+  app.post<{Body:{id?:string;daemonId?:string;beleg?:string}}>('/teilprojekt/holen', async (req,reply)=>{
+    if (!istLoopback(req.ip) || req.headers.origin !== undefined ||
+        !/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] ?? '')) {
+      return reply.code(403).send({success:false});
+    }
+    try {
+      if (await verbraucheTeilprojektBeleg(req.body)) return {success:true};
+      return reply.code(403).send({success:false});
+    } catch { return reply.code(409).send({success:false}); }
+  });
+
+  // Das Entfernen prüft nur die Wurzel und braucht keine Serverfreigabe.
+  app.post<{Body: {wurzel?: unknown}}>('/teilprojekt/wurzel-pruefen', async (req, reply) => {
+    if (!istLoopback(req.ip) || req.headers.origin !== undefined) {
+      return reply.code(403).send({success: false, error: 'nur_lokal'});
+    }
+    if (!/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] ?? '')) {
+      return reply.code(415).send({success: false, error: 'nur_json'});
+    }
+    const wurzel = teilprojektWurzel();
+    if (req.body?.wurzel !== wurzel) return reply.code(403).send({success: false, error: 'teilprojekt_wurzel_ungueltig'});
+    try {
+      const projektPfade = teilprojektProjektPfade();
+      const aktivePfade = manager.statusAll().projekte.map(p => p.pfad);
+      await pruefeTeilprojektWurzel(wurzel, [...projektPfade, ...aktivePfade]);
+      return {success: true};
+    } catch (error) {
+      if (error instanceof TeilprojektConfigFehler) {
+        return reply.code(409).send({success: false, error: 'teilprojekt_wurzel_nicht_pruefbar', grund: error.grund});
+      }
+      if ((error as Error).message === 'teilprojekt_wurzel_ueberwacht') {
+        return reply.code(409).send({success: false, error: 'teilprojekt_wurzel_ueberwacht'});
+      }
+      const meldung = (error as Error).message;
+      return reply.code(409).send({success: false, error: meldung.startsWith('teilprojekt_wurzel_nicht_pruefbar: ')
+        ? meldung : 'teilprojekt_wurzel_nicht_pruefbar'});
+    }
   });
 
   // P9-T28: welcher Weg (LAN/Tunnel) ist fuer die lokale API-Weiterleitung aktiv? Nur Metadaten.
@@ -647,7 +703,7 @@ export function buildApi(opts: BuildApiOptions): FastifyInstance {
   // Aktive Chat-Agenten des Projekts (fuer Chat-Fenster Seitenleiste).
   app.get<{ Params: { name: string } }>(
     '/projects/:name/agents',
-    async (req, reply) => {
+    async (req: FastifyRequest<{Params:{name:string}}>, reply: FastifyReply) => {
       try {
         const agents = apiWeg
           ? ((await trayApi<{ agents?: unknown[] }>('agents', req.params.name)).agents ?? [])
@@ -698,7 +754,7 @@ export function buildApi(opts: BuildApiOptions): FastifyInstance {
   registriereModInbox(app);
 
   // ---- 404-Fallback -------------------------------------------------------
-  app.setNotFoundHandler((_req, reply) => {
+  app.setNotFoundHandler((_req: FastifyRequest, reply: FastifyReply) => {
     reply.code(404).send({ error: 'Not Found' });
   });
 

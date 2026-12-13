@@ -1,5 +1,7 @@
 /**
  * P14-T1 (11.10.2026): INTERN-SCHALTER UND SICHTBARKEIT DES TOOLS 'intern'.
+ * P22-T357 (45502): intern-schalter.ts und intern-daemon.ts, synapse_test im eigenen
+ * Schema, Fastify-Injection mit dort ausgestelltem PC-Dienstzugang, kein Gerät/Browser.
  *
  * ZUSAGEN:
  *   S1 schalter_setzen ohne Dauer -> bis = jetzt + Hoechstdauer (12 h), hinweis
@@ -79,7 +81,20 @@ if (process.argv[2] === 'rest-an' || process.argv[2] === 'rest-aus') {
       antwort,
     };
   }
-  ergebnis.bruecke=(await f.inject({method:'GET',url:'/api/intern/daemon/befehle?host=p9-t28-fixture&warte=0'})).json();
+  // P22-T357: Authentifizierung und Hostbindung auch bei ausgeschaltetem Debug prüfen.
+  const {issueServiceToken} = await lade(repo,'packages','rest-api','dist','services','auth.js');
+  const {BESTANDS_ACCOUNT_ID} = await lade(dist,'services','auth-account.js');
+  const host = 'p9-t28-fixture';
+  const {getPool} = await lade(dist,'db','client.js');
+  if ((await getPool().query('SELECT current_schema() AS name')).rows[0].name !== testSchema) throw new Error('P22-T357 falsches REST-Test-Schema');
+  const {token} = await issueServiceToken('daemon', 'T28 Test', 60000, host, BESTANDS_ACCOUNT_ID);
+  const poll = (ziel, headers = {}) => f.inject({method:'GET',url:'/api/intern/daemon/befehle?host='+ziel+'&warte=0',headers});
+  const headers = {authorization:'Bearer '+token};
+  const ohne = await poll(host);
+  const fremd = await poll('p9-t28-fremd',headers);
+  const eigen = await poll(host,headers);
+  ergebnis.zugang = [ohne.statusCode, ohne.json().error, fremd.statusCode, fremd.json().error, eigen.statusCode];
+  ergebnis.bruecke = eigen.json();
   console.log('ERGEBNIS ' + JSON.stringify(ergebnis));
   process.exit(0);
 }
@@ -111,6 +126,15 @@ if (!ddl) {
 await pool.query("SET lock_timeout = '5s'");
 await pool.query('CREATE SCHEMA IF NOT EXISTS ' + testSchema);
 await pool.query(ddl);
+if ((await pool.query('SELECT current_schema() AS name')).rows[0].name !== testSchema) throw new Error('P22-T357 falsches Test-Schema');
+// Nur Testdaten, die beiden REST-Prozesse teilen dieses Wegwerfschema.
+await pool.query(`
+  CREATE TABLE auth_accounts (id uuid PRIMARY KEY, rolle text, gesperrt boolean DEFAULT false);
+  CREATE TABLE auth_tokens (LIKE public.auth_tokens INCLUDING ALL);
+  CREATE TABLE daemon_restore_host_bindings (LIKE public.daemon_restore_host_bindings INCLUDING ALL);
+`);
+const {BESTANDS_ACCOUNT_ID} = await lade(dist,'services','auth-account.js');
+await pool.query("INSERT INTO auth_accounts(id,rolle) VALUES ($1,'instanz_admin')",[BESTANDS_ACCOUNT_ID]);
 // P25-T14: spaetere Spalten (z. B. setter_identity_id, agent-bezug-schema) aus public, sonst interner_fehler in S1
 const { zieheSpaltenNach } = await import('./_helfer/privatschema-spalten.mjs');
 const nachgezogen = await zieheSpaltenNach(pool, testSchema, { tabellen: ['intern_schalter'] });
@@ -184,6 +208,65 @@ try {
   st = await S.leseSchalter('parser');
   pruefe(st.aktiv === true, 'S6 nach Cache-Intervall: neuer Stand (an)', st);
 
+  // P22-T357: Der Teilprojekt-Schalter muss eine befristete Freigabe liefern.
+  r = await T.fuehreInternAus({action:'schalter_setzen',name:'teilprojekt_auszug',aktiv:true,dauer_min:5});
+  pruefe(r.success && r.schalter.aktiv && r.schalter.modus==='freigegeben' && ungefaehr(r.schalter.bis,300000),
+    'P22-T357 intern-schalter.ts teilprojekt_auszug EIN', {erwartet:'freigegeben 5 min',tatsaechlich:r.schalter??r.error});
+
+  // P22-T365 (f8a081a3): AUS muss auch bei Produkt-EIN bis zur Frist wirksam bleiben.
+  const teil = 'teilprojekt_auszug';
+  const labelTeil = 'P22-T365 intern-schalter.ts setzeSchalter / alleSchalter '+teil;
+  r = await T.fuehreInternAus({action:'schalter_setzen',name:teil,aktiv:false,dauer_min:5});
+  const frisch = async () => (await S.alleSchalter()).find(s=>s.name===teil);
+  const aus = await frisch();
+  pruefe(r.success && aus?.aktiv===false && aus.gesetzt===false && aus.modus==='freigegeben'
+      && !aus.abgelaufen && !aus.dauerhaft && ungefaehr(aus.bis,300000),
+    labelTeil+' befristetes AUS', {erwartet:'freigegeben AUS 5 min',tatsaechlich:aus??r.error});
+  // Die abgelehnte Einstellung darf die bestehende Befristung nicht verändern.
+  for (const aktiv of [true,false]) {
+    const versuch = await T.fuehreInternAus({action:'schalter_setzen',name:teil,aktiv,dauerhaft:true});
+    const stand = await frisch();
+    pruefe(!versuch.success && versuch.error==='ablauf_erforderlich' && stand?.bis===aus?.bis && stand?.aktiv===false,
+      labelTeil+' dauerhaft '+aktiv, {erwartet:'ablauf_erforderlich, AUS unverändert',tatsaechlich:versuch.error,stand});
+  }
+  // P22-T365 (45512): Den Verbraucher über die echte SQL-Abfrage prüfen, wie in
+  // teilprojekt-anschluss-p22-t357.test.mjs nur Kontext, Produktwert und Host simulieren.
+  // 'holen' vorbereitet ohne Queue, kein tatsächlicher Zugriff auf einen Rechner.
+  const anschluss = readFileSync(join(dist,'services','teilprojekt-anschluss.js'),'utf8');
+  const codeTeil = anschluss.replace(/^import\s*\{([^}]+)\}\s*from\s*['"][^'"]+['"];?/gm, (_,namen) =>
+    'const {'+namen+'} = globalThis.__t365;');
+  const produktLesungen = [];
+  const holen = 'synapse-teilprojekt holen';
+  globalThis.__t365 = {
+    getPool:()=>pool, internToolAktiv:T.internToolAktiv, TEILPROJEKT_JOB_BEFEHL:holen,
+    bestaetigterAufrufKontext:()=>({identity_id:'fixture',project:'ziel',context_epoch:1}),
+    aktuellerAccountZugang:()=>({accountId:'fixture'}),
+    daemonProjektZiel:()=>({hostname:'p9-t28-fixture'}),
+    leseProfilProduktSchalter:(name,project)=>{
+      produktLesungen.push([name,project]);
+      return {aktiv:true,quelle:'produkt-schalter'};
+    },
+  };
+  let vorbereiten;
+  try {
+    ({bereiteTeilprojektVor:vorbereiten} = await import('data:text/javascript;base64,'+Buffer.from(codeTeil).toString('base64')));
+  } finally { delete globalThis.__t365; }
+  const verbraucher = () => vorbereiten('ziel',holen,{target:'local',hostname:'p9-t28-fixture',teilprojekt:{freigabe_id:'fixture'}});
+  const vorherTeil = await verbraucher();
+  pruefe(vorherTeil.antwort?.error==='teilprojekt_auszug_aus' && vorherTeil.antwort.schalter?.quelle==='intern'
+      && produktLesungen.length===0, 'P22-T365 teilprojekt-anschluss.ts schalter vor Ablauf',
+    {erwartet:'intern AUS',tatsaechlich:vorherTeil.antwort?.error,quelle:vorherTeil.antwort?.schalter?.quelle,produktLesungen});
+  // Nur im privaten Testschema die Frist vorziehen, ohne Zeitannahmen über den Cache.
+  await pool.query("UPDATE intern_schalter SET bis=now()-interval '1 minute' WHERE name=$1",[teil]);
+  const vorbei = await frisch();
+  pruefe(vorbei?.abgelaufen===true && vorbei.aktiv===false && vorbei.modus==='freigegeben',
+    labelTeil+' Ablauf', {erwartet:'abgelaufen',tatsaechlich:vorbei});
+  const danachTeil = await verbraucher();
+  pruefe(danachTeil.teilprojekt?.akteur?.ausweis?.project==='ziel'
+      && JSON.stringify(produktLesungen)===JSON.stringify([[teil,'ziel']]),
+    'P22-T365 teilprojekt-anschluss.ts schalter nach Ablauf',
+    {erwartet:'Produkt EIN, genau ein Zugriff im Ziel',tatsaechlich:danachTeil.antwort?.error??!!danachTeil.teilprojekt,produktLesungen});
+
   // P9-T28: Freigabe ist ein EIN/AUS-Override, keine Pause. Beide Richtungen befristet.
   r = await T.fuehreInternAus({action:'schalter_setzen',name:'tray_token_weiterleitung',aktiv:true});
   pruefe(r.success && r.schalter.modus==='freigegeben' && ungefaehr(r.schalter.bis,12*H) && /EIN/.test(r.message),
@@ -242,10 +325,14 @@ try {
       continue;
     }
     const erg = JSON.parse(zeile.slice('ERGEBNIS '.length));
+    const soll = [401,'unauthorized',403,'host_verboten',200];
+    pruefe(JSON.stringify(erg.zugang)===JSON.stringify(soll),
+      'P22-T357 intern-daemon.ts befehle ohne Zugang, fremder und eigener Host '+modus,
+      {erwartet:soll,tatsaechlich:erg.zugang});
     pruefe(modus==='rest-aus'
       ? erg.bruecke?.debug===false && erg.bruecke?.tray_token_weiterleitung===undefined
       : erg.bruecke?.debug===true && erg.bruecke?.tray_token_weiterleitung?.name==='tray_token_weiterleitung',
-      'T28 Long-Poll-Freigabe nur bei API-Debug AN',erg.bruecke);
+      'P22-T357 T28 intern-daemon.ts Long-Poll-Freigabe nur bei API-Debug AN '+modus,{erwartet:modus,tatsaechlich:erg.bruecke?.debug??erg.bruecke?.error});
     for (const url of ['/mcp/messages', '/']) {
       const e = erg[url];
       const anker = e.namen.includes('artefakt') && e.namen.includes('code_intel');

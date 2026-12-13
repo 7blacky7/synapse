@@ -46,7 +46,7 @@
  *   Alle anderen Daemon-Routen (shell, sync, Restore ...) lehnen ihn wie bisher mit daemon_token_erforderlich ab.
  */
 
-import { meldeAssetSyncImHeartbeat } from '@synapse/core';
+import { meldeAssetSyncImHeartbeat, holeTeilprojektDaten, TeilprojektFreigabeFehler } from '@synapse/core';
 import { mitAgentAufrufKontext, leseAgentBezugModus, loeseAgentZiel, getWrapperStatus, setzeHeartbeatKonfiguration, beendeIdentitaetsSitzung, type AgentZiel } from '@synapse/core';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import {
@@ -269,13 +269,38 @@ export async function daemonJobsRoutes(fastify: FastifyInstance, optionen: Daemo
         daemonId: d.daemonId,
         host: d.host,
         teilprojektTokenHash: request.query.teilprojekt_vertrag === '1' ? d.tokenHash : undefined,
+        teilprojektAbmeldungHash: request.query.teilprojekt_vertrag === '1' ? undefined : d.tokenHash,
         projekte: leseProjektListe(request.query.projekte),
         frei: Number.isFinite(frei) ? frei : 1,
         warteMs: warteMsAus(request.query.warte),
         istGeschlossen: () => geschlossen || reply.raw.destroyed,
       });
       if (geschlossen || reply.raw.destroyed) return reply;
-      return { success: true, ...abruf, server_zeit: new Date().toISOString() };
+      const jobs = abruf.jobs.map(({teilprojekt_freigabe_id, ...job}) =>
+        teilprojekt_freigabe_id ? {...job, teilprojekt_abruf:true} : job);
+      return { success: true, ...abruf, jobs, server_zeit: new Date().toISOString() };
+    },
+  );
+
+  // P22-T357: kein Runtime-Daemon, kein Projektparameter, keine Freigabe-ID im Transport.
+  fastify.post<{Body:{host?:string; daemon_id?:string; id?:string; pfad?:string}}>(
+    '/api/daemon/shell/teilprojekt', async (request, reply) => {
+      reply.header('Cache-Control', 'no-store');
+      const b = request.body ?? {};
+      const d = await pruefeDaemon(request, reply, b.host, b.daemon_id);
+      if (!d) return reply;
+      if (!d.tokenHash || 'runtime' in d) return runtimeGesperrt(reply);
+      if (typeof b.id !== 'string' || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(b.id) ||
+          (b.pfad !== undefined && typeof b.pfad !== 'string')) {
+        return reply.code(400).send({success:false, error:'teilprojekt_aufruf_ungueltig'});
+      }
+      try {
+        const daten = await holeTeilprojektDaten(b.id, {hostname:d.host, daemonId:d.daemonId, tokenHash:d.tokenHash}, b.pfad);
+        return {success:true, ...daten};
+      } catch (e) {
+        if (e instanceof TeilprojektFreigabeFehler) return reply.code(e.httpStatus).send({success:false, error:e.code});
+        return reply.code(409).send({success:false, error:'teilprojekt_abruf_fehlgeschlagen'});
+      }
     },
   );
 

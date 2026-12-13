@@ -192,6 +192,61 @@ export function loadConfig(): DaemonConfig {
   }
 }
 
+/** P22-T357 T6: Beim Aufräumen dürfen Defaults und gefilterte Einträge
+ * keine freie Wurzel vortäuschen. Die normale Startkonfiguration bleibt tolerant. */
+export class TeilprojektConfigFehler extends Error {
+  constructor(readonly grund: 'dateityp' | 'lesefehler' | 'json' | 'projektliste' | 'projektpfad' | 'workspace') {
+    super('teilprojekt_wurzel_nicht_pruefbar');
+  }
+}
+
+export function teilprojektProjektPfade(): string[] {
+  const datei = path.join(configDir(), 'config.json');
+  let cfg: unknown = {projekte: []};
+  let info;
+  try {
+    info = fs.lstatSync(datei, {throwIfNoEntry: false});
+  } catch {
+    throw new TeilprojektConfigFehler('lesefehler');
+  }
+  if (info) {
+    if (!info.isFile()) throw new TeilprojektConfigFehler('dateityp');
+    let raw: string;
+    try {
+      raw = fs.readFileSync(datei, 'utf8');
+    } catch {
+      throw new TeilprojektConfigFehler('lesefehler');
+    }
+    try {
+      cfg = JSON.parse(raw);
+    } catch {
+      // Parserdetails können Ausschnitte aus der Konfiguration enthalten.
+      throw new TeilprojektConfigFehler('json');
+    }
+  }
+  if (!cfg || typeof cfg !== 'object' || !('projekte' in cfg) || !Array.isArray(cfg.projekte)) {
+    throw new TeilprojektConfigFehler('projektliste');
+  }
+  const pfade = cfg.projekte.map((p: unknown) => {
+    if (!isValidProjekt(p) || !p.pfad || !path.isAbsolute(p.pfad) || p.pfad.includes('\0')) {
+      throw new TeilprojektConfigFehler('projektpfad');
+    }
+    return p.pfad;
+  });
+  const root = 'workspace_root' in cfg ? cfg.workspace_root : undefined;
+  if (root !== undefined && typeof root !== 'string') throw new TeilprojektConfigFehler('workspace');
+  // Auch eine durch die Umgebung übersteuerte Registrierung schützen.
+  const env = process.env.SYNAPSE_WORKSPACE_ROOT;
+  for (const wert of [env, root]) {
+    const pfad = wert?.trim();
+    if (!pfad) continue;
+    if (!path.isAbsolute(pfad) || pfad.includes('\0')) throw new TeilprojektConfigFehler('workspace');
+    pfade.push(pfad);
+  }
+  if (!root?.trim() && !env?.trim()) pfade.push(path.join(process.env.HOME || os.homedir() || '/tmp', 'dev'));
+  return pfade;
+}
+
 function isValidProjekt(p: unknown): p is Partial<ProjektConfig> {
   return !!p && typeof p === 'object' && typeof (p as ProjektConfig).name === 'string' && typeof (p as ProjektConfig).pfad === 'string';
 }

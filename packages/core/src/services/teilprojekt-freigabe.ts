@@ -1,5 +1,6 @@
 import type {PoolClient} from 'pg';
 import {getPool} from '../db/client.js';
+import {DAEMON_HEARTBEAT_ALIVE_SEC} from './daemon-heartbeat.js';
 import type {BestaetigterAufrufKontext} from './agent-token-tools.js';
 import {accountsErzwungen, BESTANDS_ACCOUNT_ID} from './auth-account.js';
 import {
@@ -19,10 +20,41 @@ interface GebundeneAuswahl extends Quellenachweis { id: string; eintraege: Teilp
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 
 export class TeilprojektFreigabeFehler extends Error {
-  constructor(readonly code: 'freigabe_verboten' | 'freigabe_ziel_nicht_eindeutig' | 'teilprojekt_leer' | 'pfad_nicht_freigegeben',
+  constructor(readonly code: 'freigabe_verboten' | 'freigabe_ziel_nicht_eindeutig' | 'teilprojekt_vertrag_fehlt' | 'freigabe_abgelaufen' | 'teilprojekt_leer' | 'pfad_nicht_freigegeben',
     readonly httpStatus: number, message = code as string) {
     super(message);
     this.name = 'TeilprojektFreigabeFehler';
+  }
+}
+
+// Q3/E7: Letzter authentifizierter Abruf je Host und Token, auch beim Rückzug.
+// Nach Neustart der API muss der Daemon sich erst wieder melden.
+const vertraege = new Map<string, {projekte: Set<string>; bis: number}>();
+const vertragsSchluessel = (host: string, hash: string) => JSON.stringify([host, hash]);
+export function merkeTeilprojektVertrag(host: string, projekte: string[], tokenHash?: string, aktiv = true): void {
+  if (!tokenHash) return;
+  const key = vertragsSchluessel(host, tokenHash);
+  if (!aktiv) { vertraege.delete(key); return; }
+  const jetzt = Date.now();
+  for (const [name, v] of vertraege) if (v.bis <= jetzt) vertraege.delete(name);
+  vertraege.set(key, {projekte: new Set(projekte), bis: jetzt + DAEMON_HEARTBEAT_ALIVE_SEC * 1000});
+}
+
+/** Vor INSERT, innerhalb derselben Transaktion. Die Bindung prüft danach noch einmal alle Bedingungen. */
+export async function pruefeTeilprojektVertrag(db: Db, id: string, akteur: TeilprojektAkteur): Promise<void> {
+  pruefeId(id);
+  const {rows} = await db.query<{zielhost: string; ausfuehrungsprojekt: string; daemon_token_hash: string; gueltig: boolean}>(
+    `SELECT zielhost, ausfuehrungsprojekt, daemon_token_hash, gueltig_bis > statement_timestamp() AS gueltig
+       FROM teilprojekt_freigaben
+      WHERE id=$1 AND identity_id=$2 AND context_epoch=$3 AND account_id=$4 AND shell_job_id IS NULL
+      FOR UPDATE`, [id, akteur.ausweis.identity_id, akteur.ausweis.context_epoch, akteur.accountId]);
+  const f = rows[0];
+  if (!f) throw new TeilprojektFreigabeFehler('freigabe_verboten', 403);
+  if (!f.gueltig) throw new TeilprojektFreigabeFehler('freigabe_abgelaufen', 410);
+  const vertrag = vertraege.get(vertragsSchluessel(f.zielhost, f.daemon_token_hash));
+  if (!vertrag || vertrag.bis <= Date.now() ||
+      !vertrag.projekte.has(f.ausfuehrungsprojekt)) {
+    throw new TeilprojektFreigabeFehler('teilprojekt_vertrag_fehlt', 409, 'Keine aktuelle Meldung des Teilprojekt-Vertrags vom Zielrechner.');
   }
 }
 

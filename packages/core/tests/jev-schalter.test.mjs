@@ -2,7 +2,8 @@
  * P15-T33 E0.5 (11.10.2026): JEV-SCHALTER, GEMEINSAMER JEV-CLIENT, KOSTEN, BUDGET.
  *
  * ZUSAGEN:
- *   M  Vorrangmatrix: ohne Zeile an; global '*' aus = ueberall aus (auch gegen Projekt-an);
+ *   M  P22-T357 (45502) jev-schalter.ts: neun Funktionen, davon zwei standardmäßig aus.
+ *      synapse_test, keine Browserprobe. Global '*' aus = ueberall aus (auch gegen Projekt-an);
  *      global <f> aus nur f; Projekt '*' aus nur dieses Projekt; Projekt <f> aus nur f dort.
  *   C  Client: aus -> KEIN fetch, grund aus; an -> genau ein fetch, jev_aufrufe-Zeile mit usd = usage.cost
  *      (quelle antwort); ohne cost -> input_tokens x Listenpreis (0,042 bzw. JEV_PREIS_JE_MIO_EINGABE);
@@ -138,10 +139,20 @@ const setze = (o) => S.setzeJevSchalter({ agent: 'koordinator', grund: 'test', .
 try {
   // ── M Vorrangmatrix ──
   await versuche('M Vorrangmatrix', async () => {
-    pruefe(JSON.stringify([...S.JEV_FUNKTIONEN]) === JSON.stringify(['empfehlung', 'entscheidung', 'plan_einordnen', 'erklaerungstopf', 'entscheidungstopf', 'tool']), 'M JEV_FUNKTIONEN = 6 Funktionen (P15 E1: + entscheidungstopf)', S.JEV_FUNKTIONEN);
+    // P23-T1 und P22-T345: 'alle' hebt die explizite Freigabepflicht der beiden Reranker nicht auf.
+    const funktionen = ['empfehlung','entscheidung','plan_einordnen','erklaerungstopf','entscheidungstopf','tool',
+      'skill_rerank','skill_rerank_probe','katalog_rerank'];
+    const aus = ['skill_rerank','katalog_rerank'];
+    const standard = Object.fromEntries(funktionen.map(f=>[f,!aus.includes(f)]));
+    const wieStandard = werte => funktionen.every(f=>werte[f]===standard[f]);
+    const ursprung = 'P22-T357 P15-T33 jev-schalter.ts ';
+    pruefe(JSON.stringify(S.JEV_FUNKTIONEN)===JSON.stringify(funktionen), ursprung+'JEV_FUNKTIONEN',
+      {erwartet:funktionen,tatsaechlich:S.JEV_FUNKTIONEN});
+    pruefe(JSON.stringify(S.JEV_FUNKTIONEN_STANDARD_AUS)===JSON.stringify(aus), ursprung+'Standard AUS',
+      {erwartet:aus,tatsaechlich:S.JEV_FUNKTIONEN_STANDARD_AUS});
     const alle = async (p) => Object.fromEntries(await Promise.all(S.JEV_FUNKTIONEN.map(async (f) => [f, (await S.jevWirksam(p, f)).an])));
     let w = await alle(P);
-    pruefe(Object.values(w).every((x) => x === true), 'M ohne Zeile: alles an', w);
+    pruefe(wieStandard(w), ursprung+'ohne Zeile', {erwartet:standard,tatsaechlich:w});
     await setze({ ebene: 'global', funktion: 'empfehlung', aktiv: false });
     pruefe((await S.jevWirksam(P, 'empfehlung')).an === false && (await S.jevWirksam(Q, 'empfehlung')).an === false
       && (await S.jevWirksam(P, 'entscheidung')).an === true, 'M global empfehlung aus: nur empfehlung aus, ueberall');
@@ -149,7 +160,8 @@ try {
     await setze({ ebene: 'projekt', project: P, funktion: 'alle', aktiv: false });
     w = await alle(P);
     const wq = await alle(Q);
-    pruefe(Object.values(w).every((x) => x === false) && Object.values(wq).every((x) => x === true), 'M Projekt P aus: P alles aus, Q alles an', { w, wq });
+    pruefe(funktionen.every(f=>w[f]===false) && wieStandard(wq), ursprung+'Projekt P aus, Q unverändert',
+      {erwartet:{P:'alles aus',Q:standard},tatsaechlich:{P:w,Q:wq}});
     const wp = await S.jevWirksam(P, 'tool');
     pruefe(wp.ebene === 'projekt' && /abgeschaltet/i.test(wp.text ?? ''), 'M Wirkung nennt Ebene projekt und Text', wp);
     await setze({ ebene: 'projekt', project: P, funktion: 'alle', aktiv: true });
@@ -162,7 +174,7 @@ try {
     pruefe(Object.values(w).every((x) => x === false) && g.ebene === 'global', 'M global aus schlaegt Projekt-an (P tool explizit an)', { w, g });
     await setze({ ebene: 'global', funktion: 'alle', aktiv: true });
     w = await alle(P);
-    pruefe(Object.values(w).every((x) => x === true), 'M nach Wiedereinschalten alles an', w);
+    pruefe(wieStandard(w), ursprung+'nach Wiedereinschalten', {erwartet:standard,tatsaechlich:w});
     let fehlerCode = null;
     try { await setze({ ebene: 'projekt', funktion: 'tool', aktiv: false }); } catch (e) { fehlerCode = e.code; }
     pruefe(fehlerCode === 'project_fehlt', 'M Projekt-Ebene ohne project -> project_fehlt', fehlerCode);

@@ -8,9 +8,9 @@ import {ENV_PFAD_REGEX_SQL,istMaskierteDatei} from './env-maske.js';
 import {MCP_JSON_PFAD_REGEX_SQL} from './mcp-json-maske.js';
 
 const MAX_AUSWAHLPFADE = 100;
-const MAX_MANIFESTPFADE = 1000;
+export const MAX_MANIFESTPFADE = 1000;
 const MAX_PFAD_BYTES = 4096;
-const MAX_PG_BYTES = 32 * 1024 * 1024;
+export const MAX_PG_BYTES = 32 * 1024 * 1024;
 const ZUGANGSDATEI_MUSTER = String.raw`(^|/)(\.ssh|\.aws|\.gnupg|\.kube)(/|$)|(^|/)\.docker/config\.json$|(^|/)(\.git-credentials|credentials\.json|secrets\.env|\.npmrc|\.pypirc|\.netrc|id_rsa|id_ed25519|id_ecdsa|id_dsa|[^/]*\.(key|p12|pfx|pem|jks|keystore|ppk))$`;
 const geschuetzterPfad = new RegExp(ZUGANGSDATEI_MUSTER, 'i');
 type Db = Pick<PoolClient, 'query'>;

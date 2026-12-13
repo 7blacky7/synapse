@@ -147,6 +147,7 @@ export const SCHALTER_WIRKUNG: Readonly<Record<string, string>> = {
   zeilen_anmerkungen: 'Zeilen-Anmerkungen (Tool anmerkungen).',
   index_live_vorrang: 'Live-Dateiereignisse vor dem Erstscan indexieren. Standard EIN.',
   db_lesen: 'intern db_lesen/db_schema: Produktionsdaten nur lesend (intern-db-lesen.ts).',
+  teilprojekt_auszug: 'P22-T357: Auswahl aus der Code-Datenbank für isolierte Tests auf dem Zielgerät. Im Ausführungsprojekt einschalten.',
   shell_ausgabe_voll: 'Volle Shell-Ausgabe in Teilen (auch ueber 1 MB, auch laufend) und gedeckelte Abrufe (shell-ausgabe.ts).',
   log_strom: 'shell exec log_strom: benannte Shell-Log-Stroeme je Projekt.',
   koordinator_projektverwaltung: 'Koordinatoren verwalten jedes Projekt ausser synapse (koordinator-projektverwaltung.ts).',

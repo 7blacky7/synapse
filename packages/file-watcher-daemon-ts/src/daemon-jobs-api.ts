@@ -27,6 +27,7 @@ import type { ShellJobCompletion, ShellJobRow, SpecialistJobCompletion, Speciali
 import type { ShellAusgabeTeilEingabe, ShellAusgabeTeilErgebnis } from '@synapse/core';
 import type { ShellExecKontextDaten, ShellSicherungEingabe } from '@synapse/core';
 import { loadConfig } from './config.js';
+import {teilprojektBereit} from './teilprojekt-abruf.js';
 import { leseApiZugang } from './skills-proxy.js';
 // P22-T4: gemeinsamer API-Client (PC/Runtime); hier immer der PC-Zugang aus der Tray-Config.
 import { DaemonApiFehler, apiAnfrage, pcApiZugang } from './daemon-api-client.js';
@@ -121,7 +122,7 @@ export interface ShellAbrufAntwort {
 }
 
 export async function holeShellJobsApi(o: { daemonId: string; projekte: string[]; frei: number; warteS: number; signal?: AbortSignal }): Promise<ShellAbrufAntwort> {
-  const pfad = `/api/daemon/shell/jobs?${query({ host: DAEMON_HOST, daemon_id: o.daemonId, projekte: o.projekte.join(','), frei: o.frei, warte: o.warteS })}`;
+  const pfad = `/api/daemon/shell/jobs?${query({ host: DAEMON_HOST, daemon_id: o.daemonId, projekte: o.projekte.join(','), frei: o.frei, warte: o.warteS, ...(teilprojektBereit() ? {teilprojekt_vertrag:1} : {}) })}`;
   const a = await anfrage<{ jobs?: ShellJobRow[]; abbrueche?: string[] }>(pfad, { method: 'GET' }, (o.warteS + 15) * 1000, o.signal);
   return { jobs: Array.isArray(a.jobs) ? a.jobs : [], abbrueche: Array.isArray(a.abbrueche) ? a.abbrueche : [] };
 }

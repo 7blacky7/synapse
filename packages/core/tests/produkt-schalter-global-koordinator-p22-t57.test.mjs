@@ -1,6 +1,7 @@
 /**
  * P22-T57 (User 20.10.2026): bestaetigter Koordinator (mit Ausweis oder Legacy) setzt Produkt-Schalter auch ebene global,
- * wie der User; Audit gesetzt_von. Subagent, fremder Koordinator, Legacy-Name einer Token-Identitaet und ohne Akteur nie.
+ * wie der User. P22-T311/P22-T357 (45502): agent-profil-admin.ts prüft für den Legacy-Subagenten
+ * ohne Ausweis das Notfallrecht. Hier bleibt es aus. Kein Browser.
  * Einheitlichkeit: ausweis_fristen global fuer dieselben Akteure. Nur synapse_test:5433, eigenes privates Schema, kein Netz.
  *   node packages/core/tests/produkt-schalter-global-koordinator-p22-t57.test.mjs
  */
@@ -95,7 +96,11 @@ try{
 
  await section('Nie: Subagent, fremder/inaktiver Koordinator, ohne Akteur',async()=>{
   check(recht(await setzeGlobal(S,null)),'Subagent mit Ausweis: recht_fehlt');
-  check(recht(await setzeGlobal(null,SUB)),'Legacy-Subagent: recht_fehlt');
+  // P22-T311: Der Dispatcher nimmt den Notfallweg, beide erforderlichen Freigaben fehlen hier.
+  const legacy=await setzeGlobal(null,SUB);
+  check(legacy.success===false && legacy.error==='ohne_ausweis_aus',
+    'P22-T357 P22-T57 agent-profil-schalter.ts Legacy-Subagent erwartet ohne_ausweis_aus, tatsächlich '+(legacy.error??legacy.success));
+  check(!(await zeile('tool_beschreibungen_kurz')),'P22-T357 agent-profil-schalter.ts Legacy-Subagent erwartet keine globale Zeile');
   check(recht(await setzeGlobal(null,null)),'ohne Akteur: recht_fehlt');
   check(recht(await setzeGlobal(KQ,null)),'Koordinator aus Q ruft mit Projekt P: recht_fehlt');
   check(recht(await setzeGlobal(KA,null)),'nicht aktiver Koordinator: recht_fehlt');

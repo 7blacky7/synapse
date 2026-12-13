@@ -23,6 +23,7 @@
  */
 
 import { EventEmitter } from 'node:events';
+import { merkeTeilprojektVertrag } from './teilprojekt-freigabe.js';
 import type { Client } from 'pg';
 import { getPool, verbindeListenClient } from '../db/index.js';
 import {
@@ -148,6 +149,8 @@ export interface DaemonAbrufOptionen {
   daemonId: string;
   /** Ausschließlich vom authentifizierten PC-Abruf, wenn er den Teilprojekt-Vertrag unterstützt. */
   teilprojektTokenHash?: string;
+  /** Auch beim Alt-Poll nur die Meldung genau dieses Tokens zurückziehen. */
+  teilprojektAbmeldungHash?: string;
   host: string;
   projekte: string[];
   warteMs: number;
@@ -195,6 +198,9 @@ export interface ShellDaemonAbruf {
  * frei = 0: nur Abbruchwuensche (z. B. waehrend einer Worker-Pause oder bei vollen Slots).
  */
 export async function holeShellJobsFuerDaemon(o: DaemonAbrufOptionen & { frei: number }): Promise<ShellDaemonAbruf> {
+  if (!o.runtime && !o.istGeschlossen()) {
+    merkeTeilprojektVertrag(o.host, o.projekte, o.teilprojektTokenHash ?? o.teilprojektAbmeldungHash, !!o.teilprojektTokenHash);
+  }
   void stelleWeckerSicher();
   const frei = Math.max(0, Math.min(Math.floor(o.frei), DAEMON_JOB_MAX_JE_ABRUF));
   const ende = Date.now() + Math.max(0, o.warteMs);

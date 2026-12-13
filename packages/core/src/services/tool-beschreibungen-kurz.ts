@@ -864,6 +864,7 @@ export const KURZ_BESCHREIBUNGEN: Record<string, KurzBeschreibung> = {
       cwd_relative: 'Unterpfad im Projekt.',
       target: 'exec: auto|local|workspace (fall-shell-routing).',
       hostname: 'Optionaler gebundener Zielrechner bei exec mit auto/local (fall-shell-routing).',
+      teilprojekt: 'exec local mit hostname: synapse-teilprojekt vorschau (quellprojekt, dateien/ordner), danach holen (freigabe_id).',
       isolated: 'exec: Container erzwingen.',
       force: 'exec: eigener Lauf statt Anhaengen (fall-shell-angehaengt).',
       workspace: 'exec: benannter Workspace.',
