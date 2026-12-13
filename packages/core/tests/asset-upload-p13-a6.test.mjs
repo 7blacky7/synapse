@@ -59,6 +59,88 @@ run('Resume über neuen Kern; zwei Finalisierer erzeugen genau eine Revision',as
   await assert.rejects(a.status({...ctx,ziel_ref:'foreign'},start.id),e=>e.code==='scope_verboten');
   await assert.rejects(a.status({...ctx,host_id:'foreign'},start.id),e=>e.code==='scope_verboten');
 });
+run('User-Upload in den Share legt neue Datei an und prüft beim Ersetzen beide Basen',async()=>{
+  const user={...ctx,host_id:'user:fixture'};
+  const a=new api.AssetUploadKern({db:pool,konfiguration:cfg,quelle:'share',transferGenerisch:async()=>false});
+  const pfad='user-share.png',ziel=join(cfg.speicher.root,ctx.ziel_ref,'assets',pfad);
+  const alt=Buffer.from('erste Fassung'),neu=Buffer.from('zweite Fassung');
+  const beginne=async(bytes,key,basis)=>{
+    const start=await a.erstellen(user,{...input(pfad,bytes,key),basis_revision:basis});
+    await a.teil(user,start.id,0,bytes.length,[bytes]);
+    return start.id;
+  };
+  const id=await beginne(alt,'user-share-neu','0');
+  const v1=await a.finalisieren(user,id);
+  assert.equal(v1.status,'finalisiert');
+  assert.equal(v1.revision,'1');
+  assert.deepEqual(await fs.readFile(ziel),alt);
+
+  // Auch Altbestand mit kanonischem Schlüssel muss als alte Revision bytegleich erreichbar bleiben.
+  await pool.query('UPDATE asset_revisionen SET storage_key=$3 WHERE asset_id=$1 AND revision=$2',[v1.asset_id,v1.revision,v1.storage_key]);
+  const v2=await a.finalisieren(user,await beginne(neu,'user-share-update',v1.revision));
+  assert.equal(v2.status,'finalisiert');
+  assert.equal(v2.revision,'2');
+  assert.equal(v2.asset_id,v1.asset_id);
+  assert.deepEqual(await fs.readFile(ziel),neu);
+  const vorher=await a.bytes(user,{asset_id:v1.asset_id,revision:v1.revision});
+  const teile=[];
+  for await(const teil of vorher.stream)teile.push(teil);
+  assert.deepEqual(Buffer.concat(teile),alt);
+
+  const gleiche=await a.erstellen(user,{...input(pfad,neu,'user-share-gleich'),basis_revision:v2.revision});
+  assert.equal(gleiche.status,'finalisiert');
+  assert.equal(gleiche.ergebnis.revision,v2.revision);
+  const veraltet=await beginne(Buffer.from('veraltet'),'user-share-veraltet',v1.revision);
+  await assert.rejects(a.finalisieren(user,veraltet),e=>e.code==='revision_konflikt'&&e.httpStatus===409);
+  assert.deepEqual(await fs.readFile(ziel),neu);
+
+  const vorbereitet=await beginne(Buffer.from('dritter Upload'),'user-share-fremd',v2.revision);
+  const fremd=Buffer.from('externe Share-Aenderung');
+  await fs.writeFile(ziel,fremd);
+  await assert.rejects(a.finalisieren(user,vorbereitet),e=>e.code==='konflikt'&&e.httpStatus===409);
+  assert.deepEqual(await fs.readFile(ziel),fremd);
+  const rows=(await pool.query('SELECT revision::int,quelle FROM asset_revisionen WHERE asset_id=$1 ORDER BY revision',[v1.asset_id])).rows;
+  assert.deepEqual(rows,[{revision:1,quelle:'share'},{revision:2,quelle:'share'}]);
+});
+
+run('Share-Scanner übernimmt die bereits sichtbaren Bytes auch ohne PG-Basis',async()=>{
+  const scanner={...ctx,host_id:'share-scanner'};
+  const a=new api.AssetUploadKern({db:pool,konfiguration:cfg,quelle:'share',shareScan:true,transferGenerisch:async()=>false});
+  const pfad='share-scanner-neu.png',ordner=join(cfg.speicher.root,ctx.ziel_ref,'assets');
+  const bytes=Buffer.from('bereits auf dem Share');
+  await fs.mkdir(ordner,{recursive:true});
+  await fs.writeFile(join(ordner,pfad),bytes);
+  const s=await a.erstellen(scanner,input(pfad,bytes,'share-scanner-neu'));
+  await a.teil(scanner,s.id,0,bytes.length,[bytes]);
+  const fertig=await a.finalisieren(scanner,s.id);
+  assert.equal(fertig.status,'finalisiert');
+  assert.equal(fertig.revision,'1');
+  assert.deepEqual(await fs.readFile(join(ordner,pfad)),bytes);
+});
+
+run('Reservierter Blender-Pfad blockiert auch neue und bereits angelegte User-Uploads',async()=>{
+  const a=new api.AssetUploadKern({db:pool,konfiguration:cfg,quelle:'share',transferGenerisch:async()=>false});
+  const user={...ctx,host_id:'user:blender-fixture'};
+  const intern={...ctx,host_id:'blender-api'};
+  const bytes=Buffer.from('blender fixture'),pfad='assets/_blender/fixture/vorschau.png';
+  const gesperrt=e=>e.code==='pfad_reserviert'&&e.httpStatus===403;
+  await assert.rejects(a.erstellen(user,input(pfad,bytes,'blender-user-neu')),gesperrt);
+  await assert.rejects(a.erstellen(user,input('Assets/_BLENDER/fixture/variante.png',bytes,'blender-user-schreibweise')),gesperrt);
+
+  // Eine vor der Sperre angelegte und vollständig übertragene User-Sitzung nachstellen.
+  const alt=await a.erstellen(intern,input(pfad,bytes,'blender-user-alt'));
+  await a.teil(intern,alt.id,0,bytes.length,[bytes]);
+  await pool.query('UPDATE asset_upload_sitzungen SET host_id=$2 WHERE id=$1',[alt.id,user.host_id]);
+  await assert.rejects(a.teil(user,alt.id,0,bytes.length,[bytes]),gesperrt);
+  await assert.rejects(a.finalisieren(user,alt.id),gesperrt);
+  assert.equal((await a.status(user,alt.id)).status,'laeuft');
+  assert.equal((await pool.query('SELECT count(*)::int AS n FROM asset_files WHERE project=$1 AND file_path=$2',[ctx.ziel_ref,pfad])).rows[0].n,0);
+
+  const erlaubt=await a.erstellen(intern,input(pfad,bytes,'blender-intern'));
+  await a.teil(intern,erlaubt.id,0,bytes.length,[bytes]);
+  assert.equal((await a.finalisieren(intern,erlaubt.id)).status,'finalisiert');
+});
+
 // P22-T252: gleicher erreichbarer Inhalt wird ohne neuen Teil-/Stagingtransport bestätigt.
 run('P22-T252 Gleichstand: bestehendes ready-Asset wiederverwenden',async()=>{
  const a=kern(),bytes=Buffer.from('gleichstand252');

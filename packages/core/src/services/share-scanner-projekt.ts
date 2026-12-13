@@ -13,7 +13,7 @@ import type {ShareScanDatei} from './share-scanner.js';
 import type {AssetUploadDb} from './asset-upload.js';
 export function registriereProjektShareScanner(o:{scanner?:ShareScanner;db?:AssetUploadDb;konfiguration?:AssetKonfiguration}={}):()=>void{
  const cfg=o.konfiguration??getAssetKonfiguration(),db=o.db??getPool() as unknown as AssetUploadDb;
- const upload=new AssetUploadKern({db,konfiguration:cfg,quelle:'share'});
+ const upload=new AssetUploadKern({db,konfiguration:cfg,quelle:'share',shareScan:true});
  const scanner=o.scanner??shareScanner;
  return scanner.registrieren('projekt',{
   wurzeln:async()=>{

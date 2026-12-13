@@ -65,13 +65,15 @@ export class AssetUploadKern {
   private readonly db:AssetUploadDb;private readonly speicher:AssetSpeicher;private readonly cfg:AssetKonfiguration;
   private readonly finalisierer=new Map<string,AssetUploadFinalisierer>();
   private readonly quelle:'pc'|'share'|'reverse';
+  private readonly shareScan:boolean;
   private readonly nachProjektPublikation?: (db:AssetUploadDb,s:AssetUploadSitzung,ergebnis:AssetUploadErgebnis)=>Promise<void>;
   /** P22-T238: Schalter asset_transfer_generisch je Projekt (Tests ersetzen ihn ohne PG-Schaltertabellen). */
   private readonly transferGenerisch:(project:string)=>Promise<boolean>;
   private readonly tombstoneFreigabe:(project:string)=>Promise<boolean>;
-  /** quelle ist ausschließlich ein serverinterner Konstruktorparameter, kein HTTP-Eingang. */
-  constructor(o:{db?:AssetUploadDb;speicher?:AssetSpeicher;konfiguration?:AssetKonfiguration;quelle?:'pc'|'share'|'reverse';nachProjektPublikation?:(db:AssetUploadDb,s:AssetUploadSitzung,ergebnis:AssetUploadErgebnis)=>Promise<void>;transferGenerisch?:(project:string)=>Promise<boolean>;tombstoneFreigabe?:(project:string)=>Promise<boolean>}={}){
+  /** Quelle und Scan-Modus werden nur serverseitig gewählt. Beim Scan liegen die eingelesenen Bytes schon am Ziel. */
+  constructor(o:{db?:AssetUploadDb;speicher?:AssetSpeicher;konfiguration?:AssetKonfiguration;quelle?:'pc'|'share'|'reverse';shareScan?:boolean;nachProjektPublikation?:(db:AssetUploadDb,s:AssetUploadSitzung,ergebnis:AssetUploadErgebnis)=>Promise<void>;transferGenerisch?:(project:string)=>Promise<boolean>;tombstoneFreigabe?:(project:string)=>Promise<boolean>}={}){
     this.quelle=o.quelle??'pc';
+    this.shareScan=this.quelle==='share'&&o.shareScan===true;
     this.tombstoneFreigabe=o.tombstoneFreigabe??(async project=>{const z=await leseProfilProduktSchalter('asset_tombstone_zustellung',project);return z.aktiv&&!z.letzter_fehler;});
     this.transferGenerisch=o.transferGenerisch??(async project=>(await leseAssetTransferGenerisch(project)).aktiv);
     this.nachProjektPublikation=o.nachProjektPublikation;
@@ -122,8 +124,15 @@ export class AssetUploadKern {
     if(s.bereich!==ctx.bereich||s.ziel_ref!==ctx.ziel_ref||s.host_id!==ctx.host_id)return fail('scope_verboten',403,'Upload gehört anderem Bereich/Ziel/Host.');
     return s;
   }
+  private pruefeBlenderUpload(ctx:AssetUploadKontext,pfad:string):void {
+    // P32-T9: Ausgaben des Blender-Dienstes sind für PC- und User-Uploads reserviert.
+    if(ctx.bereich==='projekt'&&(this.quelle==='pc'||ctx.host_id.startsWith('user:'))&&istBlenderErgebnisPfad(pfad)){
+      fail('pfad_reserviert',403,'Der Ergebnisbereich des Blender-Dienstes (assets/_blender/) ist fuer PC- und User-Uploads gesperrt.');
+    }
+  }
   private async gueltig(ctx:AssetUploadKontext,id:string):Promise<AssetUploadSitzung>{
     this.gate(ctx);const s=await this.lade(ctx,id);
+    this.pruefeBlenderUpload(ctx,s.logischer_pfad);
     const r=await this.db.query('SELECT lease_bis>clock_timestamp() AS aktiv FROM asset_upload_sitzungen WHERE id=$1',[id]);
     if(!r.rows[0]?.aktiv){await this.status(ctx,id);return fail('lease_abgelaufen',409,'Uploadlease ist abgelaufen.');}
     return s;
@@ -144,8 +153,7 @@ export class AssetUploadKern {
     this.gate(ctx);
     if(!eingang||typeof eingang!=='object'||Array.isArray(eingang)||typeof eingang.logischer_pfad!=='string'||typeof eingang.sha256!=='string'||typeof eingang.basis_revision!=='string'||eingang.format!==undefined&&typeof eingang.format!=='string'||eingang.mime_type!==undefined&&typeof eingang.mime_type!=='string')return fail('eingang_ungueltig',400,'Uploadmetadaten haben ungültige Typen.');
     const a=adresse(ctx,eingang);
-    // P32-T9 (ahorn C4/E3): PCs duerfen nichts in den Ergebnisbereich des Blender-Dienstes hochladen (niemand ueberschreibt Ergebnisse).
-    if(this.quelle==='pc'&&ctx.bereich==='projekt'&&istBlenderErgebnisPfad(a.logischer_pfad))return fail('pfad_reserviert',403,'Der Ergebnisbereich des Blender-Dienstes (assets/_blender/) ist fuer PC-Uploads gesperrt.');
+    this.pruefeBlenderUpload(ctx,a.logischer_pfad);
     const limit=await this.grenzen(ctx),max=limit.maxDateiBytes;
     // P22-T238: Formate ohne Inspector nur mit Schalter asset_transfer_generisch (projekt > global, Standard AUS = Altverhalten).
     const bereichsPolicy=this.finalisierer.get(ctx.bereich)?.formatErlaubt;
@@ -269,7 +277,7 @@ export class AssetUploadKern {
       await storage.publish(full,{
         // P22-T206: Sitzung als fachlicher Besitzer der Sperre (Verwaisungsnachweis bei Abbruch vor Prepare).
         besitzer:{art:'upload',id},
-        basisSha256:this.quelle==='share'?s.sha256:basis.sha256,
+        basisSha256:this.shareScan?s.sha256:basis.sha256,
         prepare:async op=>{
           // FS-Journal existiert bereits: Entscheidungspfad bleibt auch bei anschließendem PG-Rollback auffindbar.
           const logged=await this.db.query("UPDATE asset_upload_sitzungen SET publish_operation=$3::jsonb WHERE id=$1 AND finalisierer_token=$2 AND status='vollstaendig' RETURNING id",[id,token,JSON.stringify(op)]);
@@ -404,7 +412,7 @@ export class AssetUploadKern {
         const old=await current(s,db,true);
         await db.query('UPDATE asset_upload_sitzungen SET vorherige_datei=$2::jsonb WHERE id=$1',[s.id,old?JSON.stringify(old):null]);
         if(old){
-          if(this.quelle==='pc'&&op.vorheriger_storage_key)await db.query('UPDATE asset_revisionen SET storage_key=$3 WHERE asset_id=$1 AND revision=$2 AND storage_key=$4',[old.id,old.transport_revision,op.vorheriger_storage_key,old.storage_key]);
+          if((this.quelle==='pc'||this.quelle==='share'&&!this.shareScan)&&op.vorheriger_storage_key)await db.query('UPDATE asset_revisionen SET storage_key=$3 WHERE asset_id=$1 AND revision=$2 AND storage_key=$4',[old.id,old.transport_revision,op.vorheriger_storage_key,old.storage_key]);
           await db.query("UPDATE asset_files SET storage_status='prepared',prepared_upload_id=$2,updated_at=clock_timestamp() WHERE id=$1",[old.id,s.id]);
         }else{
           await db.query("INSERT INTO asset_files(project,file_path,file_name,extension,status,storage_status,storage_kind,prepared_upload_id) VALUES($1,$2,$3,$4,'nicht_erkannt','prepared',$5,$6)",
