@@ -1045,7 +1045,7 @@ export {
 // P22-T82: Spezialisten im Runtime-Container (ort container, Kontingent je Projekt, Schema 127).
 export {
   SPEZIALISTEN_CONTAINER_FUNKTION, SPAWN_ORTE, leseSpawnOrt, runtimeFuerModell, leseContainerKontingent, belegteContainerAgenten,
-  spawneImContainer, spawneRueckfallImContainer, spawneBatchImContainer, containerStatus, CONTAINER_ADMIN_ACTIONS, CONTAINER_ADMIN_PARAMETER, istContainerAdminAction,
+  leseSpawnOptionen, spawneImContainer, spawneRueckfallImContainer, spawneBatchImContainer, containerStatus, CONTAINER_ADMIN_ACTIONS, CONTAINER_ADMIN_PARAMETER, istContainerAdminAction,
   fuehreContainerAdminAus,
 } from './services/agent-container.js';
 export type { SpawnOrt, ContainerKontingent, ContainerSpawnEingabe } from './services/agent-container.js';

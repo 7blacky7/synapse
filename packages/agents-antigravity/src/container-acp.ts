@@ -1,0 +1,138 @@
+/**
+ * P29-T3: Ein privater ACP-Kanal pro Antigravity-Wrapper im CLI-Container.
+ * Der Wrapper serialisiert Turns. Kein globales --continue und keine automatische
+ * Freigabe lokaler Werkzeuge. Die Anmeldung prüft der Job-Worker vor dem Start.
+ */
+import process from 'node:process';
+import { spawn, type ChildProcessByStdio } from 'node:child_process';
+import type { Readable, Writable } from 'node:stream';
+import { createInterface } from 'node:readline';
+import { leseSynapseZugang, type SynapseZugang } from '@synapse/agents/dist/api-worker/mcp-http-client.js';
+
+type Kanal = Pick<ChildProcessByStdio<Writable, Readable, null>, 'stdin' | 'stdout' | 'kill' | 'once'>;
+type Antwort = Record<string, unknown>;
+
+export function agyUmgebung(env: Record<string, string | undefined>) {
+  const { HOME, PATH, XDG_CONFIG_HOME, XDG_DATA_HOME, XDG_RUNTIME_DIR, DBUS_SESSION_BUS_ADDRESS } = env;
+  return { HOME, PATH, XDG_CONFIG_HOME, XDG_DATA_HOME, XDG_RUNTIME_DIR, DBUS_SESSION_BUS_ADDRESS };
+}
+
+export async function starteContainerAgy(cwd: string) {
+  const env = process.env;
+  if (!env.SYNAPSE_MCP_CONFIG_FILE || env.SYNAPSE_MCP_STRICT !== '1' ||
+      !env.SYNAPSE_AGENT_TOKEN || !env.SYNAPSE_AGENT_NAME ||
+      !env.SYNAPSE_PLATTFORM_LAUF || !env.SYNAPSE_HAUPTAGENT_MCP_BEARER) {
+    throw new Error('agy_mcp_zugang_fehlt');
+  }
+  const zugang = await leseSynapseZugang(env);
+  const kopf = zugang.kopf;
+  if (kopf['X-Synapse-Agent'] !== env.SYNAPSE_AGENT_NAME ||
+      kopf['x-synapse-agent-token'] !== env.SYNAPSE_AGENT_TOKEN ||
+      kopf['x-synapse-plattform-lauf'] !== env.SYNAPSE_PLATTFORM_LAUF ||
+      kopf.Authorization !== 'Bearer ' + env.SYNAPSE_HAUPTAGENT_MCP_BEARER) {
+    throw new Error('agy_mcp_bindung_fehlt');
+  }
+  const prozess = spawn('/usr/local/bin/agy', [
+    'acp', '--stdio', '--process-per-session', '--sandbox',
+    '--disable-telemetry', '--include-default-customizations=false',
+  ], { cwd, env: agyUmgebung(env), stdio: ['pipe', 'pipe', 'ignore'] });
+  return verbindeAgy(prozess, cwd, zugang);
+}
+
+export async function verbindeAgy(kind: Kanal, cwd: string, zugang: SynapseZugang) {
+  let nummer = 0;
+  let geschlossen = false;
+  let sessionId = '';
+  let offen: { id: number; ok: (r: Antwort) => void; fehler: (e: Error) => void } | undefined;
+  let turn: { text: string; ping: () => void } | undefined;
+  const zeilen = createInterface({ input: kind.stdout, crlfDelay: Infinity });
+
+  function stop(grund = 'agy_acp_beendet') {
+    if (geschlossen) return;
+    geschlossen = true;
+    offen?.fehler(new Error(grund));
+    offen = undefined;
+    process.off('exit', ende);
+    zeilen.close();
+    kind.stdin.destroy();
+    kind.kill('SIGKILL');
+  }
+  const ende = () => stop();
+  process.once('exit', ende);
+  kind.once('close', ende);
+  kind.once('error', ende);
+  kind.stdin.once('error', ende);
+  zeilen.once('error', ende);
+  zeilen.once('close', ende);
+
+  function sende(daten: Antwort) {
+    kind.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...daten }) + '\n');
+  }
+  function frage(method: string, params: Antwort) {
+    return new Promise<Antwort>((ok, fehler) => {
+      if (geschlossen || offen) return fehler(new Error('agy_acp_nicht_bereit'));
+      offen = { id: ++nummer, ok, fehler };
+      sende({ id: nummer, method, params });
+    });
+  }
+
+  zeilen.on('line', (zeile: string) => {
+    if (geschlossen) return;
+    try {
+      const m = JSON.parse(zeile);
+      if (m.jsonrpc !== '2.0') return stop('agy_acp_protokoll');
+      if (m.method !== undefined) {
+        // ACP-Clientfunktionen (Datei/Terminal) werden nicht angeboten.
+        if (m.id !== undefined) {
+          if (m.method === 'session/request_permission') {
+            sende({ id: m.id, result: { outcome: { outcome: 'cancelled' } } });
+          } else {
+            sende({ id: m.id, error: { code: -32601, message: 'Method not found' } });
+          }
+          return;
+        }
+        if (m.method !== 'session/update') return;
+        const { sessionId: ziel, update } = m.params;
+        if (!sessionId || ziel !== sessionId) return stop('agy_acp_fremde_sitzung');
+        if (!turn) return;
+        if (update.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text') {
+          if (typeof update.content.text !== 'string') return stop('agy_acp_protokoll');
+          turn.text += update.content.text;
+        }
+        turn.ping();
+        return;
+      }
+      if (!offen || m.id !== offen.id || m.error || !m.result || typeof m.result !== 'object') {
+        return stop('agy_acp_antwortfehler');
+      }
+      const anfrage = offen;
+      offen = undefined;
+      anfrage.ok(m.result);
+    } catch { stop('agy_acp_protokoll'); }
+  });
+
+  try {
+    const init = await frage('initialize', { protocolVersion: 1, clientCapabilities: {},
+      clientInfo: { name: 'synapse', version: '1' } });
+    const caps = init.agentCapabilities as { mcpCapabilities?: { http?: boolean } } | undefined;
+    if (init.protocolVersion !== 1 || caps?.mcpCapabilities?.http !== true) throw new Error('agy_acp_http_fehlt');
+    const neu = await frage('session/new', { cwd, mcpServers: [{
+      type: 'http', name: 'synapse', url: zugang.mcpUrl,
+      headers: Object.entries(zugang.kopf).map(([name, value]) => ({ name, value })),
+    }] });
+    if (typeof neu.sessionId !== 'string' || !neu.sessionId.trim() || geschlossen) throw new Error('agy_acp_sitzung_fehlt');
+    sessionId = neu.sessionId;
+  } catch (e) { stop(); throw e; }
+
+  async function prompt(text: string, ping: () => void): Promise<string> {
+    if (turn) throw new Error('agy_acp_belegt');
+    turn = { text: '', ping };
+    try {
+      const ende = await frage('session/prompt', { sessionId, prompt: [{ type: 'text', text }] });
+      if (ende.stopReason !== 'end_turn' || !turn.text.trim()) throw new Error('agy_acp_turn_unvollstaendig');
+      return turn.text;
+    } catch (e) { stop(); throw e; }
+    finally { turn = undefined; }
+  }
+  return { prompt, beenden: ende };
+}

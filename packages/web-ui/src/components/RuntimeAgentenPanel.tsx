@@ -2,6 +2,10 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { getRuntimeAgenten, getRuntimeAgentLog, getRuntimeProzesse, steuereRuntimeAgentUi, wechsleAgentModellUi, PLATTFORM_AGENT_RUNTIMES, type RuntimeAgentenStand } from '../api/agent-runtime';
 import { externerLauf, uebernahmeFrage } from './api-laufwahl-logik';
 import { useCliModelle } from './CliModellAuswahl';
+// P29-T3: Dialog 'Spezialist starten' (Ort Container oder PC, Modell inkl. Antigravity); Daten aus GET specialists/spawn-optionen.
+import { getSpawnOptionen, SpawnFehler } from '../api/spezialist-starten';
+import { SpezialistStartenDialog } from './SpezialistStartenDialog';
+import { einstiegSichtbar, debugZeile, type SpawnLadeFehler, type SpawnOptionen } from './spezialist-starten-logik';
 import { PANEL_RUNTIMES, panelSichtbarAn, modellOptionen, pruefeModellWechsel, modellRequestErlaubt, katalogFuerRuntime, type PanelRuntime } from './runtime-agenten-panel-logik';
 import '../runtime-agenten-panel.css';
 // P22-T172: Name + aktuelle Task in der Spalte Agent.
@@ -73,13 +77,16 @@ export function RuntimeAgentenPanel({ project, ort = 'channel' }: { project: str
   const [offen, setOffen] = useState(false);
   const [ausgabe, setAusgabe] = useState('');
   const [fehler, setFehler] = useState('');
+  const [spawnOpt, setSpawnOpt] = useState<SpawnOptionen | null>(null);
+  const [spawnFehler, setSpawnFehler] = useState<SpawnLadeFehler | null>(null);
+  const [spawnDialog, setSpawnDialog] = useState(false);
   const generation = useRef(0);
   const aktiv = useRef(true);
   const gilt = (g: number) => instanzGueltig(aktiv.current, g, generation.current);
 
   useEffect(() => {
     aktiv.current = true;
-    generation.current++; setStand(null); setAusgabe(''); setFehler(''); setDialog(null);
+    generation.current++; setStand(null); setAusgabe(''); setFehler(''); setDialog(null); setSpawnOpt(null); setSpawnFehler(null); setSpawnDialog(false);
     // Aushaengen/Projektwechsel: alle laufenden Antworten dieser Instanz verwerfen.
     return () => { aktiv.current = false; generation.current++; };
   }, [project]);
@@ -91,6 +98,22 @@ export function RuntimeAgentenPanel({ project, ort = 'channel' }: { project: str
     catch (e) { if (instanzGueltig(aktiv.current, g, generation.current)) setFehler(e instanceof Error ? e.message : String(e)); }
   }, [project]);
   useEffect(() => { void laden(); }, [laden]);
+
+  // P29-T3: Optionen fuer 'Spezialist starten'; beim Oeffnen des Dialogs frisch gelesen (Bereitschaft kann sich aendern).
+  const ladeSpawnOptionen = useCallback(async () => {
+    if (!project) return;
+    const g = generation.current;
+    try {
+      const o = await getSpawnOptionen(project);
+      if (instanzGueltig(aktiv.current, g, generation.current)) { setSpawnOpt(o); setSpawnFehler(null); }
+    } catch (e) {
+      if (instanzGueltig(aktiv.current, g, generation.current)) { setSpawnOpt(null); setSpawnFehler(e instanceof SpawnFehler ? { code: e.code, status: e.status } : { code: 'netz', status: 0 }); }
+    }
+  }, [project]);
+  // Der Einstieg gilt in der neuen UND in der alten Darstellung (je nach Schalter runtime_agenten_panel_neu, Standard AUS), damit er nicht an diesem zweiten Schalter haengt.
+  const panelSichtbar = stand !== null && stand.project === project && stand.daten.aktiv === true && panelSichtbarAn(ort, stand.daten.panel_neu === true);
+  useEffect(() => { if (panelSichtbar) void ladeSpawnOptionen(); }, [panelSichtbar, ladeSpawnOptionen]);
+  const spawnGestartet = (antwort: unknown) => { setSpawnDialog(false); setAusgabe(JSON.stringify(antwort, null, 2)); void laden(); };
 
   const zeige = async (p: Promise<unknown>) => {
     const g = generation.current;
@@ -150,6 +173,7 @@ export function RuntimeAgentenPanel({ project, ort = 'channel' }: { project: str
   const daten = stand && stand.project === project ? stand.daten : null;
   if (!daten?.aktiv) return null;
   const neu = daten.panel_neu === true;
+  const spawnDebug = debugZeile(spawnOpt, spawnFehler);
   if (!panelSichtbarAn(ort, neu)) return null;
   if (neu) return (
     <section className="runtime-agenten-panel neu" aria-label={'Runtime-Agenten ' + project}>
@@ -158,8 +182,10 @@ export function RuntimeAgentenPanel({ project, ort = 'channel' }: { project: str
         <button type="button" onClick={() => setOffen(v => !v)}>{offen ? 'Einklappen' : 'Anzeigen'}</button>
         <button type="button" onClick={() => void laden()}>Aktualisieren</button>
         <button type="button" onClick={() => { setOffen(true); void zeige(getRuntimeProzesse(project)); }}>Prozesse</button>
+        {einstiegSichtbar(spawnOpt) && <button type="button" className="rap-spezialist-starten" onClick={() => { void ladeSpawnOptionen(); setSpawnDialog(true); }}>Spezialist starten …</button>}
       </header>
       {fehler && <small className="rap-fehler">{fehler}</small>}
+      {spawnDebug && <small className="rap-hinweis">{spawnDebug}</small>}
       {offen && Object.entries(daten.orte ?? {}).map(([ortName, zeilen]) => (
         <div key={ortName}>
           <h4>{ortName}</h4>
@@ -187,6 +213,7 @@ export function RuntimeAgentenPanel({ project, ort = 'channel' }: { project: str
       ))}
       {dialog && <div className="rap-overlay"><ModellDialog key={dialog.id} name={dialog.name} modellBisher={dialog.modell} onAbbruch={() => setDialog(null)}
         onAusfuehren={(rt, m, gr) => modellAusDialog(dialog, rt, m, gr)} /></div>}
+      {spawnDialog && spawnOpt && einstiegSichtbar(spawnOpt) && <div className="rap-overlay"><SpezialistStartenDialog project={project} optionen={spawnOpt} onAbbruch={() => setSpawnDialog(false)} onGestartet={spawnGestartet} /></div>}
       {ausgabe && <details open><summary>Ergebnis (Details)</summary><pre>{ausgabe}</pre></details>}
       {daten.debug && <details><summary>Debug</summary><pre>{JSON.stringify(daten.debug, null, 2)}</pre></details>}
     </section>
@@ -197,8 +224,10 @@ export function RuntimeAgentenPanel({ project, ort = 'channel' }: { project: str
         <button type="button" onClick={() => setOffen(v => !v)}>{offen ? '▾' : '▸'} Runtime-Agenten ({daten.anzahl ?? 0}{daten.warnungen_gesamt ? ' · ' + daten.warnungen_gesamt + ' Warnungen' : ''})</button>
         <button type="button" onClick={() => void laden()}>Aktualisieren</button>
         <button type="button" onClick={() => void zeige(getRuntimeProzesse(project))}>Prozesse lesen</button>
+        {einstiegSichtbar(spawnOpt) && <button type="button" className="rap-spezialist-starten" onClick={() => { void ladeSpawnOptionen(); setSpawnDialog(true); }}>Spezialist starten …</button>}
       </header>
       {fehler && <small className="inline-error">{fehler}</small>}
+      {spawnDebug && <small className="rap-hinweis">{spawnDebug}</small>}
       {offen && Object.entries(daten.orte ?? {}).map(([ort, zeilen]) => (
         <div key={ort}>
           <h4>{ort}</h4>
@@ -222,6 +251,7 @@ export function RuntimeAgentenPanel({ project, ort = 'channel' }: { project: str
           </table>
         </div>
       ))}
+      {spawnDialog && spawnOpt && einstiegSichtbar(spawnOpt) && <div className="rap-overlay"><SpezialistStartenDialog project={project} optionen={spawnOpt} onAbbruch={() => setSpawnDialog(false)} onGestartet={spawnGestartet} /></div>}
       {offen && ausgabe && <pre className="runtime-agenten-ausgabe">{ausgabe}</pre>}
       {offen && daten.debug && <small>Debug: {JSON.stringify(daten.debug)}</small>}
     </section>

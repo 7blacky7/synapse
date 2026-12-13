@@ -33,6 +33,9 @@ function principalFuer(akteur: AusweisAkteur): AgentIdentitaetPrincipal {
   return { identity_id: akteur.principal.identity_id };
 }
 
+// P29-T3 F1: Vorschau und verbindliche serverseitige Prüfung nutzen dieselbe Regel.
+export const AGENT_NAMENSREGEL = { max_laenge: 256, verbotene_zeichen: ['#'], reserviert: ['user'] } as const;
+
 export async function agentVorbereiten(e: AgentVorbereitenEingabe, akteur: AusweisAkteur): Promise<AgentVorbereitenAusgabe> {
   const project = pflichtText(e?.project, 'project_fehlt', 1, 256);
   const grund = pflichtText(e.grund, 'grund_fehlt');
@@ -69,7 +72,8 @@ export async function agentVorbereiten(e: AgentVorbereitenEingabe, akteur: Auswe
   }
 
   // ---- Neue Identitaet --------------------------------------------------------------------------
-  if (name.length > 256 || name.includes('#') || name.toLowerCase() === 'user') throw new ProfilVerwaltungFehler('name_ungueltig');
+  if (name.length > AGENT_NAMENSREGEL.max_laenge || AGENT_NAMENSREGEL.verbotene_zeichen.some(z => name.includes(z))
+      || AGENT_NAMENSREGEL.reserviert.some(w => name.toLowerCase() === w)) throw new ProfilVerwaltungFehler('name_ungueltig');
   const rolle = e.rolle !== undefined ? pflichtText(e.rolle, 'rolle_ungueltig', 1, 32) : undefined;
   const vorhanden = await db.query<{ id: string }>('SELECT id FROM agent_identitaeten WHERE project=$1 AND agent_id=$2', [project, name]);
   if (vorhanden.rows[0]) throw new ProfilVerwaltungFehler('identitaet_existiert', { identity_id: vorhanden.rows[0].id });

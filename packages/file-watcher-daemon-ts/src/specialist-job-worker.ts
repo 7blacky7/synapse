@@ -13,6 +13,7 @@
 
 import { installiereAgentStartQuelle } from './agent-start-api.js'
 import os from 'node:os'
+import { env as workerEnv } from 'node:process'
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import {
@@ -27,6 +28,7 @@ import {
   workerPausiert,
   meldeWorkerArbeit,
   pruefeWrapperProzess,
+  CLI_CONTAINER_STANDARD,
   type SpecialistJobRow,
   type SpecialistJobCompletion,
 } from '@synapse/core'
@@ -89,6 +91,7 @@ export async function startSpecialistJobWorker(
   let reaperLaeuft = false
 
   listenClient = await verbindeListenClient()
+  spezialistGestoppt = false
   await listenClient.query('LISTEN specialist_job_created')
 
   listenClient.on('notification', (msg: { channel: string; payload?: string }) => {
@@ -152,6 +155,7 @@ export async function startSpecialistJobWorker(
 
   const stop = async (): Promise<void> => {
     stopped = true
+    spezialistGestoppt = true
     if (safetyInterval !== null) {
       clearInterval(safetyInterval)
       safetyInterval = null
@@ -169,11 +173,20 @@ export async function startSpecialistJobWorker(
 
 // ── Job-Verarbeitung ──────────────────────────────────────────────────────────
 
+/** V1 (codex 0284cf42 F1): PG-Weg der Spezialisten. Ab dem Stopp kein Claim und kein Dispatch; ein spaet vergebener Job wird ehrlich als daemon_stopp abgeschlossen. */
+let spezialistGestoppt = false
+
 async function processJob(project: string): Promise<void> {
   // P15-T12: pausiert -> nicht claimen, der Job bleibt pending.
   if (workerPausiert('specialist_jobs')) return
+  if (spezialistGestoppt) return // V1: nach dem Stopp nichts mehr holen (auch nicht ueber den manuellen Durchlauf oder das Safety-Net)
   const job = await claimPendingSpecialistJob(project, DAEMON_ID, os.hostname())
   if (!job) return
+  if (spezialistGestoppt) {
+    // V1: der Claim kam erst nach dem Stopp: kein dispatchSpecialistAction, sofort ehrlich abschliessen.
+    await completeSpecialistJob(job.id, { status: 'failed', error: 'daemon_stopp', message: 'nicht gestartet: Der Daemon wird beendet, bitte das Kommando erneut schicken' })
+    return
+  }
   meldeWorkerArbeit('specialist_jobs')
 
   console.error(`[specialist-worker] Job ${job.id} (${project}) gestartet: action=${job.action}`)
@@ -233,6 +246,34 @@ async function dispatchSpecialistActionGebunden(
 
   switch (job.action) {
     case 'spawn': {
+      // P29-T3: Ein gemeinsamer Job darf nach einer Migration weder auf
+      // einem Einzel-Daemon noch über einen PC-Login laufen.
+      if (args.cli_id === 'agy' || (args.model === 'antigravity' && args.target_runtime)) {
+        const {DAEMON_HOST} = await import('./daemon-jobs-api.js');
+        if (args.cli_id !== 'agy' || args.model !== 'antigravity' || !job.target_identity_id ||
+            !args.target_runtime || workerEnv.SYNAPSE_RUNTIME_NAME !== args.target_runtime ||
+            DAEMON_HOST !== CLI_CONTAINER_STANDARD || workerEnv.SYNAPSE_RUNTIME_HOST !== CLI_CONTAINER_STANDARD) {
+          throw new Error('agy_container_bindung_fehlt');
+        }
+        // Keine Ausgabe, Profile oder API-Schlüssel an den Diagnoseweg weitergeben.
+        const {execFile} = await import('node:child_process');
+        const {HOME, PATH, XDG_CONFIG_HOME, XDG_DATA_HOME, XDG_RUNTIME_DIR, DBUS_SESSION_BUS_ADDRESS} = workerEnv;
+        try {
+          // C1 (45339): reine Statusprobe, keine Eingabe und keine Diagnoseausgabe im Job.
+          await new Promise<void>((ok, fehler) => {
+            const probe = execFile('/usr/local/bin/agy', ['login', '--status'], {
+              env: {HOME, PATH, XDG_CONFIG_HOME, XDG_DATA_HOME, XDG_RUNTIME_DIR, DBUS_SESSION_BUS_ADDRESS},
+              timeout: 10_000, killSignal: 'SIGKILL', maxBuffer: 16 * 1024,
+            }, (error: Error | null) => error ? fehler(error) : ok());
+            probe.stdin?.end();
+          });
+        } catch (e) {
+          const probe = e as {code?: unknown; killed?: boolean};
+          if (probe.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') throw new Error('agy_anmeldepruefung_ausgabe_zu_gross');
+          if (probe.killed) throw new Error('agy_anmeldepruefung_zeitlimit');
+          throw new Error(probe.code === 'ENOENT' ? 'agy_binary_fehlt' : 'agy_anmeldung_fehlt');
+        }
+      }
       return (await tools.spawnSpecialistTool(
         String(args.name),
         String(args.model),
@@ -471,11 +512,26 @@ async function startSpecialistJobWorkerApi(getActiveProjects: () => string[]): P
     }
   }
 
+  // V1 (ahorn 38865): nach dem Stopp keinen Job holen und eine spaet ankommende Antwort nicht starten, sondern sofort ehrlich als nicht gestartet abschliessen (Grund daemon_stopp).
+  const meldeNichtGestartet = async (job: SpecialistApiJob): Promise<void> => {
+    console.error(`[specialist-worker] Job ${job.id} nicht gestartet: der Daemon wird beendet`)
+    try {
+      await meldeSpecialistAbschlussApi(job.id, DAEMON_ID, { status: 'failed', error: 'daemon_stopp', message: 'nicht gestartet: Der Daemon wird beendet, bitte das Kommando erneut schicken' })
+    } catch (err) {
+      console.error(`[specialist-worker] Abschluss ${job.id} (nicht gestartet) fehlgeschlagen:`, (err as Error).message)
+    }
+  }
+
   const abruf = async (warteS: number, signal?: AbortSignal): Promise<number> => {
+    if (stopped) return 0
     if (workerPausiert('specialist_jobs')) return 0
     const projekte = getActiveProjects()
     if (projekte.length === 0) return 0
     const jobs = await holeSpecialistJobsApi({ daemonId: DAEMON_ID, projekte, warteS, signal })
+    if (stopped) {
+      for (const job of jobs) void meldeNichtGestartet(job)
+      return 0
+    }
     for (const job of jobs) {
       void bearbeite(job).catch((err: unknown) => {
         console.error(`[specialist-worker] Job ${job.id} Fehler:`, (err as Error).message)

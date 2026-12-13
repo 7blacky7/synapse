@@ -26,12 +26,14 @@
  * fuer agy deaktiviert (corridorMin hoch); das JSONL-Token-Log ist nur eine grobe
  * Schaetzung fuer wrapper.ts:syncTokensFromHistory.
  *
- * CAVEAT (v1): Folge-Turns nutzen `agy --continue` ("juengste Conversation"). Mehrere
+ * P29-T3: Im Container stattdessen eine eigene ACP-Sitzung pro Wrapper mit HTTP-MCP.
+ * CAVEAT (v1, nur lokal): Folge-Turns nutzen `agy --continue` ("juengste Conversation"). Mehrere
  * agy-Spezialisten parallel auf demselben Host koennen sich so die Conversation
  * streitig machen (Race). Fuer echte Parallelitaet braucht es spaeter pro-Agent
  * isolierte agy-Profile (eigenes Config-Home). Fuer einen einzelnen Spezialisten ok.
  */
 
+import process from 'node:process';
 import { spawn } from 'node:child_process';
 import { readFile, writeFile, appendFile, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -165,6 +167,25 @@ async function runWrapperMode(): Promise<void> {
     try { systemPrompt = await readFile(env.systemPromptFile, 'utf-8'); } catch { /* tolerant */ }
   }
 
+  // P29-T3: Erst nach erfolgreichem ACP-Handshake als bereit melden. Kein -p-Fallback.
+  if (process.env.SYNAPSE_CLI_RECHTE === 'container') {
+    if (!systemPrompt.trim()) throw new Error('agy_systemprompt_fehlt');
+    const { starteContainerAgy } = await import('./container-acp.js');
+    const sitzung = await starteContainerAgy(env.projectPath);
+    try {
+      await bedieneWrapper(env, fullId, systemPrompt, sitzung.prompt);
+    } finally {
+      sitzung.beenden();
+    }
+    return;
+  }
+  await bedieneWrapper(env, fullId, systemPrompt);
+}
+
+async function bedieneWrapper(
+  env: WrapperEnv, fullId: string, systemPrompt: string,
+  acp?: (text: string, fortschritt: () => void) => Promise<string>,
+): Promise<void> {
   // Init-Event MUSS die allererste stdout-Zeile sein.
   emitStdout({ type: 'system', subtype: 'init', session_id: env.sessionId, cwd: env.projectPath, model: fullId });
 
@@ -187,11 +208,15 @@ async function runWrapperMode(): Promise<void> {
       : userInput;
 
     // Ping-Heartbeat: Manager killt nach 120s ohne Event. agy-Tasks dauern laenger.
-    const pingTimer = setInterval(() => emitStdout({ type: 'ping' }), 30_000);
+    // Ein hängendes ACP darf den Wrapper-Wächter nicht mit künstlichen Pings täuschen.
+    const ping = () => emitStdout({ type: 'ping' });
+    const pingTimer = acp ? undefined : setInterval(ping, 30_000);
 
     let result: AgyResult;
     try {
-      result = await runAgy(prompt, { projectPath: env.projectPath, firstTurn });
+      result = acp
+        ? { text: await acp(prompt, ping), code: 0 }
+        : await runAgy(prompt, { projectPath: env.projectPath, firstTurn });
     } finally {
       clearInterval(pingTimer);
     }
@@ -217,6 +242,9 @@ async function main(): Promise<void> {
 }
 
 main().catch((err) => {
-  console.error('[Antigravity Runtime] Fataler Fehler:', err);
+  // Niemals RPC-Nutzdaten, Zugangsdaten oder ACP-Diagnosen ins Wrapper-Log übernehmen.
+  const fehler = process.env.SYNAPSE_CLI_RECHTE !== 'container' ? err
+    : err instanceof Error && /^agy_[a-z_]+$/.test(err.message) ? err.message : 'agy_container_fehler';
+  console.error('[Antigravity Runtime] Fataler Fehler:', fehler);
   process.exit(1);
 });

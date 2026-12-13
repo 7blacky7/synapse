@@ -2,12 +2,12 @@
  * Synapse API - Specialists & Channels Routes
  */
 
-import { FastifyInstance } from 'fastify';
+import { FastifyInstance, type FastifyRequest, type FastifyReply } from 'fastify';
 import {
   listWrapperStatus,
   waehleSpezialisten,
   kennzeichnung,
-  baueSpawnJobArgs,
+  baueSpawnJobArgs, spawneImContainer, w1bFehlerStatus, leseSpawnOptionen, ProfilVerwaltungFehler,
   pruefeSpawnEffort,
   enqueueSpecialistJob,
   DaemonZielhostFehler,
@@ -23,6 +23,7 @@ import {
   logToolCall,
 } from '@synapse/core';
 
+import { profilAkteur, RouteFehler } from './agent-profil.js';
 import { agentennetzwerkRoutes } from './agentennetzwerk.js';
 import { leseNetzwerkKonfiguration, hauptagentIdentitaetsId } from '@synapse/core';
 // P22-T330: gemeinsamer LISTEN-Client fuer /events (Schalter sse_gemeinsamer_listen).
@@ -138,6 +139,21 @@ export async function specialistRoutes(fastify: FastifyInstance): Promise<void> 
     return ermittleLaufHerkunft(request.params.name);
   });
 
+  // P29-T3 F1: derselbe Sitzung-/Ausweisweg wie beim Start, keine Detailauskunft vor der Rechteprüfung.
+  fastify.get<{ Params: { name: string } }>('/api/projects/:name/specialists/spawn-optionen', async (request: FastifyRequest<{ Params: { name: string } }>, reply: FastifyReply) => {
+    reply.header('Cache-Control', 'no-store');
+    try {
+      const project = request.params.name;
+      const wer = await profilAkteur(request, project);
+      const lesen = () => leseSpawnOptionen(project, wer.akteur);
+      return wer.user ? await mitUserHerkunft('web-ui-chat', lesen) : await lesen();
+    } catch (e) {
+      if (e instanceof RouteFehler) return reply.code(e.status).send({ success: false, error: e.code });
+      if (e instanceof ProfilVerwaltungFehler) return reply.code(403).send({ success: false, error: 'recht_fehlt' });
+      return reply.code(503).send({ success: false, error: 'spawn_optionen_nicht_verfuegbar' });
+    }
+  });
+
   /**
    * POST /api/projects/:name/specialists/spawn
    * Einen neuen Spezialisten spawnen
@@ -148,7 +164,7 @@ export async function specialistRoutes(fastify: FastifyInstance): Promise<void> 
     Body: {
       name: string; model: string; expertise?: string; task?: string; channel?: string;
       cwd?: string; allowed_tools?: string[]; allowedTools?: string[];
-      keep_alive?: boolean; keepAlive?: boolean; effort?: string; hostname?: string;
+      keep_alive?: boolean; keepAlive?: boolean; effort?: string; hostname?: string; ort?: 'pc' | 'container';
     };
   }>('/api/projects/:name/specialists/spawn', async (request, reply) => {
     const project = request.params.name;
@@ -164,6 +180,26 @@ export async function specialistRoutes(fastify: FastifyInstance): Promise<void> 
     }
 
     try {
+      // P29-T3: Der Zielort ist explizit. Fehlende Container-Freigaben führen nie zum PC.
+      if (body.ort !== undefined && body.ort !== 'pc' && body.ort !== 'container') {
+        return reply.code(400).send({success:false, error:'ort_ungueltig'});
+      }
+      if (body.ort === 'container') {
+        if (body.hostname !== undefined || cwd) return reply.code(400).send({success:false, error:'zielhost_widerspruch'});
+        const wer = await profilAkteur(request, project);
+        // Keine Actor-, Runtime- oder Pfadfelder aus dem Request weiterreichen.
+        const lauf = () => spawneImContainer({
+          project, name: specName, model: body.model, expertise: body.expertise, task: body.task,
+          channel: body.channel, allowed_tools: body.allowed_tools ?? body.allowedTools,
+          keep_alive: body.keep_alive ?? body.keepAlive, effort: body.effort,
+        }, wer.akteur);
+        const ergebnis = wer.user ? await mitUserHerkunft('web-ui-chat', lauf) : await lauf();
+        if (ergebnis.success !== true) {
+          const code = typeof ergebnis.error === 'string' ? ergebnis.error : 'container_spawn_fehlgeschlagen';
+          return reply.code(w1bFehlerStatus(code)).send({success:false, error:code, message:code, ort:'container'});
+        }
+        return ergebnis;
+      }
       // effort frueh pruefen (Tippfehler sofort mit den erlaubten Werten, nicht nach der Queue)
       try {
         await pruefeSpawnEffort(body.model, body.effort);
@@ -226,6 +262,7 @@ export async function specialistRoutes(fastify: FastifyInstance): Promise<void> 
         message: result.message ?? `Spawn für Spezialist "${specName}" fehlgeschlagen.`,
       });
     } catch (error) {
+      if (error instanceof RouteFehler) return reply.code(error.status).send({success:false, error:error.code});
       if (error instanceof DaemonZielhostFehler) {
         return reply.status(error.statusCode).send({ success: false, error: error.code, message: error.message });
       }

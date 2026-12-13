@@ -13,6 +13,18 @@ Das Image `synapse-agent-runtime` ist die Grundlage für Hauptagent und Speziali
 | [Dockerfile](Dockerfile) | Baut Daemon/Wrapper (pnpm deploy), legt ein CLI-Bundle in exakten Versionen an und erzeugt das Laufzeit-Image. |
 | [Dockerfile.dockerignore](Dockerfile.dockerignore) | Hält `node_modules`, `dist` und fremde Pakete aus dem Build-Kontext. |
 
+## Antigravity im gemeinsamen Image (P29-T3)
+
+Der Build prüft, ob der installierte Wrapper `@synapse/agents-antigravity/runtime` findet und der Adapter dieselbe Installation von `@synapse/agents` lädt. Die CLI ist eine eigene Voraussetzung. Für einen Build mit Antigravity ergänzt Deploy den bestehenden BuildKit-Aufruf um diese Optionen.
+
+```sh
+--build-context agy-paket="$AGY_ORDNER" --build-arg AGY_SHA256="$AGY_SHA256"
+```
+
+Der separate Ordner enthält nur die freigegebene Linux-Datei `agy` für die Zielarchitektur. Der erwartete SHA-256-Wert stammt aus der Freigabe. Bei falscher Prüfsumme, fehlender Datei trotz Prüfsumme, Symlink oder falscher Architektur bricht der Build ab. Ohne beide Optionen bleibt die CLI außerhalb des Images. Der Versionsaufruf läuft ohne Netz.
+
+Bei der Abnahme prüft Deploy zuerst `/usr/local/bin/agy --version` und danach den Exitcode von `/usr/local/bin/agy login --status` im vorgesehenen persistenten Konto. Login-Daten und Host-Konfiguration gehören weder in den Build-Kontext noch in die Protokolle. Die Auswahl der Instanz, der MCP-Zugang und ein tatsächlicher Agentenstart sind gesondert zu prüfen.
+
 ## Funktionsweise
 
 ### Startprofil runtime

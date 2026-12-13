@@ -61,7 +61,7 @@ import {reverseErkenntnisseRoutes} from './reverse-erkenntnisse.js';
 
 export interface AgentProfilRoutesDeps { validateToken?: typeof validateToken }
 
-class RouteFehler extends Error { constructor(public readonly code: string, public readonly status: number) { super(code); } }
+export class RouteFehler extends Error { constructor(public readonly code: string, public readonly status: number) { super(code); } }
 
 type Quelle = (req: FastifyRequest) => Record<string, unknown>;
 const params = (req: FastifyRequest): Record<string, string> => (req.params ?? {}) as Record<string, string>;
@@ -139,27 +139,29 @@ const ROUTEN: RouteDef[] = [
   { methode: 'POST', pfad: '/ausweis-visa/:identity_id/entziehen', action: 'arbeitsfreigabe_entziehen', quelle: req => ({ ...body(req), ziel_identity_id: params(req).identity_id }) },
 ];
 
+/** P29-T3: Gleicher authentifizierter Einstieg für die Container- und Profilverwaltung. */
+export async function profilAkteur(req: FastifyRequest, project: string, validate = validateToken): Promise<{ akteur: W1bAkteur; user: boolean }> {
+  const text = /^Bearer\s+(.+)$/i.exec(String(req.headers.authorization ?? ''))?.[1];
+  const auth = text ? await validate(text) : null;
+  if (!auth) throw new RouteFehler('unauthorized', 401);
+  if (auth.kind === 'session' && auth.scope === null &&
+      (!accountsErzwungen() || istInteraktiverInstanzAdmin(auth))) {
+    return { akteur: { art: 'user' }, user: true };
+  }
+  const ausweis = req.headers['x-synapse-agent-token'];
+  if (typeof ausweis !== 'string' || !ausweis) throw new RouteFehler('nur_user_oder_koordinator', 403);
+  try {
+    const anm = await pruefeAgentToken(ausweis, project, await leseAgentBezugModus(), { ids: [] });
+    return { akteur: { art: 'identitaet', principal: agentPrincipalAusAnmeldung(anm) }, user: false };
+  } catch {
+    throw new RouteFehler('ausweis_ungueltig', 401);
+  }
+}
+
 export async function registerAgentProfilRoutes(f: FastifyInstance, o: AgentProfilRoutesDeps = {}): Promise<void> {
   const validate = o.validateToken ?? validateToken;
   await reverseErkenntnisseRoutes(f,o);
-
-  async function akteur(req: FastifyRequest, project: string): Promise<{ akteur: W1bAkteur; user: boolean }> {
-    const text = /^Bearer\s+(.+)$/i.exec(String(req.headers.authorization ?? ''))?.[1];
-    const auth = text ? await validate(text) : null;
-    if (!auth) throw new RouteFehler('unauthorized', 401);
-    if (auth.kind === 'session' && auth.scope === null &&
-        (!accountsErzwungen() || istInteraktiverInstanzAdmin(auth))) {
-      return { akteur: { art: 'user' }, user: true };
-    }
-    const ausweis = req.headers['x-synapse-agent-token'];
-    if (typeof ausweis !== 'string' || !ausweis) throw new RouteFehler('nur_user_oder_koordinator', 403);
-    try {
-      const anm = await pruefeAgentToken(ausweis, project, await leseAgentBezugModus(), { ids: [] });
-      return { akteur: { art: 'identitaet', principal: agentPrincipalAusAnmeldung(anm) }, user: false };
-    } catch {
-      throw new RouteFehler('ausweis_ungueltig', 401);
-    }
-  }
+  const akteur = (req: FastifyRequest, project: string) => profilAkteur(req, project, validate);
 
   async function bearbeite(req: FastifyRequest, reply: FastifyReply, def: RouteDef): Promise<unknown> {
     reply.header('Cache-Control', 'no-store');

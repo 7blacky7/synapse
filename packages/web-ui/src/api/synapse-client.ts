@@ -298,12 +298,13 @@ export async function spawnSpecialist(
   name: string,
   model: string,
   cwd?: string,
-  allowedTools?: string[]
+  allowedTools?: string[],
+  start?: { ort: 'pc' | 'container'; expertise: string; task: string; channel?: string; effort?: string }
 ): Promise<any> {
   const response = await apiFetch(`${API_BASE}/projects/${encodeURIComponent(project)}/specialists/spawn`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ name, model, cwd, allowedTools }),
+    body: JSON.stringify({ name, model, cwd: start?.ort === 'container' ? undefined : cwd, allowedTools, ...start }),
   });
   if (!response.ok) {
     const error = await response.json().catch(() => ({}));

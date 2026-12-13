@@ -214,7 +214,11 @@ export async function setzeAuswahl(container: unknown, cliId: unknown, w: Auswah
   const eintrag = k.rows[0] as { id: string; installer_art: string; aktiv: boolean } | undefined;
   if (!eintrag || !eintrag.aktiv) throw new CliKatalogFehler('cli_unbekannt', `CLI "${cliId}" ist nicht im Katalog`);
   const installieren = w.installieren !== false;
-  if (installieren && eintrag.installer_art !== 'npm') {
+  // P29-T3: Nur die bereits im gemeinsamen Image enthaltene CLI freischalten.
+  // Kein Installer und kein Auto-Update. Die alte npm-Sperre bleibt bestehen.
+  const imageAuswahl = cliId === 'agy' && instanz.container === CLI_CONTAINER_STANDARD &&
+    w.kanal === 'image' && w.installieren === true && !w.version_wunsch && !w.autoupdate;
+  if (installieren && eintrag.installer_art !== 'npm' && !imageAuswahl) {
     throw new CliKatalogFehler('nicht_installierbar', `"${cliId}" ist ueber die Allow-List noch nicht installierbar (installer_art ${eintrag.installer_art})`);
   }
   const version = pruefeVersionsZiel(w.version_wunsch);

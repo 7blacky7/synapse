@@ -16,7 +16,6 @@ docker/synapse-pruefcontainer
 docker/synapse-reverse
 packages/web-ui
 packages/rest-api
-packages/agents-antigravity
 packages/agents-gemini
 packages/compute-node-agent
 packages/file-watcher-daemon

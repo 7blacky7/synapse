@@ -31,6 +31,11 @@ ARG NODE_IMAGE=node:22-bookworm-slim
 ARG PNPM_VERSION=10.33.0
 
 # ---------------------------------------------------------------------------
+# P29-T3: Ohne benannten BuildKit-Kontext enthält diese Stufe kein agy.
+# Mit --build-context agy-paket=<Ordner> stellt Deploy allein die Datei agy bereit.
+FROM scratch AS agy-paket
+COPY docker/synapse-agent-runtime/README.md /README.md
+
 # 1) Daemon/Wrapper bauen und eigenstaendig ablegen
 # ---------------------------------------------------------------------------
 FROM ${NODE_IMAGE} AS build
@@ -42,16 +47,24 @@ WORKDIR /src
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json ./
 COPY packages/core/package.json packages/core/
 COPY packages/agents/package.json packages/agents/
+COPY packages/agents-antigravity/package.json packages/agents-antigravity/
 COPY packages/mcp-server/package.json packages/mcp-server/
 COPY packages/file-watcher-daemon-ts/package.json packages/file-watcher-daemon-ts/
-RUN pnpm install --frozen-lockfile --filter @synapse/file-watcher-daemon-ts...
+RUN pnpm install --frozen-lockfile --filter @synapse/file-watcher-daemon-ts... --filter @synapse/agents-antigravity...
 COPY packages/core packages/core
 COPY packages/agents packages/agents
+COPY packages/agents-antigravity packages/agents-antigravity
 COPY packages/mcp-server packages/mcp-server
 COPY packages/file-watcher-daemon-ts packages/file-watcher-daemon-ts
-RUN pnpm --filter @synapse/file-watcher-daemon-ts... run build
+RUN pnpm --filter @synapse/file-watcher-daemon-ts... --filter @synapse/agents-antigravity... run build
 RUN pnpm --filter @synapse/file-watcher-daemon-ts deploy --legacy --prod /out/app \
  && chmod 0755 /out/app/dist/runtime-main.js /out/app/dist/runtime-cli.js /out/app/node_modules/@synapse/agents/dist/runtime-mod-policy-helper.js
+# Der Adapter hängt selbst an @synapse/agents. Keine zirkuläre Paketkante
+# anlegen. Aus dem echten Wrapper und dem Adapter in beide Richtungen prüfen.
+RUN ziel=/out/app/node_modules/@synapse/agents-antigravity \
+ && mkdir -p "$ziel" \
+ && cp -R packages/agents-antigravity/package.json packages/agents-antigravity/dist "$ziel/" \
+ && node -e 'const {createRequire}=require("node:module");const app=createRequire("/out/app/package.json");const wrapper=createRequire(app.resolve("@synapse/agents"));const adapter=wrapper.resolve("@synapse/agents-antigravity/runtime");require("node:assert/strict").equal(createRequire(adapter).resolve("@synapse/agents"),app.resolve("@synapse/agents"));'
 # P22-T194: nur die freigegebene gemeinsame Mod, keine Probe-Plugins/Arbeitskopie.
 COPY mods/synapse-inbox mods/synapse-inbox
 COPY mods/.claude-plugin/marketplace.json mods/.claude-plugin/marketplace.json
@@ -103,6 +116,21 @@ COPY --from=build /out/app /opt/synapse/${SYNAPSE_REVISION}
 COPY --from=cli-bundle /opt/synapse/cli-bundle /opt/synapse/cli-bundle
 COPY --from=cli-bundle /opt/synapse/gemini-cli /opt/synapse/gemini-cli
 RUN ln -s /opt/synapse/gemini-cli/node_modules/.bin/gemini /usr/local/bin/gemini
+# P29-T3: Nur das explizit freigegebene Linux-Binary, ohne Home oder Login.
+# Die Prüfsumme bindet auch den Build-Cache an die gewählte Version.
+ARG AGY_SHA256
+ARG TARGETARCH
+RUN --network=none --mount=type=bind,from=agy-paket,target=/mnt/agy-paket,ro \
+    set -eu; bin=/mnt/agy-paket/agy; \
+    if [ -e "$bin" ] || [ -L "$bin" ] || [ -n "${AGY_SHA256:-}" ]; then \
+      test -f "$bin" && test ! -L "$bin" || exit 1; \
+      test "$(sha256sum "$bin" | cut -d' ' -f1)" = "${AGY_SHA256:-}" || exit 1; \
+      case "$TARGETARCH:$(od -An -tx1 -j18 -N2 "$bin" | tr -d ' ')" in \
+        amd64:3e00|arm64:b700) ;; *) echo 'agy: Zielarchitektur stimmt nicht' >&2; exit 1 ;; \
+      esac; \
+      install -m 0755 "$bin" /usr/local/bin/agy; \
+      /usr/local/bin/agy --version; \
+    fi
 # P22-T194 (t223-Nachbesserung): managed-settings.json ruft nur den policyHelper auf. Ohne verwalteten Start
 # (runtime_synapse_mods AUS, Standard) gibt er eine leere managed Policy aus und die CLI startet wie bisher.
 # SYNAPSE_RUNTIME_MOD_POLICY=1 unten ist nur die Faehigkeit dieses Images, kein Schalter.

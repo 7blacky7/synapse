@@ -1,4 +1,5 @@
 /**
+ * P29-T3 C: cli-katalog-dienst.ts setzeAuswahl für die Image-CLI, kein Browser oder echter Installer.
  * P29-T3 S1/S2: CLI-Katalog - Schema, Seeds, Auswahl, Befehlsbau, Schalter. Nur gegen synapse_test (DATABASE_URL aus der Synapse-Shell).
  *   node --test packages/rest-api/tests/cli-katalog-p29-t3.test.mjs
  * Herkunft: Muster runtime-knoten-api-p24-t23.test.mjs (Schema idempotent anwenden, danach aufraeumen).
@@ -115,7 +116,14 @@ test('Testdatenbank: Schema idempotent, Seeds einmalig, Auswahl mit Pruefungen, 
     assert.equal(a.version_wunsch, '0.9.9');
     assert.equal(a.kanal, 'latest');
     await assert.rejects(core.setzeAuswahl('synapse-runtime-cli', 'agy', { installieren: true }, 't'), (e) => e.code === 'nicht_installierbar');
-    await core.setzeAuswahl('synapse-runtime-cli', 'agy', { installieren: false }, 't');
+    // Die Image-Auswahl ist unabhängig vom weiterhin gesperrten Skript-Installer.
+    const label = 'P29-T3 cli-katalog-dienst.ts setzeAuswahl agy synapse-runtime-cli';
+    const aktiv = await core.setzeAuswahl('synapse-runtime-cli', 'agy', { installieren: true, kanal: 'image' }, 't');
+    assert.deepEqual([aktiv.installieren, aktiv.kanal], [true, 'image'], label + ' erwartet=true/image tatsächlich=' + aktiv.installieren + '/' + aktiv.kanal);
+    await assert.rejects(core.setzeAuswahl('synapse-runtime-cli', 'agy', { installieren: true, kanal: 'image', autoupdate: true }, 't'),
+      {code: 'nicht_installierbar'}, label + ' Auto-Update gesperrt');
+    const aus = await core.setzeAuswahl('synapse-runtime-cli', 'agy', { installieren: false }, 't');
+    assert.equal(aus.installieren, false, label + ' erwartet=false tatsächlich=' + aus.installieren);
     await assert.rejects(core.setzeAuswahl('synapse-runtime-cli', 'gibtsnicht', {}, 't'), (e) => e.code === 'cli_unbekannt');
     await assert.rejects(core.setzeAuswahl('postgres', 'gemini', {}, 't'), (e) => e.code === 'container_ungueltig');
     await assert.rejects(core.setzeAuswahl('synapse-runtime-unbekannt', 'gemini', {}, 't'), (e) => e.code === 'instanz_unbekannt');

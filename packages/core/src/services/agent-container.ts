@@ -120,6 +120,99 @@ async function identitaetFuer(project: string, name: string, model: string, akte
   return { identity_id: a.identity_id, neu: true };
 }
 
+// P29-T3 F1: Die Anmeldung gehört dem Worker. Niemals einen Login-Prozess aus dem GET starten.
+const AGY_PRUEFCODES = [
+  'agy_binary_fehlt', 'agy_anmeldung_fehlt', 'agy_anmeldepruefung_zeitlimit',
+  'agy_anmeldepruefung_ausgabe_zu_gross',
+];
+function agyFehlercode(code: unknown, meldung: unknown): string | null {
+  if (code !== 'specialist_exception' || typeof meldung !== 'string') return null;
+  return meldung === 'agy_container_bindung_fehlt' || AGY_PRUEFCODES.includes(meldung) ? meldung : null;
+}
+
+type LetztePruefung = { stand: string; zeit: string };
+async function letzteAgyPruefung(project: string): Promise<LetztePruefung | null> {
+  // Jobabschluss als historischer Beleg, keine Freigabe. Weder Auftrag noch freie Meldungen ausgeben.
+  const r = await getPool().query<{ stand: string; completed_at: Date }>(
+    `SELECT completed_at, CASE WHEN status='done' THEN 'anmeldepruefung_ok' ELSE message END AS stand
+       FROM specialist_jobs WHERE project=$1 AND action='spawn'
+        AND args->>'cli_id'='agy' AND args->>'model'='antigravity'
+        AND args->>'target_runtime' IN ('claude','codex') AND target_identity_id IS NOT NULL
+        AND completed_at IS NOT NULL
+        AND (status='done' OR (status='failed' AND error='specialist_exception' AND message=ANY($2::text[])))
+       ORDER BY created_at DESC LIMIT 1`, [project, AGY_PRUEFCODES]);
+  const z = r.rows[0];
+  return z ? { stand: z.stand, zeit: z.completed_at.toISOString() } : null;
+}
+
+function zustand(bereit: boolean | null, grund: string | null, letzte_pruefung: LetztePruefung | null = null) {
+  return { bereit, grund, letzte_pruefung };
+}
+
+/** Nur für autorisierte Verwalter. POST entscheidet nochmals über Kontingent, Modell und Identität. */
+export async function leseSpawnOptionen(project: string, akteur: W1bAkteur) {
+  await pruefeProfilVerwalter(akteur, project);
+  const { AGENT_NAMENSREGEL } = await import('./agent-ausweis-dienst.js');
+  const s = await leseProfilProduktSchalter(SPEZIALISTEN_CONTAINER_FUNKTION, project);
+  const grund = !s.aktiv ? 'spezialisten_container_aus' : istVirtuellesProjekt(project) ? 'projekt_virtuell' : null;
+  const basis = {
+    success: true, schalter_spezialisten_container: { an: s.aktiv, quelle: s.quelle ?? null, grund },
+    namensregel: AGENT_NAMENSREGEL,
+  };
+  if (grund) return { ...basis, orte: [{ id: 'container', verfuegbar: false, grund },
+    { id: 'pc', verfuegbar: true, grund: null }], modelle: [] };
+
+  const { listModels } = await import('./model-registry.js');
+  const { leseCliKatalog, synapseModellId } = await import('./hauptagent-modelle.js');
+  const { runtimeDaemonAngemeldet } = await import('./hauptagent-lauf.js');
+  const [limit, belegt, registry, claude, codex] = await Promise.all([
+    leseContainerKontingent(project), belegteContainerAgenten(project), listModels(),
+    runtimeDaemonAngemeldet('claude'), runtimeDaemonAngemeldet('codex'),
+  ]);
+  const sperre = belegt.length >= limit.container_agenten_max ? 'kontingent_erreicht' : null;
+  const beimStart = zustand(null, 'pruefung_beim_start');
+  const eintraege = new Map<string, { id: string; name: string; effort_stufen: string[];
+    ort_container: ReturnType<typeof zustand>; ort_pc: ReturnType<typeof zustand> }>();
+  const daemon = { claude, codex };
+  // API-Worker sind keine CLI-Spezialisten. Keine Zugangsdaten, Preisinformationen oder Job-IDs.
+  for (const m of registry) {
+    if (!['anthropic', 'openai', 'google'].includes(m.provider)) continue;
+    const rt = await runtimeFuerModell(m.alias);
+    const fehler = sperre ?? (!rt ? 'runtime_unbekannt' : !daemon[rt] ? 'runtime_daemon_nicht_angemeldet' : null);
+    eintraege.set(m.alias, { id: m.alias, name: m.alias, effort_stufen: m.effortStufen ?? [],
+      ort_container: zustand(!fehler, fehler), ort_pc: beimStart });
+  }
+  // Codex-Slugs stehen häufig nur im Katalog des aktiven Treibers, nicht in model_registry.
+  for (const rt of ['claude', 'codex'] as const) {
+    if (!daemon[rt] || sperre) continue;
+    const k = await leseCliKatalog(rt);
+    for (const m of k.modelle) {
+      if (!m.sichtbar) continue;
+      const id = synapseModellId(rt, m.id);
+      if (await runtimeFuerModell(id) !== rt) continue;
+      eintraege.set(id, { id, name: m.name, effort_stufen: m.effort_stufen ?? [],
+        ort_container: zustand(true, null), ort_pc: beimStart });
+    }
+  }
+
+  let agyGrund: string | null = sperre;
+  if (!agyGrund) {
+    try { await agyTransport(project); }
+    catch (e) {
+      if (!(e instanceof ProfilVerwaltungFehler)) throw e;
+      agyGrund = e.code;
+    }
+  }
+  const stand = await letzteAgyPruefung(project);
+  eintraege.set('antigravity', { id: 'antigravity', name: 'Antigravity', effort_stufen: [],
+    ort_container: zustand(agyGrund ? false : null, agyGrund ?? 'pruefung_beim_start', stand),
+    ort_pc: registry.some(m => m.alias === 'antigravity') ? beimStart : zustand(false, 'agy_modell_fehlt') });
+  const modelle = [...eintraege.values()];
+  const verfuegbar = modelle.some(m => m.ort_container.bereit !== false);
+  return { ...basis, orte: [{ id: 'container', verfuegbar, grund: verfuegbar ? null : sperre ?? agyGrund },
+    { id: 'pc', verfuegbar: true, grund: null }], modelle };
+}
+
 export interface ContainerSpawnEingabe {
   project: string;
   name: unknown; model: unknown; expertise: unknown; task: unknown;
@@ -132,8 +225,8 @@ export interface ContainerSpawnEingabe {
  * Ein Spezialist im Runtime-Container. Fachfehler kommen als { success:false, error, message, details } zurueck (wie die
  * uebrigen specialist-Antworten), nie als Wurf. keep_alive Standard true (Container-Agenten sollen weiterleben).
  */
-export async function spawneImContainer(e: ContainerSpawnEingabe): Promise<Record<string, unknown>> {
-  return spawneImContainerMit(e, null);
+export async function spawneImContainer(e: ContainerSpawnEingabe, authentifiziert?: W1bAkteur): Promise<Record<string, unknown>> {
+  return spawneImContainerMit(e, null, authentifiziert);
 }
 
 /**
@@ -152,13 +245,44 @@ async function vorhandeneIdentitaet(project: string, name: string): Promise<{ id
   return { identity_id: r.rows[0].id, neu: false };
 }
 
-async function spawneImContainerMit(e: ContainerSpawnEingabe, system: 'system' | null): Promise<Record<string, unknown>> {
+// P29-T3: agy ist der Provider. Die vorhandenen Runtime-Kinder desselben
+// Containers übernehmen nur den Transport und die bestehende Ausweisbindung.
+async function agyTransport(project: string): Promise<SpecialistZielRuntime> {
+  const {leseCliContainerSchalter} = await import('./cli-container-schalter.js');
+  const {leseCliKatalogSchalter, CLI_CONTAINER_STANDARD} = await import('./cli-katalog-dienst.js');
+  const {getModel} = await import('./model-registry.js');
+  const {runtimeDaemonAngemeldet} = await import('./hauptagent-lauf.js');
+  const gemeinsam = await leseCliContainerSchalter(project);
+  if (!gemeinsam.aktiv) fehler('cli_container_gemeinsam_aus', {quelle: gemeinsam.quelle});
+  const katalog = await leseCliKatalogSchalter(project);
+  if (!katalog.aktiv) fehler('cli_katalog_aus', {quelle: katalog.quelle});
+  const modell = await getModel('antigravity');
+  if (modell?.alias !== 'antigravity' || modell.provider !== 'antigravity' || modell.binary !== 'node'
+      || modell.runtimePath !== '@synapse/agents-antigravity/runtime') fehler('agy_modell_fehlt');
+  // Beide Transportzeilen müssen dieselbe konkrete Instanz bezeichnen.
+  // Eine Auswahl auf einem anderen Knoten gleichen Namens zählt nicht.
+  const gemeinsamAktiv = await getPool().query(
+    `SELECT 1 FROM agent_runtime_instances a
+      JOIN agent_runtime_instances b ON b.runtime='codex' AND b.container_name=a.container_name
+        AND COALESCE(b.ort,'server')=COALESCE(a.ort,'server') AND COALESCE(b.knoten_id,'')=COALESCE(a.knoten_id,'')
+      JOIN cli_container_auswahl w ON w.container_name=a.container_name AND w.ort=COALESCE(a.ort,'server')
+        AND w.knoten_id=COALESCE(a.knoten_id,'') AND w.cli_id='agy' AND w.installieren AND w.kanal='image'
+      JOIN cli_katalog k ON k.id=w.cli_id AND k.aktiv
+      WHERE a.runtime='claude' AND a.container_name=$1`, [CLI_CONTAINER_STANDARD]);
+  if (!gemeinsamAktiv.rows.length) fehler('agy_instanz_nicht_aktiv', {container: CLI_CONTAINER_STANDARD});
+  for (const transport of ['claude', 'codex'] as const) {
+    if (await runtimeDaemonAngemeldet(transport)) return transport;
+  }
+  return fehler('runtime_daemon_nicht_angemeldet', {container: CLI_CONTAINER_STANDARD});
+}
+
+async function spawneImContainerMit(e: ContainerSpawnEingabe, system: 'system' | null, authentifiziert?: W1bAkteur): Promise<Record<string, unknown>> {
   try {
     const project = pflichtText(e.project, 'project_fehlt', 1, 128);
     if (istVirtuellesProjekt(project)) fehler('projekt_virtuell');
     const schalter = await leseProfilProduktSchalter(SPEZIALISTEN_CONTAINER_FUNKTION, project);
     if (!schalter.aktiv) fehler('spezialisten_container_aus', { project, hinweis: 'Produkt-Schalter spezialisten_container ist im Projekt AUS; ort weglassen startet am PC.' });
-    const akteur = system ? null : akteurAus(e as unknown as Record<string, unknown>);
+    const akteur = system ? null : (authentifiziert ?? akteurAus(e as unknown as Record<string, unknown>));
     if (!system) {
       if (!akteur) fehler('recht_fehlt', { grund: 'Container-Spawn nur durch den User oder einen Koordinator des Projekts' });
       await pruefeProfilVerwalter(akteur, project);
@@ -171,7 +295,8 @@ async function spawneImContainerMit(e: ContainerSpawnEingabe, system: 'system' |
     const name = String(args.name);
     const model = String(args.model);
     await pruefeSpawnEffort(args.model, args.effort).catch((err: unknown) => fehler('invalid_effort', { grund: err instanceof Error ? err.message : String(err) }));
-    const runtime = await runtimeFuerModell(model);
+    const agy = model === 'antigravity' && !system;
+    const runtime = agy ? await agyTransport(project) : await runtimeFuerModell(model);
     if (!runtime) fehler('runtime_unbekannt', { model, hinweis: 'Container gibt es fuer Claude- (claude) und Codex-Modelle (codex).' });
     // Kontingent vor der Daemon-Pruefung: es ist eine Entscheidung des Users, unabhaengig davon, ob der Container gerade laeuft.
     const vorhanden = await getPool().query<{ id: string }>('SELECT id FROM agent_identitaeten WHERE project = $1 AND agent_id = $2', [project, name]);
@@ -185,15 +310,17 @@ async function spawneImContainerMit(e: ContainerSpawnEingabe, system: 'system' |
     if (!(await runtimeDaemonAngemeldet(runtime))) fehler('runtime_daemon_nicht_angemeldet', { runtime });
     const ident = akteur ? await identitaetFuer(project, name, model, akteur) : await vorhandeneIdentitaet(project, name);
     const job = await enqueueSpecialistJob({ project, action: 'spawn',
-      args: { ...args, identity_id: ident.identity_id, target_runtime: runtime } });
+      args: { ...args, identity_id: ident.identity_id, target_runtime: runtime, ...(agy ? {cli_id: 'agy'} : {}) } });
     const r = await waitForSpecialistJob(job.id, CONTAINER_SPAWN_WARTE_MS);
-    const basis = { ort: 'container' as const, runtime, identity_id: ident.identity_id, identitaet_neu: ident.neu, job_id: job.id,
+    const basis = { ort: 'container' as const, runtime, ...(agy ? {cli_id: 'agy', model} : {}), identity_id: ident.identity_id, identitaet_neu: ident.neu, job_id: job.id,
       kontingent: { container_agenten_max: kontingent.container_agenten_max, belegt_vorher: belegt.length } };
     if (r.status === 'done') {
       const { werkzeugErgebnis } = await import('./hauptagent-lauf.js');
       const inhalt = werkzeugErgebnis(r.result ?? {}) ?? r.result ?? {};
       return { success: inhalt.success !== false, ...inhalt, ...basis };
     }
+    const agyCode = agy ? agyFehlercode(r.error, r.message) : null;
+    if (agyCode) return { success: false, status: r.status, error: agyCode, message: agyCode, ...basis };
     return { success: false, status: r.status, error: r.error ?? 'container_spawn_fehlgeschlagen',
       message: r.message ?? 'Spawn im Container nicht bestaetigt (Daemon der Runtime pruefen: admin container_kontingent status).', ...basis };
   } catch (err) {
