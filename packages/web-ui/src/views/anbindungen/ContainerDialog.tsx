@@ -153,6 +153,7 @@ export function ContainerDialog({ onGeaendert, project }: { onGeaendert?: () => 
                 return <div key={s.runtime} className="ad2-reihe cd2-cli">
                   <span><b>{CLI_NAME[s.runtime]}</b><br /><small>{CLI_KONTO[s.runtime]} · {cliMeta(s)}{s.assignedToMain ? ' · Main-Agent' : ''} · <span className={'cd-anm ' + st.ton}>{st.text}</span></small>{g.name === CLI_CONTAINER_NAME && (s.runtime === 'claude' || s.runtime === 'codex') && <KontingentZeile k={cli.antwort?.kontingent} runtime={s.runtime} debug={s.runtime === 'codex'} />}</span>
                   <span className="ad2-knoepfe">
+                    {g.name === CLI_CONTAINER_NAME && (s.runtime === 'claude' || s.runtime === 'codex') && cli.antwort?.kontingent?.status === 'aktiv' && <button type="button" className="ad2-zweit" data-aktualisieren={s.runtime} disabled={!!arbeitet || cli.laedt} title="Liest das Kontingent live neu (Claude: /usage im Container). Die Abfrage gilt für beide CLIs." onClick={() => void ladeCli(true)}>{cli.laedt ? 'Prüft …' : 'Aktualisieren'}</button>}
                     {(() => {
                       const lk = loginKnopf(s.installed, s.authentication.status, z);
                       return lk.sichtbar && <button type="button" className={lk.primaer ? 'ad2-primaer' : 'ad2-zweit'} disabled={!!arbeitet || !lk.aktiv || !!runtimeTerminalBlockReason(s, '')} title={lk.hinweis ?? undefined} onClick={() => setTerminal(s.runtime)}>{lk.text}</button>;
