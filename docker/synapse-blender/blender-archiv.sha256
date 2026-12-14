@@ -1,0 +1,9 @@
+# SOLL-Pruefsummen der Blender-Archive (P32-T6 / ahorn K2). Format: <sha256>  <Dateiname>, eine Zeile je Version.
+# Quelle: offizielle Pruefsummendatei https://download.blender.org/release/Blender5.1/blender-5.1.1.sha256 (abgerufen 12.12.2026),
+# Archivgroesse laut Server 396169688 Bytes. Die Gegenpruefung gegen die Datei selbst macht der Image-Bau (sha256sum -c im Dockerfile).
+# Neue Version: Summe aus der offiziellen .sha256-Datei der Version uebernehmen, hier eintragen, NIE ohne Summe bauen.
+# Verwendung beim Bau (nur durch claude-deploy nach GO):
+#   docker build --build-arg BLENDER_VERSION=5.1.1 --build-arg BLENDER_SERIE=5.1 \
+#     --build-arg BLENDER_SHA256=$(awk '$2=="blender-5.1.1-linux-x64.tar.xz"{print $1}' docker/synapse-blender/blender-archiv.sha256) \
+#     -t synapse-blender:5.1.1 docker/synapse-blender
+6f9fff89fef154ef7974d1a1c4b916ab4bc1f5618bcb48d5befee1bd0a7c7f2a  blender-5.1.1-linux-x64.tar.xz

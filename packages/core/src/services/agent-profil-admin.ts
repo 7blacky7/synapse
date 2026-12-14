@@ -43,6 +43,8 @@ import { AGENT_ANMELDUNGEN_ADMIN_ACTIONS, AGENT_ANMELDUNGEN_ADMIN_PARAMETER, ist
 import { ZWANGS_PIN_ADMIN_ACTIONS, ZWANGS_PIN_ADMIN_PARAMETER, istZwangsPinAdminAction, fuehreZwangsPinAdminAus } from './zwangs-pin.js';
 // P22-T288 W6: einmaliger Nachzug api_agent_verlauf -> hauptagent_verlauf (Vorschau Standard; User/Koordinator).
 import { API_VERLAUF_NACHZUG_ADMIN_ACTIONS, API_VERLAUF_NACHZUG_ADMIN_PARAMETER, istApiVerlaufNachzugAdminAction, fuehreApiVerlaufNachzugAdminAus } from './api-verlauf-nachzug.js';
+// P32-T8 Schritt B: Blender-Dienst (Zuweisung je Account, Knotenliste, Versionseinstellung) - Blender-Satz.
+import { BLENDER_DIENST_ADMIN_ACTIONS, BLENDER_DIENST_ADMIN_PARAMETER, istBlenderDienstAdminAction, fuehreBlenderDienstAdminAus } from './blender-dienst-verwaltung.js';
 import { RUNTIME_UEBERWACHUNG_ADMIN_ACTIONS, RUNTIME_UEBERWACHUNG_ADMIN_PARAMETER, istRuntimeUeberwachungAdminAction, fuehreRuntimeUeberwachungAdminAus } from './runtime-ueberwachung.js';
 import { AUSWEIS_FRIST_NAMEN, AUSWEIS_FRIST_DEFINITIONEN, AusweisFristenFehler, leseAusweisFristen, setzeAusweisFristen } from './agent-ausweis-fristen.js';
 import { leseFilesPlanAblaufSchalter, setzeFilesPlanAblaufSchalter } from './files-plan-ablauf-schalter.js';
@@ -78,7 +80,7 @@ const W1B_KERN_AKTIONEN = [
   'identitaet_umbenennen',
 ] as const;
 /** P22-T36: hauptagent_* additiv im selben admin-Weg; eigene Rechtepruefung (User + Main selbst) in hauptagent-dienst.ts. */
-export const W1B_ADMIN_ACTIONS = ['artefakt_einstellungen', 'embedding_auftrag_einstellungen', 'agentennetzwerk', ...HEX_ADMIN_ACTIONS, ...SHELL_AUSGABE_ADMIN_ACTIONS, ...REVERSE_ADMIN_ACTIONS, ...W1B_KERN_AKTIONEN, ...HAUPTAGENT_ADMIN_ACTIONS, ...API_AGENT_ADMIN_ACTIONS, ...RUNTIME_UEBERWACHUNG_ADMIN_ACTIONS, ...AGENT_ENTFERNUNG_ADMIN_ACTIONS, ...WS_ALTBESTAND_ADMIN_ACTIONS, ...CONTAINER_ADMIN_ACTIONS, ...AGENT_ANMELDUNGEN_ADMIN_ACTIONS, ...KOORDINATOR_HEARTBEAT_ADMIN_ACTIONS, ...ZWANGS_PIN_ADMIN_ACTIONS, ...API_VERLAUF_NACHZUG_ADMIN_ACTIONS] as const;
+export const W1B_ADMIN_ACTIONS = ['artefakt_einstellungen', 'embedding_auftrag_einstellungen', 'agentennetzwerk', ...HEX_ADMIN_ACTIONS, ...SHELL_AUSGABE_ADMIN_ACTIONS, ...REVERSE_ADMIN_ACTIONS, ...W1B_KERN_AKTIONEN, ...HAUPTAGENT_ADMIN_ACTIONS, ...API_AGENT_ADMIN_ACTIONS, ...RUNTIME_UEBERWACHUNG_ADMIN_ACTIONS, ...AGENT_ENTFERNUNG_ADMIN_ACTIONS, ...WS_ALTBESTAND_ADMIN_ACTIONS, ...CONTAINER_ADMIN_ACTIONS, ...AGENT_ANMELDUNGEN_ADMIN_ACTIONS, ...KOORDINATOR_HEARTBEAT_ADMIN_ACTIONS, ...ZWANGS_PIN_ADMIN_ACTIONS, ...API_VERLAUF_NACHZUG_ADMIN_ACTIONS, ...BLENDER_DIENST_ADMIN_ACTIONS] as const;
 export type W1bAdminAction = typeof W1B_KERN_AKTIONEN[number];
 
 /** Nur NEUE Parameternamen; bestehende (project, aktiv, grund, ebene, agent_id) bleiben byte-stabil unveraendert. */
@@ -134,6 +136,7 @@ export const W1B_ADMIN_PARAMETER: Record<string, Record<string, unknown>> = {
   freigabe_bis: { type: ['string', 'null'], description: 'profil_schalter_setzen shell_build_sperre je Identität: zeitlich begrenzte Testfreigabe bis ISO-Zeit mit Zeitzone; null hebt die Ausnahme auf' },
   ...NETZWERK_ADMIN_PARAMETER,
   ...API_VERLAUF_NACHZUG_ADMIN_PARAMETER,
+  ...BLENDER_DIENST_ADMIN_PARAMETER,
   ...HEX_ADMIN_PARAMETER,
   ...SHELL_AUSGABE_ADMIN_PARAMETER,
   ...ARTEFAKT_ADMIN_PARAMETER,
@@ -751,6 +754,8 @@ export async function fuehreW1bAdminAus(action: string, args: Args, opt: { akteu
   if (istZwangsPinAdminAction(action)) return fuehreZwangsPinAdminAus(action, args, akteur ?? legacyKoordinatorAus(args));
   // P22-T288 W6: Nachzug der API-Zuege in den Agenten-Verlauf (User, Koordinator inkl. Legacy des Projekts) - Rechtepfad in api-verlauf-nachzug.ts.
   if (istApiVerlaufNachzugAdminAction(action)) return fuehreApiVerlaufNachzugAdminAus(action, args, akteur ?? legacyKoordinatorAus(args));
+  // P32-T8 Schritt B: Blender-Dienst (User, Koordinator inkl. Legacy des Projekts, Main mit Verwaltung wie profil_schalter_setzen) - Rechtepfad in blender-dienst-verwaltung.ts.
+  if (istBlenderDienstAdminAction(action)) return fuehreBlenderDienstAdminAus(action, args, akteur ?? legacyKoordinatorAus(args));
   if (istAusweisAktion(action)) {
     // Auch der Legacy-Koordinator ohne Ausweis darf vorbereiten/abrufen/loeschen (Vorgabe 27920).
     try {

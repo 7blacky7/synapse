@@ -38,7 +38,7 @@
 import { FastifyInstance } from 'fastify';
 import { registriereAgentTransportKontext } from '../services/agent-transport-kontext.js';
 import { aktuelleAgentIdentityId, aktuellerAgentAufruf, aktuellerAgentPrincipal, loeseRuntimeDaemonZugang,
-  cacheWaechterSchalter, meldeCacheWaechter, normalisiereCacheMessung, CacheWaechterFehler, leseRuntimeSynapseMods } from '@synapse/core';
+  cacheWaechterSchalter, meldeCacheWaechter, normalisiereCacheMessung, CacheWaechterFehler, leseRuntimeSynapseMods, leseCliKontingentSchalter, normalisiereModKontingent, speichereModKontingent } from '@synapse/core';
 import { validateToken } from '../services/auth.js';
 import {
   getPool,
@@ -291,6 +291,29 @@ export async function wrapperBridgeRoutes(fastify: FastifyInstance): Promise<voi
           herkunft:{weg:'container_runtime',host:bindung.host,daemon_id:w.daemon_id,runtime:'claude',lauf_art:'cli'},
           messung:{...messung,erfassung:'wrapper_stream',zeitbasis:'turn_beginn'}});
       }catch(e){zaehler.fehler+=1;return reply.code(e instanceof CacheWaechterFehler?409:500).send({success:false,error:{code:e instanceof CacheWaechterFehler?e.code:'cache_meldung_fehler'}});}
+    });
+
+  // P29-T17 Teil D2: Kontingent-Zahlen der Claude-Mod (NUR ZAHLEN). Gleiche Bindung wie die Cache-Meldung (Ausweis mit Lauf, Wrapper, Container-Zugang der Runtime claude); Freigabe = Schalter cli_kontingent_anzeige UND runtime_synapse_mods.
+  // Der Pfad ist getrennt von POST .../kontingent (Sperrmeldung der Runtime-Ueberwachung). Die Runtime ist immer claude (aus der Bindung), nie aus dem Body.
+  fastify.get(`${BASIS}/kontingent-messung`,async(request,reply)=>{
+    try {const {p}=await cacheWrapperKontext(request);const s=await leseCliKontingentSchalter(p.project);return {success:true,aktiv:s.aktiv,quelle:s.quelle,runtime_synapse_mods:await leseRuntimeSynapseMods(p.project)};}
+    catch(e){return reply.code(e instanceof CacheWaechterFehler?403:500).send({success:false,error:{code:e instanceof CacheWaechterFehler?e.code:'kontingent_meldung_fehler'}});}
+  });
+  fastify.post<{Body:{lauf_id?:unknown;sitzung?:unknown;wrapper_pid?:unknown;messung?:unknown}}>(
+    `${BASIS}/kontingent-messung`,async(request,reply)=>{
+      try{
+        const {p,w}=await cacheWrapperKontext(request),b=request.body;
+        if(!b||b.wrapper_pid!==w.wrapper_pid||b.lauf_id!==p.lauf_id||typeof b.sitzung!=='string'
+          ||!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(b.sitzung))throw new CacheWaechterFehler('cache_wrapper_lauf_falsch');
+        const s=await leseCliKontingentSchalter(p.project);
+        if(!s.aktiv)return {success:true,angenommen:false,grund:'schalter_aus'};
+        const mods=await leseRuntimeSynapseMods(p.project);
+        if(!mods.aktiv)return {success:true,angenommen:false,grund:'runtime_mod_schalter_aus'};
+        const messung=normalisiereModKontingent(b.messung);
+        if(!messung)return reply.code(400).send({success:false,error:{code:'kontingent_ungueltig'}});
+        const r=await speichereModKontingent('claude',messung);
+        return {success:true,angenommen:r.gespeichert,grund:r.grund};
+      }catch(e){zaehler.fehler+=1;return reply.code(e instanceof CacheWaechterFehler?409:500).send({success:false,error:{code:e instanceof CacheWaechterFehler?e.code:'kontingent_meldung_fehler'}});}
     });
 
   // P22-T194 / f18b99fb: Mod-Eingang getrennt vom passiven Stream-Beobachter.

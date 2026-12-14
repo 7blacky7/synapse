@@ -91,14 +91,7 @@ RUN node /opt/synapse/app/dist/runtime-cli.js cli install claude "${CLAUDE_VERSI
       --basis /opt/synapse/cli-bundle --launcher-dir /tmp/kein-launcher --akteur image-build \
  && node /opt/synapse/app/dist/runtime-cli.js cli list --basis /opt/synapse/cli-bundle --launcher-dir /tmp/kein-launcher \
       > /opt/synapse/cli-bundle/inhalt.json
-# P29-T3: Gemini-CLI (aktuelle stabile Version, Build-Arg) fuer den gemeinsamen CLI-Container. cli-versionen.ts kennt
-# gemini noch nicht (Standard-CLI-Liste der Daemons bliebe sonst nicht unveraendert): Installation fest im Image,
-# Update = Image-Neubau. Anmeldung liegt im persistenten HOME (~/.gemini).
-ARG GEMINI_VERSION=latest
-RUN mkdir -p /opt/synapse/gemini-cli && cd /opt/synapse/gemini-cli \
- && printf '{"name":"synapse-gemini-cli","private":true}\n' > package.json \
- && CI=1 pnpm add --ignore-workspace --store-dir /tmp/pnpm-store "@google/gemini-cli@${GEMINI_VERSION}" \
- && rm -rf /tmp/pnpm-store
+# P29-T19: Gemini CLI entfernt (User 14.12.2026: gibt es nicht mehr, nur noch Antigravity/agy). Wirkt erst beim naechsten Image-Bau.
 
 # ---------------------------------------------------------------------------
 # 3) Laufzeit-Image
@@ -114,15 +107,6 @@ ENV COREPACK_HOME=/opt/corepack COREPACK_ENABLE_DOWNLOAD_PROMPT=0
 RUN corepack enable && corepack prepare pnpm@${PNPM_VERSION} --activate
 COPY --from=build /out/app /opt/synapse/${SYNAPSE_REVISION}
 COPY --from=cli-bundle /opt/synapse/cli-bundle /opt/synapse/cli-bundle
-COPY --from=cli-bundle /opt/synapse/gemini-cli /opt/synapse/gemini-cli
-# P29-T13: Der pnpm-Shim leitet sein Verzeichnis aus $0 ab und bricht ueber einen Symlink. Stattdessen Startskript
-# mit dem bin-Eintrag aus der package.json; gemini --version ist die Build-Probe (Exit != 0 bricht den Build ab).
-RUN set -eu; d=/opt/synapse/gemini-cli/node_modules/@google/gemini-cli; \
- bin=$(node -p 'const p=require(process.argv[1]+"/package.json");typeof p.bin==="string"?p.bin:p.bin.gemini' "$d"); \
- test -f "$d/$bin"; \
- printf '#!/bin/sh\nexec node "%s/%s" "$@"\n' "$d" "$bin" > /usr/local/bin/gemini; \
- chmod 0755 /usr/local/bin/gemini; \
- gemini --version
 # P29-T3: Nur das explizit freigegebene Linux-Binary, ohne Home oder Login.
 # Die Prüfsumme bindet auch den Build-Cache an die gewählte Version.
 ARG AGY_SHA256

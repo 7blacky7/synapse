@@ -52,6 +52,8 @@ CREATE TABLE IF NOT EXISTS blender_ergebnisse (
 CREATE INDEX IF NOT EXISTS idx_blender_ergebnisse_reihe ON blender_ergebnisse(project, reihenschluessel, erstellt_at);
 CREATE INDEX IF NOT EXISTS idx_blender_ergebnisse_projekt ON blender_ergebnisse(project, erstellt_at DESC);
 CREATE INDEX IF NOT EXISTS idx_blender_ergebnisse_auftrag ON blender_ergebnisse(auftrag_id);
+-- E3 (ahorn): ein Pfad gehoert zu genau einem Auftrag und kommt nur einmal vor.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_blender_ergebnisse_auftrag_pfad ON blender_ergebnisse(auftrag_id, pfad);
 CREATE INDEX IF NOT EXISTS idx_blender_ergebnisse_asset ON blender_ergebnisse(project, asset_id) WHERE asset_id IS NOT NULL;
 -- Zuweisung des Dienstes je Account (ahorn C10): OHNE EINTRAG KEIN ZUGRIFF.
 CREATE TABLE IF NOT EXISTS blender_dienst_zuweisung (
@@ -74,3 +76,24 @@ CREATE TABLE IF NOT EXISTS blender_knoten (
  erstellt_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()
 );
 INSERT INTO blender_knoten(id, typ, zustand) VALUES('server', 'server', 'aus') ON CONFLICT (id) DO NOTHING;
+-- P32-T8 (ahorn 733d4d46 b): Projekteinstellung blender_version (eigene Tabelle nach dem Muster build_einstellungen) und Audit der Admin-Aenderungen.
+CREATE TABLE IF NOT EXISTS blender_projekt_einstellung (
+ project TEXT PRIMARY KEY,
+ blender_version TEXT NOT NULL,
+ gesetzt_von TEXT NOT NULL,
+ gesetzt_am TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+ grund TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS blender_dienst_audit (
+ id BIGSERIAL PRIMARY KEY,
+ zeit TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+ akteur TEXT NOT NULL,
+ aktion TEXT NOT NULL CHECK(aktion IN ('zuweisen','entziehen','version_setzen','version_entfernen')),
+ account_id TEXT,
+ project TEXT,
+ wert TEXT,
+ grund TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_blender_dienst_audit_zeit ON blender_dienst_audit(zeit DESC);
+-- P32-T7: Identitaet des Ausloesers (Fertigmeldung), nur aus dem authentifizierten Principal; NULL bei Altzeilen.
+ALTER TABLE blender_auftraege ADD COLUMN IF NOT EXISTS ausloeser_identity_id UUID;

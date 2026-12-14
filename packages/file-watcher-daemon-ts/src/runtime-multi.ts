@@ -15,10 +15,10 @@ import path from 'node:path';
 export function runtimeNamenAusEnv(env: NodeJS.ProcessEnv = process.env): string[] {
   const roh = (env.SYNAPSE_RUNTIME_NAMES ?? '').trim();
   if (!roh) return [(env.SYNAPSE_RUNTIME_NAME ?? '').trim()].filter(Boolean);
-  const erlaubt = new Set(['claude', 'codex', 'gemini']);
+  const erlaubt = new Set(['claude', 'codex', 'antigravity']);
   const namen = [...new Set(roh.split(',').map((s) => s.trim()).filter(Boolean))];
   const falsch = namen.filter((n) => !erlaubt.has(n));
-  if (falsch.length) throw new Error(`SYNAPSE_RUNTIME_NAMES enthaelt Unbekanntes: ${falsch.join(', ')} (erlaubt: claude, codex, gemini)`);
+  if (falsch.length) throw new Error(`SYNAPSE_RUNTIME_NAMES enthaelt Unbekanntes: ${falsch.join(', ')} (erlaubt: claude, codex, antigravity)`);
   return namen;
 }
 

@@ -13,7 +13,7 @@
  * KEIN Login, KEIN Modellaufruf, keine Schluessel.
  *
  * Aufruf (im Wegwerf-Container des NEUEN Images, z. B. docker run --rm --read-only --tmpfs /tmp:size=2g,exec --memory 2g ...):
- *   node /opt/synapse/probelauf-cli.mjs [--nur gemini,qwen] [--ziel latest|x.y.z] [--timeout-min 15] [--behalten]
+ *   node /opt/synapse/probelauf-cli.mjs [--nur opencode,qwen] [--ziel latest|x.y.z] [--timeout-min 15] [--behalten]
  * Umgebung (nur Tests): SYNAPSE_RUNTIME_CLI_JS, SYNAPSE_KATALOG_ALLOWLIST_JS.
  * Ergebnis je CLI: status ok|fehler|uebersprungen; ok heisst Installation + --version erfolgreich. Der Katalogstatus 'geprueft'
  * wird NICHT hier gesetzt (Koordinator/Deploy uebernimmt den Bericht).

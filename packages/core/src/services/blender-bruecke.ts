@@ -3,30 +3,36 @@
  * Ein Blender-Auftrag ist eine FESTE Operation (info | vorschau | export) auf eine Datei im assets-Ordner EINES Projekts; die Kommandozeile
  * entsteht nur aus geprueften Werten, nie aus Text eines Agenten. Skripte (blender_skript) sind NICHT Teil dieser Stufe.
  * SCHALTER blender_bruecke (global/projekt, Standard AUS, nur ausdruecklich): AUS = keine Ausfuehrung, kein Docker-Zugriff.
- * AUSGABE: kleine Ergebnisse (Info-JSON, Vorschau-PNG) in der Antwort, Dateien als Asset unter <assets>/_blender/<job_id>/ (Entscheid E3).
+ * AUSGABE (C11/E4, ahorn): NICHTS wird inline in die Agentenantwort eingebettet (kein Bild, keine volle Info); Ergebnisse liegen als Asset unter <assets>/_blender/<job_id>/ (Entscheid E3), die Antwort nennt nur Pfad, Groesse und sha256.
  */
 import { ProfilVerwaltungFehler } from './agent-profil-verwalter.js';
 import { BLENDER_ERGEBNIS_PRAEFIX } from './blender-pfade.js';
 
 export const BLENDER_BRUECKE_FUNKTION = 'blender_bruecke' as const;
-export const BLENDER_OPERATIONEN = ['info', 'vorschau', 'export'] as const;
+export const BLENDER_OPERATIONEN = ['info', 'vorschau', 'export', 'abhaengigkeiten'] as const;
 export type BlenderOperation = typeof BLENDER_OPERATIONEN[number];
 export const BLENDER_EINGABE_ENDUNGEN = ['.blend', '.fbx', '.glb', '.gltf', '.obj', '.usd', '.usda', '.usdc', '.usdz', '.dae', '.stl', '.ply'] as const;
 export const BLENDER_EXPORT_FORMATE = ['glb', 'fbx', 'obj', 'usd'] as const;
 export type BlenderExportFormat = typeof BLENDER_EXPORT_FORMATE[number];
 export const BLENDER_RENDER_ENGINES = ['cycles_cpu', 'workbench'] as const;
 export type BlenderRenderEngine = typeof BLENDER_RENDER_ENGINES[number];
+/** P32-T4: Name des Auftrags-JSON im Eingabe-Tar (Wurzel von /arbeit). Eine Eingabedatei mit diesem Namen wird vom Runner abgewiesen. */
+export const BLENDER_AUFTRAG_DATEI = '.auftrag.json';
+/** P32-T4: fester Einstieg im Image; er startet Blender mit der festen Kommandozeile (-b --factory-startup --disable-autoexec --threads N --python blender_lauf.py). */
+export const BLENDER_WRAPPER = '/opt/synapse/lauf.sh';
 
 const MIB = 1024 * 1024;
 /** Grenzen je Lauf. Zeitlimit je Operation in Sekunden; danach wird der Container beendet. */
 export const BLENDER_LIMITS = {
-  sekunden: { info: 60, export: 180, vorschau: 300 } as Record<BlenderOperation, number>,
+  sekunden: { info: 60, export: 180, vorschau: 300, abhaengigkeiten: 60 } as Record<BlenderOperation, number>,
   eingabeMaxBytes: 512 * MIB,
   ausgabeMaxBytes: 512 * MIB,
   vorschauMaxBreite: 1280, vorschauMaxHoehe: 720, vorschauMinKante: 16, vorschauMaxSamples: 64,
   speicherMb: 4096, pids: 256, cpus: 2,
-  /** Eingebettet in die Antwort (Info-JSON, Vorschau-PNG); groessere Ausgaben nur als Asset. */
-  inlineMaxBytes: 4 * MIB,
+  /** P32-T4: tmpfs /tmp (HOME, Blender-Konfiguration), Obergrenze fuer das Blender-Log (stderr) und fuer die Dateizahl des Ergebnis-Tars. tmpfs zaehlt zum Speicherlimit (Probe C2). */
+  tmpfsTmpMb: 64, stderrMaxBytes: 256 * 1024, ausgabeMaxDateien: 200,
+  /** C11/E4: Obergrenze der GESAMTEN schlanken Agentenantwort (blender-dienst-auftrag.ts); es wird nie etwas inline eingebettet, Ergebnisse gehen als Asset-Verweis. */
+  antwortMaxBytes: 8 * 1024,
 } as const;
 
 export interface BlenderAuftragEingang {
@@ -68,6 +74,7 @@ export function baueBlenderAuftrag(e: BlenderAuftragEingang, jobId: string): Ble
   if (!(BLENDER_OPERATIONEN as readonly unknown[]).includes(e.operation)) fehler('operation_unbekannt', { erlaubt: [...BLENDER_OPERATIONEN] });
   const operation = e.operation as BlenderOperation;
   const { pfad, endung } = pruefeBlenderPfad(e.file_path);
+  if (operation === 'abhaengigkeiten' && endung !== '.blend') fehler('abhaengigkeiten_nur_blend', { endung });
   let kamera: string | null = null;
   if (e.kamera !== undefined && e.kamera !== null && e.kamera !== '') {
     if (typeof e.kamera !== 'string' || !/^[\p{L}\p{N}_ .\-]{1,64}$/u.test(e.kamera)) fehler('parameter_ungueltig', { parameter: 'kamera' });
@@ -96,12 +103,15 @@ export function blenderAusgabePfad(jobId: string, name: string): string {
   return BLENDER_ERGEBNIS_PRAEFIX + jobId + '/' + sauber;
 }
 
-/** Ziel der Eingabedatei im Container (fester Name, nur die Endung stammt aus dem geprueften Pfad). */
-export const blenderEingabeImContainer = (a: Pick<BlenderAuftrag, 'endung'>): string => '/arbeit/eingabe' + a.endung;
+/** Ziel der Eingabedatei im Container: UNTER IHREM GEPRUEFTEN PROJEKTPFAD (C3), damit relative Verweise (//../texturen/x.png) aufloesbar bleiben. */
+export const blenderEingabeImContainer = (a: Pick<BlenderAuftrag, 'file_path'>): string => '/arbeit/' + a.file_path;
 
-/** FESTE Kommandozeile: -b, Werkseinstellungen, KEINE Auto-Skripte aus der Datei; der Auftrag steht als JSON in /arbeit/auftrag.json. */
+/** Anzahl Blender-Threads passend zum CPU-Limit des Containers (ahorn C5): ganze Zahl >= 1, hoechstens das Limit. */
+export const blenderThreads = (cpus: number): number => Math.max(1, Math.min(64, Math.floor(Number.isFinite(cpus) ? cpus : 1)));
+
+/** FESTE Kommandozeile des Containers: nur der Wrapper; er startet Blender mit -b, Werkseinstellungen und OHNE Auto-Skripte aus der Datei. Der Auftrag steht als JSON in /arbeit/.auftrag.json im Eingabe-Tar. */
 export function blenderBefehl(): string[] {
-  return ['blender', '-b', '--factory-startup', '--disable-autoexec', '--python', '/opt/synapse/blender_lauf.py', '--', '/arbeit/auftrag.json'];
+  return [BLENDER_WRAPPER];
 }
 
 /** Auftrags-JSON fuer das Skript im Container (nur geprueftes). */

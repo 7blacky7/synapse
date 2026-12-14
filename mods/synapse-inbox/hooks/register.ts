@@ -1,5 +1,6 @@
 import type { Register } from 'claude-code'
 import {runtimeCacheStart,runtimeCacheRequest,cacheWaechterAktiv,merkeCacheTranscript,leseCacheTranscript,cacheModellGewechselt,beobachteCacheKontext,beobachteCacheRequest,aktualisiereCacheFreigabe} from './cache-waechter'
+import {kontingentStart,kontingentMelden} from './kontingent'
 
 // P22-T134 Mod-Inbox: wartet am lokalen Synapse-Daemon (mod-inbox.ts) auf Nachrichten an den Ausweis dieser Sitzung und
 // startet damit einen Turn. Den Ausweis kennt nur der Daemon (aus dem Transcript); die Mod meldet nur ihre Sitzungs-ID.
@@ -32,10 +33,32 @@ const hauptschleife = { laeuft: false, ende: 0 }
 
 export const register: Register = on => {
   // P22-T194: nur passive Telemetrie nach Freigabe der API, Hauptloop getrennt von nativen Subagenten.
-  on('classic.SessionStart',async($,e,next)=>{merkeCacheTranscript(e.transcript_path);return next(e);});
+  // P22-T370: Nach /clear bzw. Compaction die Kennung dieses Wrappers (CLAUDE_WRAPPER_PID) als Hinweis zurueckgeben; sonst bleibt der Agent stumm.
+  // Nur Erkennungszeichen (kein Geheimnis). M1: die Mod meldet zusaetzlich ihre eigene Prozess-ID; der Daemon liefert nur, wenn sie ein Nachfahre
+  // des Wrappers ist und die Ablage zu dessen Prozessstart passt. Liefert der Hook source nicht oder fehlt etwas: lieber kein Hinweis als ein falscher.
+  on('classic.SessionStart',async($,e,next)=>{
+    merkeCacheTranscript(e.transcript_path)
+    const r = await next(e)
+    try {
+      const quelle = (e as { source?: string }).source
+      if (quelle !== 'clear' && quelle !== 'compact') return r
+      const schluessel = (await $.env.get('CLAUDE_WRAPPER_PID')) ?? ''
+      const prozess = String((globalThis as { process?: { pid?: number } }).process?.pid ?? '')
+      if (!/^[0-9]{1,10}$/.test(schluessel) || !/^[0-9]{1,10}$/.test(prozess)) return r
+      const home = (await $.env.get('HOME')) ?? (await $.env.get('USERPROFILE')) ?? ''
+      const port = (await $.fs.read(`${home}/.synapse/file-watcher/daemon.port`)).trim()
+      const antwort = await $.http.fetch(`http://127.0.0.1:${port}/mod-inbox/neuanmeldung?sitzung=${await $.session.id()}&schluessel=${schluessel}&prozess=${prozess}&quelle=${quelle}`)
+      if (!antwort.ok) return r
+      const kennung = (JSON.parse(antwort.text) as { kennung?: unknown }).kennung
+      if (typeof kennung !== 'string' || !/^sai_[A-Za-z0-9]{1,40}$/.test(kennung)) return r
+      return { ...r, additionalContext: [...(r.additionalContext ?? []), `[synapse-inbox] Neuanmeldung (Kontext ${quelle}): ZUERST chat(action:"anmelden", agent_kennung:"${kennung}"), danach deine Uebergabe lesen.`] }
+    } catch { return r }
+  });
   on('classic.Stop',async($,e,next)=>{const r=await next(e);merkeCacheTranscript(e.transcript_path);void leseCacheTranscript($);return r;});
   on('classic.PostModelSwitch',async($,e,next)=>{const r=await next(e);void cacheModellGewechselt($,e.to_model);return r;});
   on('session.measure',async($,e,next)=>{void beobachteCacheKontext($,e.context.tokens);return next(e);});
+  // P29-T17 Teil D4: Claude-Kontingent (nur Zahlen) ueber die Wrapper-Bruecke, nur im Container-Modus (kontingent.ts).
+  on('session.measure',{changed:'rateLimits'},async($,e,next)=>{void kontingentMelden($,e.rateLimits);return next(e);});
   on('turn.step',async function*($,e,next){
     if(e.agentId)return yield* next(e);
     const at=await $.clock.now(),r=yield* next(e);
@@ -53,6 +76,7 @@ export const register: Register = on => {
 
   on('session.start', async ($, e, next) => {
     // P22-T194: Container-Mod ist ausschliesslich Telemetrie; niemals Inbox-Poll/$.prompt.submit starten.
+    await kontingentStart($)
     if (await runtimeCacheStart($)) return next(e)
     // P22-T212: frische Sitzung bzw. neu geladene Mod beginnt untaetig (kein Stand eines frueheren Laufs).
     hauptschleife.laeuft = false
@@ -60,6 +84,10 @@ export const register: Register = on => {
     const sitzung = await $.session.id()
     const home = (await $.env.get('HOME')) ?? (await $.env.get('USERPROFILE')) ?? ''
     const portDatei = `${home}/.synapse/file-watcher/daemon.port`
+    // P22-T370: Wrapper-PID (Schluessel der Kennungs-Ablage im Daemon) plus eigene Prozess-ID als Beleg der Abstammung (M1); leer = keine Ablage.
+    const wrapperPid = (await $.env.get('CLAUDE_WRAPPER_PID')) ?? ''
+    const modPid = String((globalThis as { process?: { pid?: number } }).process?.pid ?? '')
+    const schluesselAbfrage = /^[0-9]{1,10}$/.test(wrapperPid) && /^[0-9]{1,10}$/.test(modPid) ? `&schluessel=${wrapperPid}&prozess=${modPid}` : ''
     let aktivAngezeigt: boolean | null = null
     // id -> 'wartet' (eingereiht bzw. submit laeuft) | 'gestartet'
     const gemerkt = new Map<string, 'wartet' | 'gestartet'>()
@@ -180,7 +208,7 @@ export const register: Register = on => {
       let pause = 1
       try {
         const basis = `http://127.0.0.1:${(await $.fs.read(portDatei)).trim()}/mod-inbox`
-        const r = await $.http.fetch(`${basis}/warte?sitzung=${sitzung}&wartend=${wartend.size}`)
+        const r = await $.http.fetch(`${basis}/warte?sitzung=${sitzung}&wartend=${wartend.size}${schluesselAbfrage}`)
         if (!r.ok) throw new Error(`HTTP ${r.status}`)
         const j = JSON.parse(r.text) as WarteAntwort
         await aktualisiereCacheFreigabe($,j.cache_waechter)

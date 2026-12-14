@@ -84,8 +84,9 @@ test('daemonHost: PC = os.hostname, Runtime = synapse-runtime-<name>, unbekannt 
   assert.equal(daemonHost({ SYNAPSE_RUNTIME_NAME: 'claude' }), 'synapse-runtime-claude');
   assert.equal(daemonHost({ SYNAPSE_RUNTIME_NAME: 'codex' }), 'synapse-runtime-codex');
   assert.throws(() => daemonHost({ SYNAPSE_RUNTIME_NAME: 'grok' }), /unbekannt/);
-  // P29-T3: gemeinsamer CLI-Container - Host-Override, gemini erlaubt
-  assert.equal(daemonHost({ SYNAPSE_RUNTIME_NAME: 'gemini' }), 'synapse-runtime-gemini');
+  // P29-T3: gemeinsamer CLI-Container - Host-Override; P29-T19: antigravity statt gemini erlaubt
+  assert.equal(daemonHost({ SYNAPSE_RUNTIME_NAME: 'antigravity' }), 'synapse-runtime-antigravity');
+  assert.throws(() => daemonHost({ SYNAPSE_RUNTIME_NAME: 'gemini' }), /unbekannt/);
   assert.equal(daemonHost({ SYNAPSE_RUNTIME_NAME: 'codex', SYNAPSE_RUNTIME_HOST: 'synapse-runtime-cli' }), 'synapse-runtime-cli');
   assert.equal(daemonHost({ SYNAPSE_RUNTIME_HOST: 'synapse-runtime-cli' }), os.hostname(), 'ohne Runtime-Name gilt der PC-Host');
   assert.throws(() => daemonHost({ SYNAPSE_RUNTIME_NAME: 'codex', SYNAPSE_RUNTIME_HOST: 'evil' }), /ungueltig/);
@@ -213,10 +214,11 @@ test('Runtime-Konfig: Autoupdate Standard AN, 0 nur Test-Ausschalter, behalten S
   assert.equal(k.cliBasis.wert, '/root/.local/share/synapse-cli');
   assert.equal(leseRuntimeKonfig({ SYNAPSE_RUNTIME_CLI_AUTOUPDATE: '0' }).autoupdate.wert, false);
   assert.equal(leseRuntimeKonfig({ SYNAPSE_RUNTIME_CLI_BEHALTEN: '1' }).behalten.wert, 2);
-  // P29-T3: Katalog-CLIs (z. B. gemini) sind gueltige Namen; Standard bleibt claude,codex; Unbekanntes wird weiter abgelehnt.
+  // P29-T3: Katalog-CLIs (z. B. opencode) sind gueltige Namen; Standard bleibt claude,codex; Unbekanntes wird weiter abgelehnt.
   assert.deepEqual(k.clis.wert, ['claude', 'codex']);
-  assert.deepEqual(leseRuntimeKonfig({ SYNAPSE_RUNTIME_CLIS: 'claude,gemini' }).clis.wert, ['claude', 'gemini']);
+  assert.deepEqual(leseRuntimeKonfig({ SYNAPSE_RUNTIME_CLIS: 'claude,opencode' }).clis.wert, ['claude', 'opencode']);
   assert.throws(() => leseRuntimeKonfig({ SYNAPSE_RUNTIME_CLIS: 'claude,grok' }), /unbekannte CLI/);
+  assert.throws(() => leseRuntimeKonfig({ SYNAPSE_RUNTIME_CLIS: 'claude,gemini' }), /unbekannte CLI/); // P29-T19: Gemini CLI entfernt
 });
 
 test('Startprofil runtime: Bundle, Status ohne Zugangswerte, DB gesperrt, keine PC-Dienste/Ports, Shutdown raeumt PID', async () => {

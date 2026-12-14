@@ -582,6 +582,17 @@ export class ApiTransport implements WrapperTransport {
     return { angenommen: r.angenommen === true, grund: r.grund ?? null };
   }
 
+  /** P29-T17 Teil D: getrennte Freigabe der Kontingent-Messung der Mod; ein Fehler ist hier nur 'nicht frei' (die Bruecke faengt ihn). */
+  async leseKontingentModFreigabe(): Promise<{ aktiv: boolean; quelle?: string; [key: string]: unknown }> {
+    const r = await this.rufPflicht<{ aktiv?: boolean; runtime_synapse_mods?: { aktiv?: boolean; quelle?: string } }>('kontingent', '/kontingent-messung');
+    return { aktiv: r.aktiv === true && r.runtime_synapse_mods?.aktiv === true, quelle: r.runtime_synapse_mods?.quelle };
+  }
+  async meldeKontingentMod(meldung: { lauf_id: string; sitzung: string; messung: { gemessen_ms: number; fenster: Array<{ kind: string; prozent: number; reset_am: string | null }> } }): Promise<{ angenommen: boolean; grund: string | null }> {
+    if (!(await this.leseKontingentModFreigabe()).aktiv) return { angenommen: false, grund: 'schalter_aus' };
+    const r = await this.rufPflicht<{ angenommen?: boolean; grund?: string | null }>('kontingent', '/kontingent-messung', { methode: 'POST', koerper: { ...meldung, wrapper_pid: process.pid } });
+    return { angenommen: r.angenommen === true, grund: r.grund ?? null };
+  }
+
   /** P22-T194: same authenticated transport; flag OFF never posts a measurement. */
   async meldeCacheWaechter(meldung: import('../cache-waechter-stream.js').CacheStreamMeldung): Promise<{ angenommen: boolean; grund: string | null }> {
     const frei = await this.rufPflicht<{ aktiv?: boolean }>('cache-waechter', '/cache-waechter')

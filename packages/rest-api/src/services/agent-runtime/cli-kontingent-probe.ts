@@ -33,6 +33,8 @@ export async function ermittleKontingent(e: {
   containerLaeuft: boolean;
   zugriff: KontingentZugriff | null;
   neu?: boolean;
+  /** P29-T17 Teil D2: liest die gespeicherte Messung der Claude-Mod (Statuszeile); fehlt sie oder wirft sie, bleibt claude wie bisher nicht_verfuegbar. */
+  leseClaude?: () => Promise<KontingentEintrag>;
   /** Nur fuer Tests: Uhr fuer den Zwischenspeicher. */
   jetzt?: () => number;
 }): Promise<KontingentAntwort> {
@@ -47,5 +49,7 @@ export async function ermittleKontingent(e: {
     }
     geprueft = new Date(cache.zeit).toISOString();
   }
-  return baueKontingentAntwort({ schalter: e.schalter, codex, geprueftAm: geprueft, containerLaeuft: e.containerLaeuft });
+  let claude: KontingentEintrag | null = null;
+  if (e.schalter.aktiv && e.leseClaude) claude = await e.leseClaude().catch((): null => null);
+  return baueKontingentAntwort({ schalter: e.schalter, codex, claude, geprueftAm: geprueft, containerLaeuft: e.containerLaeuft });
 }

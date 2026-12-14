@@ -915,6 +915,9 @@ async function startAgentProcess(systemPrompt: string): Promise<void> {
       bindung: () => cacheStream.bindungsStand(),
       freigabe: () => transport.leseCacheModFreigabe ? transport.leseCacheModFreigabe() : Promise.resolve({ aktiv: false }),
       melden: m => transport.meldeCacheWaechterMod ? transport.meldeCacheWaechterMod(m) : Promise.reject(Error('cache_mod_transport_fehlt')),
+      // P29-T17 Teil D: Kontingent-Zahlen der Mod; ein Fehler der Freigabe heisst 'nicht frei', nie ein Abbruch des Wrappers.
+      kontingentFreigabe: () => transport.leseKontingentModFreigabe ? transport.leseKontingentModFreigabe().catch(() => ({ aktiv: false })) : Promise.resolve({ aktiv: false }),
+      meldeKontingent: m => transport.meldeKontingentMod ? transport.meldeKontingentMod(m) : Promise.reject(Error('kontingent_transport_fehlt')),
       log: s => log('%s', s),
     })
     process.env.SYNAPSE_CACHE_MOD_SOCKET = socket

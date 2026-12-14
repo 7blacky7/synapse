@@ -43,12 +43,11 @@ Der gemeinsame Container `synapse-runtime-cli` steht den Projekten desselben Syn
 docker build -f docker/synapse-agent-runtime/Dockerfile \
   --build-arg NODE_IMAGE="${NODE_IMAGE:?}" --build-arg SYNAPSE_REVISION="${REVISION:?}" \
   --build-arg CLAUDE_VERSION="${CLAUDE_VERSION:?}" --build-arg CODEX_VERSION="${CODEX_VERSION:?}" \
-  --build-arg GEMINI_VERSION="${GEMINI_VERSION:?}" \
   --build-context agy-paket="${AGY_ORDNER:?}" --build-arg AGY_SHA256="${AGY_SHA256:?}" \
   -t "synapse-agent-runtime:${REVISION}" .
 ```
 
-**Start über die API.** Das freigegebene Image am Zielhost bereitstellen und in der Runtime-Konfiguration zulassen. Für die gemeinsame Instanz gilt der Schalter `cli_container_gemeinsam`. Die [Containerspezifikation](../../packages/rest-api/src/services/agent-runtime/runtime-container-spez.ts) überschreibt das Standardkommando des Images mit `node /opt/synapse/current/dist/runtime-multi.js`. Der [Launcher](../../packages/file-watcher-daemon-ts/src/runtime-multi.ts) startet bei `SYNAPSE_RUNTIME_NAMES=claude,codex` zwei getrennte Daemon-Prozesse unter `SYNAPSE_RUNTIME_HOST=synapse-runtime-cli`. Gemini liegt als CLI im Image. Die Verfügbarkeit von Gemini, OpenCode und Antigravity als Agenten ist separat zu prüfen.
+**Start über die API.** Das freigegebene Image am Zielhost bereitstellen und in der Runtime-Konfiguration zulassen. Für die gemeinsame Instanz gilt der Schalter `cli_container_gemeinsam`. Die [Containerspezifikation](../../packages/rest-api/src/services/agent-runtime/runtime-container-spez.ts) überschreibt das Standardkommando des Images mit `node /opt/synapse/current/dist/runtime-multi.js`. Der [Launcher](../../packages/file-watcher-daemon-ts/src/runtime-multi.ts) startet bei `SYNAPSE_RUNTIME_NAMES=claude,codex` zwei getrennte Daemon-Prozesse unter `SYNAPSE_RUNTIME_HOST=synapse-runtime-cli`. Die Verfügbarkeit von OpenCode und Antigravity als Agenten ist separat zu prüfen. Die Gemini CLI gibt es nicht mehr und ist nicht Teil des Images (P29-T19).
 
 | Bindung am Zielhost | Zweck im Container |
 |---|---|
@@ -65,9 +64,8 @@ Für Claude und Codex je einen Zugang ausstellen. Die [API](../../packages/rest-
 |---|---|---|
 | Claude Code | `/root/.claude`, `/root/.claude.json` | `claude auth login`, danach `claude auth status --json` auf `loggedIn` prüfen |
 | Codex | `/root/.codex` | `codex login --device-auth`, danach `codex login status` prüfen |
-| Gemini | `/root/.gemini` | `gemini` öffnen und dem Anmeldedialog folgen. Nach Neustart erneut aufrufen und den Anmeldestatus prüfen. |
 
-Für agy gelten die gesonderte Login- und ACP-Abnahme oben. Nach dem freigegebenen Neustart mit denselben Bindungen jede Anmeldung einzeln erneut prüfen. Ein erfolgreicher Versionsaufruf belegt nur die Installation.
+Für agy gelten die gesonderte Login- und ACP-Abnahme oben. Das Konto von agy liegt im Schlüsselbund (Keyring) des Systems; ob die Anmeldung im Container ohne D-Bus/Keyring funktioniert, ist ungeklärt und per Probelauf zu prüfen. Nach dem freigegebenen Neustart mit denselben Bindungen jede Anmeldung einzeln erneut prüfen. Ein erfolgreicher Versionsaufruf belegt nur die Installation.
 
 ### CLI-Versionen
 

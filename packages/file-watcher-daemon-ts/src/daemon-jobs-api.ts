@@ -43,7 +43,7 @@ export type DaemonJobsWeg = 'pg' | 'api';
 export function daemonHost(env: NodeJS.ProcessEnv = process.env): string {
   const runtime = (env.SYNAPSE_RUNTIME_NAME ?? '').trim();
   if (!runtime) return os.hostname();
-  if (runtime !== 'claude' && runtime !== 'codex' && runtime !== 'gemini') throw new Error(`SYNAPSE_RUNTIME_NAME="${runtime}" ist unbekannt – erlaubt: claude, codex, gemini.`);
+  if (runtime !== 'claude' && runtime !== 'codex' && runtime !== 'antigravity') throw new Error(`SYNAPSE_RUNTIME_NAME="${runtime}" ist unbekannt – erlaubt: claude, codex, antigravity.`);
   // P29-T3 (gemeinsamer CLI-Container): SYNAPSE_RUNTIME_HOST hat Vorrang, damit alle Runtime-Daemons eines Containers
   // sich als EIN Host (container_name, z. B. synapse-runtime-cli) melden. Nur mit dem Praefix synapse-runtime-.
   const host = (env.SYNAPSE_RUNTIME_HOST ?? '').trim();

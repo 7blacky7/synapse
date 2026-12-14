@@ -317,6 +317,10 @@ export interface WrapperTransport {
   meldeAblehnung?(meldung: { grund: string; anfrage: string | null }): Promise<void>
   /** P22-T194: container only, server derives provenance and checks default-OFF flag. */
   leseCacheModFreigabe?(): Promise<{ aktiv: boolean; quelle?: string; [key: string]: unknown }>
+  /** P29-T17 Teil D: Freigabe der Kontingent-Messung der Mod; die API entscheidet (Schalter cli_kontingent_anzeige UND runtime_synapse_mods). Nur API-Weg. */
+  leseKontingentModFreigabe?(): Promise<{ aktiv: boolean; quelle?: string; [key: string]: unknown }>
+  /** P29-T17 Teil D: gepruefte Zahlen (kind/prozent/reset_am, Messzeit); Identitaet und Lauf bestimmt der Server aus Ausweis und Bindung. Nur API-Weg. */
+  meldeKontingentMod?(meldung: { lauf_id: string; sitzung: string; messung: { gemessen_ms: number; fenster: Array<{ kind: string; prozent: number; reset_am: string | null }> } }): Promise<{ angenommen: boolean; grund: string | null }>
   meldeCacheWaechterMod?(meldung: import('../cache-waechter-stream.js').CacheStreamMeldung): Promise<{ angenommen: boolean; grund: string | null }>
   meldeCacheWaechter?(meldung: import('../cache-waechter-stream.js').CacheStreamMeldung): Promise<{ angenommen: boolean; grund: string | null }>
   /**

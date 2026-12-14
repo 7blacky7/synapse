@@ -647,6 +647,45 @@ export async function startServer(): Promise<void> {
       .catch((err: unknown) => apiLauf.merkePreisabgleich({ fehler: err instanceof Error ? err.message : String(err) }));
     server.addHook('onClose', async () => { await apiLauf.beende(); });
   }
+  // P32-T5/A4 (C8): Nach einem API-Neustart verwaiste Blender-Container DIESER Instanz entfernen und offene Auftraege abbrechen. Ohne Docker/Tabelle harmlos (Fehler nur im Log).
+  //   SYNAPSE_BLENDER_ALTLASTEN_DISABLED=1 - Notbremse. Das Entfernen verwaister Dateien ohne Datensatz (A3) haengt der Dienst in T10 ueber loescheVerwaiste an.
+  if (process.env.SYNAPSE_BLENDER_ALTLASTEN_DISABLED !== '1') {
+    // Y1: erstellt_at stammt von der Datenbank-Uhr; die Startzeit daher von derselben Uhr holen (Rueckfall: API-Uhr), bevor der Server Anfragen annimmt.
+    const blenderStart: string = await (async (): Promise<string> => {
+      try {
+        const { getPool: poolHolen } = await import('@synapse/core');
+        const t = (await poolHolen().query('SELECT clock_timestamp() AS t')).rows[0]?.t;
+        return t instanceof Date ? t.toISOString() : new Date().toISOString();
+      } catch { return new Date().toISOString(); }
+    })();
+    const { beginneBlenderAltlasten } = await import('./services/blender-lauf-register.js');
+    const altlastenFertig = beginneBlenderAltlasten();
+    // P32-T7c2: der Blender-Betrieb (Anbindung asset_intel, Start, Aufnehmen) startet NACH den Altlasten; der onClose-Haken wird VOR listen() gesetzt.
+    const blenderBetrieb: { beende?: () => Promise<void> } = {};
+    server.addHook('onClose', async () => { await blenderBetrieb.beende?.(); });
+    // P32-T10 (D2 t323): stehengebliebene Veroeffentlichungen des Blender-Dienstes (Fehler im Rueckruf) regelmaessig wiederherstellen; ohne solche Sitzungen ein leeres SELECT.
+    {
+      const { starteBlenderAblageWaechter } = await import('@synapse/core');
+      const ablageWaechter = starteBlenderAblageWaechter({ bei: (r: { wiederhergestellt: string[]; offen: unknown[] }) => { console.log('[Synapse API] Blender-Wiederherstellung:', JSON.stringify({ wiederhergestellt: r.wiederhergestellt.length, offen: r.offen.slice(0, 5) })); } });
+      server.addHook('onClose', async () => { ablageWaechter.beende(); });
+    }
+    void (async () => {
+      try {
+        const { getPool } = await import('@synapse/core');
+        const { raeumeBlenderAltlastenAuf } = await import('./services/blender-bruecke-lauf.js');
+        const r = await raeumeBlenderAltlastenAuf(getPool(), undefined, undefined, { vor: blenderStart });
+        altlastenFertig();
+        // P32-T7c2 (Z2): erst NACH den Altlasten den Betrieb starten, unterbrochene melden, wartende aufnehmen. Schalter blender_bruecke AUS (Standard) = wirkungslos.
+        try {
+          const { starteBlenderBetrieb } = await import('./services/blender-dienst-betrieb.js');
+          const b = starteBlenderBetrieb();
+          blenderBetrieb.beende = () => b.beende();
+          void b.nachNeustart(r.unterbrochen);
+        } catch (err) { console.error('[Synapse API] Blender-Betrieb nicht gestartet:', err instanceof Error ? err.message : String(err)); }
+        if (r.container > 0 || r.auftraege > 0 || r.fehler.length > 0) console.log('[Synapse API] Blender-Altlasten:', JSON.stringify({ container: r.container, auftraege: r.auftraege, verwaiste: r.verwaiste.length, fehler: r.fehler.slice(0, 5) }));
+      } catch (err) { altlastenFertig(); console.error('[Synapse API] Blender-Altlasten fehlgeschlagen:', err instanceof Error ? err.message : String(err)); }
+    })();
+  }
 
   try {
     await server.listen({

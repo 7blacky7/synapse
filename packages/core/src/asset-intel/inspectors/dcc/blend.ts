@@ -126,7 +126,7 @@ class Zahlen {
 }
 
 /** Dateiversion -> Blender-Version: bis 2.x zweistellig (248 -> 2.48), ab 3.0 Haupt.Neben (304 -> 3.4). */
-function versionAnzeige(v: number): string {
+export function versionAnzeige(v: number): string {
   const haupt = Math.floor(v / 100);
   return haupt < 3 ? `${haupt}.${String(v % 100).padStart(2, '0')}` : `${haupt}.${v % 100}`;
 }

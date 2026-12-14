@@ -4,7 +4,7 @@
  * am Docker des Zielhosts; Image per inspect am Zielhost (404 = bestaetigt fehlend, jeder andere Fehler = unbekannt).
  * Die agy-Bereitschaft kommt aus core leseAgyContainerZustand (DIESELBE Quelle wie spawn-optionen). Keine Pfade, Tokens oder Anmeldedaten.
  */
-import { CLI_CONTAINER_STANDARD, baueAgyStatusBefehl, leseCliKontingentSchalter } from '@synapse/core';
+import { CLI_CONTAINER_STANDARD, baueAgyStatusBefehl, leseCliKontingentSchalter, leseModKontingent } from '@synapse/core';
 import { ermittleKontingent } from './cli-kontingent-probe.js';
 import { getAgentRuntimeManager } from './manager.js';
 import { runtimeZugriff } from './container-zugriff.js';
@@ -94,7 +94,7 @@ export async function ermittleCliContainerZustand(basis: CliContainerBasis, opt:
   const agyZeit = container.status === 'running' && basis.schalter.an && agyCache ? new Date(agyCache.zeit).toISOString() : null;
   // P29-T17: Kontingent je CLI (Schalter cli_kontingent_anzeige, Standard AUS = keine Probe).
   const kontSchalter = await leseCliKontingentSchalter(opt.project ?? null);
-  const kontingent = await ermittleKontingent({ schalter: kontSchalter, containerLaeuft: container.status === 'running' && !knoten, zugriff: zugriff ?? null, neu: opt.neu === true });
+  const kontingent = await ermittleKontingent({ schalter: kontSchalter, containerLaeuft: container.status === 'running' && !knoten, zugriff: zugriff ?? null, neu: opt.neu === true, leseClaude: () => leseModKontingent('claude') });
   const b = bewerteCliContainer({ schalter: basis.schalter, container, image, clis });
   return {
     success: true, name: CLI_CONTAINER_STANDARD, schalter: basis.schalter, container, image, clis, agy: basis.agy,

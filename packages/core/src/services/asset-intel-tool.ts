@@ -46,10 +46,13 @@ import {AssetKonfliktKern,holeAssetKonflikt} from './asset-konflikte.js';
 import {AssetUploadFehler} from './asset-upload.js';
 import {isProjectEnabled} from './project-registry.js';
 import {ANSICHT_SCHEMA_PROPERTIES,ergaenzeAnsicht,hatAnsichtParameter,pruefeAnsichtParameter} from './asset-ansicht-ausgabe.js';
+// P32-T7b: Blender-Dienst (Action 'blender', nur API, Blender-Satz).
+import { holeBlenderAssetIntelAnbindung } from './blender-asset-intel-anbindung.js';
+import { aktuelleBlenderAusloeserIdentitaet, legeBlenderAuftragAn, leseBlenderAuftragStatus } from './blender-dienst-auftrag.js';
 
 export const ASSET_INTEL_ACTIONS = [
   'tree', 'inspect', 'objects', 'references', 'used_by', 'missing', 'graph',
-  'roots', 'orphans', 'search', 'search_batch', 'move_preview', 'health', 'konflikte', 'konflikt_loesen', 'geloescht', 'wiederherstellen',
+  'roots', 'orphans', 'search', 'search_batch', 'move_preview', 'health', 'konflikte', 'konflikt_loesen', 'geloescht', 'wiederherstellen', 'blender',
 ] as const;
 export type AssetIntelAction = (typeof ASSET_INTEL_ACTIONS)[number];
 
@@ -58,13 +61,14 @@ export const ASSET_INTEL_DEFINITION = {
   name: 'asset_intel',
   description:
     'Struktur-Index fuer Nicht-Quellcode-Dateien (Bilder, 3D, Audio, Archive, Executables, Unreal, DCC …): ' +
-    'abgeleitete Daten der lokalen Inspektion, nur lesend, ohne Embeddings. Gegenstueck zu code_intel. ' +
+    'abgeleitete Daten der lokalen Inspektion, lesend (Ausnahme blender), ohne Embeddings. Gegenstueck zu code_intel. ' +
     'tree=Asset-Baum; inspect=Datei mit Metadaten, Objekten, Verweisen (seitenweise); objects=Objekte einer Art projektweit; ' +
     'references=ausgehende Verweise; used_by=wer verweist auf die Datei; missing=Verweise ins Leere; ' +
     'graph=Abhaengigkeiten (down/up, Zyklen markiert); roots/orphans; search=Pfad, Objektname, Verweisziel + Filter; ' +
     'move_preview=was bricht beim Verschieben; health=Zustand des Index; geloescht=Löschliste; wiederherstellen(asset_id,basis_revision,event_id)=neue Share-Revision. ' +
     'Filter where: "<asset_type|kind>.<schluessel><op><wert>", op = != > >= < <= ~, max 5, z. B. image.width>=4096. ' +
-    'Listen tragen total + gekappt. inspect+ansicht=Bild als Bildblock/Link. konflikte=offene Share/PC-Konflikte; konflikt_loesen(asset_id,wahl pc|share) über API. Share gewinnt automatisch, PC-Revision bleibt gesichert.',
+    'Listen tragen total + gekappt. inspect+ansicht=Bild als Bildblock/Link. konflikte=offene Share/PC-Konflikte; konflikt_loesen(asset_id,wahl pc|share) über API. Share gewinnt automatisch, PC-Revision bleibt gesichert. ' +
+    'blender(operation info|vorschau|export|status, file_path, format, auftrag_id; nur API)=Blender-Auftrag: legt das Ergebnis unter assets/_blender ab, aendert keine Quelldatei, Antwort sofort mit auftrag_id, Ergebnis kommt als Nachricht.',
   inputSchema: {
     type: 'object',
     properties: {
@@ -82,7 +86,7 @@ export const ASSET_INTEL_DEFINITION = {
       query: { type: 'string', description: 'search: Begriffe, Kurzform format:x type:y und Filter' },
       queries: { type: 'array', items: { type: 'string' }, description: 'search_batch: 1..10 Suchen' },
       where: { type: 'array', items: { type: 'string' }, description: 'Eigenschaftsfilter (objects, search)' },
-      format: { type: 'string', description: 'Format-Filter, z. B. glb, png, uasset' },
+      format: { type: 'string', description: 'Format-Filter, z. B. glb, png, uasset; blender export: glb|fbx|obj|usd' },
       asset_type: { type: 'string', description: 'Typ-Filter, z. B. image, model3d, audio' },
       status: { type: 'string', enum: [...ASSET_STATUS], description: 'tree: Status-Filter' },
       direction: { type: 'string', enum: ['down', 'up'], description: 'graph: down=worauf, up=wer (Standard down)' },
@@ -93,6 +97,8 @@ export const ASSET_INTEL_DEFINITION = {
       limit: { type: 'number', description: 'Max. Eintraege' },
       basis_revision: {type:'string',description:'Bekannte Revision (wiederherstellen Pflicht)'},
       event_id: {type:'string',description:'Idempotenz-ID (wiederherstellen Pflicht)'},
+      operation: {type:'string',enum:['info','vorschau','export','status'],description:'blender: Operation (status braucht auftrag_id)'},
+      auftrag_id: {type:'string',description:'blender status: Auftrags-ID'},
       // P13-T34/A16: nur inspect, nur über die API.
       ...ANSICHT_SCHEMA_PROPERTIES,
     },
@@ -121,6 +127,7 @@ const PARAMETER_JE_ACTION: Record<AssetIntelAction, string[]> = {
   konflikt_loesen: ['asset_id','wahl'],
   geloescht: ['file_path','limit','offset'],
   wiederherstellen: ['file_path','asset_id','basis_revision','event_id'],
+  blender: ['operation','file_path','format','auftrag_id'],
 };
 
 const ERLAUBT = new Set(Object.keys(ASSET_INTEL_DEFINITION.inputSchema.properties));
@@ -154,6 +161,33 @@ async function fuehreAus(action: AssetIntelAction, project: string, a: Record<st
     case 'wiederherstellen':
       if(!api.apiAusfuehrung)throw new AssetUploadFehler('api_erforderlich',403,'Restoreaktionen laufen ausschließlich über die API.');
       return fuehreAssetWiederherstellungAus(action,project,{...a,agent_id:api.agentId});
+    case 'blender': {
+      // P32-T7b (ahorn 30423b05): EINE Action, Operation info|vorschau|export|status; nur ueber die API (Account des Aufrufers); ohne Anbindung funktion_aus. 'abhaengigkeiten' ist intern.
+      if (!api.apiAusfuehrung) throw new AssetUploadFehler('api_erforderlich', 403, 'Blender-Auftraege laufen ausschliesslich ueber die API.');
+      const anb = holeBlenderAssetIntelAnbindung();
+      const kontext = anb ? await anb.kontext({ project, ...(api.agentId ? { agentId: api.agentId } : {}) }) : null;
+      if (kontext === 'recht_fehlt') throw new AssetIntelFehler('recht_fehlt', 'Fuer diesen Aufruf ist kein Account zugeordnet.');
+      if (!anb || !kontext) throw new AssetIntelFehler('funktion_aus', 'Der Blender-Dienst ist auf diesem Server nicht verfuegbar.', 'Admin: blender_dienst_status zeigt Schalter und Zuweisung.');
+      pflicht(a, 'operation', action, 'operation:"vorschau", file_path:"assets/szene.blend"');
+      if (a.operation === 'status') {
+        pflicht(a, 'auftrag_id', action, 'operation:"status", auftrag_id:"<id aus der Anlege-Antwort>"');
+        const s = await leseBlenderAuftragStatus(kontext.abh, { account_id: kontext.account_id, auftrag_id: a.auftrag_id });
+        if (!s.ok) throw new AssetIntelFehler(s.code, s.meldung);
+        return { blender: 'status', ...s.auftrag };
+      }
+      pflicht(a, 'file_path', action, 'operation:"vorschau", file_path:"assets/szene.blend"');
+      const eingabe: Record<string, unknown> = { file_path: a.file_path };
+      // D2 Runde 2: das Schema sprengte das Budget (<= 4800 Zeichen); Render-Parameter gibt es in Stufe 1 NICHT, es gelten die Standardwerte (960x540, 16 Samples).
+      if (gesetzt(a.format)) eingabe.format = a.format;
+      const r = await legeBlenderAuftragAn(kontext.abh, { account_id: kontext.account_id, project, agent: api.agentId ?? null, identity_id: aktuelleBlenderAusloeserIdentitaet(), operation: a.operation, eingabe });
+      if (!r.ok) throw new AssetIntelFehler(r.code, r.meldung);
+      // M1 (ahorn): nachAnlegen darf async sein (T7c startet den Lauf); sync UND async Fehler werden verschluckt (keine unhandled rejection), der Auftrag steht, T7c nimmt 'wartet' beim Start auf. Nicht warten.
+      void Promise.resolve().then(() => anb.nachAnlegen?.(r.auftrag_id)).catch(() => undefined);
+      return {
+        blender: 'angelegt', auftrag_id: r.auftrag_id, status: r.status, operation: r.operation, blender_version: r.blender_version, kontingent: r.kontingent,
+        hinweis: 'Das Ergebnis kommt als Nachricht; Abruf: asset_intel(action:"blender", operation:"status", auftrag_id:"' + r.auftrag_id + '").',
+      };
+    }
     case 'tree':
       return holeAssetBaum(project, a);
     case 'inspect': {

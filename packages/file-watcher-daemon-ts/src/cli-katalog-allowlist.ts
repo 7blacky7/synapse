@@ -24,7 +24,6 @@ export interface KatalogInstallerSpez {
 
 export const KATALOG_ALLOWLIST: Readonly<Record<string, KatalogInstallerSpez>> = {
   codex: { art: 'npm', paket: '@openai/codex', bin: 'codex', quelle: 'B' },
-  gemini: { art: 'npm', paket: '@google/gemini-cli', bin: 'gemini', quelle: 'W' },
   qwen: { art: 'npm', paket: '@qwen-code/qwen-code', bin: 'qwen', quelle: 'W' },
   opencode: { art: 'npm', paket: 'opencode-ai', bin: 'opencode', quelle: 'W' },
   kimi: { art: 'npm', paket: '@moonshot-ai/kimi-code', bin: 'kimi', quelle: 'W' },

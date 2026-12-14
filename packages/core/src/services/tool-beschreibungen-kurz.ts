@@ -547,10 +547,12 @@ export const KURZ_BESCHREIBUNGEN: Record<string, KurzBeschreibung> = {
     },
   },
   asset_intel: {
-    b: 'Lesender Index fuer Nicht-Code-Dateien (Bilder, 3D, Audio, Archive): Baum, Inspektion, Verweise, Konflikte.' + FALL_SKILL_ZUSATZ('asset-intel'),
+    b: 'Lesender Index fuer Nicht-Code-Dateien (Bilder, 3D, Audio, Archive): Baum, Inspektion, Verweise, Konflikte; blender legt Ergebnisse unter assets/_blender ab.' + FALL_SKILL_ZUSATZ('asset-intel'),
     p: {
       action: 'Aktion (fall-asset-intel).',
       asset_id: 'Asset (konflikt_loesen, konflikte).',
+      operation: 'blender: info|vorschau|export|status.',
+      auftrag_id: 'blender status: Auftrag.',
       wahl: 'konflikt_loesen: pc|share.',
       file_path: 'Datei.',
       path: 'tree: Praefix.',

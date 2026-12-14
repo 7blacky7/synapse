@@ -54,7 +54,7 @@ try{
  ok(C.runtimeModStartStand({SYNAPSE_RUNTIME_SYNAPSE_MODS_STAND:JSON.stringify(expired)}).aktiv,'intern AUS abgelaufen -> PG EIN');
  ok(!C.runtimeModStartStand({SYNAPSE_RUNTIME_SYNAPSE_MODS_STAND:'kaputt'}).aktiv,'ungueltiger Startstand -> AUS');
  const paket=join(dir,'paket');paketiereMods(join(root,'mods'),paket,'t194-test');
- ok(H.pruefeRuntimeModPaket(paket).version==='0.3.0','Imagepaket Version+alle Hashes');
+ ok(H.pruefeRuntimeModPaket(paket).version==='0.4.0','Imagepaket Version+alle Hashes');
  const home=join(dir,'home');await mkdir(home);
  const ps=provisioniereRuntimeMods({HOME:home,SYNAPSE_RUNTIME_MOD_POLICY:'1',SYNAPSE_RUNTIME_MOD_MARKETPLACE:paket});
  ok(ps.bereit&&ps.sha256&&ps.home_pfad.startsWith(home+'/.claude/synapse-mods/'),'HOME-Mount nachtraeglich provisioniert',ps);
@@ -137,10 +137,16 @@ try{
  const cache={exports:{}};
  new Function('require','module','exports',ts.transpileModule(readFileSync(join(root,'mods/synapse-inbox/hooks/cache-waechter.ts'),'utf8'),
   {compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText)(()=>{throw Error('unerwarteter Import');},cache,cache.exports);
+ const kont={exports:{}};
+ new Function('require','module','exports',ts.transpileModule(readFileSync(join(root,'mods/synapse-inbox/hooks/kontingent.ts'),'utf8'),
+  {compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText)(()=>{throw Error('unerwarteter Import');},kont,kont.exports);
  const reg={exports:{}},handlers=new Map();
  new Function('require','module','exports',ts.transpileModule(readFileSync(join(root,'mods/synapse-inbox/hooks/register.ts'),'utf8'),
-  {compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText)(n=>{assert.equal(n,'./cache-waechter');return cache.exports;},reg,reg.exports);
- reg.exports.register((name,fn)=>handlers.set(name,fn));
+  {compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText)(n=>{if(n==='./kontingent')return kont.exports;assert.equal(n,'./cache-waechter');return cache.exports;},reg,reg.exports);
+ const matcherHooks=new Map();
+ reg.exports.register((name,a,b)=>{if(b===undefined)handlers.set(name,a);else matcherHooks.set(name+':'+JSON.stringify(a),b);});
+ ok(matcherHooks.has('session.measure:'+JSON.stringify({changed:'rateLimits'})),'P29-T17 D4 Kontingent-Hook auf session.measure (changed rateLimits) ist registriert',[...matcherHooks.keys()]);
+ ok(handlers.has('session.measure'),'P29-T17 D4 der vorhandene session.measure-Hook (Cache-Kontext) bleibt unveraendert registriert');
  let freigegeben=false,zeit=1000,submits=0,timer=0,reads=0;const calls=[];
  const usage={input_tokens:2,output_tokens:3,cache_read_input_tokens:10,cache_creation_input_tokens:0,model:'haiku'};
  const $={env:{get:async k=>({SYNAPSE_CLI_RECHTE:'container',SYNAPSE_RUNTIME_MOD_POLICY:'1',SYNAPSE_CACHE_MOD_SOCKET:'/tmp/eigen.sock'})[k]},

@@ -93,7 +93,8 @@ assert.match(dialog, /cli\.antwort\.agy\.bereit === false \? /, 'Bereitschaft (w
 assert.equal(L.terminalTitel({ name: CLI }, 'agy'), 'Terminal · Gemeinsamer CLI-Container', 'F3: Anzeigename statt technischem Namen');
 assert.equal(L.terminalTitel({ name: CLI }, 'claude'), 'Terminal · Gemeinsamer CLI-Container', 'nie Claude-spezifisch im gemeinsamen Container');
 assert.equal(L.terminalTitel({ name: 'synapse-runtime-codex' }, 'codex'), 'Login-Terminal · Codex CLI', 'Einzelcontainer unveraendert');
-assert.deepEqual(L.LOGIN_AUSWAHL.map((o) => [o.id, o.befehl]), [['claude', 'claude auth login'], ['codex', 'codex login --device-auth'], ['agy', 'agy login'], ['gemini', 'gemini']], 'F5: Gemini CLI in der Auswahl');
+assert.deepEqual(L.LOGIN_AUSWAHL.map((o) => [o.id, o.befehl]), [['claude', 'claude auth login'], ['codex', 'codex login --device-auth'], ['agy', 'agy login']], 'F5/P29-T19: Auswahl ohne Gemini CLI');
+assert.match(L.LOGIN_AUSWAHL.find((o) => o.id === 'agy').label, /Keyring/, 'P29-T19: agy mit Keyring-Hinweis im Text');
 assert.match(term, /container\?: ContainerTerminal/);
 assert.match(term, /label: container\.titel/, 'Titel aus dem Container');
 assert.match(term, /container\.logins\.map\(\(l\) => <option/, 'Auswahl der Login-Vorschlaege');

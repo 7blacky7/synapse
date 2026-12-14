@@ -16,11 +16,12 @@ const AL = await import(pathToFileURL(path.join(wurzel, 'packages/file-watcher-d
 
 test('Allow-List: nur feste Namen sind CLI-Namen; Standard-CLIs unveraendert claude,codex', () => {
   assert.deepEqual([...CV.CLI_NAMEN], ['claude', 'codex']);
-  for (const n of ['claude', 'codex', 'gemini', 'qwen', 'opencode', 'kimi', 'crush', 'copilot', 'amp', 'agy', 'goose']) assert.ok(CV.istCliName(n), n);
-  for (const n of ['rm', '../x', 'claude/../x', '', 'GEMINI', 'gemini ']) assert.ok(!CV.istCliName(n), JSON.stringify(n));
+  for (const n of ['claude', 'codex', 'qwen', 'opencode', 'kimi', 'crush', 'copilot', 'amp', 'agy', 'goose']) assert.ok(CV.istCliName(n), n);
+  for (const n of ['rm', '../x', 'claude/../x', '', 'GEMINI', 'gemini', 'gemini ', 'qwen ']) assert.ok(!CV.istCliName(n), JSON.stringify(n));
   assert.equal(CV.CLI_PAKET.claude, '@anthropic-ai/claude-code');
   assert.equal(CV.CLI_PAKET.codex, '@openai/codex');
-  assert.equal(CV.CLI_PAKET.gemini, '@google/gemini-cli');
+  assert.equal(CV.CLI_PAKET.qwen, '@qwen-code/qwen-code');
+  assert.equal(CV.CLI_PAKET.gemini, undefined, 'P29-T19: Gemini CLI entfernt');
   assert.equal(CV.CLI_PAKET.agy, undefined, 'agy hat (noch) keinen npm-Installer');
 });
 
@@ -77,9 +78,9 @@ test('Installer: npm-Allow-List installiert ueber pnpm in ein Versionsverzeichni
     'set -e',
     'ZIEL="$3"; SPEC="${@: -1}"; PKG="${SPEC%@*}"',
     'mkdir -p "$ZIEL/node_modules/$PKG/bin"',
-    'echo "{\\"name\\":\\"x\\",\\"bin\\":{\\"gemini\\":\\"bin/gemini.js\\"}}" > "$ZIEL/node_modules/$PKG/package.json"',
-    'printf "#!/usr/bin/env node\\nconsole.log(\\"0.9.9\\")\\n" > "$ZIEL/node_modules/$PKG/bin/gemini.js"',
-    'chmod +x "$ZIEL/node_modules/$PKG/bin/gemini.js"',
+    'echo "{\\"name\\":\\"x\\",\\"bin\\":{\\"qwen\\":\\"bin/qwen.js\\"}}" > "$ZIEL/node_modules/$PKG/package.json"',
+    'printf "#!/usr/bin/env node\\nconsole.log(\\"0.9.9\\")\\n" > "$ZIEL/node_modules/$PKG/bin/qwen.js"',
+    'chmod +x "$ZIEL/node_modules/$PKG/bin/qwen.js"',
     '',
   ].join('\n'), { mode: 0o755 });
   const altPath = process.env.PATH;
@@ -87,10 +88,10 @@ test('Installer: npm-Allow-List installiert ueber pnpm in ein Versionsverzeichni
   try {
     const ziel = fs.mkdtempSync(path.join(os.tmpdir(), 'p29t3-gem-'));
     const layout = { basis: ziel, launcherDir: path.join(ziel, 'bin') };
-    const r = await CV.standardInstaller.installiere('gemini', '0.9.9', ziel, layout);
-    assert.equal(r.einstieg, path.join('node_modules', '@google', 'gemini-cli', 'bin', 'gemini.js'));
+    const r = await CV.standardInstaller.installiere('qwen', '0.9.9', ziel, layout);
+    assert.equal(r.einstieg, path.join('node_modules', '@qwen-code', 'qwen-code', 'bin', 'qwen.js'));
     assert.ok(fs.existsSync(path.join(ziel, r.einstieg)));
-    assert.equal(JSON.parse(fs.readFileSync(path.join(ziel, 'package.json'), 'utf8')).name, 'synapse-cli-gemini-0.9.9');
+    assert.equal(JSON.parse(fs.readFileSync(path.join(ziel, 'package.json'), 'utf8')).name, 'synapse-cli-qwen-0.9.9');
   } finally {
     process.env.PATH = altPath;
   }

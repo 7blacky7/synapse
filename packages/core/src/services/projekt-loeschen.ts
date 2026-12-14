@@ -165,6 +165,10 @@ const ZENTRAL: readonly Eintrag[] = Object.freeze([
   { tabelle: 'channel_sichtung', spalte: 'project', gruppe: 'kommunikation' },
   { tabelle: 'specialist_channels', spalte: 'project', gruppe: 'kommunikation' },
   { tabelle: 'specialist_jobs', spalte: 'project', gruppe: 'kommunikation' },
+  // P32-T1/E4 (ahorn): Blender-Dienst. Reihenfolge: zuerst blender_ergebnisse (Kind, FK auf blender_auftraege), dann blender_auftraege.
+  // Die Asset-Dateien der Ergebnisse (assets/_blender/...) haengen am Asset-Weg (BLOCKER assets_vorhanden), nicht an diesen Tabellen.
+  { tabelle: 'blender_ergebnisse', spalte: 'project', gruppe: 'blender' },
+  { tabelle: 'blender_auftraege', spalte: 'project', gruppe: 'blender' },
   // NIEDRIG 4 (Abnahme 8e99d12d): Ansicht-Links (A15). Projekt-Links zeigen auf Assets dieses Projekts (ziel_ref),
   // Reverse-Links wurden aus diesem Projekt erzeugt (erstellt_von_projekt). Aktive Reverse-Links blockieren (BLOCKER),
   // damit ihre Retention ueber den Reverse-Weg freigegeben wird. ansicht_token_audit bleibt (SET NULL, SET_NULL_AUDIT),
@@ -247,12 +251,15 @@ const BLOCKER: ReadonlyArray<{ tabelle: string; spalte: string; grund: string; z
   { tabelle: 'reverse_bindungen', spalte: 'project', grund: 'reverse_vorhanden' },
   { tabelle: 'reverse_uebernahmen', spalte: 'project', grund: 'reverse_vorhanden' },
   { tabelle: 'project_workspaces', spalte: 'project', grund: 'workspace_container', zusatz: 'container_id IS NOT NULL' },
+  // P32-T1/B4 (ahorn): ein wartender oder laufender Blender-Auftrag koennte nach dem Loeschen noch ein Asset in das geloeschte Projekt schreiben.
+  { tabelle: 'blender_auftraege', spalte: 'project', grund: 'blender_auftrag_offen', zusatz: "status IN ('wartet','laeuft')" },
   { tabelle: 'ansicht_tokens', spalte: 'erstellt_von_projekt', grund: 'ansicht_links_aktiv',
     zusatz: "bereich = 'reverse' AND revoked_at IS NULL AND expires_at > NOW()" },
 ]);
 const BLOCKER_HINWEIS: Record<string, string> = {
   assets_vorhanden: 'Assets (Blob-Speicher) zuerst ueber den Asset-Weg entfernen.',
   reverse_vorhanden: 'Reverse-Daten zuerst ueber den Reverse-Weg entfernen.',
+  blender_auftrag_offen: 'Blender-Auftraege zuerst abbrechen (Status wartet/laeuft).',
   ansicht_links_aktiv: 'Aktive Reverse-Ansicht-Links dieses Projekts zuerst widerrufen (Bindung loesen) oder ablaufen lassen.',
 };
 

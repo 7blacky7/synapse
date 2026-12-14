@@ -65,15 +65,15 @@ export async function leseRuntimeContainerGrenzen(): Promise<RuntimeContainerGre
 }
 
 /** P29-T3 (Variante A): Namen der Runtimes im gemeinsamen CLI-Container (ein Daemon-Prozess je Name, ein HOME). */
-// Gemini: nur CLI im Image, noch kein Runtime-Treiber/Scope -> kein Daemon-Prozess.
+// P29-T19: Gemini CLI entfernt; agy hat keinen eigenen Daemon (Terminal ueber die claude-Runtime).
 export const CLI_CONTAINER_RUNTIMES = ['claude', 'codex'] as const;
 export const CLI_CONTAINER_NAME = 'synapse-runtime-cli';
 export const CLI_CONTAINER_LAUNCHER = '/opt/synapse/current/dist/runtime-multi.js';
 
 /**
- * P29-T3: 'cli' = EIN Container fuer Claude+Codex+Gemini (Schalter cli_container_gemeinsam). Gemeinsames, einstellbares
+ * P29-T3: 'cli' = EIN Container fuer Claude+Codex (+agy) (Schalter cli_container_gemeinsam). Gemeinsames, einstellbares
  * Speicherlimit: c.memoryMb (Einstellwert container_memory_mb_cli) statt je Runtime ein festes Limit. Alle Anmeldungen liegen
- * im selben persistenten HOME (.claude, .codex, .gemini); die Daemons melden sich ueber SYNAPSE_RUNTIME_HOST als ein Host.
+ * im selben persistenten HOME (.claude, .codex); die Daemons melden sich ueber SYNAPSE_RUNTIME_HOST als ein Host.
  */
 export function runtimeContainerSpez(
   runtime: 'claude' | 'codex' | 'cli',

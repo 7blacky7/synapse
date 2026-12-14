@@ -1,16 +1,16 @@
 /**
- * P29-T15: reine Logik fuer das Terminal JE CLI im Dialog 'Container hinzufuegen' (Claude Code, Codex CLI, Antigravity; Gemini nur in der Login-Auswahl).
+ * P29-T15: reine Logik fuer das Terminal JE CLI im Dialog 'Container hinzufuegen' (Claude Code, Codex CLI, Antigravity; Gemini CLI entfernt, P29-T19).
  * Ohne Netz und Oberflaeche (node --experimental-strip-types testbar), daher nur Typ-Importe. Der Transport ist immer ein Runtime-Terminal
  * (POST /api/agent-runtimes/:runtime/terminal) im GEMEINSAMEN Container: Antigravity (agy) hat keine eigene Runtime und laeuft ueber das
  * Terminal der claude-Runtime im selben Container (exec mit denselben HOME-Bindungen).
  * Folgeplan (ahorn 39002, F1-F5): Knopf bei gestopptem Container sichtbar aber gesperrt mit Hinweis, 'Terminal oeffnen' statt 'Login-Terminal',
- * Titel 'Terminal · Gemeinsamer CLI-Container' (technischer Name als Tooltip), Antigravity 'Status unbekannt' / 'Funktion aus', Gemini in der Auswahl.
+ * Titel 'Terminal · Gemeinsamer CLI-Container' (technischer Name als Tooltip), Antigravity 'Status unbekannt' / 'Funktion aus'.
  */
 import type { AgentRuntimeName } from '../api/agent-runtime';
 
 export type TerminalCli = AgentRuntimeName | 'agy';
-/** F5: Eintraege der Login-Auswahl; Gemini hat keine eigene Zeile, nur ein Kommando in der Auswahl. */
-export type LoginId = TerminalCli | 'gemini';
+/** F5: Eintraege der Login-Auswahl (P29-T19: Gemini CLI entfernt, Antigravity ist ein eigener Eintrag). */
+export type LoginId = TerminalCli;
 /** Ergebnis von `agy login --status` im Container (Server, nur lesend): ja | nein | unbekannt | binary_fehlt. */
 export type AgyAnmeldung = 'ja' | 'nein' | 'unbekannt' | 'binary_fehlt';
 
@@ -24,12 +24,11 @@ export const TERMINAL_NAME: Record<TerminalCli, string> = { claude: 'Claude Code
 
 /** Nachtrag (User 14.12.): ein Terminal im gemeinsamen Container reicht, wenn die Beschriftung stimmt; die Login-Vorschlaege je CLI sind eine Auswahl. */
 export interface LoginOption { id: LoginId; label: string; befehl: string }
-/** Kommandos wie bisher in CodexTerminal (Codex im Container ohne Browser: device-auth). Gemini (im Image) fragt beim ersten Start nach der Anmeldung. */
+/** Kommandos wie bisher in CodexTerminal (Codex im Container ohne Browser: device-auth). Antigravity: Das Konto liegt im Schlüsselbund (Keyring) des Systems, im Container ungeklärt (Probelauf). */
 export const LOGIN_AUSWAHL: LoginOption[] = [
   { id: 'claude', label: 'Claude Code', befehl: 'claude auth login' },
   { id: 'codex', label: 'Codex CLI', befehl: 'codex login --device-auth' },
-  { id: 'agy', label: 'Antigravity', befehl: 'agy login' },
-  { id: 'gemini', label: 'Gemini CLI', befehl: 'gemini' },
+  { id: 'agy', label: 'Antigravity (Konto im Keyring, im Container ungeklärt)', befehl: 'agy login' },
 ];
 export interface ContainerTerminal { titel: string; logins: LoginOption[]; auswahl?: TerminalCli; /** technischer Containername (Tooltip) */ name?: string }
 /** Titel des Terminals: im gemeinsamen Container 'Terminal · Gemeinsamer CLI-Container' (nicht Claude-spezifisch), sonst 'Login-Terminal · <CLI>'. */

@@ -38,7 +38,6 @@ const S = (s: KatalogSeed): KatalogSeed => s;
 export const KATALOG_SEEDS: readonly KatalogSeed[] = [
   S({ id: 'claude', anzeige: 'Claude Code', installer_art: 'nativ', paket: '@anthropic-ai/claude-code', bin_name: 'claude', headless_hinweis: '-p, stream-json', auth_arten: ['konto'], lizenz: 'proprietaer', lizenz_klasse: 'proprietaer', treiber_stufe: 'treiber', quelle_url: null, hinweis: 'Bestand: Bundle/Autoupdate im Runtime-Daemon, nicht ueber die Auswahl verwaltet.', quelle_beleg: 'B', status: 'ungeprueft' }),
   S({ id: 'codex', anzeige: 'Codex CLI', installer_art: 'npm', paket: '@openai/codex', bin_name: 'codex', headless_hinweis: 'exec / app-server', auth_arten: ['konto'], lizenz: 'Apache-2.0', lizenz_klasse: 'offen', treiber_stufe: 'treiber', quelle_url: null, hinweis: 'Bestand: Bundle/Autoupdate im Runtime-Daemon.', quelle_beleg: 'B', status: 'ungeprueft' }),
-  S({ id: 'gemini', anzeige: 'Gemini CLI', installer_art: 'npm', paket: '@google/gemini-cli', bin_name: 'gemini', headless_hinweis: '-p', auth_arten: ['konto', 'schluessel'], lizenz: 'Apache-2.0', lizenz_klasse: 'offen', treiber_stufe: 'adapter', quelle_url: 'https://github.com/google-gemini/gemini-cli', hinweis: 'Webquellen: Google verlagere den Terminal-Agenten auf Antigravity - Status per Probelauf klaeren. Heute zusaetzlich fest im Image (Build-Arg GEMINI_VERSION).', quelle_beleg: 'W', status: 'ungeprueft' }),
   S({ id: 'agy', anzeige: 'Antigravity (agy)', installer_art: 'keiner', paket: null, bin_name: 'agy', headless_hinweis: '-p, --output-format stream-json, --input-format stream-json, --continue, acp', auth_arten: ['konto'], lizenz: 'proprietaer', lizenz_klasse: 'proprietaer', treiber_stufe: 'stufe_a', quelle_url: 'https://antigravity.google/docs/cli/install', hinweis: 'Einzelbinary ~273 MB (lokal 1.5.14). Konto-Login im OS-Keyring: im Container ungeklaert (Probelauf mit D-Bus/Keyring). Skript-Installer noch nicht freigegeben.', quelle_beleg: 'B', status: 'ungeprueft' }),
   S({ id: 'opencode', anzeige: 'OpenCode', installer_art: 'npm', paket: 'opencode-ai', bin_name: 'opencode', headless_hinweis: 'run, serve (HTTP)', auth_arten: ['schluessel', 'konto'], lizenz: 'MIT', lizenz_klasse: 'offen', treiber_stufe: 'stufe_a', quelle_url: 'https://opencode.ai', hinweis: 'Webquellen nennen eine v2 (unbestaetigt). Modelle nicht mehr gratis (User 25.10.). Schluessel nur ueber den Tresor als Env.', quelle_beleg: 'W', status: 'ungeprueft' }),
   S({ id: 'kimi', anzeige: 'Kimi Code', installer_art: 'npm', paket: '@moonshot-ai/kimi-code', bin_name: 'kimi', headless_hinweis: '-p, --output-format stream-json; kimi login (Device-Code)', auth_arten: ['device', 'schluessel'], lizenz: null, lizenz_klasse: 'unbekannt', treiber_stufe: 'stufe_a', quelle_url: 'https://github.com/MoonshotAI/kimi-code', hinweis: 'Nachfolger des archivierten kimi-cli. Paket-/Binaername aus Webquellen, per Probelauf pruefen.', quelle_beleg: 'W', status: 'ungeprueft' }),
@@ -64,12 +63,18 @@ export function pruefeVersionsZiel(ziel: unknown): string | null {
   return ziel.trim();
 }
 
+/** P29-T19: aus dem Katalog genommene CLIs (User 14.12.2026: Gemini CLI gibt es nicht mehr). Seeds legen nie nach (ON CONFLICT DO NOTHING). */
+export const KATALOG_ENTFERNT: readonly string[] = ['gemini'];
+
 export async function stelleKatalogSicher(): Promise<{ eingefuegt: number }> {
   const r = await getPool().query(
     `INSERT INTO cli_katalog (id, anzeige, installer_art, paket, bin_name, headless_hinweis, auth_arten, lizenz, lizenz_klasse, treiber_stufe, quelle_url, hinweis, quelle_beleg, status)
      SELECT t.id, t.anzeige, t.installer_art, t.paket, t.bin_name, t.headless_hinweis, ARRAY(SELECT jsonb_array_elements_text(t.auth_arten)), t.lizenz, t.lizenz_klasse, t.treiber_stufe, t.quelle_url, t.hinweis, t.quelle_beleg, t.status
        FROM jsonb_to_recordset($1::jsonb) AS t(id text, anzeige text, installer_art text, paket text, bin_name text, headless_hinweis text, auth_arten jsonb, lizenz text, lizenz_klasse text, treiber_stufe text, quelle_url text, hinweis text, quelle_beleg text, status text)
      ON CONFLICT (id) DO NOTHING`, [JSON.stringify(KATALOG_SEEDS)]);
+  // P29-T19: die Zeile in der DB wird nur DEAKTIVIERT, nie geloescht: listeKatalog zeigt sie nicht mehr, setzeAuswahl lehnt sie mit cli_unbekannt ab;
+  // vorhandene cli_container_auswahl-Zeilen bleiben unberuehrt (Altbestand, kein Fehler beim Lesen/Anzeigen).
+  await getPool().query('UPDATE cli_katalog SET aktiv = false, updated_at = NOW() WHERE id = ANY($1::text[]) AND aktiv', [KATALOG_ENTFERNT]);
   return { eingefuegt: r.rowCount ?? 0 };
 }
 

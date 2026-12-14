@@ -168,12 +168,12 @@ export interface KontingentAntwort {
 const nichtVerfuegbar = (grund: string): KontingentEintrag => ({ status: 'nicht_verfuegbar', quelle: null, grund, plan: null, gemessen_am: null, fenster: [], tag_geliefert: null, erreicht_text: null });
 
 /** Baustein fuer GET /api/projects/:name/cli-container-zustand (Feld kontingent). Schalter AUS = nur der Schalterstand, keine Probe. */
-export function baueKontingentAntwort(e: { schalter: { aktiv: boolean; quelle: string | null }; codex: KontingentEintrag | null; geprueftAm: string | null; containerLaeuft: boolean }): KontingentAntwort {
+export function baueKontingentAntwort(e: { schalter: { aktiv: boolean; quelle: string | null }; codex: KontingentEintrag | null; /** P29-T17 Teil D2: gespeicherte Messung der Claude-Mod; null/fehlt = wie bisher nicht_verfuegbar. */ claude?: KontingentEintrag | null; geprueftAm: string | null; containerLaeuft: boolean }): KontingentAntwort {
   const schalter = { an: e.schalter.aktiv, quelle: e.schalter.quelle };
   if (!e.schalter.aktiv) return { schalter, status: 'funktion_aus' };
   return {
     schalter, status: 'aktiv', geprueft_am: e.geprueftAm,
-    claude: nichtVerfuegbar('nur_ueber_mod_in_laufender_sitzung'),
+    claude: e.claude ?? nichtVerfuegbar('nur_ueber_mod_in_laufender_sitzung'),
     codex: e.codex ?? { ...nichtVerfuegbar(e.containerLaeuft ? 'nicht_gelesen' : 'container_laeuft_nicht'), status: 'unbekannt', quelle: 'sitzungsdatei' },
     agy: nichtVerfuegbar('vom_anbieter_nicht_geliefert'),
   };

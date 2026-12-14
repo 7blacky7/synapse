@@ -35,14 +35,20 @@ test('Auftrag: Operationen, Standardwerte und Grenzen', () => {
   assert.equal(code(() => B.baueBlenderAuftrag({ operation: 'info', file_path: 'a.blend' }, '../x')), 'job_id_ungueltig');
 });
 
-test('Befehl und Auftrags-JSON: fest, ohne Agententext', () => {
+test('Befehl und Auftrags-JSON: fest, ohne Agententext', async () => {
   const befehl = B.blenderBefehl();
-  assert.deepEqual(befehl.slice(0, 4), ['blender', '-b', '--factory-startup', '--disable-autoexec']);
+  // P32-T4: Der Befehl ist nur der Wrapper; die feste Blender-Kommandozeile steht in docker/synapse-blender/lauf.sh (hier gegengelesen).
+  assert.deepEqual(befehl, ['/opt/synapse/lauf.sh']);
+  const lauf = await (await import('node:fs/promises')).readFile(new URL('../../../docker/synapse-blender/lauf.sh', import.meta.url), 'utf8');
+  assert.match(lauf, /blender -b --factory-startup --disable-autoexec --threads "\$THREADS" --python-exit-code 3 --python \/opt\/synapse\/blender_lauf\.py -- \/arbeit\/\.auftrag\.json/);
+  assert.equal(B.blenderThreads(2), 2); assert.equal(B.blenderThreads(0.4), 1); assert.equal(B.blenderThreads(Number.NaN), 1); assert.equal(B.blenderThreads(1000), 64);
   assert.ok(!befehl.some((t) => /;|\||&|\$|`/.test(t)), 'keine Shell-Zeichen');
   const a = B.baueBlenderAuftrag({ operation: 'info', file_path: 'x/y z.blend' }, JOB);
   const j = JSON.parse(B.blenderAuftragJson(a));
-  assert.equal(j.eingabe, '/arbeit/eingabe.blend'); assert.equal(j.ausgabe, '/ausgabe');
-  assert.ok(!JSON.stringify(j).includes('y z'), 'Dateiname des Agenten steht nicht im Container-Auftrag');
+  // C3: die Eingabe liegt unter ihrem geprueften Projektpfad (relative Verweise bleiben aufloesbar).
+  assert.equal(j.eingabe, '/arbeit/x/y z.blend'); assert.equal(j.ausgabe, '/ausgabe');
+  assert.equal(B.BLENDER_AUFTRAG_DATEI, '.auftrag.json');
+  assert.ok(!JSON.stringify(befehl).includes('y z'), 'Dateiname des Agenten steht nicht in der Kommandozeile');
 });
 
 test('Ausgabepfad: _blender/<job>/<name>, bereinigt', () => {

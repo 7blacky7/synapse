@@ -123,7 +123,9 @@ const W1B_AKTIONEN=[
  // P10-T90: Zwangs-Pins
  'zwangs_pins',
  // P22-T288 W6 (Batch 33150, nachgetragen P22-T319): einmaliger Nachzug api_agent_verlauf -> hauptagent_verlauf
- 'verlauf_nachzug_api'];
+ 'verlauf_nachzug_api',
+ // P32-T8 Schritt B: Blender-Dienst (Blender-Satz), direkt nach verlauf_nachzug_api
+ 'blender_dienst_status','blender_dienst_zuweisen','blender_dienst_entziehen','blender_knoten_liste','blender_version_einstellen'];
 const W1B_PARAMETER=['profil_funktion','ziel_identity_id','schattenprofil_id','zustand','erwartete_revision','ziel_revision','korrektur','profil_patch','typ_id','typ_schluessel','typ_inhalt',
  'typ_revision','profil_scope','persona_name','persona_inhalt','persona_vorlage_id','persona_version',
  // P22-T312: Persona-Generator und Option beim Erstellen (direkt nach persona_version)
@@ -137,10 +139,14 @@ const W1B_PARAMETER=['profil_funktion','ziel_identity_id','schattenprofil_id','z
  'neuer_name',
  // P22-T287: Produkt-Schalter je Agent (profil_schalter_setzen/status), direkt nach neuer_name.
  'ziel_ebene',
+ // P22-T371 (claude-deploy): shell_build_sperre je Identitaet (profil_schalter_setzen, agent-profil-admin.ts), seit Sammel-Commit t262 im Admin-Schema, direkt nach ziel_ebene.
+ 'befehlsmuster','freigabe_bis',
  // P22-T93: additive Netzwerkparameter zwischen Fristen und Hex.
  'netzwerk_modus','netzwerk_werte',
  // P22-T288 W6 (Batch 33150, nachgetragen P22-T319): verlauf_nachzug_api, direkt nach den Netzwerkparametern
  'nachzug_ausfuehren',
+ // P32-T8 Schritt B: Blender-Dienst (Blender-Satz), direkt nach nachzug_ausfuehren
+ 'blender_account_id','blender_version',
  // P21-T3/T13: Hex-Einstellungen (im Schema vor den Hauptagent-Parametern)
  'hex_werte','hex_namen',
  // P22-T243 (t224 #31): Parameter der Shell-Ausgabe-Grenzen direkt nach Hex (SHELL_AUSGABE_ADMIN_PARAMETER)

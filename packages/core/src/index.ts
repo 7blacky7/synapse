@@ -22,6 +22,11 @@ export { AGY_STATUS_PFAD, AGY_STATUS_ARGS, AGY_STATUS_ENV, baueAgyStatusBefehl }
 // P29-T17: Kontingent je CLI (Parser, Vorlage, Schalter, Antwort-Baustein).
 export { CLI_KONTINGENT_FUNKTION, KONTINGENT_CACHE_MS, KONTINGENT_VERALTET_MS, KONTINGENT_ZEITLIMIT_MS, KONTINGENT_AUSGABE_MAX, CODEX_SITZUNGEN_VERZEICHNIS, leseCliKontingentSchalter, kontingentCacheGueltig, baueCodexKontingentBefehl, parseCodexKontingent, fensterLabel, resetEpochZuMs, baueKontingentAntwort } from './services/cli-kontingent.js';
 export type { KontingentStatus, KontingentFenster, KontingentEintrag, KontingentMeta, KontingentAntwort } from './services/cli-kontingent.js';
+// P29-T17 Teil D2: Ablage der Claude-Messung der Mod in der Runtime-Statuszeile.
+export { MOD_KONTINGENT_RUNTIME, speichereModKontingent, leseModKontingent } from './services/cli-kontingent-mod-speicher.js';
+// P29-T17 Teil D1: Claude-Kontingent aus der Container-Mod (nur Zahlen).
+export { MOD_KONTINGENT_KINDS, MOD_KONTINGENT_MINUTEN, MOD_KONTINGENT_QUELLE, normalisiereModKontingent, baueModKontingentEintrag } from './services/cli-kontingent-mod.js';
+export type { ModKontingentKind, ModKontingentFenster, ModKontingentMessung } from './services/cli-kontingent-mod.js';
 export {CACHE_WAECHTER_SCHEMA_SQL} from './db/cache-waechter-schema.js';
 // P22-T191: gemeinsame Artefakt-Datei-/Katalogvertraege.
 export * from './services/artefakt-katalog.js';
@@ -949,6 +954,19 @@ export { ANBINDUNG_FREIGABEN_SCHEMA_SQL } from './db/anbindung-freigaben-schema.
 export * from './services/anbindung-freigaben.js';
 export * from './services/asset-paket.js';
 export * from './services/blender-bruecke.js';
+export * from './services/blender-pfade.js';
+export * from './services/blender-ergebnisse.js';
+export * from './services/blender-kapazitaet.js';
+export * from './services/blender-auftrag-steuerung.js';
+export * from './services/blender-version.js';
+export * from './services/blender-eingabe.js';
+export * from './services/blender-eingabe-index.js';
+export * from './services/blender-dienst-admin.js';
+export * from './services/blender-dienst-verwaltung.js';
+// P32-T7c2: die rest-api setzt die asset_intel-Anbindung des Blender-Dienstes (setzeBlenderAssetIntelAnbindung); Blender-Satz (Auflage c1ab0f57).
+export * from './services/blender-asset-intel-anbindung.js';
+export * from './services/blender-ergebnis-pruefung.js';
+export * from './services/blender-ablage.js';
 export * from './services/anbindung-abgleich.js';
 export * from './services/anbindung-budget.js';
 export { ANBINDUNG_BUDGET_SCHEMA_SQL } from './db/anbindung-budget-schema.js';

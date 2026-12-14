@@ -48,6 +48,9 @@ ALTER TABLE runtime_ueberwachung_stand ADD COLUMN IF NOT EXISTS kontingent_bis T
 ALTER TABLE runtime_ueberwachung_stand ADD COLUMN IF NOT EXISTS kontingent_art TEXT;
 ALTER TABLE runtime_ueberwachung_stand ADD COLUMN IF NOT EXISTS kontingent_von TEXT;
 ALTER TABLE runtime_ueberwachung_stand ADD COLUMN IF NOT EXISTS kontingent_gemeldet_am TIMESTAMPTZ;
+-- P29-T17 Teil D2: Prozentwerte (nur Zahlen) aus der Claude-Mod, getrennt von der Sperre oben. Die juengste Messung gewinnt; Altzeilen NULL.
+ALTER TABLE runtime_ueberwachung_stand ADD COLUMN IF NOT EXISTS kontingent_messung JSONB;
+ALTER TABLE runtime_ueberwachung_stand ADD COLUMN IF NOT EXISTS kontingent_messung_am TIMESTAMPTZ;
 -- Umzuege der Kette Claude -> Codex -> Free und zurueck (je Identitaet hoechstens ein offener Umzug). Ausweis/Profil bleiben.
 CREATE TABLE IF NOT EXISTS runtime_ueberwachung_umzuege (
   id BIGSERIAL PRIMARY KEY,
