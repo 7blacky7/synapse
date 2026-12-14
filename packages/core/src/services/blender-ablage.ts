@@ -208,7 +208,12 @@ export async function stelleBlenderAblagenWiederHer(o: { db?: AssetUploadDb; kon
       aus.wiederhergestellt.push(sitzung);
       // Auflage ahorn: die Zeile der NEUEN Datei bleibt nach dem Rollback als 'legacy_local' ohne Bytes zurueck; entfernen, wenn bewiesen nie veroeffentlicht. Ein Fehler hier macht die Wiederherstellung nicht ungeschehen.
       const pfad = String(z.logischer_pfad ?? '');
-      try { if (await entferneNeueLeereBlenderDateizeile(db, projekt, pfad)) aus.zeilen_entfernt.push(pfad); else aus.zeilen_behalten.push(pfad); } catch { aus.zeilen_behalten.push(pfad); }
+      // Seit P22-T363 (Plan 38985) loescht der Kern-Rollback die in DIESEM Upload angelegte leere Zeile schon selbst. Ist keine Zeile mehr da, gilt sie als entfernt (nicht als behalten).
+      try {
+        if (await entferneNeueLeereBlenderDateizeile(db, projekt, pfad)) aus.zeilen_entfernt.push(pfad);
+        else if ((await db.query('SELECT 1 FROM asset_files WHERE project=$1 AND file_path=$2 LIMIT 1', [projekt, pfad])).rows.length === 0) aus.zeilen_entfernt.push(pfad);
+        else aus.zeilen_behalten.push(pfad);
+      } catch { aus.zeilen_behalten.push(pfad); }
     } catch (err) { aus.offen.push({ sitzung, projekt, grund: String((err as { code?: unknown }).code ?? (err as Error).message).slice(0, 120) }); }
   }
   return aus;

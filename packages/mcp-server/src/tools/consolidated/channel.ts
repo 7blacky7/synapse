@@ -30,6 +30,19 @@ import {
   listChannels,
 } from '@synapse/agents';
 
+/**
+ * Teil A (eiche a0aa88d6): feed/post arbeiten auf EINEM Channel. channel_name darf ein String oder ein Array mit genau einem Namen sein
+ * (Clients wie Qwen schicken das Array wie bei join/leave); mehr als ein Name = klare Meldung statt 'channel_name erforderlich'. Gleiche Regel in rest-api routes/mcp.ts.
+ */
+function einzelChannelName(args: Record<string, unknown>, aktion: string): string {
+  const v = args.channel_name;
+  if (!Array.isArray(v)) return reqStr(args, 'channel_name');
+  if (v.length === 0) throw new Error('channel_name darf nicht leer sein');
+  if (v.length > 1) throw new Error(`${aktion}: nur ein Channel pro Aufruf (channel_name als Name oder Array mit genau einem Namen)`);
+  if (typeof v[0] !== 'string' || !v[0].trim()) throw new Error('channel_name: der Eintrag muss ein Channel-Name sein');
+  return v[0].trim();
+}
+
 function jsonResult(data: Record<string, unknown>) {
   return { content: [{ type: 'text' as const, text: JSON.stringify(data, null, 2) }] };
 }
@@ -92,7 +105,7 @@ async function handleLeave(args: Record<string, unknown>) {
 
 async function handlePost(args: Record<string, unknown>) {
   const project = reqStr(args, 'project');
-  const channelName = reqStr(args, 'channel_name');
+  const channelName = einzelChannelName(args, 'post');
   const rawSender = str(args, 'sender');
   const sender = resolveAgentId(rawSender);
   if (!sender) throw new Error('Parameter "sender" ist erforderlich (oder SYNAPSE_AGENT_NAME setzen)');
@@ -150,7 +163,7 @@ async function handlePost(args: Record<string, unknown>) {
 
 async function handleFeed(args: Record<string, unknown>) {
   const project = reqStr(args, 'project');
-  const channelName = reqStr(args, 'channel_name');
+  const channelName = einzelChannelName(args, 'feed');
   const limit = num(args, 'limit');
   const sinceId = num(args, 'since_id');
   const beforeId = num(args, 'before_id');

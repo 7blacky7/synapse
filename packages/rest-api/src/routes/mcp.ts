@@ -1883,6 +1883,15 @@ function reqStr(a: Record<string, unknown>, k: string): string {
   if (!v) throw new Error(`Parameter "${k}" ist erforderlich`);
   return v;
 }
+/** Teil A (eiche a0aa88d6): feed/post arbeiten auf EINEM Channel; String oder Array mit genau einem Namen (wie stdio tools/consolidated/channel.ts einzelChannelName). */
+function einzelChannelName(a: Record<string, unknown>, aktion: string): string {
+  const v = a.channel_name;
+  if (!Array.isArray(v)) return reqStr(a, 'channel_name');
+  if (v.length === 0) throw new Error('channel_name darf nicht leer sein');
+  if (v.length > 1) throw new Error(`${aktion}: nur ein Channel pro Aufruf (channel_name als Name oder Array mit genau einem Namen)`);
+  if (typeof v[0] !== 'string' || !v[0].trim()) throw new Error('channel_name: der Eintrag muss ein Channel-Name sein');
+  return v[0].trim();
+}
 function num(a: Record<string, unknown>, k: string): number | undefined {
   const v = a[k];
   if (typeof v === 'number') return v;
@@ -3802,7 +3811,7 @@ async function handleToolCallKern(
           return { success: left, action: 'leave' };
         }
         case 'post': {
-          const chName2 = reqStr(args, 'channel_name');
+          const chName2 = einzelChannelName(args, 'post');
           const rawSender = str(args, 'sender');
           const sender = resolveAgentId(rawSender);
           if (!sender) throw new Error('Parameter "sender" ist erforderlich (oder SYNAPSE_AGENT_NAME setzen)');
@@ -3851,7 +3860,7 @@ async function handleToolCallKern(
             : { success: false, message: 'Channel-Nachricht nicht gefunden', action: 'get' };
         }
         case 'feed': {
-          const chName3 = reqStr(args, 'channel_name');
+          const chName3 = einzelChannelName(args, 'feed');
           const feedLimit = args.limit !== undefined ? Number(args.limit) : 20;
           const sinceId = args.since_id !== undefined ? Number(args.since_id) : 0;
           const beforeId = args.before_id !== undefined ? Number(args.before_id) : undefined;
