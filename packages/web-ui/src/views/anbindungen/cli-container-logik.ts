@@ -5,6 +5,7 @@
  * Kein Bauen: ein fehlendes Image baut der Deploy (Hinweis statt Knopf).
  */
 import { kontingentSchalterText, type KontingentAntwort } from './kontingent-logik';
+import type { AgyModelleAntwort } from './agy-modelle-logik';
 
 export const CLI_CONTAINER_NAME = 'synapse-runtime-cli';
 
@@ -27,6 +28,8 @@ export interface CliContainerAntwort {
   hinweis: string | null;
   /** P29-T17: Kontingent je CLI (Schalter cli_kontingent_anzeige); fehlt bei aelteren Servern. */
   kontingent?: KontingentAntwort;
+  /** P29-T27: Modellliste von Antigravity ('agy models', nur Anzeige); fehlt bei aelteren Servern. */
+  agy_modelle?: AgyModelleAntwort;
   debug?: { container_quelle?: string; laufende_status_eintraege?: number; /** Projekt, mit dem die Route die Schalter gelesen hat. */ projekt?: string | null };
 }
 export interface CliLadeFehler { code: string; status: number }

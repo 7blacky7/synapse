@@ -6,6 +6,7 @@
  */
 import { CLI_CONTAINER_STANDARD, baueAgyStatusBefehl, leseCliKontingentSchalter, leseModKontingent } from '@synapse/core';
 import { ermittleKontingent } from './cli-kontingent-probe.js';
+import { ermittleAgyModelle } from './cli-agy-modelle.js';
 import { getAgentRuntimeManager } from './manager.js';
 import { runtimeZugriff } from './container-zugriff.js';
 import { leseRuntimeOrt } from './knoten-zugriff.js';
@@ -95,10 +96,12 @@ export async function ermittleCliContainerZustand(basis: CliContainerBasis, opt:
   // P29-T17: Kontingent je CLI (Schalter cli_kontingent_anzeige, Standard AUS = keine Probe).
   const kontSchalter = await leseCliKontingentSchalter(opt.project ?? null);
   const kontingent = await ermittleKontingent({ schalter: kontSchalter, containerLaeuft: container.status === 'running' && !knoten, zugriff: zugriff ?? null, neu: opt.neu === true, leseClaude: () => leseModKontingent('claude') });
+  // P29-T27: Modellliste von Antigravity ('agy models'), nur lesend und nur zur Anzeige; gleicher Schalter wie die Kontingent-Probe.
+  const agyModelle = await ermittleAgyModelle({ schalter: kontSchalter, containerLaeuft: container.status === 'running' && !knoten, zugriff: zugriff ?? null, neu: opt.neu === true });
   const b = bewerteCliContainer({ schalter: basis.schalter, container, image, clis });
   return {
     success: true, name: CLI_CONTAINER_STANDARD, schalter: basis.schalter, container, image, clis, agy: basis.agy,
-    zustand: b.zustand, aktionen: b.aktionen, hinweis: b.hinweis, agy_anmeldung: agyAnm, agy_anmeldung_geprueft_am: agyZeit, kontingent,
+    zustand: b.zustand, aktionen: b.aktionen, hinweis: b.hinweis, agy_anmeldung: agyAnm, agy_anmeldung_geprueft_am: agyZeit, kontingent, agy_modelle: agyModelle,
     debug: { container_quelle: quelle, laufende_status_eintraege: eigene.length, projekt: opt.project ?? null },
   };
 }

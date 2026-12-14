@@ -19,6 +19,8 @@ export { leseUiProduktSchalter } from './services/agent-profil-admin.js';
 export * from './services/cache-waechter.js';
 // P29-T15: gemeinsame Quelle der agy-Statusprobe (Daemon-Spawn-Check und API-Probe).
 export { AGY_STATUS_PFAD, AGY_STATUS_ARGS, AGY_STATUS_ENV, baueAgyStatusBefehl } from './services/agy-status.js';
+// P29-T27: Modellliste von Antigravity ('agy models', nur lesend).
+export { AGY_MODELLE_MAX, AGY_MODELLE_AUSGABE_MAX, baueAgyModelleBefehl, parseAgyModelle, type AgyModell } from './services/agy-modelle.js';
 // P29-T17: Kontingent je CLI (Parser, Vorlage, Schalter, Antwort-Baustein).
 export { CLI_KONTINGENT_FUNKTION, KONTINGENT_CACHE_MS, KONTINGENT_VERALTET_MS, KONTINGENT_ZEITLIMIT_MS, KONTINGENT_AUSGABE_MAX, CODEX_SITZUNGEN_VERZEICHNIS, leseCliKontingentSchalter, kontingentCacheGueltig, baueCodexKontingentBefehl, parseCodexKontingent, CLAUDE_USAGE_ARBEITSORDNER, baueClaudeKontingentBefehl, parseClaudeKontingent, claudeResetZuMs, claudeUsageAlsModMessung, claudeUsageFaellig, baueAgyKontingentBefehl, parseAgyKontingent, fensterLabel, resetEpochZuMs, baueKontingentAntwort } from './services/cli-kontingent.js';
 export type { KontingentStatus, KontingentFenster, KontingentEintrag, KontingentMeta, KontingentAntwort } from './services/cli-kontingent.js';

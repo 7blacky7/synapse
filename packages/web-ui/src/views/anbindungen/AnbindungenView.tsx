@@ -19,7 +19,8 @@ import { CliKatalogAbschnitt } from './CliKatalogAbschnitt';
 import { ContainerDialog } from './ContainerDialog';
 import { KontingentWoche } from './KontingentWoche';
 import { KontingentWochen } from './KontingentWochen';
-import type { KontingentAntwort } from './kontingent-logik';
+import { alterText, type KontingentAntwort } from './kontingent-logik';
+import { agyModelleHinweis, gruppiereAgyModelle, type AgyModelleAntwort } from './agy-modelle-logik';
 import { ApiDialog } from './ApiDialog';
 import { ModellListe } from './ModellListe';
 import { PREIS_HINWEIS, preisStatus } from './modell-liste-logik';
@@ -45,6 +46,8 @@ export function AnbindungenView({ project }: { project?: string }) {
   const [kontingent, setKontingent] = useState<KontingentAntwort | null>(null);
   /** P29-T26: Anmeldestatus von Antigravity aus demselben Stand (cli-container-zustand); null = noch nicht geladen, dann keine Zeile. */
   const [agyText, setAgyText] = useState<string | null>(null);
+  /** P29-T27: Modellliste von Antigravity aus demselben Stand (nur Anzeige als Chips, keine Freigabe). */
+  const [agyModelle, setAgyModelle] = useState<AgyModelleAntwort | null>(null);
 
   /**
    * P29-T23: Wochenlimit je CLI aus dem vorhandenen Stand (cli-container-zustand, Feld kontingent, dieselbe Quelle wie die Kontingent-Zeile im Container-Dialog).
@@ -56,9 +59,16 @@ export function AnbindungenView({ project }: { project?: string }) {
       const r = await ladeCliContainerZustand(project);
       setKontingent(r.antwort?.kontingent ?? null);
       setAgyText(r.antwort ? agyAnmeldungText(r.antwort.agy_anmeldung) : null);
-    } catch { setKontingent(null); setAgyText(null); }
+      setAgyModelle(r.antwort?.agy_modelle ?? null);
+    } catch { setKontingent(null); setAgyText(null); setAgyModelle(null); }
   }, [project]);
   useEffect(() => { void ladeKontingent(); }, [ladeKontingent]);
+  // P29-T27: laeuft die Lesung der Modellliste gerade im Hintergrund, einmal spaeter nachsehen (endet, sobald sie fertig oder fehlgeschlagen ist).
+  useEffect(() => {
+    if (agyModelle?.grund !== 'wird_gelesen') return undefined;
+    const t = window.setTimeout(() => void ladeKontingent(), 8000);
+    return () => window.clearTimeout(t);
+  }, [agyModelle, ladeKontingent]);
 
   const laden = useCallback(async () => {
     try {
@@ -231,7 +241,10 @@ export function AnbindungenView({ project }: { project?: string }) {
       {agyText !== null && <div className="an-anbieter" data-anbieter="antigravity">
         <span className="an-kuerzel" aria-hidden="true">AG</span>
         <div><strong>Antigravity</strong><small>{agyText}</small></div>
-        <div className="an-chips"><small>Die Modelle verwaltet die Antigravity-CLI selbst (Gemini sowie Claude und GPT).</small></div>
+        <div className="an-chips">
+          {gruppiereAgyModelle(agyModelle?.modelle ?? []).map((g) => <span key={g.name} className="an-chip-lesen" data-agy-modell={g.ids[0]} title={g.varianten.length ? 'Varianten: ' + g.varianten.join(' · ') : undefined}>{g.name}</span>)}
+          <small>{agyModelleHinweis(agyModelle, alterText)}</small>
+        </div>
         <div className="an-kosten"><span>Im Abo</span><small>keine Einzelabrechnung</small><KontingentWochen k={kontingent} runtime="agy" /></div>
         <span />
       </div>}

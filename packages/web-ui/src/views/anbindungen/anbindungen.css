@@ -64,6 +64,9 @@
 .anbindungen-page .an-chip.an{border-color:color-mix(in srgb,var(--success) 55%,var(--border));color:var(--text)}
 .anbindungen-page .an-chip.an::before{content:"";width:6px;height:6px;border-radius:50%;background:var(--success)}
 .anbindungen-page .an-chip:hover:not(:disabled){border-color:var(--accent)}
+/* P29-T27: Modell-Chips der Antigravity-Zeile, nur Anzeige (kein Klick, keine Freigabe); Theme-Variablen, hell und dunkel. */
+.anbindungen-page .an-chip-lesen{display:flex;align-items:center;height:26px;padding:0 9px;border:1px solid var(--border);background:var(--soft);color:var(--muted);font-size:11px;cursor:default}
+.anbindungen-page .an-chips>small{flex:1 0 100%}
 .anbindungen-page .an-kosten span{color:var(--muted);font-size:11px}
 .anbindungen-page .an-kosten b{color:var(--text)}
 /* P29-T23: Wochenlimit je CLI-Zeile. Mono, 1px-Hairline-Balken, nur Theme-Variablen (hell und dunkel); Fuellung Akzent, ab 80 % Warnton, ab 95 % Fehlerton. */
