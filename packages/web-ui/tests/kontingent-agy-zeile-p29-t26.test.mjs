@@ -42,7 +42,7 @@ ok(A.agyAnmeldungText('ja') === 'angemeldet' && A.agyAnmeldungText('nein') === '
 
 // D
 const view = lies('packages/web-ui/src/views/anbindungen/AnbindungenView.tsx');
-ok(view.includes('{agyText !== null && <div className="an-anbieter" data-anbieter="antigravity">') && view.includes('<KontingentWochen k={kontingent} runtime="agy" />'), 'P29-T26 D Zeile nur mit geladenem Stand, zeigt beide Wochenfenster');
+ok(view.includes('{agyText !== null && !stand.anbieter.some(') && view.includes('<KontingentWochen k={kontingent} runtime="agy" />'), 'P29-T26 D Zeile nur mit geladenem Stand, zeigt beide Wochenfenster');
 ok(view.includes('ladeCliContainerZustand(project)') && !view.includes('ladeCliContainerZustand(project, true)'), 'P29-T26 D weiter ohne neu (keine neue Messung)');
 const komp = lies('packages/web-ui/src/views/anbindungen/KontingentWochen.tsx').replace(/\/\*[\s\S]*?\*\//g, '').replace(/^import .*$/gm, '');
 ok(!/agent/i.test(komp), 'P29-T26 D kein sichtbarer Text mit „Agent“ in der Komponente');

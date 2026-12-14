@@ -7,7 +7,7 @@
  *   CLI        Modellliste aus dem Runtime-Container (P22-T61); ein Abo-Kontingent in Prozent ist nicht abrufbar.
  */
 import {
-  aktuellerApiKey, anthropicKopfzeilen, aktualisiereOpenRouterPreise, ladeOpenRouterKatalog, leseApiModelle, ANBINDUNG_CLI_ANBIETER,
+  aktuellerApiKey, anthropicKopfzeilen, aktualisiereOpenRouterPreise, ladeOpenRouterKatalog, leseApiModelle, ANBINDUNG_CLI_RUNTIMES,
   ladeVeniceModelle, aktualisiereVenicePreise, aktuellerVeniceKey,
   type AbgleichAnbieter, type AbgleichQuellen, type AbgleichKataloge, type AbgleichKatalogModell,
 } from '@synapse/core';
@@ -146,7 +146,8 @@ export async function pruefeAnbieter(o: AbgleichOptionen = {}, kataloge?: Abglei
     } catch (e) { return fehlschlag(z, e); }
   };
 
-  const cli = o.manager ? await Promise.all(ANBINDUNG_CLI_ANBIETER.map(async (rt): Promise<AbgleichAnbieter> => {
+  // P29-T28 (MUSS ahorn): nur CLIs mit eigenem Driver; agy hat keinen manager.driver und lieferte sonst taeglich eine Fehlerzeile.
+  const cli = o.manager ? await Promise.all(ANBINDUNG_CLI_RUNTIMES.map(async (rt): Promise<AbgleichAnbieter> => {
     const z = { ...leer(rt, 'cli'), hinweis: 'Abo: kein Kontingent in Prozent abrufbar.' };
     try {
       const s = await o.manager!.driver(rt).status();

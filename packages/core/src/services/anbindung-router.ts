@@ -164,6 +164,8 @@ export async function setzeRouter(
     const anbieter = typeof s.anbieter === 'string' ? s.anbieter : '';
     const modell = typeof s.modell === 'string' ? s.modell.trim() : '';
     if (!(istApi(anbieter) || istCli(anbieter))) fehler('anbieter_unbekannt', { anbieter });
+    // P29-T28 (Entscheidung Koordinator): agy-Stufen erst, wenn Spawn/Modellwechsel je agy-Modell live ist (C4).
+    if (anbieter === 'agy') fehler('router_agy_noch_nicht', { anbieter, hinweis: 'Antigravity kann noch keine Router-Stufe sein (Wechsel auf agy-Modelle folgt mit P29-T28 C4).' });
     if (!modell || modell.length > 200 || (istApi(anbieter) && !lage.preise.has(modell))) fehler('modell_unbekannt', { modell });
     if (!lage.frei(anbieter, modell)) fehler('modell_nicht_erlaubt', { modell, anbieter, hinweis: 'Nur freigeschaltete Modelle (Seite Anbindungen)' });
     if (gesehen.has(anbieter + '|' + modell)) fehler('kette_ungueltig', { doppelt: modell });

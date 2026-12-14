@@ -32,7 +32,7 @@ interface Stand {
   kosten: ApiKosten | null; budget: ApiBudgetStand | null; apiKey: ApiKeyStand | null; abgleich: AbgleichStand | null; anbieterBudgets: BudgetStandAnbieter | null;
 }
 
-const KUERZEL: Record<string, string> = { claude: 'CC', codex: 'CX', 'anthropic-api': 'AN', 'openrouter-api': 'OR', 'deepseek-api': 'DS', 'venice-api': 'VN' };
+const KUERZEL: Record<string, string> = { claude: 'CC', codex: 'CX', agy: 'AG', 'anthropic-api': 'AN', 'openrouter-api': 'OR', 'deepseek-api': 'DS', 'venice-api': 'VN' };
 const text = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
 export function AnbindungenView({ project }: { project?: string }) {
@@ -161,9 +161,10 @@ export function AnbindungenView({ project }: { project?: string }) {
         <div className="an-chips">
           <ModellListe anbieter={a} an={(m) => chipAn(m, stand.freigabenWirken)} busy={busy} umschalten={(m) => umschalten(a, m)} />
           {!a.modelle.length && <small>{a.grund_code ? 'Keine Modellliste: ' + a.grund_code.replace(/_/g, ' ') + '.' : 'Keine Modelle.'}</small>}
+          {a.id === 'agy' && <small>{agyModelleHinweis(agyModelle, alterText)}</small>}
         </div>
         <div className="an-kosten">
-          {a.art === 'cli' ? <><span>Im Abo</span><small>keine Einzelabrechnung</small>{(a.id === 'claude' || a.id === 'codex') && <KontingentWoche k={kontingent} runtime={a.id} />}</>
+          {a.art === 'cli' ? <><span>Im Abo</span><small>keine Einzelabrechnung</small>{(a.id === 'claude' || a.id === 'codex') && <KontingentWoche k={kontingent} runtime={a.id} />}{a.id === 'agy' && <KontingentWochen k={kontingent} runtime="agy" />}</>
             : <><span><b>{usdText(verbraucht)}</b> diesen Monat</span><small>{stand.budget?.gesetzt ? 'Budget ' + usdText(stand.budget.grenze_usd) + ' je ' + (stand.budget.zeitraum === 'tag' ? 'Tag' : stand.budget.zeitraum === 'woche' ? 'Woche' : 'Monat') + ' (alle APIs)' : 'kein Budget: keine kostenpflichtigen Aufrufe'}</small>{guthabenText(stand.abgleich, a.id) && <small className={guthabenText(stand.abgleich, a.id)?.warnung ? 'an-warnung' : undefined}>{guthabenText(stand.abgleich, a.id)?.text}</small>}
               {eigenes && <><span className={'an-balken ' + eigenes.stufe}><i style={{ width: Math.min(100, eigenes.prozent) + '%' }} /></span><small>{budgetZeileAnbieter(eigenes, wirksam)}</small></>}
               <button type="button" className="an-link" onClick={() => setDialog({ art: 'api', nur: a.id, name: a.name })}>Einstellungen</button>
@@ -238,7 +239,7 @@ export function AnbindungenView({ project }: { project?: string }) {
 
     <div className="an-abschnitt"><div><h2>Modelle in den CLI-Containern</h2><p>Kommen aus deinen Abos. Ein Klick auf ein Modell schaltet es frei oder sperrt es.</p></div></div>
     <div className="an-liste">{gruppe('cli').map(zeile)}
-      {agyText !== null && <div className="an-anbieter" data-anbieter="antigravity">
+      {agyText !== null && !stand.anbieter.some((x) => x.id === 'agy') && <div className="an-anbieter" data-anbieter="antigravity">
         <span className="an-kuerzel" aria-hidden="true">AG</span>
         <div><strong>Antigravity</strong><small>{agyText}</small></div>
         <div className="an-chips">

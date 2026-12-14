@@ -14,7 +14,7 @@
  */
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import {
-  ANBINDUNG_CLI_ANBIETER, ANBINDUNG_API_ANBIETER, ANBINDUNG_ALLE_MODELLE, ANBINDUNGEN_SEITE_FUNKTION, ANBINDUNGEN_CONTAINER_ANSICHT_FUNKTION, leseAssetPaket, setzeAssetPaket,
+  ANBINDUNG_CLI_ANBIETER, ANBINDUNG_CLI_RUNTIMES, AGY_MODELL_PRAEFIX, ANBINDUNG_API_ANBIETER, ANBINDUNG_ALLE_MODELLE, ANBINDUNGEN_SEITE_FUNKTION, ANBINDUNGEN_CONTAINER_ANSICHT_FUNKTION, leseAssetPaket, setzeAssetPaket,
   leseAnbindungSchalter, leseAnbindungZeilen, bewerteAnbindung, setzeAnbindungFreigabe, setzeAnbindungModellpreis, pruefeAnbindungRecht, type AnbindungAkteur,
   leseApiModelle, leseApiBudget, synapseModellId, getPool, WRAPPER_ZIEL_SQL, maskiereShellAntwort, ProfilVerwaltungFehler,
   leseAbgleichStand, leseAbgleichSchalter, fuehreAbgleichAus, abgleichTakt, ANBINDUNGEN_ABGLEICH_FUNKTION, registriereWorker, workerPausiert, meldeWorkerArbeit,
@@ -32,8 +32,11 @@ import { runtimeZugriff } from '../services/agent-runtime/container-zugriff.js';
 import { leseRuntimeOrt } from '../services/agent-runtime/knoten-zugriff.js';
 import { apiAnbieterStand } from '../services/api-agent-auswahl.js';
 import { fuehreKatalogAktionAus } from '../services/agent-runtime/cli-katalog-ausfuehrung.js';
+import { leseAgyModelleStand } from '../services/agent-runtime/cli-agy-modelle.js';
+import { leseAgyAnmeldungStand } from '../services/agent-runtime/cli-container-zustand.js';
 
-type CliRuntime = (typeof ANBINDUNG_CLI_ANBIETER)[number];
+// P29-T30: CliRuntime = CLIs mit eigenem Driver/Status im Manager (claude, codex); Antigravity (agy) ist Anbieter, aber keine Runtime.
+type CliRuntime = (typeof ANBINDUNG_CLI_RUNTIMES)[number];
 export interface AnbindungenDeps {
   manager: ReturnType<typeof getAgentRuntimeManager>;
   akteur: (request: FastifyRequest) => Promise<AnbindungAkteur | null>;
@@ -58,7 +61,7 @@ export const ABHILFE: Record<string, string> = {
 };
 
 function cliRuntime(wert: string): CliRuntime {
-  if (!(ANBINDUNG_CLI_ANBIETER as readonly string[]).includes(wert)) throw new ProfilVerwaltungFehler('runtime_ungueltig', { erlaubt: [...ANBINDUNG_CLI_ANBIETER] });
+  if (!(ANBINDUNG_CLI_RUNTIMES as readonly string[]).includes(wert)) throw new ProfilVerwaltungFehler('runtime_ungueltig', { erlaubt: [...ANBINDUNG_CLI_RUNTIMES] });
   return wert as CliRuntime;
 }
 
@@ -228,7 +231,7 @@ export async function anbindungenRoutes(fastify: FastifyInstance, deps: Anbindun
       const zeile = (grund: string | null) => ({ waehlbar: !grund, grund_code: grund, abhilfe: grund ? ABHILFE[grund] ?? null : null });
       const { anbieter: nurAnbieter, q, filter, limit, offset = 0 } = request.query;
       const suchwoerter = q?.trim().toLowerCase().split(/\s+/).filter(Boolean) ?? [];
-      const cli = await Promise.all(ANBINDUNG_CLI_ANBIETER.filter(rt => !nurAnbieter || nurAnbieter === rt).map(async (rt) => {
+      const cli = await Promise.all(ANBINDUNG_CLI_RUNTIMES.filter(rt => !nurAnbieter || nurAnbieter === rt).map(async (rt) => {
         const d = manager.driver(rt);
         const s = statuses.find((x) => x.runtime === rt);
         const grund = !s || !s.configured ? 'nicht_konfiguriert' : !s.installed ? 'cli_nicht_installiert'
@@ -244,6 +247,20 @@ export async function anbindungenRoutes(fastify: FastifyInstance, deps: Anbindun
           }),
         };
       }));
+      // P29-T30 (C2): Antigravity ist Anbieter ohne Driver. Anmeldung und Modellliste kommen aus dem Speicher der Zustandsroute (agy login --status, agy models; hier nur gelesen,
+      // keine Probe); die Freigabe je Modell wird wie bei den anderen mit dem Schluessel agy/<id> bewertet; Preise gibt es nicht (Abo-CLI).
+      const agyAnm = leseAgyAnmeldungStand();
+      const agyStand = leseAgyModelleStand();
+      const agyAnmeldung = agyAnm === 'ja' ? 'authenticated' : agyAnm === 'nein' ? 'not_authenticated' : 'unknown';
+      const agyGrund = agyAnmeldung === 'not_authenticated' ? 'nicht_angemeldet' : agyStand.modelle.length ? null : 'keine_modelle';
+      const agyListe = !nurAnbieter || nurAnbieter === 'agy' ? [{
+        id: 'agy', art: 'cli' as const, name: 'Antigravity', eintrag: anbieterAn('agy'), anmeldung: agyAnmeldung, grund_code: agyGrund, stand: agyStand.gelesen_am,
+        modelle: agyStand.modelle.map((m) => {
+          const modell = AGY_MODELL_PRAEFIX + m.id;
+          const f = bewerte('agy', modell, true);
+          return { modell, name: m.name, kontext: null, preis_ein: null, preis_aus: null, ...f, ...zeile(f.frei ? null : 'gesperrt') };
+        }),
+      }] : [];
       const api = ANBINDUNG_API_ANBIETER.filter(a => !nurAnbieter || nurAnbieter === a).map((anbieter) => {
         const z = zugang[anbieter] as { vorhanden: boolean; quelle: string | null; schalter_aktiv?: boolean };
         return {
@@ -259,7 +276,7 @@ export async function anbindungenRoutes(fastify: FastifyInstance, deps: Anbindun
           }),
         };
       });
-      const anbieter = [...cli, ...api].map(a => {
+      const anbieter = [...cli, ...agyListe, ...api].map(a => {
         const modelle = a.modelle.filter(m => {
           const suchtext = (m.modell + ' ' + m.name).toLowerCase();
           if (!suchwoerter.every(wort => suchtext.includes(wort))) return false;
@@ -323,7 +340,7 @@ export async function anbindungenRoutes(fastify: FastifyInstance, deps: Anbindun
     try {
       await recht(request);
       const statuses = await manager.listStatuses();
-      const cli = await Promise.all(ANBINDUNG_CLI_ANBIETER.map(async (rt) => {
+      const cli = await Promise.all(ANBINDUNG_CLI_RUNTIMES.map(async (rt) => {
         const s = statuses.find((x) => x.runtime === rt);
         const d = manager.driver(rt);
         const ort = await leseRuntimeOrt(rt).catch(() => null);

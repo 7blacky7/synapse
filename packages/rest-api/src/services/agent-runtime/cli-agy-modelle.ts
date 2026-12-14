@@ -31,6 +31,10 @@ let laeuft: Promise<void> | null = null;
 let letzterVersuchMs: number | null = null;
 let letzterGrund: string | null = null;
 let letztesDebug: AgyModelleAntwort['debug'] = null;
+/** P29-T30 (C2): gespeicherte Modellliste nur LESEN (kein Exec, keine Probe) fuer die Anbieterzeile Antigravity unter /api/anbindungen/modelle. */
+export function leseAgyModelleStand(): { modelle: AgyModell[]; gelesen_am: string | null } {
+  return { modelle: stand?.modelle ?? [], gelesen_am: stand ? new Date(stand.zeit).toISOString() : null };
+}
 /** Nur fuer Tests. */
 export function leereAgyModelleStand(): void { stand = null; laeuft = null; letzterVersuchMs = null; letzterGrund = null; letztesDebug = null; }
 

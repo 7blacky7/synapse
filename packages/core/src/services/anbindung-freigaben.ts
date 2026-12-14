@@ -19,7 +19,15 @@ import { leseProfilProduktSchalter } from './agent-profil-schalter.js';
 export const ANBINDUNGEN_FREIGABEN_FUNKTION = 'anbindungen_freigaben' as const;
 /** Seite „Anbindungen“ samt Container-Aktionen (Neustart, Logs), global, Standard AUS. */
 export const ANBINDUNGEN_SEITE_FUNKTION = 'anbindungen_seite' as const;
-export const ANBINDUNG_CLI_ANBIETER = ['claude', 'codex'] as const;
+// P29-T28 C1: agy (Antigravity) ist dritte Abo-CLI. Sie hat KEINE eigene Runtime (laeuft als cli_id 'agy' im gemeinsamen Container),
+// deshalb getrennt: ANBINDUNG_CLI_RUNTIMES = CLIs mit eigenem Driver/Status im Manager. Aufrufer mit manager.driver(rt) duerfen nur diese nutzen
+// (rest-api routes/anbindungen.ts filtert agy selbst heraus, C2 linde).
+export const ANBINDUNG_CLI_ANBIETER = ['claude', 'codex', 'agy'] as const;
+export const ANBINDUNG_CLI_RUNTIMES = ['claude', 'codex'] as const;
+/** Praefix der agy-Modelle in Freigaben und Modellwahl: 'agy/<id>' mit der nackten id aus 'agy models' (wie 'codex/<slug>'). */
+export const AGY_MODELL_PRAEFIX = 'agy/';
+/** Gueltiger agy-Freigabeschluessel: agy/ + id aus a-z0-9 . _ - (bis 80 Zeichen), wie der Parser in core agy-modelle.ts. */
+export const AGY_MODELL_SCHLUESSEL = /^agy\/[a-z0-9._-]{1,80}$/;
 export const ANBINDUNG_API_ANBIETER = ['anthropic-api', 'openrouter-api', 'deepseek-api', 'venice-api'] as const;
 export const ANBINDUNG_ALLE_MODELLE = '*';
 
@@ -72,13 +80,15 @@ export async function apiAnbindungStand(
 
 /** Modell-Schluessel einer CLI wie in der Modellwahl (codex: 'codex/<slug>'). */
 export function cliModellSchluessel(runtime: string, modell: string): string {
+  if (runtime === 'agy') return modell.startsWith(AGY_MODELL_PRAEFIX) ? modell : AGY_MODELL_PRAEFIX + modell;
   return runtime === 'codex' && !modell.startsWith('codex/') ? 'codex/' + modell : modell;
 }
 
 /** P30-T7: Wechsel auf ein gesperrtes CLI-Modell abweisen. Ohne runtime entscheidet das Praefix; Schalter AUS = keine Pruefung. */
 export async function pruefeCliAnbindung(runtime: unknown, modell: unknown): Promise<void> {
   if (typeof modell !== 'string' || !modell) return;
-  const rt = typeof runtime === 'string' && runtime ? runtime : modell.startsWith('codex/') ? 'codex' : 'claude';
+  // P29-T28: 'agy/<id>' bzw. runtime 'agy' (cli_id) prueft gegen den Anbieter agy.
+  const rt = modell.startsWith(AGY_MODELL_PRAEFIX) ? 'agy' : typeof runtime === 'string' && runtime ? runtime : modell.startsWith('codex/') ? 'codex' : 'claude';
   if (!(ANBINDUNG_CLI_ANBIETER as readonly string[]).includes(rt) || !(await leseAnbindungSchalter()).aktiv) return;
   const b = bewerteAnbindung(await leseAnbindungZeilen(), rt, cliModellSchluessel(rt, modell), true);
   if (!b.frei) fehler('modell_nicht_erlaubt', { modell, runtime: rt, anbindung_quelle: b.quelle, hinweis: 'Nicht freigeschaltet: User oder Koordinator geben es unter Anbindungen frei.' });
@@ -145,6 +155,8 @@ export async function setzeAnbindungFreigabe(
   if (!erlaubt.includes(anbieter)) fehler('anbieter_unbekannt', { anbieter, erlaubt });
   const modell = e.modell === null || e.modell === undefined ? ANBINDUNG_ALLE_MODELLE : typeof e.modell === 'string' ? e.modell.trim() : '';
   if (!modell || modell.length > 200) fehler('modell_unbekannt', { modell: e.modell });
+  // P29-T28: agy-Modelle nur als agy/<id> (Anbieter-Ebene weiter mit modell null bzw. '*').
+  if (anbieter === 'agy' && modell !== ANBINDUNG_ALLE_MODELLE && !AGY_MODELL_SCHLUESSEL.test(modell)) fehler('modell_unbekannt', { modell, anbieter, erwartet: 'agy/<id>' });
   if (e.frei !== null && typeof e.frei !== 'boolean') fehler('frei_ungueltig', { erlaubt: [true, false, null] });
   const frei = e.frei as boolean | null;
   const grund = pflichtText(e.grund, 'grund_fehlt');
