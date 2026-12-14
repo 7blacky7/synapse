@@ -136,7 +136,11 @@ export async function verbindeAgy(kind: Kanal, cwd: string, zugang: SynapseZugan
     turn = { text: '', ping };
     try {
       const ende = await frage('session/prompt', { sessionId, prompt: [{ type: 'text', text }] });
-      if (ende.stopReason !== 'end_turn' || !turn.text.trim()) throw new Error('agy_acp_turn_unvollstaendig');
+      // Befund b4e0f25d: Grund mitgeben (nur Code, kein Inhalt), sonst ist der Abbruch im Container nicht diagnostizierbar.
+      if (ende.stopReason !== 'end_turn' || !turn.text.trim()) {
+        const grund = ende.stopReason !== 'end_turn' ? String(ende.stopReason ?? 'ohne').toLowerCase().replace(/[^a-z_]/g, '_').slice(0, 40) : 'leer';
+        throw new Error('agy_acp_turn_unvollstaendig_' + grund);
+      }
       return turn.text;
     } catch (e) { stop(); throw e; }
     finally { turn = undefined; }

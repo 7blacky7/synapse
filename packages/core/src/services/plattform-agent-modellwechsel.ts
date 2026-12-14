@@ -585,6 +585,17 @@ async function fuehreWechselAus(w: { z: Awaited<ReturnType<typeof ladeSteuerZiel
   // P22-T326 F2 (Schalter modellwechsel_rezept_erzeugen): ein extern laufender Lauf (PC-CLI, Desktop, chatgpt.com) wird nicht mehr
   // stillschweigend abgeloest. Ohne uebernahme_bestaetigt:true -> externer_lauf_aktiv (nichts gestoppt, nichts gestartet).
   let extern: ReturnType<typeof externerLaufAktiv> = null;
+  // User 14.12.2026 (Thought 53f9d265): Laeuft der Agent lokal in einer CLI (aktiver Lauf ohne Plattform-Wrapper, z. B. Claude Code
+  // auf dem Desktop), ist KEIN Modellwechsel erlaubt - unabhaengig vom Rezept-Schalter und ohne Uebernahme. Sonst startete der Wechsel
+  // eine zweite Instanz im Container und ueberschrieb das Modell (Audit 5010/5011). Nur Laeufe auf der Plattform sind wechselbar.
+  if (!laeuft) {
+    const lokal = externerLaufAktiv(await leseAktivenLauf(z.identity_id), laeuft, Date.now(), grenzen.veraltet_ms);
+    if (lokal) {
+      return { success: false, error: 'modellwechsel_lokale_cli', identity_id: z.identity_id, agent: z.agent_id, project: z.project, modell, runtime, effort, extern: lokal,
+        hinweis: 'Dieser Agent laeuft lokal in einer CLI (' + lokal.herkunftsort + '). Das Modell kann nur dort gewechselt werden; erst wenn er auf der Synapse-Plattform laeuft, ist der Wechsel hier moeglich.',
+        debug: { schalter: PLATTFORM_MODELLWECHSEL_FUNKTION, ...debugRezept, ort: z.ort, wrapper_status: z.wrapper?.status ?? null, frist_ms: grenzen.veraltet_ms, grenzen_quelle: grenzen.quelle } };
+    }
+  }
   if (rezeptAn && !laeuft) {
     extern = externerLaufAktiv(await leseAktivenLauf(z.identity_id), laeuft, Date.now(), grenzen.veraltet_ms);
     if (extern && !w.uebernahme) {

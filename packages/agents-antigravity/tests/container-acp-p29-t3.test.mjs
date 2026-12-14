@@ -73,7 +73,7 @@ test(ort + ' · zwei Wrapper mit Folgeturns und eigener Session', async t => {
 
 for (const [fall, erwartet] of Object.entries({
   'kein-http': 'agy_acp_http_fehlt', fremd: 'agy_acp_fremde_sitzung', ende: 'agy_acp_beendet',
-  rpc: 'agy_acp_antwortfehler', kaputt: 'agy_acp_protokoll', abbruch: 'agy_acp_turn_unvollstaendig',
+  rpc: 'agy_acp_antwortfehler', kaputt: 'agy_acp_protokoll', abbruch: 'agy_acp_turn_unvollstaendig_cancelled',
 })) {
   test(ort + ' · ' + fall + ' beendet Kanal ohne Weitergabe von Diagnosen', async () => {
     const a = attrappe('A', fall);
