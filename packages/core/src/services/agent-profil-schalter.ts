@@ -832,6 +832,8 @@ export const STANDARD_AKTIVE_PROJEKTE_AUSNAHMEN: Readonly<Record<string, string>
   mod_inbox: 'weckt interaktive Claude-Code-Sitzungen ueber eine installierte Mod', mod_inbox_vorpruefung: 'wirkt nur mit mod_inbox',
   asset_tombstone_zustellung: 'Tombstones an PCs = lokales Loeschen', asset_pc_zustellung: 'schreibt Share-Dateien in Projektordner',
   asset_transfer_generisch: 'Transferlast aller Projekt-Assets ohne Inspector', anker_umrechnung: 'rechnet Plan-Zeilenangaben still um',
+  // P32-T16 Live-Abnahme: blender_bruecke stand in NUR_AUSDRUECKLICH, galt aber ueber den Katalog-Standard in jedem aktiven Projekt als EIN ('vorher true').
+  blender_bruecke: 'startet Blender-Container (CPU/Speicher) je Auftrag, nur ausdruecklich je Projekt/global',
   // Koordinator 08.11.2026: agenten_ausweis, mehrprojekt, main_agentenverwaltung, kontingent_delegiert sind KEINE Ausnahme (User will
   // Ausweis und Visum in allen Projekten; Kontingent kostet nur mit container_agenten_max > 0 und User-Auftrag).
 };

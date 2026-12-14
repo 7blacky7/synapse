@@ -76,6 +76,9 @@ try {
     'asset_tombstone_zustellung', 'asset_pc_zustellung', 'asset_transfer_generisch', 'anker_umrechnung'];
   ok(NEU_AUSNAHMEN.every(f => S.PROFIL_PRODUKT_FUNKTIONEN.includes(f) && !k(f).standard_aktive_projekte && typeof k(f).ausnahme_grund === 'string' && k(f).ausnahme_grund.length > 5),
     'P22-T311 A Befund 08c5c214: zehn Schalter bleiben Ausnahme mit Grund (agent-profil-schalter.ts STANDARD_AKTIVE_PROJEKTE_AUSNAHMEN)', NEU_AUSNAHMEN.map(k));
+  // P32-T16 (Befund ba63f568, Plan 39048): blender_bruecke war ueber den Standard in aktiven Projekten EIN; jetzt Ausnahme mit Grund.
+  ok(!k('blender_bruecke').standard_aktive_projekte && typeof k('blender_bruecke').ausnahme_grund === 'string' && k('blender_bruecke').ausnahme_grund.length > 5,
+    'P32-T16 A blender_bruecke ist Ausnahme mit Grund (nur ausdruecklich)', k('blender_bruecke'));
   ok(S.schalterKatalog().length === S.PROFIL_PRODUKT_FUNKTIONEN.length, 'P22-T311 A schalterKatalog deckt alle Produkt-Schalter ab');
 
   // B Mechanik AUS = Bestand
@@ -88,7 +91,8 @@ try {
   ok(s.aktiv === true && s.quelle === 'standard' && s.wert_quelle === 'standard_aktives_projekt' && s.standard_aktive_projekte?.projekt_aktiv === true,
     'P22-T311 C/SOLL 1+5 aktives Projekt: freigegebener Schalter EIN, Quelle standard_aktives_projekt', s);
   ok((await lies('coedit_ohne_gate')).aktiv === false, 'P22-T311 C Ausnahme bleibt AUS im aktiven Projekt');
-  for (const funktion of ['cli_container_gemeinsam', 'anbindungen_modellimport', 'shell_build_sperre']) {
+  // P32-T16: blender_bruecke ohne Zeile im aktiven Projekt AUS, mit Projektzeile EIN (wert_quelle projekt), im anderen Projekt AUS.
+  for (const funktion of ['cli_container_gemeinsam', 'anbindungen_modellimport', 'shell_build_sperre', 'blender_bruecke']) {
     const standard = await lies(funktion);
     ok(S.NUR_AUSDRUECKLICH.includes(funktion) && !standard.aktiv && standard.wert_quelle === 'standard',
       `P22-T311 C ${funktion} bleibt ohne Freigabe AUS`, standard);
