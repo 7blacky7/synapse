@@ -148,6 +148,27 @@ export function kontingentWoche(k: KontingentAntwort | null | undefined, runtime
 }
 
 /**
+ * P29-T26: ALLE Wochenfenster (ab 7 Tagen) einer CLI in der gelieferten Reihenfolge, mit dem Namen des Fensters (Antigravity: 'Woche (Gemini)' und
+ * 'Woche (Claude/GPT)', so liefert core die Namen). Dieselben Regeln wie kontingentWoche: nur gemessener oder veralteter Stand, nichts geschaetzt; sonst leere Liste.
+ */
+export interface KontingentWocheEintrag { label: string; prozent: number; prozentText: string; ton: KontingentTon; resetText: string | null; ariaText: string; meta: string }
+export function kontingentWochen(k: KontingentAntwort | null | undefined, runtime: KontingentRuntime, jetzt: number = Date.now()): KontingentWocheEintrag[] {
+  if (!k || k.status !== 'aktiv') return [];
+  const e = k[runtime];
+  if (!e || (e.status !== 'gemessen' && e.status !== 'veraltet')) return [];
+  const veraltet = e.status === 'veraltet';
+  return e.fenster.filter((x) => x.fenster_minuten >= WOCHE_MINUTEN).map((f) => {
+    const basis = fensterTon(f);
+    return {
+      label: f.label, prozent: f.prozent, prozentText: prozentText(f.prozent), ton: veraltet && basis !== 'fehler' ? 'warn' : basis,
+      resetText: f.reset_am ? (f.abgelaufen ? 'inzwischen zurückgesetzt' : 'Reset ' + resetKurz(f.reset_am, jetzt)) : null,
+      ariaText: f.label + ': ' + prozentText(f.prozent) + ' verbraucht',
+      meta: anbieterName[runtime] + ' · Stand ' + alterText(e.gemessen_am, jetzt) + (veraltet ? ' · veraltet' : ''),
+    };
+  });
+}
+
+/**
  * Debug-Hinweis NUR dort, wo die Anzeige sonst unsichtbar bleibt: Schalter AUS (fuer das Projekt der Anfrage) oder Feld fehlt (aelterer Server).
  * Bei AN steht der Stand schon unter der Codex-Zeile (kontingentDebugText), dann leer. `projekt` = Projekt, mit dem die Route den Schalter las.
  */

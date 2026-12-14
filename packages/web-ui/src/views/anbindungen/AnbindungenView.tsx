@@ -11,13 +11,14 @@ import { ApiKeyFeld } from '../../components/ApiKeyFeld';
 import type { ApiBudgetStand, ApiKeyStand } from '../../components/api-budget-logik';
 import { ladeAbgleich, ladeApiStand, ladeCliContainerZustand, ladeContainer, ladeKosten, ladeLogs, ladeModelle, sendeApiKey, setzeFreigabe, starteAbgleich, starteNeu, ladeBudgets, setzeBudget, setzeSchwelle } from '../../api/anbindungen';
 import {
-  anbieterKosten, anmeldungText, chipAn, dauerText, eingerichtet, gruppiereKarten, kennzahlen, kontextText, rechnerText, speicherAnteil, speicherText,
+  anbieterKosten, agyAnmeldungText, anmeldungText, chipAn, dauerText, eingerichtet, gruppiereKarten, kennzahlen, kontextText, rechnerText, speicherAnteil, speicherText,
   startartText, statusText, usdText, abgleichHinweise, guthabenText, schwelleEingabe, aenderungText, zeitText, budgetEingabe, budgetZeileAnbieter, type AbgleichStand, type BudgetStandAnbieter, type AnbindungAnbieter, type AnbindungContainer, type AnbindungModell, type ApiKosten,
 } from './anbindungen-logik';
 import { VeniceKeyFeld } from './VeniceKeyFeld';
 import { CliKatalogAbschnitt } from './CliKatalogAbschnitt';
 import { ContainerDialog } from './ContainerDialog';
 import { KontingentWoche } from './KontingentWoche';
+import { KontingentWochen } from './KontingentWochen';
 import type { KontingentAntwort } from './kontingent-logik';
 import { ApiDialog } from './ApiDialog';
 import { ModellListe } from './ModellListe';
@@ -42,6 +43,8 @@ export function AnbindungenView({ project }: { project?: string }) {
   const [preise, setPreise] = useState<Record<string, boolean>>({});
   const [preiseAlle, setPreiseAlle] = useState<Record<string, boolean>>({});
   const [kontingent, setKontingent] = useState<KontingentAntwort | null>(null);
+  /** P29-T26: Anmeldestatus von Antigravity aus demselben Stand (cli-container-zustand); null = noch nicht geladen, dann keine Zeile. */
+  const [agyText, setAgyText] = useState<string | null>(null);
 
   /**
    * P29-T23: Wochenlimit je CLI aus dem vorhandenen Stand (cli-container-zustand, Feld kontingent, dieselbe Quelle wie die Kontingent-Zeile im Container-Dialog).
@@ -52,7 +55,8 @@ export function AnbindungenView({ project }: { project?: string }) {
     try {
       const r = await ladeCliContainerZustand(project);
       setKontingent(r.antwort?.kontingent ?? null);
-    } catch { setKontingent(null); }
+      setAgyText(r.antwort ? agyAnmeldungText(r.antwort.agy_anmeldung) : null);
+    } catch { setKontingent(null); setAgyText(null); }
   }, [project]);
   useEffect(() => { void ladeKontingent(); }, [ladeKontingent]);
 
@@ -223,7 +227,15 @@ export function AnbindungenView({ project }: { project?: string }) {
       <button type="button" className="secondary-action" onClick={() => setDialog({ art: 'container' })}>+ Container hinzufügen</button></div>}
 
     <div className="an-abschnitt"><div><h2>Modelle in den CLI-Containern</h2><p>Kommen aus deinen Abos. Ein Klick auf ein Modell schaltet es frei oder sperrt es.</p></div></div>
-    <div className="an-liste">{gruppe('cli').map(zeile)}</div>
+    <div className="an-liste">{gruppe('cli').map(zeile)}
+      {agyText !== null && <div className="an-anbieter" data-anbieter="antigravity">
+        <span className="an-kuerzel" aria-hidden="true">AG</span>
+        <div><strong>Antigravity</strong><small>{agyText}</small></div>
+        <div className="an-chips"><small>Die Modelle verwaltet die Antigravity-CLI selbst (Gemini sowie Claude und GPT).</small></div>
+        <div className="an-kosten"><span>Im Abo</span><small>keine Einzelabrechnung</small><KontingentWochen k={kontingent} runtime="agy" /></div>
+        <span />
+      </div>}
+    </div>
     <div className="an-abschnitt"><div><h2>APIs</h2><p>Anbieter mit Schlüssel. Sie laufen über die Synapse-API.</p></div><button type="button" className="secondary-action" onClick={() => setDialog({ art: 'api' })}>+ API hinzufügen</button></div>
     <div className="an-liste">{gruppe('api').map(zeile)}</div>
     <CliKatalogAbschnitt />

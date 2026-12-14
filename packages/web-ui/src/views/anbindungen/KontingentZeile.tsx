@@ -16,7 +16,7 @@ export function KontingentZeile({ k, runtime, debug }: { k: KontingentAntwort | 
         <i style={{ width: Math.max(0, Math.min(100, f.prozent)) + '%' }} />
       </span>
       <b className="cd2-k-prozent">{f.prozentText}</b>
-      {f.resetText && <small title={'Zeitzone: ' + zeitzoneText()}>{f.resetText}</small>}
+      {f.resetText && <small title={zeitzoneText() ? 'Zeitzone: ' + zeitzoneText() : undefined}>{f.resetText}</small>}
     </span>)}
     {a.tagText && <small className="cd2-k-leer">{a.tagText}</small>}
     {a.hinweis && <small className="cd2-k-leer">{a.hinweis}</small>}

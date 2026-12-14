@@ -40,6 +40,8 @@ export const speicherAnteil = (belegt: number | null, grenze: number | null): nu
 const STATUS: Record<string, string> = { running: 'läuft', stopped: 'gestoppt', created: 'angelegt', not_created: 'nicht eingerichtet', error: 'Fehler' };
 export const statusText = (s: string): string => STATUS[s] ?? s;
 export const anmeldungText = (s: string): string => (s === 'authenticated' ? 'angemeldet' : s === 'not_authenticated' ? 'nicht angemeldet' : 'nicht geprüft');
+/** P29-T26: Anmeldestatus von Antigravity (Feld agy_anmeldung aus cli-container-zustand); fehlendes Feld = nicht geprueft. */
+export const agyAnmeldungText = (a: string | null | undefined): string => (a === 'ja' ? 'angemeldet' : a === 'nein' ? 'nicht angemeldet' : a === 'binary_fehlt' ? 'nicht installiert' : 'nicht geprüft');
 export const rechnerText = (c: AnbindungContainer): string => (c.ort === 'knoten' ? 'Tray-Knoten ' + (c.rechner ?? 'unbekannt') : 'Server');
 export const startartText = (c: AnbindungContainer): string =>
   c.art === 'api' ? 'Teil der Synapse-API' : c.ort === 'knoten' ? 'Docker über den Tray' : 'Docker auf dem Server';
