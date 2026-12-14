@@ -133,6 +133,11 @@ const QUITTUNG_PARAMETER = {
   description: 'quittieren: Quittungs-IDs zugestellter Nachrichten (q-<n>, String oder Liste bis 100); get: eine Quittungs-ID abrufen.',
   oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 100 }],
 };
+/** User 14.12.2026: Wecken per cc-send statt Mod. Die Sitzung nennt bei chat(anmelden) ihre cc-send-PID (SessionStart-Hook '[cc-wrap] ... cc-send <PID>') und den Rechner. */
+const CC_SEND_PARAMETER = {
+  cc_send_pid: { type: 'number', description: 'anmelden: eigene cc-send-PID (aus dem SessionStart-Hook "cc-send <PID>"). Dann weckt Synapse dich bei PN/@Name per cc-send statt ueber die Mod.' },
+  cc_send_host: { type: 'string', description: 'anmelden: Rechnername zu cc_send_pid (Ausgabe von hostname).' },
+};
 /** Nur Schemas erweitern; die ausgeschaltete Fachlogik bleibt unveraendert. */
 export function ergaenzeAgentTokenParameter(defs: Array<{ name?: string; inputSchema?: { properties?: Record<string, unknown> } }>): void {
   for (const d of defs) {
@@ -145,7 +150,24 @@ export function ergaenzeAgentTokenParameter(defs: Array<{ name?: string; inputSc
     if (action?.enum && !action.enum.includes('quittieren')) action.enum.push('quittieren');
     const chatProps = d.name === 'chat' ? d.inputSchema?.properties : undefined;
     if (chatProps && !('quittung' in chatProps)) chatProps.quittung = structuredClone(QUITTUNG_PARAMETER);
+    if (chatProps && !('cc_send_pid' in chatProps)) Object.assign(chatProps, structuredClone(CC_SEND_PARAMETER));
   }
+}
+
+/** cc-send-Ziel der Sitzung am Ausweis merken (startrezept.cc_send); ohne PID wird ein altes Ziel geloescht (neue Sitzung). Wirft nie. */
+async function merkeCcSend(identityId: string, laufId: string | null | undefined, args: Record<string, unknown>): Promise<void> {
+  try {
+    const pid = Number(args.cc_send_pid);
+    const host = typeof args.cc_send_host === 'string' ? args.cc_send_host.trim() : '';
+    const { getPool } = await import('../db/client.js');
+    if (Number.isSafeInteger(pid) && pid > 1 && /^[A-Za-z0-9._-]{1,128}$/.test(host)) {
+      await getPool().query("UPDATE agent_identitaeten SET startrezept = jsonb_set(COALESCE(startrezept,'{}'::jsonb), '{cc_send}', $2::jsonb) WHERE id=$1",
+        [identityId, JSON.stringify({ pid, host, lauf_id: laufId ?? null, am: new Date().toISOString() })]);
+    } else {
+      await getPool().query("UPDATE agent_identitaeten SET startrezept = startrezept - 'cc_send' WHERE id=$1 AND startrezept ? 'cc_send'", [identityId]);
+    }
+  } catch (err) { console.warn('[cc-send] Ziel nicht gespeichert:', (err as Error).message); }
+  delete args.cc_send_pid; delete args.cc_send_host;
 }
 /** P22-T27/T28 (S2): NUR in einer tools/list-Antwort auf eine Anfrage MIT Ausweis und bei wirksamem Ausweis-Kern ist project nicht Pflicht
  * (Serverseitig wird ein Aufruf mit token ohne project immer angenommen, das Projekt kommt aus dem Ausweis). Ohne Ausweis bleibt das Schema wie t110.
@@ -757,6 +779,7 @@ async function bereiteAgentToolAufrufVorKern(
     // W12-B (P22-T25, V5): aktiven Lauf + Identitaets-Sitzung sichern (erster Token-Aufruf ohne anmelden -> 'implizit',
     // Legacy-Ursprung -> 'uebernahme' mit Bruecke). Nur bei wirksamem Ausweis-Kern; Fehler lassen den Aufruf unberuehrt.
     await sichereLaufFuerAufruf(p, anmeldung ? 'anmelden' : null);
+    if (tool === 'chat' && action === 'anmelden') await merkeCcSend(p.identitaet.id, p.lauf_id, args);
     basis.principal = p;
     const angabeHinweis = ausweisAngabeHinweis(p, selbst);
     if (angabeHinweis) basis.angabe_hinweis = angabeHinweis;

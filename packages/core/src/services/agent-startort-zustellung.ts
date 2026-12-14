@@ -55,7 +55,7 @@ function zielFuer(start_ort: string | null, start_ziel: string | null): { target
   return null;
 }
 
-interface Kandidat { id: string; project: string; agent_id: string; start_ort: string; start_ziel: string | null }
+interface Kandidat { id: string; project: string; agent_id: string; start_ort: string | null; start_ziel: string | null; cc_pid: number | null; cc_host: string | null }
 
 /** Ein Takt. Wirft nie; wartet auf alle gestarteten Zustellungen (Aufrufer startet ihn ohne await). */
 export async function fuehreStartOrtZustellungenAus(jetzt = Date.now()): Promise<StartOrtZustellStand | null> {
@@ -64,23 +64,29 @@ export async function fuehreStartOrtZustellungenAus(jetzt = Date.now()): Promise
   letzterStart = jetzt;
   try {
     const r = await getPool().query<Kandidat>(
-      `SELECT i.id, i.project, i.agent_id, i.start_ort, i.start_ziel
-         FROM agent_identitaeten i JOIN agent_identitaet_wrapper_status w ON w.identity_id = i.id AND w.project = i.project
-        WHERE i.start_ort IN ('container','daemon') AND i.status = 'aktiv' AND i.rolle <> 'main' AND i.project <> $1
-          AND w.status IN ('running','idle')`, [HAUPTAGENT_PROJEKT]);
+      `SELECT i.id, i.project, i.agent_id, i.start_ort, i.start_ziel,
+              CASE WHEN (i.startrezept->'cc_send'->>'am')::timestamptz > NOW() - interval '24 hours' THEN (i.startrezept->'cc_send'->>'pid')::int END AS cc_pid,
+              CASE WHEN (i.startrezept->'cc_send'->>'am')::timestamptz > NOW() - interval '24 hours' THEN i.startrezept->'cc_send'->>'host' END AS cc_host
+         FROM agent_identitaeten i
+        WHERE i.status = 'aktiv' AND i.rolle <> 'main' AND i.project <> $1
+          AND ((i.start_ort IN ('container','daemon') AND EXISTS (SELECT 1 FROM agent_identitaet_wrapper_status w
+                 WHERE w.identity_id = i.id AND w.project = i.project AND w.status IN ('running','idle')))
+            -- User 14.12.2026: interaktive Sitzung mit cc-send-PID (chat anmelden) wird per cc-send geweckt, nicht ueber die Mod.
+            OR (i.startrezept->'cc_send'->>'am')::timestamptz > NOW() - interval '24 hours')`, [HAUPTAGENT_PROJEKT]);
     const schalter = new Map<string, Promise<boolean>>();
     const an = (p: string) => { if (!schalter.has(p)) schalter.set(p, startOrtSchalterAktiv(p)); return schalter.get(p)!; };
     const opt = { ...leseZustellOptionen(), aktiv: true };
     const agenten = await Promise.all(r.rows.map(async (z): Promise<StartOrtZustellAgent> => {
       const basis = { identity_id: z.id, agent_id: z.agent_id, project: z.project };
       if (!(await an(z.project))) return { ...basis, weg: 'schalter_aus' };
-      const ziel = zielFuer(z.start_ort, z.start_ziel);
+      const ccSend = z.cc_pid && z.cc_host ? { pid: z.cc_pid, host: z.cc_host } : null;
+      const ziel = ccSend ? { target_hostname: ccSend.host } : zielFuer(z.start_ort, z.start_ziel);
       if (!ziel) return { ...basis, weg: 'bisheriger_weg' };
-      const weg = z.start_ort === 'container' ? 'container_daemon' as const : 'pc_daemon' as const;
+      const weg = !ccSend && z.start_ort === 'container' ? 'container_daemon' as const : 'pc_daemon' as const;
       if (laufend.has(z.id)) return { ...basis, weg: 'laeuft_noch' };
       laufend.add(z.id);
       try {
-        const ergebnis = await fuehreIdentitaetsZustellungAus({ identity_id: z.id, project: z.project, agent_id: z.agent_id, ziel, optionen: opt, max: werte.je_takt });
+        const ergebnis = await fuehreIdentitaetsZustellungAus({ identity_id: z.id, project: z.project, agent_id: z.agent_id, ziel, optionen: opt, max: werte.je_takt, ...(ccSend ? { cc_send_pid: ccSend.pid } : {}) });
         return { ...basis, weg, ergebnis };
       } catch (err) {
         return { ...basis, weg, fehler: ((err as Error).message ?? 'fehler').slice(0, 200) };

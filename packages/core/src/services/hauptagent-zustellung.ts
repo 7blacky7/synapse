@@ -374,6 +374,8 @@ export async function fuehreIdentitaetsZustellungAus(o: {
   identity_id: string; project: string; agent_id: string;
   ziel: { target_runtime: SpecialistZielRuntime } | { target_hostname: string };
   optionen?: ZustellOptionen; max?: number;
+  /** User 14.12.2026: Sitzung mit cc-send-PID (chat anmelden) -> der Daemon des Rechners weckt per cc-send statt ueber die Mod. */
+  cc_send_pid?: number;
 }): Promise<ZustellErgebnis> {
   const opt = o.optionen ?? leseZustellOptionen();
   const erg: ZustellErgebnis = { gesammelt: 0, zugestellt: 0, verschoben: 0, fehler: 0 };
@@ -416,7 +418,7 @@ export async function fuehreIdentitaetsZustellungAus(o: {
     }
     try {
       const job = await enqueueSpecialistJob({ project: o.project, action: 'zustellen',
-        args: { name: o.agent_id, identity_id: o.identity_id, ...o.ziel,
+        args: { name: o.agent_id, identity_id: o.identity_id, ...o.ziel, ...(o.cc_send_pid ? { cc_send_pid: o.cc_send_pid } : {}),
           zustellung: mitQuittung ? { ...z.zustellung, quittung: quittungsId(z.id) } : z.zustellung } });
       jobId = job.id;
       const r = await waitForSpecialistJob(job.id, opt.turn_warte_ms);
@@ -424,7 +426,7 @@ export async function fuehreIdentitaetsZustellungAus(o: {
       // Der Daemon meldet den Fehler als error 'specialist_exception' + message (Befund 45c236de); beide Felder lesen.
       jobMeldung = [r.error, r.message].filter((t): t is string => typeof t === 'string' && t !== '').join(' ') || null;
       if (r.status === 'done' && e.zugestellt === true) {
-        await getPool().query("UPDATE agent_zustellungen SET status='zugestellt', zugestellt_am=NOW(), job_id=$2, letzter_grund=NULL, quittung_seit=CASE WHEN $3 THEN NOW() ELSE quittung_seit END WHERE id=$1", [z.id, jobId, mitQuittung]);
+        await getPool().query("UPDATE agent_zustellungen SET status='zugestellt', zugestellt_am=NOW(), job_id=$2, letzter_grund=$4, quittung_seit=CASE WHEN $3 THEN NOW() ELSE quittung_seit END WHERE id=$1", [z.id, jobId, mitQuittung, e.weg === 'cc_send' ? 'cc_send' : null]);
         await quittiere(o.identity_id, z.zustellung);
         erg.zugestellt++;
         continue;

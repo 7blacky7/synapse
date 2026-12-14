@@ -223,6 +223,8 @@ export async function dispatchSpecialistAction(
     // P22-T134: Zustellung an eine interaktive Sitzung mit Mod-Inbox braucht keine Wrapper-Startumgebung (die Pruefung
     // unten gilt gestarteten Agenten; fuer Koordinator-CLI liefert sie eine andere Identitaet).
     if (job.action === 'zustellen') {
+      // User 14.12.2026: Sitzung mit cc-send-PID braucht weder Mod noch Wrapper-Startumgebung.
+      if (Number.isSafeInteger(Number((job.args as Record<string, unknown>).cc_send_pid))) return dispatchSpecialistActionGebunden(job, optionen);
       const { hatModSitzung } = await import('./mod-inbox.js');
       if (hatModSitzung(job.target_identity_id)) return dispatchSpecialistActionGebunden(job, optionen);
     }
@@ -433,6 +435,24 @@ async function dispatchSpecialistActionGebunden(
       const { baueZustellText, zustellSchluessel } = await import('./zustell-text.js')
       const { heartbeatController } = await import('@synapse/agents')
       const name = String(args.name)
+      // User 14.12.2026: Wecken per cc-send statt Mod (geht auf allen Systemen). Die Nachricht steht ohnehin als PN in Synapse.
+      const ccPid = Number(args.cc_send_pid)
+      if (Number.isSafeInteger(ccPid) && ccPid > 1) {
+        const text = '[synapse] ' + baueZustellText(args.zustellung as Parameters<typeof baueZustellText>[0])
+        // Thought 920bf1b2 (User 12.12.): direkt in den Socket der cc-wrap-Sitzung (Vertrag {"text","submit"}), nur Rueckfall das Programm cc-send.
+        const { injiziereCcWrap } = await import('./cc-wrap-injektion.js')
+        let r = await injiziereCcWrap(ccPid, text)
+        if (!r.ok && r.grund === 'socket_fehlt') {
+          const { execFile } = await import('node:child_process')
+          r = await new Promise<{ ok: boolean; grund: string; meldung: string }>((resolve) => {
+            execFile('cc-send', [String(ccPid), text], { timeout: 15_000, env: { ...process.env, CC_SEND_VON: 'synapse' } },
+              (err, stdout, stderr) => resolve({ ok: !err, grund: err ? 'cc_send_programm_fehler' : 'cc_send_programm', meldung: String(err ? (stderr || err.message) : stdout).trim().slice(0, 300) }))
+          })
+        }
+        if (r.ok) return { success: true, zugestellt: true, weg: 'cc_send', meldung: r.meldung }
+        console.error(`[specialist-worker] cc-send ${ccPid} fehlgeschlagen: ${r.meldung}`)
+        if (!heartbeatController.isConnected(name)) return { success: true, zugestellt: false, grund: 'cc_send_fehlgeschlagen', message: r.meldung }
+      }
       if (!heartbeatController.isConnected(name)) {
         // P22-T134: interaktive Sitzung ohne Wrapper (Koordinator-CLI, Subagent mit Ausweis) ueber die Mod-Inbox, sonst wie bisher.
         const { zustelleAnMod } = await import('./mod-inbox.js')
