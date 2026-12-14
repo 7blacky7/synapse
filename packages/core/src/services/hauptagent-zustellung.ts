@@ -30,6 +30,38 @@ import { inboxQuittungAktiv, quittungsId } from './inbox-quittung.js';
 export const ZUSTELL_WEGE = ['inbox', 'chat', 'channel', 'event'] as const;
 export type ZustellWeg = typeof ZUSTELL_WEGE[number];
 const MAX_VERSUCHE = 50;
+/** P22-T367 (c): Wartezeit nach 'beschaeftigt' (fest, kein Fehlversuch) und Obergrenze nach Alter der Zustellung. */
+export const BESCHAEFTIGT_WARTE_MS = 15_000;
+/** A2 (ahorn): Backoff nach 'beschaeftigt' wachst mit dem Alter der Zustellung (Viertel des Alters) von 15 s bis hoechstens 5 min: ca. 300 statt 5760 Jobs in 24 h. */
+export const BESCHAEFTIGT_WARTE_MAX_MS = 300_000;
+export const BESCHAEFTIGT_MAX_ALTER_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * P22-T367: Entscheidung nach einem gescheiterten Zustell-Versuch (Main und Identitaeten), rein und testbar.
+ * (b) Der Job meldet daemon_auftrag_startidentitaet_falsch: Der PC-Daemon kann diese Identitaet nie bedienen (kein Wrapper, keine Mod-Inbox).
+ *     Kein Retry: sofort 'fehler' mit klarem Grund pc_daemon_ohne_wrapper statt bis zu 50 Fehl-Jobs.
+ * (c) 'beschaeftigt' ist kein Fehlversuch: versuche bleibt, fester Takt; erst nach BESCHAEFTIGT_MAX_ALTER_MS (Alter der Zustellung) 'fehler'
+ *     (beschaeftigt_zu_lange). 'nicht_verbunden' und alles andere zaehlt unveraendert (Backoff, MAX_VERSUCHE).
+ */
+export function bewerteZustellFehler(a: { grund: string | null; meldung?: string | null; versuche: number; erstellt_am?: Date | string | null; jetzt?: number }):
+  { grund: string; versuche: number; endgueltig: boolean; wartet_ms: number } {
+  const grund = String(a.grund ?? 'fehler');
+  const meldung = String(a.meldung ?? '');
+  if (/daemon_auftrag_startidentitaet_falsch/.test(meldung) || /daemon_auftrag_startidentitaet_falsch/.test(grund)) {
+    return { grund: 'pc_daemon_ohne_wrapper', versuche: a.versuche + 1, endgueltig: true, wartet_ms: 0 };
+  }
+  if (grund === 'beschaeftigt') {
+    const seit = a.erstellt_am ? new Date(a.erstellt_am).getTime() : NaN;
+    if (Number.isFinite(seit) && (a.jetzt ?? Date.now()) - seit > BESCHAEFTIGT_MAX_ALTER_MS) {
+      return { grund: 'beschaeftigt_zu_lange', versuche: a.versuche + 1, endgueltig: true, wartet_ms: 0 };
+    }
+    const alter = Number.isFinite(seit) ? Math.max(0, (a.jetzt ?? Date.now()) - seit) : 0;
+    return { grund, versuche: a.versuche, endgueltig: false,
+      wartet_ms: Math.min(BESCHAEFTIGT_WARTE_MAX_MS, Math.max(BESCHAEFTIGT_WARTE_MS, Math.floor(alter / 4))) };
+  }
+  const versuche = a.versuche + 1;
+  return { grund, versuche, endgueltig: versuche >= MAX_VERSUCHE, wartet_ms: Math.min(60_000, 2_000 * 2 ** Math.min(versuche, 5)) };
+}
 /** P22-T151: Nachfrage, ob eine von der Mod angenommene Nachricht inzwischen gestartet ist (kein Versuch). */
 const UEBERGEBEN_NACHFRAGE_MS = 15_000;
 const JE_WEG = 50;
@@ -267,12 +299,13 @@ export async function fuehreZustellungAus(o: {
   if ((await leseMainLauf(o.identity_id, o.runtime)).zustand !== 'laeuft') return erg;
   // P22-T144: Quittungs-ID je Zustellung (Schalter inbox_quittung).
   const mitQuittung = await inboxQuittungAktiv(HAUPTAGENT_PROJEKT);
-  const faellig = await getPool().query<{ id: string; zustellung: Zustellung; versuche: number }>(
-    `SELECT id, zustellung, versuche FROM agent_zustellungen WHERE identity_id=$1 AND status='pending' AND naechster_versuch<=NOW()
+  const faellig = await getPool().query<{ id: string; zustellung: Zustellung; versuche: number; erstellt_am: Date }>(
+    `SELECT id, zustellung, versuche, erstellt_am FROM agent_zustellungen WHERE identity_id=$1 AND status='pending' AND naechster_versuch<=NOW()
       ORDER BY erstellt_am, id LIMIT $2`, [o.identity_id, Math.max(1, Math.min(20, o.max ?? 5))]);
   for (const z of faellig.rows) {
     let grund: string | null = null;
     let jobId: string | null = null;
+    let jobMeldung: string | null = null; // P22-T367: Fehlertext des Jobs (z. B. daemon_auftrag_startidentitaet_falsch)
     try {
       const job = await enqueueSpecialistJob({ project: HAUPTAGENT_PROJEKT, action: 'zustellen',
         args: { name: HAUPTAGENT_AGENT_ID, identity_id: o.identity_id, target_runtime: o.runtime,
@@ -280,6 +313,8 @@ export async function fuehreZustellungAus(o: {
       jobId = job.id;
       const r = await waitForSpecialistJob(job.id, opt.turn_warte_ms);
       const e = werkzeugErgebnis(r.result) ?? {};
+      // Der Daemon meldet den Fehler als error 'specialist_exception' + message (Befund 45c236de); beide Felder lesen.
+      jobMeldung = [r.error, r.message].filter((t): t is string => typeof t === 'string' && t !== '').join(' ') || null;
       if (r.status === 'done' && e.zugestellt === true) {
         await getPool().query("UPDATE agent_zustellungen SET status='zugestellt', zugestellt_am=NOW(), job_id=$2, letzter_grund=NULL, quittung_seit=CASE WHEN $3 THEN NOW() ELSE quittung_seit END WHERE id=$1", [z.id, jobId, mitQuittung]);
         await quittiere(o.identity_id, z.zustellung);
@@ -295,12 +330,15 @@ export async function fuehreZustellungAus(o: {
     } catch (err) {
       grund = (err as Error).message ?? 'fehler';
     }
-    const versuche = z.versuche + 1;
-    const endgueltig = versuche >= MAX_VERSUCHE;
+    // P22-T367 (b)/(c): siehe bewerteZustellFehler (PC-Daemon ohne Wrapper = sofort fehler; beschaeftigt zaehlt nicht gegen MAX_VERSUCHE).
+    const f = bewerteZustellFehler({ grund, meldung: jobMeldung, versuche: z.versuche, erstellt_am: z.erstellt_am });
+    grund = f.grund;
+    const versuche = f.versuche;
+    const endgueltig = f.endgueltig;
     await getPool().query(
       `UPDATE agent_zustellungen SET versuche=$2, letzter_grund=$3, job_id=$4, status=$5,
          naechster_versuch=NOW() + ($6::integer * interval '1 millisecond') WHERE id=$1`,
-      [z.id, versuche, String(grund).slice(0, 200), jobId, endgueltig ? 'fehler' : 'pending', Math.min(60_000, 2_000 * 2 ** Math.min(versuche, 5))]);
+      [z.id, versuche, String(grund).slice(0, 200), jobId, endgueltig ? 'fehler' : 'pending', f.wartet_ms]);
     if (endgueltig) erg.fehler++; else erg.verschoben++;
     // Beschaeftigt: die uebrigen warten auf den naechsten Takt (Reihenfolge bleibt).
     if (grund === 'beschaeftigt' || grund === 'nicht_verbunden') break;
@@ -340,6 +378,7 @@ export async function fuehreIdentitaetsZustellungAus(o: {
   for (const z of faellig.rows) {
     let grund: string | null = null;
     let jobId: string | null = null;
+    let jobMeldung: string | null = null; // P22-T367: Fehlertext des Jobs (z. B. daemon_auftrag_startidentitaet_falsch)
     // P22-T328: Wiederholung nur, wenn die Nachricht NICHT schon beim Agenten angekommen ist (Verlaufsbeleg, z. B. nach Wake-Timeout).
     if (belegAn && z.versuche > 0 && await stehtImVerlauf(o.identity_id, z.zustellung, z.erstellt_am)) {
       await getPool().query(`UPDATE agent_zustellungen SET status='zugestellt', zugestellt_am=NOW(), letzter_grund='im_verlauf_belegt (P22-T328)',
@@ -357,6 +396,8 @@ export async function fuehreIdentitaetsZustellungAus(o: {
       jobId = job.id;
       const r = await waitForSpecialistJob(job.id, opt.turn_warte_ms);
       const e = werkzeugErgebnis(r.result) ?? {};
+      // Der Daemon meldet den Fehler als error 'specialist_exception' + message (Befund 45c236de); beide Felder lesen.
+      jobMeldung = [r.error, r.message].filter((t): t is string => typeof t === 'string' && t !== '').join(' ') || null;
       if (r.status === 'done' && e.zugestellt === true) {
         await getPool().query("UPDATE agent_zustellungen SET status='zugestellt', zugestellt_am=NOW(), job_id=$2, letzter_grund=NULL, quittung_seit=CASE WHEN $3 THEN NOW() ELSE quittung_seit END WHERE id=$1", [z.id, jobId, mitQuittung]);
         await quittiere(o.identity_id, z.zustellung);
@@ -388,12 +429,15 @@ export async function fuehreIdentitaetsZustellungAus(o: {
     } catch (err) {
       grund = (err as Error).message ?? 'fehler';
     }
-    const versuche = z.versuche + 1;
-    const endgueltig = versuche >= MAX_VERSUCHE;
+    // P22-T367 (b)/(c): siehe bewerteZustellFehler (PC-Daemon ohne Wrapper = sofort fehler; beschaeftigt zaehlt nicht gegen MAX_VERSUCHE).
+    const f = bewerteZustellFehler({ grund, meldung: jobMeldung, versuche: z.versuche, erstellt_am: z.erstellt_am });
+    grund = f.grund;
+    const versuche = f.versuche;
+    const endgueltig = f.endgueltig;
     await getPool().query(
       `UPDATE agent_zustellungen SET versuche=$2, letzter_grund=$3, job_id=$4, status=$5,
          naechster_versuch=NOW() + ($6::integer * interval '1 millisecond') WHERE id=$1`,
-      [z.id, versuche, String(grund).slice(0, 200), jobId, endgueltig ? 'fehler' : 'pending', Math.min(60_000, 2_000 * 2 ** Math.min(versuche, 5))]);
+      [z.id, versuche, String(grund).slice(0, 200), jobId, endgueltig ? 'fehler' : 'pending', f.wartet_ms]);
     if (endgueltig) erg.fehler++; else erg.verschoben++;
     if (grund === 'beschaeftigt' || grund === 'nicht_verbunden') break;
   }

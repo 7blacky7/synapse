@@ -12,9 +12,11 @@ import {
   type TerminalSessionHandle,
 } from '../api/agent-runtime';
 import { planeWiederverbindung, sitzungFehlt } from './terminal-wiederverbinden';
+// P29-T15: Terminal je CLI im gemeinsamen Container (agy laeuft ueber das Terminal der claude-Runtime, Transport siehe cli-terminal-logik).
+import type { ContainerTerminal, TerminalCli } from './cli-terminal-logik';
 import '../codex-runtime.css';
 
-const terminalMeta: Record<AgentRuntimeName, {
+const terminalMeta: Record<TerminalCli, {
   label: string;
   homeLabel: string;
   initialOutput: string;
@@ -35,6 +37,13 @@ const terminalMeta: Record<AgentRuntimeName, {
     loginCommand: 'claude auth login',
     loginHint: 'Den interaktiven Account-/OAuth-Login abschließen. Das HOME-Verzeichnis überlebt einen Container-Recreate.',
   },
+  agy: {
+    label: 'Antigravity',
+    homeLabel: 'Antigravity-Konto (HOME)',
+    initialOutput: 'Echtes Antigravity PTY-Terminal im gemeinsamen CLI-Container · Ausgabe über SSE\nVerbindung wird automatisch aufgebaut.\n',
+    loginCommand: 'agy login',
+    loginHint: 'Den angezeigten Anmeldefluss abschließen; danach zeigt die Zeile Antigravity den Anmeldestatus (agy login --status). Das HOME-Verzeichnis überlebt einen Container-Recreate.',
+  },
 };
 
 type TerminalState = 'closed' | 'connecting' | 'connected' | 'offline' | 'error';
@@ -43,8 +52,16 @@ function writeLine(terminal: Terminal | null, value: string) {
   terminal?.writeln(value.replace(/\n/g, '\r\n'));
 }
 
-export function AgentRuntimeTerminal({ runtime = 'codex' }: { runtime?: AgentRuntimeName }) {
-  const meta = terminalMeta[runtime];
+export function AgentRuntimeTerminal({ runtime = 'codex', cli, container }: { runtime?: AgentRuntimeName; cli?: TerminalCli; container?: ContainerTerminal }) {
+  // cli waehlt Titel und Login-Kommando (z. B. agy); runtime ist der Transport (Runtime-Terminal im selben Container).
+  const basisMeta = terminalMeta[cli ?? runtime];
+  // Gemeinsamer Container: neutrale Beschriftung (Titel 'Terminal · <Container>'), Login-Kommando je CLI aus einer Auswahl (User 14.12.).
+  const meta = container ? { ...basisMeta, label: container.titel, homeLabel: 'HOME',
+    initialOutput: 'Echtes PTY-Terminal im Container · Ausgabe über SSE\nVerbindung wird automatisch aufgebaut.\n',
+    loginHint: 'Den Login der gewählten CLI abschließen. Das HOME-Verzeichnis überlebt einen Container-Recreate.' } : basisMeta;
+  const [loginWahl, setLoginWahl] = useState<TerminalCli>(container?.auswahl ?? cli ?? runtime);
+  useEffect(() => { if (container?.auswahl) setLoginWahl(container.auswahl); }, [container?.auswahl]);
+  const loginBefehl = container ? (container.logins.find((l) => l.id === loginWahl)?.befehl ?? meta.loginCommand) : meta.loginCommand;
   const [sessionId, setSessionId] = useState('');
   const [state, setState] = useState<TerminalState>('closed');
   const [fullscreen, setFullscreen] = useState(false);
@@ -241,7 +258,7 @@ export function AgentRuntimeTerminal({ runtime = 'codex' }: { runtime?: AgentRun
     return () => {
       void disconnect();
     };
-  }, [runtime]);
+  }, [runtime, cli, container?.titel]);
 
   useEffect(() => {
     requestAnimationFrame(() => {
@@ -262,7 +279,7 @@ export function AgentRuntimeTerminal({ runtime = 'codex' }: { runtime?: AgentRun
 
   const startLogin = () => {
     terminalRef.current?.focus();
-    if (state === 'connected') sendRawInput(meta.loginCommand + '\r');
+    if (state === 'connected') sendRawInput(loginBefehl + '\r');
   };
 
   return <section className={'codex-terminal' + (fullscreen ? ' fullscreen' : '')}>
@@ -277,7 +294,8 @@ export function AgentRuntimeTerminal({ runtime = 'codex' }: { runtime?: AgentRun
     </header>
     <div className="codex-terminal-guide">
       <span>Interaktiver Login</span>
-      <b>{meta.loginCommand}</b>
+      {container && <select aria-label="CLI für den Login" value={loginWahl} onChange={(e) => setLoginWahl(e.target.value as TerminalCli)}>{container.logins.map((l) => <option key={l.id} value={l.id}>{l.label}</option>)}</select>}
+      <b>{loginBefehl}</b>
       <small>{meta.loginHint}</small>
       <button type="button" disabled={state !== 'connected'} onClick={startLogin}>Login starten</button>
     </div>

@@ -143,6 +143,14 @@ async function reiheSpecialistJobEin(args: {
   if (args.hostname !== undefined && jobArgs.target_hostname !== undefined && args.hostname !== jobArgs.target_hostname) {
     throw new DaemonZielhostFehler('zielhost_widerspruch', 400);
   }
+  // P22-T367 (A3): rotate/wake OHNE Ziel fuer eine Identitaet mit Startort container laufen am Container-Daemon (target_runtime = start_ziel),
+  // nicht am PC-Daemon (Befund 45c236de). Ausdrueckliche Ziele (target_runtime/target_hostname/hostname) bleiben unangetastet.
+  if ((args.action === 'rotate' || args.action === 'wake') && jobArgs.target_runtime === undefined && jobArgs.target_hostname === undefined
+    && args.hostname === undefined && bezug.modus !== 'alt') {
+    const { leseContainerLenkung } = await import('./agent-start-ort.js');
+    const lenkung = await leseContainerLenkung(args.project, targetIdentity, typeof jobArgs.name === 'string' && !jobArgs.name.startsWith('identity:') ? jobArgs.name : null);
+    if (lenkung) jobArgs = { ...jobArgs, target_runtime: lenkung, project_path: runtimeProjektPfad(args.project) };
+  }
   const steuerung = ['stop', 'rotate', 'wake', 'zustellen', 'update_skill', 'purge'].includes(args.action);
   const zielAgent = steuerung ? { identityId: targetIdentity,
     name: typeof jobArgs.name === 'string' ? jobArgs.name : undefined } : undefined;

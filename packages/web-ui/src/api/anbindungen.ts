@@ -48,10 +48,10 @@ export const fuehreKatalogAktion = (b: { container: string; cli_id: string; akti
  * P29-T12: Zustand des gemeinsamen CLI-Containers (nur lesend, Rechte wie spawn-optionen). Wirft nie: Fehler kommen als { code, status };
  * 401/403 bleiben fuer die Anzeige stumm (cli-container-logik stumm()).
  */
-export async function ladeCliContainerZustand(project: string): Promise<CliLadeErgebnis> {
+export async function ladeCliContainerZustand(project: string, neu = false): Promise<CliLadeErgebnis> {
   if (!project) return { antwort: null, fehler: { code: 'kein_projekt', status: 0 } };
   try {
-    const r = await apiFetch('/api/projects/' + encodeURIComponent(project) + '/cli-container-zustand');
+    const r = await apiFetch('/api/projects/' + encodeURIComponent(project) + '/cli-container-zustand' + (neu ? '?neu=1' : ''));
     const d = await r.json().catch(() => null) as (CliContainerAntwort & { error?: string }) | null;
     if (!r.ok || !d || d.success === false) return { antwort: null, fehler: { code: typeof d?.error === 'string' ? d.error : 'http_' + r.status, status: r.status } };
     return { antwort: d, fehler: null };

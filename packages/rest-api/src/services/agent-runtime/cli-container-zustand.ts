@@ -4,11 +4,30 @@
  * am Docker des Zielhosts; Image per inspect am Zielhost (404 = bestaetigt fehlend, jeder andere Fehler = unbekannt).
  * Die agy-Bereitschaft kommt aus core leseAgyContainerZustand (DIESELBE Quelle wie spawn-optionen). Keine Pfade, Tokens oder Anmeldedaten.
  */
-import { CLI_CONTAINER_STANDARD } from '@synapse/core';
+import { CLI_CONTAINER_STANDARD, baueAgyStatusBefehl } from '@synapse/core';
 import { getAgentRuntimeManager } from './manager.js';
 import { runtimeZugriff } from './container-zugriff.js';
 import { leseRuntimeOrt } from './knoten-zugriff.js';
-import { bewerteCliContainer, waehleCliImageName, type CliAnmeldung, type CliContainerStatus, type ImageZustand } from './cli-container-bewertung.js';
+import { bewerteCliContainer, bewerteAgyAnmeldung, agyCacheNutzen, waehleCliImageName, type AgyAnmeldung, type CliAnmeldung, type CliContainerStatus, type ImageZustand } from './cli-container-bewertung.js';
+
+// P29-T15: Statusprobe von Antigravity im gemeinsamen Container. Nur lesend (agy login --status, Exitcode), gleiche HOME-Umgebung wie das Login-Terminal
+// (claude-Runtime-Terminal), Ergebnis zwischengespeichert (AGY_CACHE_MS, mit Zeitstempel), damit der 15-s-Takt der Web-UI nicht jedes Mal einen exec ausloest;
+// 'Erneut pruefen' (neu: true) liest live.
+let agyCache: { zeit: number; wert: AgyAnmeldung } | null = null;
+let agyLaeuft: Promise<AgyAnmeldung> | null = null;
+
+/**
+ * Eine Probe fuer alle gleichzeitigen Aufrufe (h1, ahorn). Wirft nie: Fehler/Zeitlimit = 'unbekannt'. Env-Liste bewusst leer: docker exec erbt das
+ * Container-Env, der Befehl reduziert es auf dieselbe Whitelist wie der Spawn-Check des Daemons (core agy-status.ts).
+ */
+function probeAgy(zugriff: { execCapture(name: string, command: string[], env: string[], timeoutMs: number): Promise<{ exitCode?: number | null; stderr?: string }> }): Promise<AgyAnmeldung> {
+  if (!agyLaeuft) {
+    agyLaeuft = zugriff.execCapture(CLI_CONTAINER_STANDARD, baueAgyStatusBefehl(), [], 10_000)
+      .then((r): AgyAnmeldung => bewerteAgyAnmeldung({ exitCode: r.exitCode ?? null, stderr: r.stderr }, true), (): AgyAnmeldung => 'unbekannt')
+      .finally(() => { agyLaeuft = null; });
+  }
+  return agyLaeuft;
+}
 
 const STATI: readonly CliContainerStatus[] = ['not_created', 'created', 'running', 'stopped', 'error'];
 const stand = (s: unknown): CliContainerStatus => (STATI as readonly string[]).includes(String(s)) ? s as CliContainerStatus : 'unbekannt';
@@ -26,7 +45,7 @@ export interface CliContainerBasis {
   agy: { bereit: boolean | null; grund: string | null; letzte_pruefung: { stand: string; zeit: string } | null };
 }
 
-export async function ermittleCliContainerZustand(basis: CliContainerBasis) {
+export async function ermittleCliContainerZustand(basis: CliContainerBasis, opt: { neu?: boolean } = {}) {
   const statuses = await getAgentRuntimeManager().listStatuses().catch(() => []);
   const eigene = statuses.filter((s) => s.container?.name === CLI_CONTAINER_STANDARD);
   const zugriff = runtimeZugriff('claude');
@@ -60,10 +79,22 @@ export async function ermittleCliContainerZustand(basis: CliContainerBasis) {
     installiert: typeof s.installed === 'boolean' ? s.installed : null,
     angemeldet: (s.authentication?.status === 'authenticated' ? 'ja' : s.authentication?.status === 'not_authenticated' ? 'nein' : 'unbekannt') as CliAnmeldung,
   }));
+  let agyAnm: AgyAnmeldung = 'unbekannt';
+  // A1 (ahorn): bei ausgeschaltetem Schalter cli_container_gemeinsam kein exec, Ergebnis 'unbekannt'.
+  if (container.status === 'running' && !knoten && zugriff && basis.schalter.an) {
+    if (agyCache && agyCacheNutzen(agyCache.zeit, Date.now(), opt.neu === true, agyCache.wert)) agyAnm = agyCache.wert;
+    else {
+      try {
+        agyAnm = await probeAgy(zugriff);
+      } catch { agyAnm = 'unbekannt'; /* Docker/Zeitlimit: nicht geprueft, nie ein Fehler fuer die Route */ }
+      agyCache = { zeit: Date.now(), wert: agyAnm };
+    }
+  }
+  const agyZeit = container.status === 'running' && basis.schalter.an && agyCache ? new Date(agyCache.zeit).toISOString() : null;
   const b = bewerteCliContainer({ schalter: basis.schalter, container, image, clis });
   return {
     success: true, name: CLI_CONTAINER_STANDARD, schalter: basis.schalter, container, image, clis, agy: basis.agy,
-    zustand: b.zustand, aktionen: b.aktionen, hinweis: b.hinweis,
+    zustand: b.zustand, aktionen: b.aktionen, hinweis: b.hinweis, agy_anmeldung: agyAnm, agy_anmeldung_geprueft_am: agyZeit,
     debug: { container_quelle: quelle, laufende_status_eintraege: eigene.length },
   };
 }

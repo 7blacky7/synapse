@@ -90,8 +90,29 @@ export async function merkeStartOrtAusJob(j: { project: string; action: string; 
     ziel: runtime ?? text(j.hostname) ?? text(a.target_hostname),
     quelle: j.quelle,
     // Abnahme R1: wake ohne Ziel loescht keinen bekannten Host/Ort (Guard im UPDATE: ziel null + gleicher Ort = unveraendert).
-    nur_ergaenzen: j.action === 'wake',
+    // P22-T367 (a): rotate und der Claim eines PC-Daemons duerfen den Startort eines Container-Agenten NICHT auf daemon setzen (Befund 45c236de:
+    // ein rotate ohne target_runtime, vom PC-Daemon geclaimt, machte aus container/codex den PC-Ort, danach scheiterten 367 Zustell-Jobs).
+    // Ausdruecklich bleibt spawn (Auftrag): nur er legt einen neuen Ort fest. Ein Claim ergaenzt hoechstens (Host nachtragen, erster Ort).
+    nur_ergaenzen: j.action === 'wake' || j.action === 'rotate' || j.quelle === 'specialist_jobs:claim',
   }, j.quelle === 'specialist_jobs:claim' && !!text(j.hostname) && !runtime);
+}
+
+/**
+ * P22-T367 (A3): Container-Runtime, auf die rotate/wake OHNE Ziel gelenkt werden. Nur bei Startort container mit bekannter Runtime (claude|codex)
+ * und eingeschaltetem Schalter agent_start_ort; sonst null (bisheriges Verhalten). Ohne Lenkung ginge der Job an den PC-Daemon, der die Identitaet nicht bedienen kann.
+ */
+export async function leseContainerLenkung(project: string, identity_id: string | null, name: string | null): Promise<'claude' | 'codex' | null> {
+  try {
+    if (!(await schalterAn(project))) return null;
+    const id = text(identity_id, 64);
+    const n = text(name, 256);
+    if (!id && !n) return null;
+    const r = await getPool().query<{ start_ort: string | null; start_ziel: string | null }>(
+      `SELECT start_ort, start_ziel FROM agent_identitaeten WHERE project = $1 AND (CASE WHEN $2::text IS NOT NULL THEN id::text = $2 ELSE agent_id = $3 END) LIMIT 1`,
+      [project, id, n]);
+    const z = r.rows[0];
+    return z?.start_ort === 'container' && (z.start_ziel === 'claude' || z.start_ziel === 'codex') ? z.start_ziel : null;
+  } catch { return null; }
 }
 
 export async function leseStartOrt(identity_id: string): Promise<StartOrtStand | null> {

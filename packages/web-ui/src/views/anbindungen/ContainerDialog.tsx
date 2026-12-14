@@ -14,11 +14,13 @@ import { AgentRuntimeTerminal } from '../../components/CodexTerminal';
 import { runtimeTerminalBlockReason } from '../../components/runtime-feedback';
 import {
   CLI_KONTO, CLI_NAME, ZUSTAND_TEXT, aktionen, cliMeta, cliStatusText, containerZustand, gruppiereContainer, hauptAktiv,
-  offeneAnmeldung, offeneInstallation, zuweisungAktiv, zustandTon, zustandsblock, type ContainerGruppe,
+  offeneInstallation, zuweisungAktiv, zustandTon, zustandsblock, type ContainerGruppe,
 } from './container-dialog-logik';
 // P29-T12: immer eine Zeile fuer den gemeinsamen CLI-Container (synapse-runtime-cli) mit Zustand, genau einer Hauptaktion und Debug-Zeile.
 import { CliContainerZeile } from './CliContainerZeile';
 import { CLI_CONTAINER_NAME, agyZeile, type CliLadeStand } from './cli-container-logik';
+// P29-T15: Login-Terminal je CLI (Claude Code, Codex CLI, Antigravity) im Container; Titel und Login-Kommando je CLI, agy ueber das claude-Runtime-Terminal.
+import { LOGIN_AUSWAHL, TERMINAL_TRANSPORT, agyAnsicht, ersteOffeneAnmeldung, geprueftText, loginKnopf, terminalGehoert, terminalTitel, type TerminalCli } from '../../components/cli-terminal-logik';
 import './api-dialog.css';
 import './container-dialog.css';
 
@@ -31,14 +33,14 @@ export function ContainerDialog({ onGeaendert, project }: { onGeaendert?: () => 
   const [arbeitet, setArbeitet] = useState('');
   const [fehler, setFehler] = useState('');
   const [meldung, setMeldung] = useState('');
-  const [terminal, setTerminal] = useState<AgentRuntimeName | null>(null);
+  const [terminal, setTerminal] = useState<TerminalCli | null>(null);
   /** Akkordeon: Name des offenen Containers (immer nur einer). */
   const [offen, setOffen] = useState<string | null>(null);
   /** P29-T12: Zustand des gemeinsamen CLI-Containers (Server liest, nichts wird abgeleitet). */
   const [cli, setCli] = useState<CliLadeStand>({ antwort: null, fehler: null, laedt: false });
-  const ladeCli = useCallback(async () => {
+  const ladeCli = useCallback(async (neu = false) => {
     setCli((v) => ({ ...v, laedt: true }));
-    const r = await ladeCliContainerZustand(project ?? '');
+    const r = await ladeCliContainerZustand(project ?? '', neu);
     setCli({ antwort: r.antwort, fehler: r.fehler, laedt: false });
   }, [project]);
   useEffect(() => {
@@ -57,6 +59,8 @@ export function ContainerDialog({ onGeaendert, project }: { onGeaendert?: () => 
     return () => window.clearInterval(t);
   }, [laden]);
 
+  /** P29-T15: Anmeldestatus von Antigravity nur fuer den gemeinsamen Container (Server liest `agy login --status`). */
+  const agyFuer = (g: ContainerGruppe) => g.name === CLI_CONTAINER_NAME ? cli.antwort?.agy_anmeldung : undefined;
   const gruppen = gruppiereContainer(staende);
   const pfadVon = (g: ContainerGruppe) => pfade[g.name] ?? g.rootPath;
 
@@ -79,7 +83,7 @@ export function ContainerDialog({ onGeaendert, project }: { onGeaendert?: () => 
     if (a.haupt === 'einrichten') void richteEin(g, g.clis, 'Einrichtung');
     else if (a.haupt === 'installieren') void richteEin(g, offeneInstallation(g), 'Installation');
     else if (a.haupt === 'starten') void tue('Start', () => controlAgentRuntime(g.clis[0].runtime, 'start'));
-    else if (a.haupt === 'anmelden') setTerminal((offeneAnmeldung(g)[0] ?? g.clis[0]).runtime);
+    else if (a.haupt === 'anmelden') setTerminal(ersteOffeneAnmeldung(g, agyFuer(g)));
   };
   const stoppen = (g: ContainerGruppe) => {
     if (!window.confirm(g.name + ' stoppen? Alle CLIs in diesem Container sind dann nicht erreichbar.')) return;
@@ -112,13 +116,13 @@ export function ContainerDialog({ onGeaendert, project }: { onGeaendert?: () => 
     if (s) void tue('Start', () => controlAgentRuntime(s.runtime, 'start'));
   };
 
-  const terminalStatus = staende.find((s) => s?.runtime === terminal) ?? null;
+  const terminalStatus = staende.find((s) => s?.runtime === (terminal ? TERMINAL_TRANSPORT[terminal] : null)) ?? null;
   const terminalGrund = terminal ? runtimeTerminalBlockReason(terminalStatus, arbeitet) : null;
 
   return <div className="ad2 cd2">
     {!gruppen.length && <p className="ad2-klein" role="status">Stand wird geladen …</p>}
     {!gruppen.some((g) => g.name === CLI_CONTAINER_NAME) && <CliContainerZeile stand={cli} offen={offen === CLI_CONTAINER_NAME} onToggle={() => setOffen(offen === CLI_CONTAINER_NAME ? null : CLI_CONTAINER_NAME)}
-      pfad={cliPfad} onPfad={(v) => setPfade((p) => ({ ...p, [CLI_CONTAINER_NAME]: v }))} arbeitet={!!arbeitet} onAnlegen={() => void cliAnlegen()} onStarten={cliStarten} onErneut={() => void ladeCli()} />}
+      pfad={cliPfad} onPfad={(v) => setPfade((p) => ({ ...p, [CLI_CONTAINER_NAME]: v }))} arbeitet={!!arbeitet} onAnlegen={() => void cliAnlegen()} onStarten={cliStarten} onErneut={() => void ladeCli(true)} />}
     {gruppen.map((g) => {
       const z = containerZustand(g);
       const ton = zustandTon(z);
@@ -147,26 +151,39 @@ export function ContainerDialog({ onGeaendert, project }: { onGeaendert?: () => 
                 return <div key={s.runtime} className="ad2-reihe cd2-cli">
                   <span><b>{CLI_NAME[s.runtime]}</b><br /><small>{CLI_KONTO[s.runtime]} · {cliMeta(s)}{s.assignedToMain ? ' · Main-Agent' : ''} · <span className={'cd-anm ' + st.ton}>{st.text}</span></small></span>
                   <span className="ad2-knoepfe">
-                    {anmelden && <button type="button" className="ad2-primaer" disabled={!!arbeitet || !!runtimeTerminalBlockReason(s, '')} onClick={() => setTerminal(s.runtime)}>Anmelden</button>}
+                    {(() => {
+                      const lk = loginKnopf(s.installed, s.authentication.status, z);
+                      return lk.sichtbar && <button type="button" className={lk.primaer ? 'ad2-primaer' : 'ad2-zweit'} disabled={!!arbeitet || !!runtimeTerminalBlockReason(s, '')} onClick={() => setTerminal(s.runtime)}>{lk.text}</button>;
+                    })()}
                     <button type="button" className="ad2-zweit" disabled={!zuweisungAktiv(s, !!arbeitet)} onClick={() => void zuweisen(s)}>{s.assignedToMain ? 'Zuweisung lösen' : 'Dem Main-Agenten zuweisen'}</button>
                   </span>
                 </div>;
               })}
             </div>
-            {g.name === CLI_CONTAINER_NAME && cli.antwort && <div className="ad2-reihe cd2-cli"><span><b>Antigravity</b><br /><small>{agyZeile(cli.antwort.agy)}</small></span></div>}
+            {g.name === CLI_CONTAINER_NAME && cli.antwort && (() => {
+              const ag = agyAnsicht(cli.antwort.agy_anmeldung, z);
+              return <div className="ad2-reihe cd2-cli">
+                <span><b>Antigravity</b><br /><small>Antigravity-Konto{cli.antwort.agy.bereit === false ? ' · ' + agyZeile(cli.antwort.agy) : ''} · <span className={'cd-anm ' + ag.ton}>{ag.text}</span>{geprueftText(cli.antwort.agy_anmeldung_geprueft_am) ? ' · ' + geprueftText(cli.antwort.agy_anmeldung_geprueft_am) : ''}</small></span>
+                <span className="ad2-knoepfe">
+                  <button type="button" className="ad2-zweit" disabled={!!arbeitet || cli.laedt} onClick={() => void ladeCli(true)}>{cli.laedt ? 'Prüft …' : 'Erneut prüfen'}</button>
+                  {ag.knopf && <button type="button" className={ag.primaer ? 'ad2-primaer' : 'ad2-zweit'} disabled={!!arbeitet || !!runtimeTerminalBlockReason(staende.find((s) => s?.runtime === 'claude') ?? null, '')} onClick={() => setTerminal('agy')}>{ag.knopf}</button>}
+                </span>
+              </div>;
+            })()}
             <div className="ad2-reihe cd2-leiste">
               <span className="ad2-knoepfe">
                 {a.haupt && <button type="button" className="ad2-primaer" disabled={!hauptAktiv(g, !!arbeitet, !!pfadVon(g).trim())} onClick={() => haupt(g)}>{arbeitet ? 'Läuft …' : a.hauptText}</button>}
-                {a.haupt !== 'anmelden' && <button type="button" className="ad2-zweit" disabled={!a.terminal} onClick={() => setTerminal((offeneAnmeldung(g)[0] ?? g.clis.find((s) => s.installed) ?? g.clis[0]).runtime)}>Login-Terminal</button>}
+                {a.haupt !== 'anmelden' && <button type="button" className="ad2-zweit" disabled={!a.terminal} onClick={() => setTerminal(ersteOffeneAnmeldung(g, agyFuer(g)))}>Login-Terminal</button>}
               </span>
               <span className="ad2-knoepfe">
                 <button type="button" className="ad2-zweit" disabled={!a.neustart} onClick={() => neustart(g)}>Neu starten</button>
                 <button type="button" className="ad2-zweit" disabled={!a.stoppen} onClick={() => stoppen(g)}>Stoppen</button>
               </span>
             </div>
-            {terminal && g.clis.some((s) => s.runtime === terminal) && <div className="cd2-terminal">
-              <div className="ad2-reihe"><b>Login-Terminal · {CLI_NAME[terminal]}</b><button type="button" className="ad2-link" onClick={() => setTerminal(null)}>Schließen</button></div>
-              {terminalGrund ? <p className="ad2-rueck fehler">{terminalGrund}</p> : <AgentRuntimeTerminal runtime={terminal} />}
+            {terminal && terminalGehoert(g, terminal) && <div className="cd2-terminal">
+              <div className="ad2-reihe"><b>{terminalTitel(g, terminal)}</b><button type="button" className="ad2-link" onClick={() => { setTerminal(null); void ladeCli(true); }}>Schließen</button></div>
+              {terminalGrund ? <p className="ad2-rueck fehler">{terminalGrund}</p> : <AgentRuntimeTerminal runtime={TERMINAL_TRANSPORT[terminal]} cli={terminal}
+                container={g.name === CLI_CONTAINER_NAME ? { titel: terminalTitel(g, terminal), logins: LOGIN_AUSWAHL, auswahl: terminal } : undefined} />}
             </div>}
           </div>}
         </div></div>

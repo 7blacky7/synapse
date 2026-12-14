@@ -16,6 +16,10 @@ export interface CliContainerAntwort {
   image: { name: string | null; zustand: 'vorhanden' | 'fehlt' | 'unbekannt'; grund: string | null };
   clis: Array<{ runtime: string; installiert: boolean | null; angemeldet: 'ja' | 'nein' | 'unbekannt' }>;
   agy: AgyZustand;
+  /** P29-T15: Anmeldestatus von Antigravity im Container (agy login --status, nur lesend); fehlt bei aelteren Servern. */
+  agy_anmeldung?: 'ja' | 'nein' | 'unbekannt' | 'binary_fehlt';
+  /** Zeitpunkt der Probe (ISO); der Wert ist zwischengespeichert, 'Erneut pruefen' liest live. */
+  agy_anmeldung_geprueft_am?: string | null;
   zustand: string;
   aktionen: { anlegen: boolean; starten: boolean; erneut_pruefen: boolean };
   hinweis: string | null;

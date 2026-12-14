@@ -17,6 +17,8 @@ export { leseUiProduktSchalter } from './services/agent-profil-admin.js';
 // P22-T172: aktuelle Task je Agent (Schalter agent_aktuelle_task, Einstellwert fenster_stunden in agent_aktuelle_task_einstellungen).
 // P22-T194 Stufe2: Cache-Telemetrie ohne automatische Laufsteuerung.
 export * from './services/cache-waechter.js';
+// P29-T15: gemeinsame Quelle der agy-Statusprobe (Daemon-Spawn-Check und API-Probe).
+export { AGY_STATUS_PFAD, AGY_STATUS_ARGS, AGY_STATUS_ENV, baueAgyStatusBefehl } from './services/agy-status.js';
 export {CACHE_WAECHTER_SCHEMA_SQL} from './db/cache-waechter-schema.js';
 // P22-T191: gemeinsame Artefakt-Datei-/Katalogvertraege.
 export * from './services/artefakt-katalog.js';

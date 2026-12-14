@@ -85,4 +85,29 @@ assert.equal(B.waehleCliImageName([st('synapse-runtime-claude', 'synapse-agent-r
 assert.equal(B.waehleCliImageName([st(CLI, null), st(CLI, ''), st(CLI, 'x:2')], CLI), 'x:2', 'leere Images werden uebersprungen');
 assert.equal(B.waehleCliImageName([], CLI), null);
 assert.equal(B.waehleCliImageName([{ image: 'x:1' }, { container: null, image: 'y:1' }], CLI), null, 'Stand ohne Containernamen zaehlt nicht');
+// P29-T15: Anmeldestatus von Antigravity aus `agy login --status` (nur Exitcode, nie Ausgabe)
+assert.equal(B.bewerteAgyAnmeldung({ exitCode: 0 }, true), 'ja');
+assert.equal(B.bewerteAgyAnmeldung({ exitCode: 1 }, true), 'nein');
+assert.equal(B.bewerteAgyAnmeldung({ exitCode: 2, stderr: 'not logged in' }, true), 'nein');
+assert.equal(B.bewerteAgyAnmeldung({ exitCode: 127 }, true), 'binary_fehlt');
+assert.equal(B.bewerteAgyAnmeldung({ exitCode: 1, stderr: 'sh: agy: not found' }, true), 'binary_fehlt');
+assert.equal(B.bewerteAgyAnmeldung({ exitCode: null }, true), 'unbekannt', 'Zeitlimit/Abbruch');
+assert.equal(B.bewerteAgyAnmeldung(null, true), 'unbekannt');
+assert.equal(B.bewerteAgyAnmeldung({ exitCode: 0 }, false), 'unbekannt', 'Container laeuft nicht: nie angemeldet melden');
+// P29-T15 Nachtrag: Anmeldestatus zwischengespeichert, 'Erneut pruefen' liest live (mit Mindestabstand)
+const T0 = 1_000_000;
+assert.equal(B.agyCacheNutzen(null, T0, false), false, 'noch keine Probe');
+assert.equal(B.agyCacheNutzen(T0, T0 + 60_000, false), true, 'normales Lesen nutzt den Zwischenspeicher');
+assert.equal(B.agyCacheNutzen(T0, T0 + B.AGY_CACHE_MS - 1, false), true);
+assert.equal(B.agyCacheNutzen(T0, T0 + B.AGY_CACHE_MS, false), false, 'abgelaufen -> live');
+assert.equal(B.agyCacheNutzen(T0, T0 + 60_000, true), false, 'Erneut pruefen liest live');
+assert.equal(B.agyCacheNutzen(T0, T0 + 1_000, true), true, 'Dauerklicken: Mindestabstand');
+assert.equal(B.agyCacheNutzen(T0, T0 - 1, false), false, 'Uhr zurueck: nicht nutzen');
+assert.equal(B.AGY_CACHE_MS, 600_000);
+// A2 (ahorn): 'unbekannt' nicht 10 Minuten cachen (hoechstens ca. 30 s), ja/nein/binary_fehlt lange
+assert.equal(B.AGY_UNBEKANNT_CACHE_MS, 30_000);
+assert.equal(B.agyCacheNutzen(T0, T0 + 20_000, false, 'unbekannt'), true);
+assert.equal(B.agyCacheNutzen(T0, T0 + 40_000, false, 'unbekannt'), false, 'unbekannt nach 30 s neu lesen');
+for (const wert of ['ja', 'nein', 'binary_fehlt']) assert.equal(B.agyCacheNutzen(T0, T0 + 120_000, false, wert), true, wert + ' lange gueltig');
+assert.equal(B.agyCacheNutzen(T0, T0 + 120_000, false), true, 'ohne Wert: normale Dauer');
 console.log('cli-container-bewertung-p29-t12: gruen.');

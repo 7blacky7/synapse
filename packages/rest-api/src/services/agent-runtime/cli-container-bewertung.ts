@@ -38,6 +38,32 @@ export function waehleCliImageName(statuses: ReadonlyArray<{ container?: { name?
   return s?.image ?? null;
 }
 
+export type AgyAnmeldung = 'ja' | 'nein' | 'unbekannt' | 'binary_fehlt';
+
+/** Nachtrag P29-T15 (ahorn: Lesevertrag): Anmeldestatus wird NICHT bei jedem Lesen live geprueft, sondern zwischengespeichert (mit Zeitstempel); 'Erneut pruefen' (?neu=1) liest live. */
+export const AGY_CACHE_MS = 600_000;
+/** Mindestabstand zwischen zwei erzwungenen Live-Proben (Schutz vor Dauerklicken). */
+export const AGY_NEU_MIN_MS = 3_000;
+/** A2 (ahorn): ein unklares Ergebnis ('unbekannt', z. B. Docker-Fehler/Zeitlimit) hoechstens kurz zwischenspeichern, nur ja/nein/binary_fehlt lange. */
+export const AGY_UNBEKANNT_CACHE_MS = 30_000;
+export function agyCacheNutzen(zeit: number | null, jetzt: number, neu: boolean, wert?: AgyAnmeldung): boolean {
+  if (zeit === null) return false;
+  const alter = jetzt - zeit;
+  if (alter < 0) return false;
+  return neu ? alter < AGY_NEU_MIN_MS : alter < (wert === 'unbekannt' ? AGY_UNBEKANNT_CACHE_MS : AGY_CACHE_MS);
+}
+
+/**
+ * P29-T15: Anmeldestatus von Antigravity aus dem Ergebnis von `agy login --status` im Container (Exitcode; keine Ausgabe wird weitergegeben).
+ * 0 = ja; 127 oder 'nicht gefunden' = binary_fehlt; sonst nein; kein Ergebnis, Container laeuft nicht oder Zeitlimit/Fehler = unbekannt.
+ */
+export function bewerteAgyAnmeldung(r: { exitCode: number | null; stderr?: string | null } | null, containerLaeuft: boolean): AgyAnmeldung {
+  if (!containerLaeuft || !r || r.exitCode === null || r.exitCode === undefined) return 'unbekannt';
+  if (r.exitCode === 0) return 'ja';
+  if (r.exitCode === 127 || /not found|ENOENT|No such file/i.test(String(r.stderr ?? ''))) return 'binary_fehlt';
+  return 'nein';
+}
+
 export function bewerteCliContainer(e: CliContainerEingabe): CliContainerBewertung {
   if (!e.schalter.an) return bewertung('schalter_aus', {}, 'cli_container_gemeinsam_aus');
   switch (e.container.status) {

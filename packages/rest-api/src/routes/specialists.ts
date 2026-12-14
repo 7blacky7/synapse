@@ -156,7 +156,7 @@ export async function specialistRoutes(fastify: FastifyInstance): Promise<void> 
 
   // P29-T12: gemeinsamer CLI-Container (synapse-runtime-cli), NUR lesend. Rechte, Fehlerbild und agy-Quelle wie spawn-optionen;
   // keine Rechte-Gruende nach aussen (403 = recht_fehlt), kein Pull, kein Build.
-  fastify.get<{ Params: { name: string } }>('/api/projects/:name/cli-container-zustand', async (request: FastifyRequest<{ Params: { name: string } }>, reply: FastifyReply) => {
+  fastify.get<{ Params: { name: string }; Querystring: { neu?: string } }>('/api/projects/:name/cli-container-zustand', async (request: FastifyRequest<{ Params: { name: string }; Querystring: { neu?: string } }>, reply: FastifyReply) => {
     reply.header('Cache-Control', 'no-store');
     try {
       const project = request.params.name;
@@ -164,7 +164,8 @@ export async function specialistRoutes(fastify: FastifyInstance): Promise<void> 
       const lesen = async () => {
         const basis = await leseCliContainerAgy(project, wer.akteur);
         const { ermittleCliContainerZustand } = await import('../services/agent-runtime/cli-container-zustand.js');
-        return ermittleCliContainerZustand(basis);
+        // neu=1 ('Erneut pruefen'): Anmeldestatus von Antigravity live lesen, sonst zwischengespeichert (Zeitstempel in der Antwort).
+        return ermittleCliContainerZustand(basis, { neu: request.query?.neu === '1' });
       };
       return wer.user ? await mitUserHerkunft('web-ui-chat', lesen) : await lesen();
     } catch (e) {
