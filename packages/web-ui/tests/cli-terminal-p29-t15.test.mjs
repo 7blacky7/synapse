@@ -67,7 +67,8 @@ assert.match(term, /terminalMeta\[cli \?\? runtime\]/);
 // 39005: gemeinsamer Container -> Titel ist Teil der Abhaengigkeiten (Wechsel Einzel-/Gemeinsam-Container baut neu auf), die Login-Auswahl (loginWahl) baut NICHT neu auf.
 assert.match(term, /\}, \[runtime, cli, container\?\.titel\]\);/, 'Wechsel der CLI bzw. des Container-Titels baut das Terminal neu auf');
 assert.match(dialog, /ersteOffeneAnmeldung\(g, agyFuer\(g\)\)/);
-assert.match(dialog, /<AgentRuntimeTerminal runtime=\{TERMINAL_TRANSPORT\[terminal\]\} cli=\{terminal\} \/>/);
+// 39005: weitere Props (container=...) folgen, deshalb ohne festes Ende; die Prop container prueft der Assert 'Login-Auswahl nur im gemeinsamen Container' weiter unten.
+assert.match(dialog, /<AgentRuntimeTerminal runtime=\{TERMINAL_TRANSPORT\[terminal\]\} cli=\{terminal\}/);
 assert.match(dialog, /<b title=\{g\.name\}>\{terminalTitel\(g, terminal\)\}<\/b>/, 'Titel aus der Logik, technischer Name als Tooltip (F3)');
 assert.match(dialog, /container=\{g\.name === CLI_CONTAINER_NAME \? \{ titel: terminalTitel\(g, terminal\), logins: LOGIN_AUSWAHL, auswahl: terminal, name: g\.name \} : undefined\}/, 'Login-Auswahl nur im gemeinsamen Container');
 assert.match(dialog, /disabled=\{!!arbeitet \|\| !lk\.aktiv \|\|/, 'F1: Knopf gesperrt, solange der Container nicht laeuft');

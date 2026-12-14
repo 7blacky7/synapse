@@ -36,7 +36,11 @@ export interface MeldeDienste {
   blockiere: (project: string, task_id: string) => Promise<boolean>;
   laeuft: (project: string, identity_id: string) => Promise<boolean>;
   stau: () => StauEintrag[];
+  /** P22-T372: offene Zustellungen/Inbox einer Identitaet, aelter als `minuten` (optional: Fakes ohne dieses Feld bleiben gueltig). */
+  offen?: (project: string, identity_id: string, agent_id: string, minuten: number) => Promise<OffeneArbeit>;
 }
+/** P22-T372: was an einen Agenten gerichtet und noch offen ist (je Quelle Anzahl und Alter der aeltesten in Minuten). */
+export interface OffeneArbeit { zustellungen: number; zustellung_aelteste_min: number | null; inbox: number; inbox_aelteste_min: number | null }
 
 export const meldeDienste: MeldeDienste = {
   direkt: async (project, an, text) => (await import('./chat.js')).sendMessage(project, 'system', text, an),
@@ -54,6 +58,16 @@ export const meldeDienste: MeldeDienste = {
     return (await getPool().query("SELECT 1 FROM api_agent_laeufe WHERE identity_id::text = $1 AND status IN ('bereit','laeuft') LIMIT 1", [identity_id])).rows.length > 0;
   },
   stau: () => stauSchnappschuss()?.eintraege.filter((e) => e.bewertung === 'stau' && !e.folge_von) ?? [],
+  // P22-T372: nur lesend. Zustellung = agent_zustellungen status pending (noch nicht zugestellt); Inbox = specialist_inbox processed=false an den Agentennamen im Projekt.
+  offen: async (project, identity_id, agent_id, minuten) => {
+    const z = (await getPool().query<{ n: number; aelteste: number | null }>(
+      "SELECT COUNT(*)::int AS n, (EXTRACT(EPOCH FROM (NOW() - MIN(erstellt_am))) / 60)::int AS aelteste FROM agent_zustellungen WHERE identity_id = $1 AND status = 'pending' AND erstellt_am < NOW() - make_interval(mins => $2)",
+      [identity_id, minuten])).rows[0];
+    const i = (await getPool().query<{ n: number; aelteste: number | null }>(
+      'SELECT COUNT(*)::int AS n, (EXTRACT(EPOCH FROM (NOW() - MIN(created_at))) / 60)::int AS aelteste FROM specialist_inbox WHERE to_agent = $1 AND project = $2 AND processed = false AND created_at < NOW() - make_interval(mins => $3)',
+      [agent_id, project, minuten])).rows[0];
+    return { zustellungen: z?.n ?? 0, zustellung_aelteste_min: z?.aelteste ?? null, inbox: i?.n ?? 0, inbox_aelteste_min: i?.aelteste ?? null };
+  },
 };
 
 export async function leseWaechterSchalter(): Promise<{ aktiv: boolean; quelle: string; letzter_fehler: string | null }> {
@@ -72,6 +86,11 @@ export async function setzeStillstandMinuten(akteur: AnbindungAkteur | null, min
   await getPool().query("INSERT INTO anbindung_waechter_einstellung (name, wert) VALUES ('stillstand_minuten', $1) ON CONFLICT (name) DO UPDATE SET wert = EXCLUDED.wert", [minuten]);
   return minuten;
 }
+
+/** P22-T372 DEBUG: Stand der Koordinatorpruefung im letzten Takt (im Speicher dieses Prozesses; ohne_wrapper = kein laufender Wrapper/API-Lauf, daher nicht gemeldet). */
+export interface WaechterDebug { koordinator_takt_am: string | null; koordinator_geprueft: number; koordinator_ohne_wrapper: number; koordinator_gemeldet: number }
+const waechterDebug: WaechterDebug = { koordinator_takt_am: null, koordinator_geprueft: 0, koordinator_ohne_wrapper: 0, koordinator_gemeldet: 0 };
+export function leseWaechterDebug(): WaechterDebug { return { ...waechterDebug }; }
 
 const versuche = async (was: string, f: () => Promise<unknown>): Promise<void> => {
   try { await f(); } catch (err) { console.error('[agent-meldungen] ' + was + ' fehlgeschlagen:', (err as Error)?.message ?? err); }
@@ -165,6 +184,38 @@ export async function waechterTakt(d: MeldeDienste = meldeDienste): Promise<stri
     }
   }
 
+  // P22-T372: stummer Koordinator -> NUR die User-Inbox (kein Koordinator liest noch, der Channel bliebe Laerm). Gleiche Schwelle, je Anlass einmal.
+  // Ausloeser (jeder genuegt, das Signal steht im Text): Task in_progress, offene Zustellung, ungelesene Inbox - jeweils aelter als die Schwelle.
+  // 'main' (Web-UI-Hauptagent) bleibt ausgenommen; ohne laufenden Wrapper/Lauf keine Meldung, nur der Debugzaehler.
+  Object.assign(waechterDebug, { koordinator_takt_am: new Date().toISOString(), koordinator_geprueft: 0, koordinator_ohne_wrapper: 0, koordinator_gemeldet: 0 });
+  const koord = await getPool().query<{ identity_id: string; project: string; agent_id: string; zuletzt: Date }>(
+    `SELECT i.id::text AS identity_id, i.project, i.agent_id, MAX(c.ts) AS zuletzt
+       FROM tool_calls c JOIN agent_identitaeten i ON i.id::text = c.identity_id::text
+      WHERE c.ts > NOW() - INTERVAL '24 hours' AND i.status = 'aktiv' AND i.rolle = 'koordinator'
+      GROUP BY i.id, i.project, i.agent_id HAVING MAX(c.ts) < NOW() - make_interval(mins => $1)`, [minuten]);
+  for (const k of koord.rows) {
+    try {
+      waechterDebug.koordinator_geprueft++;
+      const schluessel = 'stillstand:' + k.identity_id + ':' + k.zuletzt.toISOString();
+      if ((await getPool().query('SELECT 1 FROM agent_meldungen WHERE schluessel = $1', [schluessel])).rows.length) continue;
+      if (!(await d.laeuft(k.project, k.identity_id))) { waechterDebug.koordinator_ohne_wrapper++; continue; }
+      const aufgabe = await d.aufgabe(k.project, k.identity_id).catch(() => null);
+      const offen = d.offen ? await d.offen(k.project, k.identity_id, k.agent_id, minuten).catch(() => null) : null;
+      const signale: string[] = [];
+      if (aufgabe?.status === 'in_progress') signale.push(`Task ${aufgabe.task_id} in_progress`);
+      if (offen?.zustellungen) signale.push(`${offen.zustellungen} offene Zustellung(en), aelteste ${offen.zustellung_aelteste_min ?? '?'} Min`);
+      if (offen?.inbox) signale.push(`${offen.inbox} ungelesene Inbox-Nachricht(en), aelteste ${offen.inbox_aelteste_min ?? '?'} Min`);
+      if (!signale.length) continue;
+      const grund = `Koordinator ohne Werkzeugaufruf seit ${k.zuletzt.toISOString()} (ueber ${minuten} Minuten): ${signale.join('; ')}`;
+      if (!(await lege({ art: 'stillstand', schluessel, identity_id: k.identity_id, project: k.project, agent_name: k.agent_id, task_id: aufgabe?.task_id ?? null, anfrage: null, grund, quelle: 'waechter_koordinator' }))) continue;
+      await versuche('Hinweis an den User', () => d.user(k.project, `STILLSTAND KOORDINATOR: ${k.agent_id} (${k.project}) - ${grund}. Moeglich: Sitzung haengt oder Kennung nach /clear verloren (agent_token_fehlt). Wiederherstellung: Neuanmeldung per cc-send an den Wrapper des Koordinators: chat(action:"anmelden", agent_kennung:<Kennung>); die Kennung steht in der Uebergabe bzw. ueber admin(action:"token_abrufen"); danach den Uebergabe-Thought lesen.`));
+      waechterDebug.koordinator_gemeldet++;
+      neu.push(schluessel);
+    } catch (err) {
+      console.error('[agent-meldungen] Koordinatorpruefung ' + k.agent_id + ':', (err as Error)?.message ?? err);
+    }
+  }
+
   for (const s of d.stau()) {
     if ((s.seit_min ?? 0) < minuten || !s.episode) continue;
     const project = s.projekt ?? VERWALTUNG;
@@ -179,7 +230,7 @@ export async function waechterTakt(d: MeldeDienste = meldeDienste): Promise<stri
 
 /** Meldungen eines Agenten (Steuerrecht im Projekt) bzw. alle (User, Koordinator synapse, Hauptagent). */
 export async function leseMeldungen(akteur: AnbindungAkteur | null, e: { identity_id?: string | null; limit?: number } = {}): Promise<{
-  schalter: Awaited<ReturnType<typeof leseWaechterSchalter>>; stillstand_minuten: number; meldungen: AgentMeldung[];
+  schalter: Awaited<ReturnType<typeof leseWaechterSchalter>>; stillstand_minuten: number; meldungen: AgentMeldung[]; debug: WaechterDebug;
 }> {
   if (e.identity_id) {
     const z = (await getPool().query<{ project: string }>('SELECT project FROM agent_identitaeten WHERE id::text = $1', [e.identity_id])).rows[0];
@@ -193,7 +244,7 @@ export async function leseMeldungen(akteur: AnbindungAkteur | null, e: { identit
        FROM agent_meldungen WHERE erledigt_am IS NULL AND ($1::text IS NULL OR identity_id = $1) ORDER BY agent_meldungen.id DESC LIMIT $2`,
     [e.identity_id ?? null, Math.max(1, Math.min(200, e.limit ?? 50))]);
   return {
-    schalter: await leseWaechterSchalter(), stillstand_minuten: await leseStillstandMinuten(),
+    schalter: await leseWaechterSchalter(), stillstand_minuten: await leseStillstandMinuten(), debug: leseWaechterDebug(),
     meldungen: r.rows.map(({ erstellt_am, erledigt_am, ...m }) => ({ ...m, zeit: erstellt_am.toISOString(), erledigt_am: erledigt_am?.toISOString() ?? null })),
   };
 }
