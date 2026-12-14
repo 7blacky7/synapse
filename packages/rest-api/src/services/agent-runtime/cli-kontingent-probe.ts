@@ -4,7 +4,9 @@
  * und vorhandenem Zugriff wird gelesen (execCapture im Container, feste node-Vorlage aus core); Zwischenspeicher 60 s, 'neu' liest live; eine Probe fuer
  * alle gleichzeitigen Aufrufe; wirft nie, Fehler = 'unbekannt' ohne Fehlertext nach aussen.
  */
+import { KONTINGENT_VERALTET_MS } from '@synapse/core';
 import { CLI_CONTAINER_STANDARD, baueCodexKontingentBefehl, parseCodexKontingent, baueKontingentAntwort, kontingentCacheGueltig, KONTINGENT_ZEITLIMIT_MS, type KontingentAntwort, type KontingentEintrag } from '@synapse/core';
+import { baueAgyKontingentBefehl, parseAgyKontingent } from '@synapse/core';
 import { baueClaudeKontingentBefehl, parseClaudeKontingent, claudeUsageAlsModMessung, claudeUsageFaellig, speichereModKontingent, leseRuntimeUeberwachungWerte, leseCliKontingentSchalter } from '@synapse/core';
 import { getPool } from '@synapse/core';
 
@@ -37,6 +39,50 @@ async function usageLage(): Promise<{ letzteMessungMs: number | null; letzteAkti
     const z = r.rows[0];
     return { letzteMessungMs: z?.m ? new Date(z.m).getTime() : null, letzteAktivitaetMs: z?.a ? new Date(z.a).getTime() : null };
   } catch { return { letzteMessungMs: null, letzteAktivitaetMs: null }; }
+}
+
+/**
+ * P29-T24: Antigravity per 'agy usage' (Zeitlimit KONTINGENT_ZEITLIMIT_MS, eine Abfrage zugleich). Ablage NUR im Speicher dieses API-Prozesses
+ * (Gruppen x Fenster passen nicht in die Claude-Spalte); nach einem API-Neustart bis zum naechsten Takt bzw. Klick 'nicht geliefert'.
+ * Taktregel und Einstellwerte wie Claude (claude_usage_bedingung/_abstand_min/_aktiv_min), eigener Versuchszeitpunkt (Backoff F1).
+ */
+let agyStand: { zeit: number; wert: KontingentEintrag } | null = null;
+let agyLaeuft: Promise<KontingentEintrag> | null = null;
+let letzterAgyVersuchMs: number | null = null;
+export function leereAgyUsageStand(): void { agyStand = null; agyLaeuft = null; letzterAgyVersuchMs = null; }
+export function fuehreAgyUsageAus(zugriff: KontingentZugriff): Promise<KontingentEintrag> {
+  if (!agyLaeuft) {
+    const t0 = Date.now();
+    agyLaeuft = zugriff.execCapture(CLI_CONTAINER_STANDARD, baueAgyKontingentBefehl(), [], KONTINGENT_ZEITLIMIT_MS)
+      .then((r): KontingentEintrag => parseAgyKontingent(r.stdout ?? '', Date.now(), { exitCode: r.exitCode ?? null, dauerMs: Date.now() - t0 }),
+        (): KontingentEintrag => parseAgyKontingent('', Date.now(), { fehler: 'exec_fehlgeschlagen', dauerMs: Date.now() - t0 }))
+      .then((e) => { if (e.status === 'gemessen') agyStand = { zeit: Date.now(), wert: e }; return e; })
+      .finally(() => { agyLaeuft = null; });
+  }
+  return agyLaeuft;
+}
+/** Gespeicherter agy-Stand (oder null). Hinweis 2 ahorn: aelter als KONTINGENT_VERALTET_MS (24 h) bzw. alle Fenster abgelaufen -> status 'veraltet'. */
+type KontingentFensterStand = KontingentEintrag['fenster'][number];
+export function leseAgyStand(jetzt: number = Date.now()): KontingentEintrag | null {
+  const w = agyStand?.wert;
+  if (!w) return null;
+  const ms = w.gemessen_am ? Date.parse(w.gemessen_am) : NaN;
+  const fenster = w.fenster.map((f: KontingentFensterStand): KontingentFensterStand => ({ ...f, abgelaufen: f.reset_am !== null && Date.parse(f.reset_am) < jetzt }));
+  const veraltet = !Number.isFinite(ms) || jetzt - ms > KONTINGENT_VERALTET_MS || fenster.every((f: KontingentFensterStand) => f.abgelaufen);
+  return { ...w, fenster, status: veraltet ? 'veraltet' : w.status };
+}
+export async function fuehreAgyUsageTaktAus(zugriff: KontingentZugriff | null, jetzt: number = Date.now()): Promise<'gestartet' | 'laeuft_schon' | 'nicht_faellig' | 'aus'> {
+  try {
+    if (!zugriff || !(await leseCliKontingentSchalter(null)).aktiv) return 'aus';
+    if (agyLaeuft) return 'laeuft_schon';
+    const w = await leseRuntimeUeberwachungWerte();
+    const lage = await usageLage();
+    if (!claudeUsageFaellig({ bedingung: w.claude_usage_bedingung[0] ?? 'aktiver_agent', abstandMin: w.claude_usage_abstand_min, aktivMin: w.claude_usage_aktiv_min,
+      letzteMessungMs: agyStand?.zeit ?? null, letzteAktivitaetMs: lage.letzteAktivitaetMs, letzterVersuchMs: letzterAgyVersuchMs, jetzt })) return 'nicht_faellig';
+    letzterAgyVersuchMs = jetzt;
+    void fuehreAgyUsageAus(zugriff).catch(() => undefined);
+    return 'gestartet';
+  } catch { return 'aus'; }
 }
 
 /** F1 ahorn: Zeitpunkt des letzten Takt-Versuchs (Erfolg oder Fehler) dieses Prozesses; nach einem Fehlschlag erst wieder nach dem Abstand. */
@@ -108,5 +154,8 @@ export async function ermittleKontingent(e: {
   // P29-T20: Klick 'Erneut pruefen' (neu) fragt immer live ab (kostet nichts) und speichert; sonst nur der gespeicherte Wert (Takt im Hintergrund).
   if (e.schalter.aktiv && e.neu === true && e.containerLaeuft && e.zugriff) await fuehreClaudeUsageAus(e.zugriff).catch(() => undefined);
   if (e.schalter.aktiv && e.leseClaude) claude = await e.leseClaude().catch((): null => null);
-  return baueKontingentAntwort({ schalter: e.schalter, codex, claude, geprueftAm: geprueft, containerLaeuft: e.containerLaeuft });
+  // P29-T24: Antigravity - Klick (neu) fragt live ab, sonst der gespeicherte Stand (Takt).
+  if (e.schalter.aktiv && e.neu === true && e.containerLaeuft && e.zugriff) await fuehreAgyUsageAus(e.zugriff).catch(() => undefined);
+  const agy = e.schalter.aktiv ? leseAgyStand() : null;
+  return baueKontingentAntwort({ schalter: e.schalter, codex, claude, agy, geprueftAm: geprueft, containerLaeuft: e.containerLaeuft });
 }

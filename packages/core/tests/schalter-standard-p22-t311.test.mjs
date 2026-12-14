@@ -80,7 +80,7 @@ try {
   ok(!k('blender_bruecke').standard_aktive_projekte && typeof k('blender_bruecke').ausnahme_grund === 'string' && k('blender_bruecke').ausnahme_grund.length > 5,
     'P32-T16 A blender_bruecke ist Ausnahme mit Grund (nur ausdruecklich)', k('blender_bruecke'));
   // P22-T382 Schritt 0 (Plan 39050): sieben nach der Mechanik neu hinzugekommene, nie bewusst entschiedene Schalter sind Ausnahme mit Grund.
-  const T382_AUSNAHMEN = ['embedding_knoten_direkt', 'antwort_zusatz_frist', 'work_jobs_beenden', 'runtime_knoten', 'anbindungen_waechter', 'wechsel_uebergabe_agent', 'cli_katalog'];
+  const T382_AUSNAHMEN = ['embedding_knoten_direkt', 'work_jobs_beenden', 'runtime_knoten', 'anbindungen_waechter', 'wechsel_uebergabe_agent'];
   ok(T382_AUSNAHMEN.every(f => S.PROFIL_PRODUKT_FUNKTIONEN.includes(f) && !k(f).standard_aktive_projekte && typeof k(f).ausnahme_grund === 'string' && k(f).ausnahme_grund.length > 5),
     'P22-T382 A sieben Schalter sind Ausnahme mit Grund (nur ausdruecklich)', T382_AUSNAHMEN.map(k));
   // P22-T382 Schritt 1+2: Positivliste. VORHER = wirksamer Katalogstand live t341 vom 14.12.2026 (thought f6a21ba5, 195 Eintraege, Koordinator) ohne die sieben aus Plan 39050.
@@ -99,7 +99,11 @@ try {
     'seitenleiste_projekt_tasks', 'web_ui_arbeitsbereich', 'web_ui_channel_suche', 'web_ui_agententeam_suche', 'web_ui_agentfenster', 'web_ui_agentfenster_alle',
     'web_ui_netzwerk_details', 'web_ui_live_artefakte', 'editor_modul', 'editor_plan_strom', 'editor_syntax', 'editor_plan_leinwand', 'netzwerk_visum_sonnen', 'datei_vertrag',
     'uebersicht_netzwerk', 'warteschlangen_stau', 'warteschlangen_altbestand', 'asset_publish_recovery', 'shell_ausgabe_voll', 'zwangs_pin', 'schalter_setzen_ohne_ausweis',
-    'embedding_knoten_auftrag', 'pruefknoten', 'pruefcontainer_server_aus', 'runtime_server_aus', 'workspace_server_aus', 'pruefknoten_quellen_cache'];
+    'embedding_knoten_auftrag', 'pruefknoten', 'pruefcontainer_server_aus', 'runtime_server_aus', 'workspace_server_aus', 'pruefknoten_quellen_cache', 'cli_katalog', 'antwort_zusatz_frist'];
+  // Regression 14.12.2026: cli_katalog wird vom Antigravity-Spawn (agent-container.ts agyTransport) MIT Projekt gelesen und muss in aktiven Projekten wie vor Plan 39050 EIN sein.
+  ok(k('cli_katalog').standard_aktive_projekte && k('cli_katalog').ausnahme_grund === null, 'P22-T382 A cli_katalog bleibt Standard EIN in aktiven Projekten (Antigravity-Spawn)', k('cli_katalog'));
+  // P22-T383: antwort_zusatz_frist (Schutzkappe fuer die Antwortzeit, skill-hook.ts mit args.project) ist wie vor Plan 39050 Standard EIN.
+  ok(k('antwort_zusatz_frist').standard_aktive_projekte && k('antwort_zusatz_frist').ausnahme_grund === null, 'P22-T383 A antwort_zusatz_frist bleibt Standard EIN in aktiven Projekten', k('antwort_zusatz_frist'));
   const T382_WIRKSAM = S.schalterKatalog().filter(e => e.standard_aktive_projekte).map(e => e.funktion).sort();
   ok(JSON.stringify(T382_WIRKSAM) === JSON.stringify([...T382_VORHER_EIN].sort()), 'P22-T382 A Katalog Standard EIN == Stand vor der Umstellung (Positivliste, keine Verhaltensaenderung)',
     {nur_wirksam: T382_WIRKSAM.filter(f => !T382_VORHER_EIN.includes(f)), nur_vorher: T382_VORHER_EIN.filter(f => !T382_WIRKSAM.includes(f))});

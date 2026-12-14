@@ -231,6 +231,52 @@ export function claudeUsageFaellig(o: { bedingung: string; abstandMin: number; a
   return o.letzteAktivitaetMs !== null && o.jetzt - o.letzteAktivitaetMs <= o.aktivMin * 60_000;
 }
 
+/**
+ * P29-T24 (User-Wunsch 14.12.2026): Antigravity-Kontingent per 'agy usage' im Container. Beleg Koordinator: ohne TTY 4 TAB-getrennte Zeilen
+ * '<Gruppe>\t<Fenster> Limit Remaining\t<N>%\t<ISO-Reset oder leer>' (Gemini Models / Claude and GPT models; Weekly / Five Hour), EXIT 0, ca. 3-4 s.
+ * Werte sind REMAINING: verbraucht = 100 - Wert. Gleiche Env-Whitelist wie die Statusprobe (agy-status.ts). Je Aufruf entsteht eine Logdatei
+ * $HOME/.gemini/antigravity-cli/log/cli-<zeit>.log: nur die waehrend DIESES Aufrufs neu entstandenen cli-*.log werden geloescht (Zeitmarke).
+ * Grenze (Entscheidung Koordinator 14.12.2026, vertretbar): startet genau in diesen ca. 3-4 s ein anderer agy-Prozess, wird dessen Log mitgeloescht; es sind nur Logs.
+ * TOKEN (P2-analog, Beleg Koordinator 14.12.2026): agy login --status vor und nach 'agy usage' jeweils 'Signed in (Google OAuth)'; die Token-Datei
+ * antigravity-oauth-token-unified blieb bei Folgeaufrufen unveraendert (Zeit und Groesse). Neu geschrieben wurde sie nur einmal beim ersten Aufruf
+ * nach laengerer Pause, also ein gewoehnlicher Refresh, wie ihn jeder agy-Aufruf ohnehin ausloest. Laufende agy-Agenten bzw. Login-Terminal waren
+ * dabei nicht aktiv (nicht geprueft).
+ */
+export function baueAgyKontingentBefehl(): string[] {
+  const env = AGY_USAGE_ENV.map((k) => '${' + k + ':+"' + k + '=$' + k + '"}').join(' ');
+  return ['/bin/sh', '-c', 'm=$(mktemp) || exit 1; /usr/bin/env -i ' + env + ' /usr/local/bin/agy usage; rc=$?; '
+    + 'find "${HOME:-/root}/.gemini/antigravity-cli/log" -maxdepth 1 -type f -name "cli-*.log" -newer "$m" -delete 2>/dev/null; rm -f "$m"; exit $rc'];
+}
+const AGY_USAGE_ENV = ['HOME', 'PATH', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS'] as const;
+const AGY_GRUPPEN: Record<string, string> = { 'gemini models': 'Gemini', 'claude and gpt models': 'Claude/GPT' };
+/** Ausgabe von 'agy usage' (TAB-Form) pruefen. Wirft nie. Messzeit = jetzt. Verbrauch = 100 - Remaining. Nur bekannte Gruppen und Fenster. */
+export function parseAgyKontingent(stdout: string, jetzt: number = Date.now(), meta: KontingentMeta = {}): KontingentEintrag {
+  const debug = { ausgabe_bytes: stdout.length, exit_code: meta.exitCode ?? null, dauer_ms: meta.dauerMs ?? null, fehler: meta.fehler ?? null };
+  const ohne = (status: KontingentStatus, grund: string): KontingentEintrag => ({ ...leer(status, grund, debug), quelle: 'usage_befehl' });
+  if (meta.fehler) return ohne('unbekannt', 'lesen_fehlgeschlagen');
+  if (stdout.length > KONTINGENT_AUSGABE_MAX) return ohne('unbekannt', 'ausgabe_zu_gross');
+  if (!stdout.trim()) return ohne('unbekannt', meta.exitCode ? 'lesen_fehlgeschlagen' : 'keine_ausgabe');
+  const fenster: KontingentFenster[] = [];
+  for (const roh of stdout.split('\n').slice(0, 20)) {
+    const t = roh.split('\t').map((s) => s.trim());
+    if (t.length < 3) continue;
+    const gruppe = AGY_GRUPPEN[t[0].toLowerCase()];
+    const minuten = /^weekly limit remaining$/i.test(t[1]) ? 10080 : /^five hour limit remaining$/i.test(t[1]) ? 300 : 0;
+    const m = /^(\d{1,3}(?:\.\d+)?)%$/.exec(t[2]);
+    if (!gruppe || !minuten || !m) continue;
+    const rest = Number(m[1]);
+    if (!Number.isFinite(rest) || rest < 0 || rest > 100) continue;
+    const label = fensterLabel(minuten) + ' (' + gruppe + ')';
+    if (fenster.some((f) => f.label === label)) continue;
+    let reset: number | null = t[3] && t[3].length <= 40 ? Date.parse(t[3]) : NaN;
+    if (!Number.isFinite(reset) || (reset as number) > jetzt + minuten * 60_000 * 1.01) reset = null;
+    fenster.push({ label, fenster_minuten: minuten, prozent: Math.round((100 - rest) * 10) / 10, reset_am: reset === null ? null : new Date(reset).toISOString(), abgelaufen: reset !== null && reset < jetzt });
+  }
+  if (!fenster.length) return ohne('unbekannt', 'kein_fenster');
+  fenster.sort((a, b) => (a.label.includes('Gemini') === b.label.includes('Gemini') ? b.fenster_minuten - a.fenster_minuten : a.label.includes('Gemini') ? -1 : 1));
+  return { status: 'gemessen', quelle: 'usage_befehl', grund: null, plan: null, gemessen_am: new Date(jetzt).toISOString(), fenster, tag_geliefert: fenster.some((f) => f.fenster_minuten <= 1440), erreicht_text: null, debug };
+}
+
 export interface KontingentAntwort {
   schalter: { an: boolean; quelle: string | null };
   status: 'funktion_aus' | 'aktiv';
@@ -243,13 +289,13 @@ export interface KontingentAntwort {
 const nichtVerfuegbar = (grund: string): KontingentEintrag => ({ status: 'nicht_verfuegbar', quelle: null, grund, plan: null, gemessen_am: null, fenster: [], tag_geliefert: null, erreicht_text: null });
 
 /** Baustein fuer GET /api/projects/:name/cli-container-zustand (Feld kontingent). Schalter AUS = nur der Schalterstand, keine Probe. */
-export function baueKontingentAntwort(e: { schalter: { aktiv: boolean; quelle: string | null }; codex: KontingentEintrag | null; /** P29-T17 Teil D2: gespeicherte Messung der Claude-Mod; null/fehlt = wie bisher nicht_verfuegbar. */ claude?: KontingentEintrag | null; geprueftAm: string | null; containerLaeuft: boolean }): KontingentAntwort {
+export function baueKontingentAntwort(e: { schalter: { aktiv: boolean; quelle: string | null }; codex: KontingentEintrag | null; /** P29-T24: Antigravity aus 'agy usage'; fehlt = wie bisher nicht geliefert. */ agy?: KontingentEintrag | null; /** P29-T17 Teil D2: gespeicherte Messung der Claude-Mod; null/fehlt = wie bisher nicht_verfuegbar. */ claude?: KontingentEintrag | null; geprueftAm: string | null; containerLaeuft: boolean }): KontingentAntwort {
   const schalter = { an: e.schalter.aktiv, quelle: e.schalter.quelle };
   if (!e.schalter.aktiv) return { schalter, status: 'funktion_aus' };
   return {
     schalter, status: 'aktiv', geprueft_am: e.geprueftAm,
     claude: e.claude ?? nichtVerfuegbar('nur_ueber_mod_in_laufender_sitzung'),
     codex: e.codex ?? { ...nichtVerfuegbar(e.containerLaeuft ? 'nicht_gelesen' : 'container_laeuft_nicht'), status: 'unbekannt', quelle: 'sitzungsdatei' },
-    agy: nichtVerfuegbar('vom_anbieter_nicht_geliefert'),
+    agy: e.agy ?? nichtVerfuegbar('vom_anbieter_nicht_geliefert'),
   };
 }

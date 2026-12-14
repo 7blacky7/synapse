@@ -837,12 +837,13 @@ export const STANDARD_AKTIVE_PROJEKTE_AUSNAHMEN: Readonly<Record<string, string>
   // P22-T382 Schritt 0 (Koordinator 14.12.2026): nach der Mechanik (08.11.) neu, nie bewusst entschieden, galten ueber den Katalog-Standard still als EIN.
   // synapse behaelt antwort_zusatz_frist (Zeile 508) und wechsel_uebergabe_agent (Zeile 522) ueber die ausdrueckliche Projektzeile EIN.
   embedding_knoten_direkt: 'Last auf Embedding-Knoten, nur ausdruecklich je Projekt/global',
-  antwort_zusatz_frist: 'veraendert das Antwortverhalten (Wartefrist fuer Zusatzhinweise), nur ausdruecklich je Projekt/global',
+  // antwort_zusatz_frist ist BEWUSST keine Ausnahme (P22-T383, Koordinator 14.12.2026): reine Schutzkappe (3 s) fuer die Antwortzeit von memory/thought/plan, kein Kosten-/Rechterisiko; wieder Standard EIN in aktiven Projekten wie vor Plan 39050.
   work_jobs_beenden: 'beendet haengende work_jobs (schreibend), nur ausdruecklich je Kennung',
   runtime_knoten: 'Runtime-Knoten-Auftraege (Rechte/Last), nur ausdruecklich',
   anbindungen_waechter: 'Waechter ueber Anbindungen (Meldungen/Last), nur ausdruecklich',
   wechsel_uebergabe_agent: 'Agent schreibt vor dem Modellwechsel seine Uebergabe (Frist 120 s), nur ausdruecklich je Projekt/global',
-  cli_katalog: 'CLI-Katalog aus der Datenbank statt Bestand, nur ausdruecklich',
+  // cli_katalog ist BEWUSST keine Ausnahme (Regression 14.12.2026): agyTransport (agent-container.ts) liest den Schalter MIT Projekt; als Ausnahme war Antigravity
+  // in jedem Projekt ohne Projektzeile 'nicht bereit: CLI-Katalog ist ausgeschaltet'. Katalog-API/-Anzeige lesen ohne Projekt (nur global) und waren davon nie betroffen.
   // Koordinator 08.11.2026: agenten_ausweis, mehrprojekt, main_agentenverwaltung, kontingent_delegiert sind KEINE Ausnahme (User will
   // Ausweis und Visum in allen Projekten; Kontingent kostet nur mit container_agenten_max > 0 und User-Auftrag).
 };
@@ -875,6 +876,10 @@ export const STANDARD_EIN_AKTIVE_PROJEKTE: readonly string[] = [
   'web_ui_netzwerk_details', 'web_ui_live_artefakte', 'editor_modul', 'editor_plan_strom', 'editor_syntax', 'editor_plan_leinwand', 'netzwerk_visum_sonnen', 'datei_vertrag',
   'uebersicht_netzwerk', 'warteschlangen_stau', 'warteschlangen_altbestand', 'asset_publish_recovery', 'shell_ausgabe_voll', 'zwangs_pin', 'schalter_setzen_ohne_ausweis',
   'embedding_knoten_auftrag', 'pruefknoten', 'pruefcontainer_server_aus', 'runtime_server_aus', 'workspace_server_aus', 'pruefknoten_quellen_cache',
+  // Regression 14.12.2026 (Antigravity-Spawn liest cli_katalog mit Projekt): zurueck auf den Stand vor Plan 39050.
+  'cli_katalog',
+  // P22-T383 (Koordinator 14.12.2026): zurueck auf den Stand vor Plan 39050 (Schutzkappe fuer die Antwortzeit, skill-hook.ts liest mit args.project).
+  'antwort_zusatz_frist',
 ];
 export interface SchalterKatalogEintrag { funktion: string; freigegeben: boolean; standard_aktive_projekte: boolean; ausnahme_grund: string | null }
 /** P22-T311 Katalogfeld je Schalter: freigegeben + Standard in aktiven Projekten. reverse_* bleiben wie sie sind (global). */
