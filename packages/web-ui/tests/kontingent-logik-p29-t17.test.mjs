@@ -67,6 +67,10 @@ assert.ok(L.kontingentAnsicht(antwort(eintrag({ erreicht_text: 'usage_limit_reac
 const cl = L.kontingentAnsicht(antwort(eintrag()), 'claude', JETZT);
 assert.deepEqual([cl.status, cl.ton, cl.fenster.length, cl.meta], ['nicht_verfuegbar', 'leer', 0, '']);
 assert.equal(cl.hinweis, 'Nur in einer laufenden Claude-Sitzung lesbar, hier nicht verfügbar');
+// P29-T20 (Plan 39055): Server-Grund der Mod-Messung wird benannt statt nur 'Nicht verfügbar'.
+const ohneMessung = L.kontingentAnsicht(antwort(eintrag(), { claude: nv('noch_keine_messung_der_mod') }), 'claude', JETZT);
+assert.equal(ohneMessung.hinweis, 'Noch keine Meldung aus der Claude-Sitzung (Mod in dieser Sitzung nicht aktiv oder noch keine Antwort)');
+assert.notEqual(ohneMessung.hinweis, 'Nicht verfügbar');
 assert.equal(L.kontingentAnsicht(antwort(eintrag()), 'agy', JETZT).hinweis, 'Vom Anbieter nicht geliefert');
 
 // unbekannt: Grund als Klartext, unbekannter Grund = 'Stand unbekannt'

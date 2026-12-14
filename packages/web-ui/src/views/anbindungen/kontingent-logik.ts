@@ -43,6 +43,10 @@ export interface KontingentAnsicht {
 
 const GRUENDE: Record<string, string> = {
   nur_ueber_mod_in_laufender_sitzung: 'Nur in einer laufenden Claude-Sitzung lesbar, hier nicht verfügbar',
+  // P29-T20: Gruende aus core leseModKontingent (cli-kontingent-mod-speicher.ts); ohne Eintrag zeigte die Anzeige nur 'Nicht verfügbar'.
+  noch_keine_messung_der_mod: 'Noch keine Meldung aus der Claude-Sitzung (Mod in dieser Sitzung nicht aktiv oder noch keine Antwort)',
+  messung_ungueltig: 'Meldung der Claude-Sitzung nicht lesbar',
+  runtime_unbekannt: 'Für diese CLI gibt es keine Messung',
   vom_anbieter_nicht_geliefert: 'Vom Anbieter nicht geliefert',
   noch_kein_lauf: 'Noch kein Lauf, Stand unbekannt',
   messzeit_fehlt: 'Stand unbekannt (Messzeit fehlt)',
