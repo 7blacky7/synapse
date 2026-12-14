@@ -24,6 +24,13 @@ test('Grenze je Runde: Turn endet bei Erreichen mit grenze_kontext, Verlauf guel
   assert.match(r.meldung, /Kontextgrenze erreicht \(40000 Tokens\)/);
 });
 
+test('grosser Startkontext: keine Grenze vor mehr als 6 Nachrichten', async () => {
+  const { r } = await lauf(100_000, 40_000);
+  // Runde 1: 2 Nachrichten (assistant+user) -> nicht pruefen; Runde 2: 4; Runde 3: 6; Runde 4: 8 -> greift
+  assert.equal(r.ende, 'grenze_kontext');
+  assert.equal(r.runden, 4);
+});
+
 test('ohne Grenze: Bestand (Toolrunden-Grenze)', async () => {
   const { r } = await lauf(10_000, undefined);
   assert.equal(r.ende, 'grenze_toolrunden');

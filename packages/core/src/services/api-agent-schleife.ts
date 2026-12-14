@@ -195,7 +195,9 @@ export async function fuehreNachrichtAus(o: SchleifenOptionen): Promise<Nachrich
     } else ergebnisse = await alle
     await o.verlauf.fuegeHinzu({ rolle: 'user', inhalt: ergebnisse })
     const grenzeK = o.grenzen.kontext_tokens_max
-    if (grenzeK && nutzung && nutzung.input + nutzung.cache_read + nutzung.cache_creation >= grenzeK) {
+    // Nur bei einem Verlauf ueber 6 Nachrichten (wie die Pruefung zwischen den Turns, api-agent-lauf.ts): ein grosser Startkontext allein
+    // (live 14.12.: 68k nach der ersten Runde, Grenze 40k) darf keinen Dauer-Neustart ausloesen.
+    if (grenzeK && nutzung && o.verlauf.nachrichten().length > 6 && nutzung.input + nutzung.cache_read + nutzung.cache_creation >= grenzeK) {
       o.beiEreignis?.('grenze_kontext', { tokens: nutzung.input + nutzung.cache_read + nutzung.cache_creation, grenze: grenzeK, runden })
       return ende('grenze_kontext', `Kontextgrenze erreicht (${grenzeK} Tokens) nach ${runden} Werkzeugrunden. Uebergabe und Neustart folgen; Stand steht im Verlauf.`)
     }

@@ -57,9 +57,18 @@ export async function fordereAgentUebergabeAn(identity_id: string, o: { anlass?:
     let api = false;
     if (o.zustellen) await o.zustellen(text);
     else {
-      const l = await pool.query<{ status: string }>('SELECT status FROM api_agent_laeufe WHERE identity_id = $1', [identity_id]);
-      if (!l.rows.length || ['gestoppt', 'pausiert'].includes(l.rows[0].status)) return ergebnis('kein_zustellweg', null,
+      const l = await pool.query<{ status: string; letzter_fehler: string | null; turns_sitzung: number }>(
+        "SELECT l.status, l.letzter_fehler, (SELECT COUNT(*)::int FROM api_agent_turns t WHERE t.identity_id = l.identity_id AND t.sitzung = l.sitzung AND t.beendet_am IS NOT NULL) AS turns_sitzung"
+        + ' FROM api_agent_laeufe l WHERE l.identity_id = $1', [identity_id]);
+      if (!l.rows.length || ['gestoppt', 'pausiert', 'fehler'].includes(l.rows[0].status)) return ergebnis('kein_zustellweg', null,
         { hinweis: 'Agent hat keinen aktiven API-Lauf; Uebergabe aus dem Verlauf.' });
+      // Fix 14.12.2026 (User-Befund, im KI-Browser nachgestellt): Lauf mit Anbieterfehler (z. B. anbieter_nicht_erreichbar) oder ohne einen
+      // abgeschlossenen Turn in der aktuellen Sitzung (gerade erst gewechselt) kann keine Uebergabe schreiben. Vorher wartete der Wechsel dann
+      // die vollen 120 s ohne Rueckmeldung (Knopf 'startet ...'). Jetzt sofort Uebergabe aus dem Verlauf.
+      if (l.rows[0].letzter_fehler) return ergebnis('kein_zustellweg', null,
+        { hinweis: `API-Lauf meldet Fehler (${l.rows[0].letzter_fehler}); Uebergabe aus dem Verlauf.` });
+      if (l.rows[0].turns_sitzung === 0) return ergebnis('kein_zustellweg', null,
+        { hinweis: 'Aktuelle Sitzung hat noch keinen abgeschlossenen Turn; nichts zu uebergeben, Uebergabe aus dem Verlauf.' });
       await legeApiEingangAn({ identity_id, text, quelle: 'auftrag', absender: 'wechsel-uebergabe' });
       api = true;
     }
