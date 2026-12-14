@@ -17,7 +17,11 @@ export function agyUmgebung(env: Record<string, string | undefined>) {
   return { HOME, PATH, XDG_CONFIG_HOME, XDG_DATA_HOME, XDG_RUNTIME_DIR, DBUS_SESSION_BUS_ADDRESS };
 }
 
-export async function starteContainerAgy(cwd: string) {
+/** P29-T28 C4: agy-Modell-ID (nackt, Effort im Namen) - nur dieses Format wird an ACP gegeben. */
+const AGY_MODELL_ID = /^[a-z0-9._-]{1,80}$/;
+
+export async function starteContainerAgy(cwd: string, modellId: string | null = null) {
+  if (modellId !== null && !AGY_MODELL_ID.test(modellId)) throw new Error('agy_modell_ungueltig');
   const env = process.env;
   if (!env.SYNAPSE_MCP_CONFIG_FILE || env.SYNAPSE_MCP_STRICT !== '1' ||
       !env.SYNAPSE_AGENT_TOKEN || !env.SYNAPSE_AGENT_NAME ||
@@ -36,10 +40,10 @@ export async function starteContainerAgy(cwd: string) {
     'acp', '--stdio', '--process-per-session', '--sandbox',
     '--disable-telemetry', '--include-default-customizations=false',
   ], { cwd, env: agyUmgebung(env), stdio: ['pipe', 'pipe', 'ignore'] });
-  return verbindeAgy(prozess, cwd, zugang);
+  return verbindeAgy(prozess, cwd, zugang, modellId);
 }
 
-export async function verbindeAgy(kind: Kanal, cwd: string, zugang: SynapseZugang) {
+export async function verbindeAgy(kind: Kanal, cwd: string, zugang: SynapseZugang, modellId: string | null = null) {
   let nummer = 0;
   let geschlossen = false;
   let sessionId = '';
@@ -122,6 +126,9 @@ export async function verbindeAgy(kind: Kanal, cwd: string, zugang: SynapseZugan
     }] });
     if (typeof neu.sessionId !== 'string' || !neu.sessionId.trim() || geschlossen) throw new Error('agy_acp_sitzung_fehlt');
     sessionId = neu.sessionId;
+    // P29-T28 C4 (Beleg Koordinator, agy 1.5.30): session/set_model nimmt die volle ID samt Effort an (result {}), danach meldet agy
+    // config_option_update. Ohne Modell bleibt agys Standard (currentModelId aus session/new). Fehler = Start scheitert (kein stiller Rueckfall).
+    if (modellId) await frage('session/set_model', { sessionId, modelId: modellId });
   } catch (e) { stop(); throw e; }
 
   async function prompt(text: string, ping: () => void): Promise<string> {

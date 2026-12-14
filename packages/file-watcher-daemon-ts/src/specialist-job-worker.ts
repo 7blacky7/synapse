@@ -248,9 +248,11 @@ async function dispatchSpecialistActionGebunden(
     case 'spawn': {
       // P29-T3: Ein gemeinsamer Job darf nach einer Migration weder auf
       // einem Einzel-Daemon noch über einen PC-Login laufen.
-      if (args.cli_id === 'agy' || (args.model === 'antigravity' && args.target_runtime)) {
+      // P29-T28 C4: neben dem Sammel-Alias 'antigravity' auch je Modell 'agy/<id>' (gleiche Bindungspruefung).
+      const agyModell = args.model === 'antigravity' || (typeof args.model === 'string' && /^agy\/[a-z0-9._-]{1,80}$/.test(args.model));
+      if (args.cli_id === 'agy' || (agyModell && args.target_runtime)) {
         const {DAEMON_HOST} = await import('./daemon-jobs-api.js');
-        if (args.cli_id !== 'agy' || args.model !== 'antigravity' || !job.target_identity_id ||
+        if (args.cli_id !== 'agy' || !agyModell || !job.target_identity_id ||
             !args.target_runtime || workerEnv.SYNAPSE_RUNTIME_NAME !== args.target_runtime ||
             DAEMON_HOST !== CLI_CONTAINER_STANDARD || workerEnv.SYNAPSE_RUNTIME_HOST !== CLI_CONTAINER_STANDARD) {
           throw new Error('agy_container_bindung_fehlt');

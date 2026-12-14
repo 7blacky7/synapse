@@ -171,7 +171,9 @@ async function runWrapperMode(): Promise<void> {
   if (process.env.SYNAPSE_CLI_RECHTE === 'container') {
     if (!systemPrompt.trim()) throw new Error('agy_systemprompt_fehlt');
     const { starteContainerAgy } = await import('./container-acp.js');
-    const sitzung = await starteContainerAgy(env.projectPath);
+    // P29-T28 C4: 'agy/<id>' waehlt das agy-Modell per ACP; 'antigravity' (Sammel-Alias) laesst agys Standard.
+    const agyModell = env.modelAlias.startsWith('agy/') ? env.modelAlias.slice(4) : null;
+    const sitzung = await starteContainerAgy(env.projectPath, agyModell);
     try {
       await bedieneWrapper(env, fullId, systemPrompt, sitzung.prompt);
     } finally {

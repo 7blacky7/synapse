@@ -317,7 +317,10 @@ async function spawneImContainerMit(e: ContainerSpawnEingabe, system: 'system' |
     const name = String(args.name);
     const model = String(args.model);
     await pruefeSpawnEffort(args.model, args.effort).catch((err: unknown) => fehler('invalid_effort', { grund: err instanceof Error ? err.message : String(err) }));
-    const agy = model === 'antigravity' && !system;
+    // P29-T28 C4: Sammel-Alias 'antigravity' oder je Modell 'agy/<id>' (Freigabe unter Anbindungen wie bei Claude/Codex).
+    const { AGY_MODELL_SCHLUESSEL, pruefeCliAnbindung } = await import('./anbindung-freigaben.js');
+    const agy = (model === 'antigravity' || AGY_MODELL_SCHLUESSEL.test(model)) && !system;
+    if (agy && model !== 'antigravity') await pruefeCliAnbindung('agy', model);
     const runtime = agy ? await agyTransport(project) : await runtimeFuerModell(model);
     if (!runtime) fehler('runtime_unbekannt', { model, hinweis: 'Container gibt es fuer Claude- (claude) und Codex-Modelle (codex).' });
     // Kontingent vor der Daemon-Pruefung: es ist eine Entscheidung des Users, unabhaengig davon, ob der Container gerade laeuft.

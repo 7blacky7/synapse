@@ -282,7 +282,16 @@ const CLAUDE_KATALOG_ID = /^claude-[a-z0-9][a-z0-9.-]{0,63}(\[1m\])?$/;
  * 'codex/<slug>' -> Codex-Runtime (codex-runtime.ts: codex exec -m <slug>); 'claude-*' -> claude-CLI mit genau dieser ID.
  * Kontext/Korridor: Annahme wie beim Codex-Standard bzw. Claude 200k ([1m] = 1M), Effort ohne Flag (Stufen unbekannt).
  */
+/** P29-T28 C3: agy-Modell in Synapse = 'agy/<id>' (id aus 'agy models', Effort steckt im Namen). Laeuft ueber die Antigravity-Runtime. */
+const AGY_KATALOG_ID = /^agy\/([a-z0-9._-]{1,80})$/;
+
 function cliKatalogEintrag(id: string): ModelEntry | null {
+  const agy = AGY_KATALOG_ID.exec(id);
+  if (agy) {
+    // Basis = Registry-Eintrag 'antigravity' (Runtime, Binary, Korridor), nur alias/fullId je Modell; fullId = nackte agy-ID fuer ACP session/set_model.
+    const basis = dbCache?.get('antigravity') ?? STATIC_FALLBACK.antigravity;
+    return { ...basis, alias: id, fullId: agy[1], ausCliKatalog: true };
+  }
   const codex = CODEX_KATALOG_ID.exec(id);
   if (codex) {
     // P22-T75: Fenster je Slug aus dem Modell-Cache der Codex-CLI (gpt-6.1-sol 500k, gpt-6-luna 272k) statt fest 272k.
