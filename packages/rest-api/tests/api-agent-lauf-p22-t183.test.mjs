@@ -490,6 +490,25 @@ try{
   const sp2=await U(()=>C.spawneAlsApiLauf({project:P,name:'t183-neu',model:'or-deepseek-chat',task:'Zweiter Auftrag'}));
   check(sp2?.success&&sp2.identity_id===sp.identity_id&&sp2.identitaet_neu===false&&sp2.lauf.neu===false&&(await eingaenge(sp.identity_id,'auftrag')).length===2,
    'P22-T183 spawneAlsApiLauf: erneuter Spawn = dieselbe Identitaet, derselbe Lauf, neuer Auftrag',sp2);
+  // P29-T18: Meldung der Spawn-Antwort folgt dem Gate (Schalter anbindungen_freigaben EIN: Anbindung entscheidet, nur ein Verbot sperrt den Agenten)
+  const t18Vor=(await pool.query("SELECT aktiv FROM agent_profil_schalter WHERE funktion='anbindungen_freigaben' AND ebene='global'")).rows[0]?.aktiv===true;
+  const t18Anb=async frei=>{await pool.query("DELETE FROM anbindung_freigaben WHERE anbieter='openrouter-api' AND modell IN ('*','or-deepseek-chat')");if(frei!==null)await pool.query("INSERT INTO anbindung_freigaben (anbieter,modell,frei,grund,gesetzt_von,gesetzt_am) VALUES ('openrouter-api','or-deepseek-chat',$1,'Test P29-T18','test',NOW())",[frei]);};
+  const t18Spawn=()=>U(()=>C.spawneAlsApiLauf({project:P,name:'t183-neu',model:'or-deepseek-chat',task:'T18'}));
+  try{
+    await C.setzeProfilProduktSchalter({ebene:'global',funktion:'anbindungen_freigaben',aktiv:false,grund:'Test P29-T18 AUS'},{system:'user'});
+    const a0=await t18Spawn();
+    check(a0?.freigabe?.vorhanden===false&&a0.freigabe.quelle==='agent'&&/KEIN Turn/.test(a0.message),'P29-T18 Schalter AUS ohne Einzelfreigabe -> vorhanden false (Bestand)',a0);
+    await C.setzeProfilProduktSchalter({ebene:'global',funktion:'anbindungen_freigaben',aktiv:true,grund:'Test P29-T18 EIN'},{system:'user'});
+    await t18Anb(true);
+    const a1=await t18Spawn();
+    check(a1?.freigabe?.vorhanden===true&&a1.freigabe.quelle==='anbindungen_freigaben'&&!/KEIN Turn/.test(a1.message),'P29-T18 Schalter EIN, Modell freigeschaltet, keine Einzelfreigabe -> vorhanden true',a1);
+    await t18Anb(false);
+    const a2=await t18Spawn();
+    check(a2?.freigabe?.vorhanden===false&&a2.freigabe.grund==='modell_nicht_freigeschaltet'&&/KEIN Turn/.test(a2.message),'P29-T18 Schalter EIN, Modell gesperrt -> vorhanden false mit Grund',a2);
+  }finally{
+    await t18Anb(null);
+    await C.setzeProfilProduktSchalter({ebene:'global',funktion:'anbindungen_freigaben',aktiv:t18Vor,grund:'Test P29-T18 zurueck'},{system:'user'});
+  }
   // c) Zustellung (O3): Inbox und Chat-DM an den Agenten -> Eingang mit Buendelfenster
   await C.postToInbox('claude-x','t183-neu','Hallo ueber die Inbox',P);
   await C.postToInbox('claude-x','t183-ohne-lauf','Hallo',P);

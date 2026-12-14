@@ -23,6 +23,7 @@ import { istVirtuellesProjekt } from './virtuelle-projekte.js';
 import { API_DEEPSEEK_FUNKTION, leseDeepseekSchalter } from './api-deepseek.js';
 import { leseApiLaufSchalter, legeApiLaufAn, legeApiEingangAn, RUECKFALL_MARKE_SQL, type ApiEingangQuelle } from './api-agent-lauf-dienst.js';
 import { mitApiWahlSperre, offeneCliStarts, laufendeCliWrapper } from './api-wahl-sperre.js';
+import { leseAnbindungSchalter, leseAnbindungZeilen, bewerteAnbindung } from './anbindung-freigaben.js';
 
 const API_PROVIDER = ['anthropic-api', 'openrouter-api', 'deepseek-api'] as const;
 const TASK_MAX_ZEICHEN = 200_000;
@@ -52,6 +53,34 @@ export interface ApiSpawnEingabe {
   project: string; name: unknown; model: unknown; expertise?: unknown; task: unknown; channel?: unknown;
   /** Nur fuer die Akteur-Ermittlung des Legacy-Koordinators (wie admin). */
   agent_id?: unknown;
+}
+
+export interface SpawnFreigabe { vorhanden: boolean; quelle: 'main' | 'anbindungen_freigaben' | 'agent'; grund?: 'modell_nicht_freigeschaltet' | 'agent_gesperrt' }
+
+/**
+ * P29-T18: Freigabe-Meldung der Spawn-Antwort mit denselben Regeln wie das Gate (api-agent-dienst.ts, Reservierung):
+ * Schalter anbindungen_freigaben EIN -> Modell account-weit frei (bewerteAnbindung, Standard = api_agent_budget.erlaubte_modelle)
+ * UND Einzelfreigabe nicht ausdruecklich gesperrt (aktiv=false); AUS -> Einzelfreigabe aktiv, Modell in ihrer Liste UND in den erlaubten Modellen des Budgets (Bestand, wie das Gate).
+ * Betrifft nur die MELDUNG, nie die Sperre. Wirft nie; bei Lesefehler gilt die Bestandsregel.
+ */
+export async function spawnFreigabe(identity_id: string, rolle: string, model: string, anbieter: string): Promise<SpawnFreigabe> {
+  if (rolle === 'main') return { vorhanden: true, quelle: 'main' };
+  const db = getPool();
+  const einzel = await db.query<{ aktiv: boolean; modelle: string[] }>('SELECT aktiv, modelle FROM api_agent_freigaben WHERE identity_id = $1', [identity_id])
+    .then(r => r.rows[0] ?? null).catch(() => null);
+  const bestand = !!einzel?.aktiv && (einzel.modelle ?? []).includes(model);
+  try {
+    const budget = await db.query<{ erlaubte_modelle: string[] | null }>('SELECT erlaubte_modelle FROM api_agent_budget WHERE id = 1');
+    const imBudget = (budget.rows[0]?.erlaubte_modelle ?? []).includes(model);
+    // A1 (ahorn): auch bei Schalter AUS verlangt das Gate das Modell in api_agent_budget.erlaubte_modelle (modell_nicht_erlaubt).
+    if (!(await leseAnbindungSchalter()).aktiv) return { vorhanden: bestand && imBudget, quelle: 'agent' };
+    const frei = bewerteAnbindung(await leseAnbindungZeilen(db), anbieter, model, imBudget);
+    if (!frei.frei) return { vorhanden: false, quelle: 'anbindungen_freigaben', grund: 'modell_nicht_freigeschaltet' };
+    if (einzel?.aktiv === false) return { vorhanden: false, quelle: 'anbindungen_freigaben', grund: 'agent_gesperrt' };
+    return { vorhanden: true, quelle: 'anbindungen_freigaben' };
+  } catch {
+    return { vorhanden: bestand, quelle: 'agent' };
+  }
 }
 
 /** null = kein API-Lauf (Schalter AUS bzw. kein API-Modell) -> Bestand. Fachfehler als { success:false, error }. */
@@ -103,15 +132,17 @@ export async function spawneAlsApiLauf(e: ApiSpawnEingabe): Promise<Record<strin
       const ein = await legeApiEingangAn({ identity_id, text: task, quelle: 'auftrag', absender: wer }, db);
       return { lauf: l, eingang: ein };
     });
-    const freigabe = rolle === 'main' ? null : await getPool().query<{ aktiv: boolean; modelle: string[] }>(
-      'SELECT aktiv, modelle FROM api_agent_freigaben WHERE identity_id = $1', [identity_id]).then(r => r.rows[0] ?? null).catch(() => null);
-    const freigegeben = rolle === 'main' || (!!freigabe?.aktiv && (freigabe.modelle ?? []).includes(model));
+    const freigabe = await spawnFreigabe(identity_id, rolle, model, anbieter);
+    // P29-T18: die Meldung folgt dem Gate, nicht nur der Einzelfreigabe (siehe spawnFreigabe).
+    const freigegeben = freigabe.vorhanden;
     return {
       success: true, ort: 'api', agent: name, name, model, anbieter, identity_id, identitaet_neu: neu,
       lauf: { status: lauf.status, sitzung: lauf.sitzung, neu: lauf.neu }, eingang: { id: eingang.id, faellig_ab: eingang.faellig_ab },
-      freigabe: { vorhanden: freigegeben },
+      freigabe: { vorhanden: freigegeben, quelle: freigabe.quelle, ...(freigabe.grund ? { grund: freigabe.grund } : {}) },
       message: freigegeben ? `API-Lauf ${name} (${model}) angelegt, Auftrag liegt als Eingang an.`
-        : `API-Lauf ${name} (${model}) angelegt. Ohne Freigabe fuer dieses Modell (admin api_freigabe / Web-UI) startet KEIN Turn; der Auftrag wartet.`,
+        : freigabe.quelle === 'anbindungen_freigaben'
+          ? `API-Lauf ${name} (${model}) angelegt. ${freigabe.grund === 'agent_gesperrt' ? 'Der Agent ist fuer die API gesperrt (api_freigabe aktiv=false)' : 'Das Modell ist account-weit nicht freigeschaltet (Seite Anbindungen)'}: startet KEIN Turn; der Auftrag wartet.`
+          : `API-Lauf ${name} (${model}) angelegt. Ohne Freigabe fuer dieses Modell (admin api_freigabe / Web-UI) startet KEIN Turn; der Auftrag wartet.`,
       schalter: schalter.debug,
     };
   } catch (err) {
