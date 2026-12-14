@@ -29,7 +29,7 @@ import { leseProfilProduktSchalterGepuffert } from './agent-profil-schalter.js';
 
 export const ASSET_INTERN_AUFRAEUMEN = 'asset_intern_aufraeumen' as const;
 type Db = Pick<AssetUploadDb, 'query'>;
-export type InternHerkunft = 'reverse_uebernehmen' | 'pc' | 'share' | 'user' | 'unbekannt';
+export type InternHerkunft = 'reverse_uebernehmen' | 'blender' | 'pc' | 'share' | 'user' | 'unbekannt';
 const PROJEKT = /^[a-zA-Z0-9][a-zA-Z0-9_-]{1,63}$/;
 const ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const BEKANNT = new Set(['journal', 'staging', 'revisionen', 'locks']);
@@ -38,6 +38,7 @@ const CHUNK = 5000;
 export function herkunftVonHost(host: unknown): InternHerkunft {
   const h = String(host ?? '');
   if (h === 'reverse-api') return 'reverse_uebernehmen';
+  if (h === 'blender-api') return 'blender';
   if (h === 'share-scanner') return 'share';
   if (h.startsWith('user:')) return 'user';
   return h ? 'pc' : 'unbekannt';
