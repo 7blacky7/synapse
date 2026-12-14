@@ -3,7 +3,7 @@
  * kommen aus kontingent-logik.ts; die Komponente rechnet nichts. Ruhige Mono-Metazeile mit schmalen Balken (Theme-Variablen, hell und dunkel),
  * Warnton ab 80 %, Fehlerton ab 95 %. DEBUG: data-kontingent, data-kontingent-status, data-ton je Zeile; die Debug-Zeile steht nur bei debug.
  */
-import { kontingentAnsicht, kontingentDebugText, type KontingentAntwort, type KontingentRuntime } from './kontingent-logik';
+import { kontingentAnsicht, kontingentDebugText, zeitzoneText, type KontingentAntwort, type KontingentRuntime } from './kontingent-logik';
 
 export function KontingentZeile({ k, runtime, debug }: { k: KontingentAntwort | undefined; runtime: KontingentRuntime; debug?: boolean }) {
   const a = kontingentAnsicht(k, runtime);
@@ -16,7 +16,7 @@ export function KontingentZeile({ k, runtime, debug }: { k: KontingentAntwort | 
         <i style={{ width: Math.max(0, Math.min(100, f.prozent)) + '%' }} />
       </span>
       <b className="cd2-k-prozent">{f.prozentText}</b>
-      {f.resetText && <small>{f.resetText}</small>}
+      {f.resetText && <small title={'Zeitzone: ' + zeitzoneText()}>{f.resetText}</small>}
     </span>)}
     {a.tagText && <small className="cd2-k-leer">{a.tagText}</small>}
     {a.hinweis && <small className="cd2-k-leer">{a.hinweis}</small>}

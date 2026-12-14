@@ -92,6 +92,14 @@ assert.equal(L.alterText('kein datum', T), 'unbekannt');
 assert.match(L.resetKurz('2026-12-15T04:24:47.000Z', T), /\d{2}:\d{2}/, 'nah: Wochentag + Uhrzeit');
 assert.match(L.resetKurz('2027-02-15T04:24:47.000Z', T), /\d{2}\.\d{2}\./, 'fern: Datum + Uhrzeit');
 assert.equal(L.resetKurz('nonsense', T), 'nonsense');
+// P29-T23 Politur: 'heute'/'morgen' statt Wochentag; lokale Zeiten aufgebaut, daher unabhaengig von der Zeitzone des Testrechners
+const lokal = (tag, h, m) => new Date(2026, 11, tag, h, m).getTime();
+const jetztLokal = lokal(14, 16, 5);
+assert.equal(L.resetKurz(new Date(lokal(14, 20, 51)).toISOString(), jetztLokal), 'heute 20:51');
+assert.equal(L.resetKurz(new Date(lokal(15, 5, 44)).toISOString(), jetztLokal), 'morgen 05:44');
+const spaeter = L.resetKurz(new Date(lokal(17, 5, 44)).toISOString(), jetztLokal);
+assert.ok(spaeter.includes('05:44') && !/heute|morgen/.test(spaeter), 'ab dem uebernaechsten Tag Wochentag + Uhrzeit: ' + spaeter);
+assert.equal(typeof L.zeitzoneText(), 'string');
 
 // Debug-Zeile
 assert.equal(L.kontingentDebugText(undefined), null);

@@ -70,12 +70,25 @@ export function alterText(iso: string | null | undefined, jetzt: number = Date.n
   return 'vor ' + Math.floor(min / 1440) + ' Tagen';
 }
 
-/** Reset kurz: innerhalb von 6 Tagen Wochentag + Uhrzeit, sonst Datum + Uhrzeit. */
+/**
+ * Reset kurz (lokale Zeit des Browsers): am selben Tag 'heute 20:51', am Folgetag 'morgen 05:44' (P29-T23 Politur, Koordinator 14.12.2026: ein Wochentag wirkte
+ * wie ein anderer Tag), sonst innerhalb von 6 Tagen Wochentag + Uhrzeit, sonst Datum + Uhrzeit.
+ */
 export function resetKurz(iso: string, jetzt: number = Date.now()): string {
   const t = Date.parse(iso);
   if (!Number.isFinite(t)) return iso;
+  const uhr = new Date(t).toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' });
+  const tagesanfang = (x: number): number => { const d = new Date(x); return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime(); };
+  const tage = Math.round((tagesanfang(t) - tagesanfang(jetzt)) / 86_400_000);
+  if (tage === 0) return 'heute ' + uhr;
+  if (tage === 1) return 'morgen ' + uhr;
   const nah = Math.abs(t - jetzt) < 6 * 86_400_000;
   return new Date(t).toLocaleString('de-DE', nah ? { weekday: 'short', hour: '2-digit', minute: '2-digit' } : { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+}
+
+/** Zeitzone des Browsers fuer Tooltips der Reset-Zeiten (z. B. 'Europe/Berlin'); leer, wenn nicht ermittelbar. */
+export function zeitzoneText(): string {
+  try { return Intl.DateTimeFormat().resolvedOptions().timeZone || ''; } catch { return ''; }
 }
 
 const prozentText = (p: number): string => p.toLocaleString('de-DE', { minimumFractionDigits: 0, maximumFractionDigits: 1 }) + ' %';
