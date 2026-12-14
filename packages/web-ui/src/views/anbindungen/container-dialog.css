@@ -14,3 +14,16 @@
 .cd2-cli small{color:var(--faint);font-size:11px}
 .cd2-leiste{flex-wrap:wrap;padding-top:4px}
 .cd2-terminal{display:grid;gap:8px;border-top:1px solid var(--border2);padding-top:10px}
+/* P29-T17: Kontingent je CLI. Mono, 1px-Hairline-Balken, nur Theme-Variablen (hell und dunkel); Fuellung Akzent, ab 80 % Warnton, ab 95 % Fehlerton. */
+.cd2 .cd2-k{display:grid;gap:4px;margin-top:6px}
+.cd2 .cd2-k-fenster{display:grid;grid-template-columns:64px minmax(80px,200px) 52px 1fr;align-items:center;gap:8px;color:var(--muted);font:11px "IBM Plex Mono",monospace}
+.cd2 .cd2-k-label{font-size:10px;font-weight:700;letter-spacing:.06em;text-transform:uppercase}
+.cd2 .cd2-k-balken{display:block;height:5px;border:1px solid var(--border2);background:var(--strong)}
+.cd2 .cd2-k-balken i{display:block;height:100%;background:var(--accent)}
+.cd2 .cd2-k-fenster[data-ton="warn"] .cd2-k-balken i{background:var(--warning)}
+.cd2 .cd2-k-fenster[data-ton="fehler"] .cd2-k-balken i{background:var(--danger)}
+.cd2 .cd2-k-fenster[data-ton="leer"] .cd2-k-balken i{background:var(--faint)}
+.cd2 .cd2-k-prozent{font-weight:700}
+.cd2 .cd2-k-meta,.cd2 .cd2-k-leer,.cd2 .cd2-k-debug{color:var(--faint);font:11px "IBM Plex Mono",monospace}
+.cd2 .cd2-k-debug{font-size:10px}
+@media (max-width:560px){.cd2 .cd2-k-fenster{grid-template-columns:56px 1fr 48px}.cd2 .cd2-k-fenster small{grid-column:1/-1}}

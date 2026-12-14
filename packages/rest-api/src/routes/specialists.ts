@@ -165,7 +165,7 @@ export async function specialistRoutes(fastify: FastifyInstance): Promise<void> 
         const basis = await leseCliContainerAgy(project, wer.akteur);
         const { ermittleCliContainerZustand } = await import('../services/agent-runtime/cli-container-zustand.js');
         // neu=1 ('Erneut pruefen'): Anmeldestatus von Antigravity live lesen, sonst zwischengespeichert (Zeitstempel in der Antwort).
-        return ermittleCliContainerZustand(basis, { neu: request.query?.neu === '1' });
+        return ermittleCliContainerZustand(basis, { neu: request.query?.neu === '1', project });
       };
       return wer.user ? await mitUserHerkunft('web-ui-chat', lesen) : await lesen();
     } catch (e) {

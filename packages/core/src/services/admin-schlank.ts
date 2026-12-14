@@ -68,6 +68,7 @@ export const PROFIL_SCHALTER_ZWECK: Readonly<Record<string, string>> = {
   anbindungen_container_ansicht: 'Neuer Dialog Container hinzufuegen: ein gemeinsamer Container mit mehreren CLIs, klare Aktionen je Zustand (Standard AUS, alte Ansicht bleibt).',
   api_venice_direkt: 'Venice.ai als API-Anbieter (Standard AUS).',
   cli_katalog: 'CLI-Katalog: weitere Coding-Agent-CLIs je Container installieren (Standard AUS).',
+  cli_kontingent_anzeige: 'Kontingent je CLI im Container anzeigen (Standard AUS).',
   cli_container_gemeinsam: 'Claude und Codex in einem gemeinsamen Runtime-Container (Standard AUS).',
   wechsel_uebergabe_agent: 'Modellwechsel: laufender Agent schreibt zuerst seine Uebergabe (Standard AUS).',
   anbindungen_waechter: 'Meldet Ablehnungen und Stillstand und blockiert die abgelehnte Aufgabe (Standard AUS).',

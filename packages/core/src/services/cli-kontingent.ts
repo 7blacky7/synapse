@@ -1,0 +1,179 @@
+/**
+ * P29-T17 (Plan A, ahorn GO): Kontingent je CLI im gemeinsamen Container (synapse-runtime-cli), NUR LESEND und nie geschaetzt.
+ * QUELLE Codex: Sitzungsdateien /root/.codex/sessions/<jahr>/<monat>/<tag>/rollout-*.jsonl enthalten je Antwort ein Objekt 'rate_limits'
+ *   (primary/secondary mit used_percent, window_minutes, resets_at; limit_id, plan_type, rate_limit_reached_type; belegt durch eine echte Zeile,
+ *   Koordinator 14.12.2026, thought f02b0e51). Ausgewaehlt und ausgelesen wird IM Container durch eine feste node-Vorlage (kein Nutzertext): sie nimmt
+ *   die juengsten Dateien, liest je Datei nur die letzten 256 KB, geht rueckwaerts bis zur ersten Zeile mit "rate_limits" und gibt NUR
+ *   { timestamp, rate_limits: { limit_id, plan_type, rate_limit_reached_type, primary, secondary } } aus (Zahlen und kurze Texte; keine
+ *   credits, kein balance, kein Gespraechsinhalt, keine Pfade). Die uebrige Zeile verlaesst den Container nie (ihre Form ist nicht belegt).
+ *   Dieser Parser prueft die Ausgabe danach noch einmal (Typen, Grenzen, Plausibilitaet, Messzeit) und kennt keinen Rohtext der Zeile.
+ * CLAUDE: Prozent nur ueber die Mod in einer laufenden Sitzung (Teil D, NICHT gebaut, Entscheidung beim User) -> 'nicht_verfuegbar'.
+ * AGY: vom Anbieter nichts geliefert -> 'nicht_verfuegbar'.
+ * SCHALTER cli_kontingent_anzeige (Produkt-Schalter, global/projekt, Standard AUS, nur ausdruecklich). AUS = keine Probe, status 'funktion_aus'.
+ * DEBUG: jede Antwort traegt Quelle, Messzeit, Grund und debug (ausgabe_bytes, exit_code, dauer_ms, fehler). Keine Zahl ohne Messzeit.
+ */
+export const CLI_KONTINGENT_FUNKTION = 'cli_kontingent_anzeige' as const;
+/** Zwischenspeicher der Probe; 'Erneut pruefen' (neu) liest live. */
+export const KONTINGENT_CACHE_MS = 60_000;
+/** Ab diesem Alter der Messung gilt der Stand als 'veraltet' (letzter Lauf, nicht jetzt). */
+export const KONTINGENT_VERALTET_MS = 24 * 60 * 60_000;
+export const KONTINGENT_ZEITLIMIT_MS = 15_000;
+/** Zweite Schranke: laengere Ausgabe wird nicht geparst. */
+export const KONTINGENT_AUSGABE_MAX = 16 * 1024;
+export const CODEX_SITZUNGEN_VERZEICHNIS = '/root/.codex/sessions';
+
+export type KontingentStatus = 'gemessen' | 'veraltet' | 'unbekannt' | 'nicht_verfuegbar';
+export interface KontingentFenster {
+  /** Aus window_minutes abgeleitet (300 = '5 h', 10080 = 'Woche'), nie geraten. */
+  label: string;
+  fenster_minuten: number;
+  /** 0..100, eine Nachkommastelle. */
+  prozent: number;
+  reset_am: string | null;
+  /** true = der Reset liegt vor jetzt: die Messung gilt fuer dieses Fenster nicht mehr. */
+  abgelaufen: boolean;
+}
+export interface KontingentEintrag {
+  status: KontingentStatus;
+  quelle: string | null;
+  grund: string | null;
+  plan: string | null;
+  gemessen_am: string | null;
+  fenster: KontingentFenster[];
+  /** null = unbekannt (keine Messung); false = der Anbieter liefert kein Fenster bis 24 h. */
+  tag_geliefert: boolean | null;
+  /** rate_limit_reached_type als kurzer Text (Whitelist [a-z_], max 40), nicht ausgewertet. */
+  erreicht_text: string | null;
+  debug?: { ausgabe_bytes: number; exit_code: number | null; dauer_ms: number | null; fehler: string | null };
+}
+export interface KontingentMeta { exitCode?: number | null; dauerMs?: number; fehler?: string }
+
+export async function leseCliKontingentSchalter(project: string | null = null): Promise<{ aktiv: boolean; quelle: string | null }> {
+  try {
+    const { leseProfilProduktSchalter } = await import('./agent-profil-schalter.js');
+    const s = await leseProfilProduktSchalter(CLI_KONTINGENT_FUNKTION, project);
+    return { aktiv: s.aktiv && !s.letzter_fehler, quelle: s.quelle ?? null };
+  } catch { return { aktiv: false, quelle: null }; }
+}
+
+export function kontingentCacheGueltig(zeit: number, jetzt: number, neu: boolean): boolean {
+  return !neu && jetzt >= zeit && jetzt - zeit < KONTINGENT_CACHE_MS;
+}
+
+/**
+ * Feste Vorlage fuer docker exec (Env leer lassen, das Container-Env gilt): node -e <Skript>. Das Skript enthaelt KEINEN Nutzertext.
+ * Ausgabe: genau eine JSON-Zeile oder '{}', wenn keine Datei/Zeile gefunden wurde.
+ */
+const CODEX_AUSZUG_SKRIPT = String.raw`const fs=require('fs');
+const W=${JSON.stringify(CODEX_SITZUNGEN_VERZEICHNIS)};
+const ls=d=>{try{return fs.readdirSync(d).sort().reverse()}catch(e){return []}};
+const num=x=>typeof x==='number'&&isFinite(x)?x:null;
+const txt=x=>typeof x==='string'?x.slice(0,40):null;
+const fen=w=>w&&typeof w==='object'?{used_percent:num(w.used_percent),window_minutes:num(w.window_minutes),resets_at:num(w.resets_at)}:null;
+const dateien=[];
+outer:for(const y of ls(W))for(const m of ls(W+'/'+y))for(const d of ls(W+'/'+y+'/'+m)){
+const dir=W+'/'+y+'/'+m+'/'+d;
+for(const f of ls(dir))if(/^rollout-.*\.jsonl$/.test(f)){try{dateien.push({p:dir+'/'+f,t:fs.statSync(dir+'/'+f).mtimeMs})}catch(e){}}
+if(dateien.length>=5)break outer}
+dateien.sort((a,b)=>b.t-a.t);
+for(const f of dateien.slice(0,5)){
+let buf;try{const fd=fs.openSync(f.p,'r');const st=fs.fstatSync(fd);const n=Math.min(st.size,262144);buf=Buffer.alloc(n);fs.readSync(fd,buf,0,n,st.size-n);fs.closeSync(fd)}catch(e){continue}
+const z=buf.toString('utf8').split('\n');
+for(let i=z.length-1;i>=0;i--){
+if(z[i].indexOf('"rate_limits"')<0)continue;
+let o;try{o=JSON.parse(z[i])}catch(e){continue}
+const r=(o&&o.payload&&o.payload.rate_limits)||(o&&o.rate_limits);
+if(!r||typeof r!=='object')continue;
+process.stdout.write(JSON.stringify({timestamp:txt(o.timestamp),rate_limits:{limit_id:txt(r.limit_id),plan_type:txt(r.plan_type),rate_limit_reached_type:txt(r.rate_limit_reached_type),primary:fen(r.primary),secondary:fen(r.secondary)}}));
+process.exit(0)}}
+process.stdout.write('{}');`;
+
+export function baueCodexKontingentBefehl(): string[] {
+  return ['node', '-e', CODEX_AUSZUG_SKRIPT];
+}
+
+const FENSTER_MAX_MIN = 525_600;
+const zahl = (x: unknown): number | null => (typeof x === 'number' && Number.isFinite(x) ? x : null);
+const kurzText = (x: unknown, form: RegExp): string | null => (typeof x === 'string' && form.test(x) ? x : null);
+
+/** Beschriftung aus der Fensterlaenge: 300 -> '5 h', 1440 -> 'Tag', 10080 -> 'Woche', sonst 'N h' bzw. 'N min'. */
+export function fensterLabel(minuten: number): string {
+  if (minuten % 10080 === 0) return minuten === 10080 ? 'Woche' : `${minuten / 10080} Wochen`;
+  if (minuten % 1440 === 0) return minuten === 1440 ? 'Tag' : `${minuten / 1440} Tage`;
+  if (minuten % 60 === 0) return `${minuten / 60} h`;
+  return `${minuten} min`;
+}
+
+/** resets_at: Epoch in Sekunden (Codex), bei Werten ab 1e12 Millisekunden. */
+export function resetEpochZuMs(v: number): number { return v < 1e12 ? v * 1000 : v; }
+
+function parseFenster(w: unknown, jetzt: number): KontingentFenster | null {
+  if (!w || typeof w !== 'object') return null;
+  const o = w as Record<string, unknown>;
+  const p = zahl(o.used_percent), m = zahl(o.window_minutes), r = zahl(o.resets_at);
+  if (p === null || p < 0 || p > 100 || m === null || !Number.isInteger(m) || m < 1 || m > FENSTER_MAX_MIN) return null;
+  let resetMs: number | null = null;
+  if (r !== null && r > 0) {
+    const ms = resetEpochZuMs(r);
+    // Unplausibel: der Reset liegt weiter als ein volles Fenster in der Zukunft -> Fenster verwerfen, nichts raten.
+    if (ms > jetzt + m * 60_000 * 1.01) return null;
+    resetMs = ms;
+  }
+  return { label: fensterLabel(m), fenster_minuten: m, prozent: Math.round(p * 10) / 10, reset_am: resetMs === null ? null : new Date(resetMs).toISOString(), abgelaufen: resetMs !== null && resetMs < jetzt };
+}
+
+function leer(status: KontingentStatus, grund: string, debug: KontingentEintrag['debug']): KontingentEintrag {
+  return { status, quelle: 'sitzungsdatei', grund, plan: null, gemessen_am: null, fenster: [], tag_geliefert: null, erreicht_text: null, debug };
+}
+
+/** Ausgabe der Vorlage pruefen und in die Antwortform bringen. Wirft nie. Ohne Messzeit nie eine Zahl. */
+export function parseCodexKontingent(stdout: string, jetzt: number = Date.now(), meta: KontingentMeta = {}): KontingentEintrag {
+  const debug = { ausgabe_bytes: stdout.length, exit_code: meta.exitCode ?? null, dauer_ms: meta.dauerMs ?? null, fehler: meta.fehler ?? null };
+  if (meta.fehler) return leer('unbekannt', 'lesen_fehlgeschlagen', debug);
+  if (stdout.length > KONTINGENT_AUSGABE_MAX) return leer('unbekannt', 'ausgabe_zu_gross', debug);
+  const text = stdout.trim();
+  if (!text) return leer('unbekannt', meta.exitCode ? 'lesen_fehlgeschlagen' : 'keine_ausgabe', debug);
+  let roh: unknown;
+  try { roh = JSON.parse(text); } catch { return leer('unbekannt', 'ausgabe_ungueltig', debug); }
+  if (!roh || typeof roh !== 'object' || Array.isArray(roh)) return leer('unbekannt', 'ausgabe_ungueltig', debug);
+  const o = roh as Record<string, unknown>;
+  const rl = o.rate_limits;
+  if (!rl || typeof rl !== 'object' || Array.isArray(rl)) return leer('unbekannt', 'noch_kein_lauf', debug);
+  const r = rl as Record<string, unknown>;
+  const ts = typeof o.timestamp === 'string' ? Date.parse(o.timestamp) : NaN;
+  // Keine Zahl ohne Messzeit; eine Messzeit in der Zukunft (> 5 Min) ist unplausibel.
+  if (!Number.isFinite(ts) || ts > jetzt + 5 * 60_000) return leer('unbekannt', 'messzeit_fehlt', debug);
+  const fenster = [parseFenster(r.primary, jetzt), parseFenster(r.secondary, jetzt)]
+    .filter((f): f is KontingentFenster => f !== null).sort((a, b) => a.fenster_minuten - b.fenster_minuten);
+  const plan = kurzText(r.plan_type, /^[A-Za-z0-9_-]{1,20}$/);
+  const erreicht = kurzText(r.rate_limit_reached_type, /^[a-z_]{1,40}$/);
+  if (!fenster.length) return { ...leer('unbekannt', 'kein_fenster', debug), plan, gemessen_am: new Date(ts).toISOString(), erreicht_text: erreicht };
+  const veraltet = jetzt - ts > KONTINGENT_VERALTET_MS || fenster.every((f) => f.abgelaufen);
+  return {
+    status: veraltet ? 'veraltet' : 'gemessen', quelle: 'sitzungsdatei', grund: null, plan, gemessen_am: new Date(ts).toISOString(), fenster,
+    tag_geliefert: fenster.some((f) => f.fenster_minuten <= 1440), erreicht_text: erreicht, debug,
+  };
+}
+
+export interface KontingentAntwort {
+  schalter: { an: boolean; quelle: string | null };
+  status: 'funktion_aus' | 'aktiv';
+  geprueft_am?: string | null;
+  claude?: KontingentEintrag;
+  codex?: KontingentEintrag;
+  agy?: KontingentEintrag;
+}
+
+const nichtVerfuegbar = (grund: string): KontingentEintrag => ({ status: 'nicht_verfuegbar', quelle: null, grund, plan: null, gemessen_am: null, fenster: [], tag_geliefert: null, erreicht_text: null });
+
+/** Baustein fuer GET /api/projects/:name/cli-container-zustand (Feld kontingent). Schalter AUS = nur der Schalterstand, keine Probe. */
+export function baueKontingentAntwort(e: { schalter: { aktiv: boolean; quelle: string | null }; codex: KontingentEintrag | null; geprueftAm: string | null; containerLaeuft: boolean }): KontingentAntwort {
+  const schalter = { an: e.schalter.aktiv, quelle: e.schalter.quelle };
+  if (!e.schalter.aktiv) return { schalter, status: 'funktion_aus' };
+  return {
+    schalter, status: 'aktiv', geprueft_am: e.geprueftAm,
+    claude: nichtVerfuegbar('nur_ueber_mod_in_laufender_sitzung'),
+    codex: e.codex ?? { ...nichtVerfuegbar(e.containerLaeuft ? 'nicht_gelesen' : 'container_laeuft_nicht'), status: 'unbekannt', quelle: 'sitzungsdatei' },
+    agy: nichtVerfuegbar('vom_anbieter_nicht_geliefert'),
+  };
+}

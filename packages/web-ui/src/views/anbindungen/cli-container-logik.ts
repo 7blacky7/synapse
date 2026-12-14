@@ -4,6 +4,8 @@
  * die UI leitet nichts selbst ab. 'Image fehlt' zeigt der Server nur bei bestaetigtem Fehlen; sonst 'Status unbekannt' mit 'Erneut pruefen'.
  * Kein Bauen: ein fehlendes Image baut der Deploy (Hinweis statt Knopf).
  */
+import type { KontingentAntwort } from './kontingent-logik';
+
 export const CLI_CONTAINER_NAME = 'synapse-runtime-cli';
 
 export type Ton = 'ok' | 'warn' | 'leer' | 'fehler';
@@ -23,6 +25,8 @@ export interface CliContainerAntwort {
   zustand: string;
   aktionen: { anlegen: boolean; starten: boolean; erneut_pruefen: boolean };
   hinweis: string | null;
+  /** P29-T17: Kontingent je CLI (Schalter cli_kontingent_anzeige); fehlt bei aelteren Servern. */
+  kontingent?: KontingentAntwort;
   debug?: { container_quelle?: string; laufende_status_eintraege?: number };
 }
 export interface CliLadeFehler { code: string; status: number }

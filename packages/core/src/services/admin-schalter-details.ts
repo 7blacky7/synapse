@@ -124,6 +124,7 @@ export const SCHALTER_WIRKUNG: Readonly<Record<string, string>> = {
   anbindungen_waechter: 'Ablehnungen und Stillstand: Meldung an Koordinator, Channel und User, Aufgabe blockieren (agent-meldungen.ts).',
   anbindungen_router: 'Auto-Router je Agent: Takt und Tab im Agentenfenster; wechselt Modelle nach Kontingent, Preis, Budget (anbindung-router.ts).',
   cli_katalog: 'CLI-Katalog: Auswahl und Installation weiterer Coding-Agent-CLIs je Runtime-Container zur Laufzeit (nur Allow-List-Installer, cli-katalog-dienst.ts, Web-UI Anbindungen; Notbremse Env SYNAPSE_CLI_KATALOG=0). Standard AUS.',
+  cli_kontingent_anzeige: 'Kontingent je CLI in der Container-Zeile (Anbindungen): Codex aus der juengsten Sitzungsdatei im Container (fester node-Auszug, nur Zahlen, nur lesend, Stand des letzten Laufs mit Messzeit), Claude nur ueber die Mod (nicht gebaut), agy nicht geliefert; AUS = keine Probe (cli-kontingent.ts). Standard AUS.',
   cli_container_gemeinsam: 'Claude und Codex in EINEM gemeinsamen Runtime-Container synapse-runtime-cli mit einstellbarem Speicherlimit (container_memory_mb_cli); AUS = je Runtime ein Container (cli-container-schalter.ts, Notbremse Env SYNAPSE_CLI_CONTAINER_GEMEINSAM=0). Standard AUS.',
   wechsel_uebergabe_agent: 'Modellwechsel: der laufende Agent schreibt zuerst seine Uebergabe (thought, Tag uebergabe), Frist 120 s; der neue Lauf bekommt nur Uebergabe + Anmeldung (agent-uebergabe-anforderung.ts).',
   api_laufwahl_robust: 'API-Laufwahl robust: Stopp-Wartezeit, Fehlerphase sperrt keine CLI-Starts (api-wahl-sperre.ts).',
