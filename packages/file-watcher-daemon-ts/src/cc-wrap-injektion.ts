@@ -9,6 +9,17 @@ import { existsSync } from 'node:fs'
 
 export function ccWrapSocketPfad(pid: number): string { return '/tmp/cc-inject-' + pid + '.sock' }
 
+/** User 14.12.2026: im cc-send-Weg EINE Kopfzeile statt des langen Mod-Kopfs. Rein. */
+export function kurzText(z: { weg?: string; message_id?: number | string; channel?: string | null; event_typ?: string | null;
+  absender?: { agent_id?: string | null } | null; inhalt?: string | null }): string {
+  const von = z.absender?.agent_id || 'unbekannt'
+  const id = (z.weg ?? '?') + ':' + (z.message_id ?? '?')
+  const art = z.weg === 'channel' ? 'Channel #' + (z.channel ?? '?') + ' von ' + von
+    : z.weg === 'event' ? 'Event ' + (z.event_typ ?? '') + ' von ' + von
+    : 'PN von ' + von
+  return '[synapse] ' + art + ' (' + id + '): ' + String(z.inhalt ?? '').trim()
+}
+
 export function injiziereCcWrap(pid: number, text: string, zeitMs = 5_000): Promise<{ ok: boolean; grund: string; meldung: string }> {
   if (!Number.isSafeInteger(pid) || pid <= 1) return Promise.resolve({ ok: false, grund: 'pid_ungueltig', meldung: '' })
   if (process.platform === 'win32') return Promise.resolve({ ok: false, grund: 'socket_fehlt', meldung: 'Windows: Named Pipe noch nicht' })

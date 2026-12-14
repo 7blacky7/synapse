@@ -438,9 +438,10 @@ async function dispatchSpecialistActionGebunden(
       // User 14.12.2026: Wecken per cc-send statt Mod (geht auf allen Systemen). Die Nachricht steht ohnehin als PN in Synapse.
       const ccPid = Number(args.cc_send_pid)
       if (Number.isSafeInteger(ccPid) && ccPid > 1) {
-        const text = '[synapse] ' + baueZustellText(args.zustellung as Parameters<typeof baueZustellText>[0])
         // Thought 920bf1b2 (User 12.12.): direkt in den Socket der cc-wrap-Sitzung (Vertrag {"text","submit"}), nur Rueckfall das Programm cc-send.
-        const { injiziereCcWrap } = await import('./cc-wrap-injektion.js')
+        // User 14.12.2026: kurzer Einzeiler statt des langen Mod-Kopfs.
+        const { injiziereCcWrap, kurzText } = await import('./cc-wrap-injektion.js')
+        const text = kurzText(args.zustellung as Parameters<typeof kurzText>[0])
         let r = await injiziereCcWrap(ccPid, text)
         if (!r.ok && r.grund === 'socket_fehlt') {
           const { execFile } = await import('node:child_process')

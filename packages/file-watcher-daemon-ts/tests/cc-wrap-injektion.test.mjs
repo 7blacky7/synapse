@@ -17,6 +17,12 @@ test('schreibt {text,submit} in den Socket der PID', async () => {
   rmSync(pfad, { force: true })
 })
 
+test('kurzText: eine Zeile je Weg', async () => {
+  const { kurzText } = await import('../dist/cc-wrap-injektion.js')
+  assert.equal(kurzText({ weg: 'inbox', message_id: 2130, absender: { agent_id: 'user' }, inhalt: 'test ;)' }), '[synapse] PN von user (inbox:2130): test ;)')
+  assert.equal(kurzText({ weg: 'channel', message_id: 5, channel: 'synapse-general', absender: { agent_id: 'claude-eiche' }, inhalt: '@koordinator x' }), '[synapse] Channel #synapse-general von claude-eiche (channel:5): @koordinator x')
+})
+
 test('ohne Socket: socket_fehlt', async () => {
   assert.equal((await injiziereCcWrap(999999999, 'x')).grund, 'socket_fehlt')
   assert.equal((await injiziereCcWrap(1, 'x')).grund, 'pid_ungueltig')
