@@ -31,6 +31,9 @@ const fake = (antwort, verzoegerungMs = 0) => {
   };
 };
 const lies = (z, extra = {}) => P.ermittleKontingent({ schalter: EIN, containerLaeuft: true, zugriff: z, ...extra });
+// P29-T20 (Plan 39059): ein Klick (neu) fragt zusaetzlich Claude per 'claude -p /usage' ab (User-Vorgabe 'Klick immer'); daher getrennt zaehlen.
+const codexAufrufe = (z) => z.aufrufe.filter((a) => a.command[0] === 'node').length;
+const usageAufrufe = (z) => z.aufrufe.filter((a) => a.command[0] === 'sh' && String(a.command[2]).includes('claude -p /usage')).length;
 
 test('Schalter AUS: keine Probe, nur der Schalterstand', async () => {
   P.leereKontingentCache();
@@ -80,14 +83,16 @@ test('Zwischenspeicher 60 s, neu=live', async () => {
   assert.equal(z.aufrufe.length, 2, 'nach 60 s wieder lesen');
   t += 100;
   await lies(z, { jetzt: uhr, neu: true });
-  assert.equal(z.aufrufe.length, 3, 'neu=1 liest immer live');
+  assert.equal(codexAufrufe(z), 3, 'neu=1 liest immer live');
+  assert.equal(usageAufrufe(z), 1, 'P29-T20: nur der Klick (neu) fragt Claude per /usage ab, die Aufrufe ohne Klick nicht');
 });
 
 test('gleichzeitige Aufrufe teilen EINE Probe', async () => {
   P.leereKontingentCache();
   const z = fake({ exitCode: 0, stdout: stdoutJetzt() }, 30);
   const [a, b] = await Promise.all([lies(z, { neu: true }), lies(z, { neu: true })]);
-  assert.equal(z.aufrufe.length, 1);
+  assert.equal(codexAufrufe(z), 1);
+  assert.equal(usageAufrufe(z), 1, 'P29-T20: auch die /usage-Abfrage wird geteilt');
   assert.equal(a.codex.status, 'gemessen');
   assert.equal(b.codex.status, 'gemessen');
 });
