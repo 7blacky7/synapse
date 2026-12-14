@@ -38,18 +38,22 @@ assert.equal(L.ersteOffeneAnmeldung(gruppe('synapse-runtime-codex', cli('codex',
 assert.equal(L.ersteOffeneAnmeldung(gruppe(CLI), 'nein'), 'claude', 'leere Gruppe faellt nicht um');
 
 // Knopf je CLI-Zeile: immer ein Terminal dieser CLI, Anmelden nur bei offener Anmeldung
-assert.deepEqual(L.loginKnopf(true, 'not_authenticated', 'laeuft'), { sichtbar: true, primaer: true, text: 'Anmelden' });
-assert.deepEqual(L.loginKnopf(true, 'authenticated', 'bereit'), { sichtbar: true, primaer: false, text: 'Login-Terminal' });
+assert.deepEqual(L.loginKnopf(true, 'not_authenticated', 'laeuft'), { sichtbar: true, aktiv: true, primaer: true, text: 'Anmelden', hinweis: null });
+assert.deepEqual(L.loginKnopf(true, 'authenticated', 'bereit'), { sichtbar: true, aktiv: true, primaer: false, text: 'Terminal öffnen', hinweis: null }, 'F2: nicht Login-Terminal bei angemeldeter CLI');
+// F1: bei gestopptem/angelegtem Container sichtbar, aber gesperrt mit Hinweis
+for (const z of ['gestoppt', 'angelegt', 'unbekannt']) assert.deepEqual(L.loginKnopf(true, 'authenticated', z), { sichtbar: true, aktiv: false, primaer: false, text: 'Terminal öffnen', hinweis: 'Container zuerst starten' }, z);
 assert.equal(L.loginKnopf(false, 'unknown', 'laeuft').sichtbar, false, 'nicht installiert: kein Terminal');
 assert.equal(L.loginKnopf(true, 'unknown', 'nicht_angelegt').sichtbar, false);
 
 // Antigravity: Anmeldestatus und Knopf
-assert.deepEqual(L.agyAnsicht('ja', 'bereit'), { text: 'angemeldet', ton: 'ok', knopf: 'Login-Terminal', primaer: false });
-assert.deepEqual(L.agyAnsicht('nein', 'laeuft'), { text: 'Anmeldung offen', ton: 'warn', knopf: 'Anmelden', primaer: true });
-assert.deepEqual(L.agyAnsicht('binary_fehlt', 'laeuft'), { text: 'agy fehlt im Image', ton: 'fehler', knopf: null, primaer: false });
-assert.deepEqual(L.agyAnsicht('unbekannt', 'laeuft'), { text: 'nicht geprüft', ton: 'leer', knopf: 'Login-Terminal', primaer: false });
-assert.equal(L.agyAnsicht(undefined, 'laeuft').text, 'nicht geprüft', 'alter Server ohne Feld');
-assert.equal(L.agyAnsicht('nein', 'gestoppt').knopf, null, 'ohne laufenden Container kein Terminal');
+assert.deepEqual(L.agyAnsicht('ja', 'bereit'), { text: 'angemeldet', ton: 'ok', knopf: 'Terminal öffnen', primaer: false, aktiv: true, hinweis: null });
+assert.deepEqual(L.agyAnsicht('nein', 'laeuft'), { text: 'Anmeldung offen', ton: 'warn', knopf: 'Anmelden', primaer: true, aktiv: true, hinweis: null });
+assert.deepEqual(L.agyAnsicht('binary_fehlt', 'laeuft'), { text: 'agy fehlt im Image', ton: 'fehler', knopf: null, primaer: false, aktiv: true, hinweis: null });
+assert.deepEqual(L.agyAnsicht('unbekannt', 'laeuft'), { text: 'Status unbekannt', ton: 'leer', knopf: 'Terminal öffnen', primaer: false, aktiv: true, hinweis: null }, 'F4: Status unbekannt statt nicht geprüft');
+assert.equal(L.agyAnsicht(undefined, 'laeuft').text, 'Status unbekannt', 'alter Server ohne Feld');
+// F4: Schalter AUS -> 'Funktion aus', kein Knopf
+assert.deepEqual(L.agyAnsicht('nein', 'laeuft', false), { text: 'Funktion aus', ton: 'leer', knopf: null, primaer: false, aktiv: false, hinweis: 'Schalter cli_container_gemeinsam ist AUS' });
+assert.deepEqual([L.agyAnsicht('nein', 'gestoppt').knopf, L.agyAnsicht('nein', 'gestoppt').aktiv, L.agyAnsicht('nein', 'gestoppt').hinweis], ['Anmelden', false, 'Container zuerst starten'], 'F1: sichtbar, aber gesperrt');
 
 // Einbau (Quelltext)
 const term = quelle('components/CodexTerminal.tsx');
@@ -63,10 +67,14 @@ assert.match(term, /terminalMeta\[cli \?\? runtime\]/);
 assert.match(term, /\}, \[runtime, cli\]\);/, 'Wechsel der CLI baut das Terminal neu auf');
 assert.match(dialog, /ersteOffeneAnmeldung\(g, agyFuer\(g\)\)/);
 assert.match(dialog, /<AgentRuntimeTerminal runtime=\{TERMINAL_TRANSPORT\[terminal\]\} cli=\{terminal\} \/>/);
-assert.match(dialog, /<b>\{terminalTitel\(g, terminal\)\}<\/b>/, 'Titel kommt aus der Logik (gemeinsamer Container: Terminal · synapse-runtime-cli)');
-assert.match(dialog, /container=\{g\.name === CLI_CONTAINER_NAME \? \{ titel: terminalTitel\(g, terminal\), logins: LOGIN_AUSWAHL, auswahl: terminal \} : undefined\}/, 'Login-Auswahl nur im gemeinsamen Container');
+assert.match(dialog, /<b title=\{g\.name\}>\{terminalTitel\(g, terminal\)\}<\/b>/, 'Titel aus der Logik, technischer Name als Tooltip (F3)');
+assert.match(dialog, /container=\{g\.name === CLI_CONTAINER_NAME \? \{ titel: terminalTitel\(g, terminal\), logins: LOGIN_AUSWAHL, auswahl: terminal, name: g\.name \} : undefined\}/, 'Login-Auswahl nur im gemeinsamen Container');
+assert.match(dialog, /disabled=\{!!arbeitet \|\| !lk\.aktiv \|\|/, 'F1: Knopf gesperrt, solange der Container nicht laeuft');
+assert.match(dialog, /title=\{lk\.hinweis \?\? undefined\}/, 'F1: Hinweis am gesperrten Knopf');
+assert.match(dialog, /title=\{ag\.hinweis \?\? undefined\}/);
 assert.match(dialog, /setTerminal\('agy'\)/);
-assert.match(dialog, /agyAnsicht\(cli\.antwort\.agy_anmeldung, z\)/);
+assert.match(dialog, /agyAnsicht\(cli\.antwort\.agy_anmeldung, z, cli\.antwort\.schalter\.an\)/, 'F4: Schalter AUS -> Funktion aus');
+assert.match(term, /<strong title=\{container\?\.name\}>\{meta\.label\}<\/strong>/, 'F3: technischer Containername als Tooltip');
 assert.match(dialog, /terminalGehoert\(g, terminal\)/);
 assert.doesNotMatch(dialog, /offeneAnmeldung\(g\)\[0\]/, 'kein fest verdrahtetes erstes CLI mehr');
 // Nachtrag: Anmeldestatus mit Zeitstempel (zwischengespeichert), Erneut pruefen liest live
@@ -80,10 +88,10 @@ assert.match(dialog, /void ladeCli\(true\)/, 'Erneut pruefen und Terminal schlie
 assert.match(dialog, /geprueftText\(cli\.antwort\.agy_anmeldung_geprueft_am\)/, 'Zeitstempel in der Zeile');
 assert.match(dialog, /cli\.antwort\.agy\.bereit === false \? /, 'Bereitschaft (wird beim Start geprueft) verdraengt den Anmeldestatus nicht mehr');
 // Nachtrag User 14.12.: ein Terminal im gemeinsamen Container, neutral beschriftet, Login je CLI als Auswahl
-assert.equal(L.terminalTitel({ name: CLI }, 'agy'), 'Terminal · synapse-runtime-cli');
-assert.equal(L.terminalTitel({ name: CLI }, 'claude'), 'Terminal · synapse-runtime-cli', 'nie Claude-spezifisch im gemeinsamen Container');
+assert.equal(L.terminalTitel({ name: CLI }, 'agy'), 'Terminal · Gemeinsamer CLI-Container', 'F3: Anzeigename statt technischem Namen');
+assert.equal(L.terminalTitel({ name: CLI }, 'claude'), 'Terminal · Gemeinsamer CLI-Container', 'nie Claude-spezifisch im gemeinsamen Container');
 assert.equal(L.terminalTitel({ name: 'synapse-runtime-codex' }, 'codex'), 'Login-Terminal · Codex CLI', 'Einzelcontainer unveraendert');
-assert.deepEqual(L.LOGIN_AUSWAHL.map((o) => [o.id, o.befehl]), [['claude', 'claude auth login'], ['codex', 'codex login --device-auth'], ['agy', 'agy login']]);
+assert.deepEqual(L.LOGIN_AUSWAHL.map((o) => [o.id, o.befehl]), [['claude', 'claude auth login'], ['codex', 'codex login --device-auth'], ['agy', 'agy login'], ['gemini', 'gemini']], 'F5: Gemini CLI in der Auswahl');
 assert.match(term, /container\?: ContainerTerminal/);
 assert.match(term, /label: container\.titel/, 'Titel aus dem Container');
 assert.match(term, /container\.logins\.map\(\(l\) => <option/, 'Auswahl der Login-Vorschlaege');

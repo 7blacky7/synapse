@@ -147,13 +147,13 @@ export function ContainerDialog({ onGeaendert, project }: { onGeaendert?: () => 
             <div className="cd2-clis">
               {g.clis.map((s) => {
                 const st = cliStatusText(s);
-                const anmelden = s.installed && s.authentication.status !== 'authenticated' && z !== 'nicht_angelegt';
+                // P29-T15: Knopf und Hervorhebung der Anmeldung kommen aus loginKnopf (cli-terminal-logik).
                 return <div key={s.runtime} className="ad2-reihe cd2-cli">
                   <span><b>{CLI_NAME[s.runtime]}</b><br /><small>{CLI_KONTO[s.runtime]} · {cliMeta(s)}{s.assignedToMain ? ' · Main-Agent' : ''} · <span className={'cd-anm ' + st.ton}>{st.text}</span></small></span>
                   <span className="ad2-knoepfe">
                     {(() => {
                       const lk = loginKnopf(s.installed, s.authentication.status, z);
-                      return lk.sichtbar && <button type="button" className={lk.primaer ? 'ad2-primaer' : 'ad2-zweit'} disabled={!!arbeitet || !!runtimeTerminalBlockReason(s, '')} onClick={() => setTerminal(s.runtime)}>{lk.text}</button>;
+                      return lk.sichtbar && <button type="button" className={lk.primaer ? 'ad2-primaer' : 'ad2-zweit'} disabled={!!arbeitet || !lk.aktiv || !!runtimeTerminalBlockReason(s, '')} title={lk.hinweis ?? undefined} onClick={() => setTerminal(s.runtime)}>{lk.text}</button>;
                     })()}
                     <button type="button" className="ad2-zweit" disabled={!zuweisungAktiv(s, !!arbeitet)} onClick={() => void zuweisen(s)}>{s.assignedToMain ? 'Zuweisung lösen' : 'Dem Main-Agenten zuweisen'}</button>
                   </span>
@@ -161,12 +161,12 @@ export function ContainerDialog({ onGeaendert, project }: { onGeaendert?: () => 
               })}
             </div>
             {g.name === CLI_CONTAINER_NAME && cli.antwort && (() => {
-              const ag = agyAnsicht(cli.antwort.agy_anmeldung, z);
+              const ag = agyAnsicht(cli.antwort.agy_anmeldung, z, cli.antwort.schalter.an);
               return <div className="ad2-reihe cd2-cli">
                 <span><b>Antigravity</b><br /><small>Antigravity-Konto{cli.antwort.agy.bereit === false ? ' · ' + agyZeile(cli.antwort.agy) : ''} · <span className={'cd-anm ' + ag.ton}>{ag.text}</span>{geprueftText(cli.antwort.agy_anmeldung_geprueft_am) ? ' · ' + geprueftText(cli.antwort.agy_anmeldung_geprueft_am) : ''}</small></span>
                 <span className="ad2-knoepfe">
                   <button type="button" className="ad2-zweit" disabled={!!arbeitet || cli.laedt} onClick={() => void ladeCli(true)}>{cli.laedt ? 'Prüft …' : 'Erneut prüfen'}</button>
-                  {ag.knopf && <button type="button" className={ag.primaer ? 'ad2-primaer' : 'ad2-zweit'} disabled={!!arbeitet || !!runtimeTerminalBlockReason(staende.find((s) => s?.runtime === 'claude') ?? null, '')} onClick={() => setTerminal('agy')}>{ag.knopf}</button>}
+                  {ag.knopf && <button type="button" className={ag.primaer ? 'ad2-primaer' : 'ad2-zweit'} disabled={!!arbeitet || !ag.aktiv || !!runtimeTerminalBlockReason(staende.find((s) => s?.runtime === 'claude') ?? null, '')} title={ag.hinweis ?? undefined} onClick={() => setTerminal('agy')}>{ag.knopf}</button>}
                 </span>
               </div>;
             })()}
@@ -181,9 +181,9 @@ export function ContainerDialog({ onGeaendert, project }: { onGeaendert?: () => 
               </span>
             </div>
             {terminal && terminalGehoert(g, terminal) && <div className="cd2-terminal">
-              <div className="ad2-reihe"><b>{terminalTitel(g, terminal)}</b><button type="button" className="ad2-link" onClick={() => { setTerminal(null); void ladeCli(true); }}>Schließen</button></div>
+              <div className="ad2-reihe"><b title={g.name}>{terminalTitel(g, terminal)}</b><button type="button" className="ad2-link" onClick={() => { setTerminal(null); void ladeCli(true); }}>Schließen</button></div>
               {terminalGrund ? <p className="ad2-rueck fehler">{terminalGrund}</p> : <AgentRuntimeTerminal runtime={TERMINAL_TRANSPORT[terminal]} cli={terminal}
-                container={g.name === CLI_CONTAINER_NAME ? { titel: terminalTitel(g, terminal), logins: LOGIN_AUSWAHL, auswahl: terminal } : undefined} />}
+                container={g.name === CLI_CONTAINER_NAME ? { titel: terminalTitel(g, terminal), logins: LOGIN_AUSWAHL, auswahl: terminal, name: g.name } : undefined} />}
             </div>}
           </div>}
         </div></div>

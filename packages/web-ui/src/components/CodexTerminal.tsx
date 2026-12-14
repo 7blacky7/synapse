@@ -13,7 +13,7 @@ import {
 } from '../api/agent-runtime';
 import { planeWiederverbindung, sitzungFehlt } from './terminal-wiederverbinden';
 // P29-T15: Terminal je CLI im gemeinsamen Container (agy laeuft ueber das Terminal der claude-Runtime, Transport siehe cli-terminal-logik).
-import type { ContainerTerminal, TerminalCli } from './cli-terminal-logik';
+import type { ContainerTerminal, LoginId, TerminalCli } from './cli-terminal-logik';
 import '../codex-runtime.css';
 
 const terminalMeta: Record<TerminalCli, {
@@ -59,7 +59,7 @@ export function AgentRuntimeTerminal({ runtime = 'codex', cli, container }: { ru
   const meta = container ? { ...basisMeta, label: container.titel, homeLabel: 'HOME',
     initialOutput: 'Echtes PTY-Terminal im Container · Ausgabe über SSE\nVerbindung wird automatisch aufgebaut.\n',
     loginHint: 'Den Login der gewählten CLI abschließen. Das HOME-Verzeichnis überlebt einen Container-Recreate.' } : basisMeta;
-  const [loginWahl, setLoginWahl] = useState<TerminalCli>(container?.auswahl ?? cli ?? runtime);
+  const [loginWahl, setLoginWahl] = useState<LoginId>(container?.auswahl ?? cli ?? runtime);
   useEffect(() => { if (container?.auswahl) setLoginWahl(container.auswahl); }, [container?.auswahl]);
   const loginBefehl = container ? (container.logins.find((l) => l.id === loginWahl)?.befehl ?? meta.loginCommand) : meta.loginCommand;
   const [sessionId, setSessionId] = useState('');
@@ -284,7 +284,7 @@ export function AgentRuntimeTerminal({ runtime = 'codex', cli, container }: { ru
 
   return <section className={'codex-terminal' + (fullscreen ? ' fullscreen' : '')}>
     <header>
-      <div><i className={state} /><span><strong>{meta.label}</strong><small>{state === 'connected' ? 'PTY verbunden · direkte Tastatureingabe' : state}</small></span></div>
+      <div><i className={state} /><span><strong title={container?.name}>{meta.label}</strong><small>{state === 'connected' ? 'PTY verbunden · direkte Tastatureingabe' : state}</small></span></div>
       <nav>
         <button type="button" onClick={() => { terminalRef.current?.clear(); terminalRef.current?.focus(); }}>Clear</button>
         <button type="button" disabled={state === 'connecting'} onClick={() => void connect()}>{state === 'connecting' ? 'Verbindet …' : sessionId ? 'Reconnect' : 'Erneut verbinden'}</button>
@@ -294,7 +294,7 @@ export function AgentRuntimeTerminal({ runtime = 'codex', cli, container }: { ru
     </header>
     <div className="codex-terminal-guide">
       <span>Interaktiver Login</span>
-      {container && <select aria-label="CLI für den Login" value={loginWahl} onChange={(e) => setLoginWahl(e.target.value as TerminalCli)}>{container.logins.map((l) => <option key={l.id} value={l.id}>{l.label}</option>)}</select>}
+      {container && <select aria-label="CLI für den Login" value={loginWahl} onChange={(e) => setLoginWahl(e.target.value as LoginId)}>{container.logins.map((l) => <option key={l.id} value={l.id}>{l.label}</option>)}</select>}
       <b>{loginBefehl}</b>
       <small>{meta.loginHint}</small>
       <button type="button" disabled={state !== 'connected'} onClick={startLogin}>Login starten</button>
