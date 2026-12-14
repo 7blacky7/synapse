@@ -10,6 +10,24 @@ import { createInterface } from 'node:readline';
 import { leseSynapseZugang, type SynapseZugang } from '@synapse/agents/dist/api-worker/mcp-http-client.js';
 
 type Kanal = Pick<ChildProcessByStdio<Writable, Readable, null>, 'stdin' | 'stdout' | 'kill' | 'once'>;
+/** User 14.12.2026: Werkzeugschritte eines Turns fuer den Agenten-Verlauf (runtime.ts schreibt sie als tool_use/tool_result). */
+export type WerkzeugEreignis =
+  | { art: 'aufruf'; id: string; name: string; input: unknown }
+  | { art: 'ergebnis'; id: string; text: string; fehler: boolean };
+
+/** Ergebnistext eines tool_call_update (ACP: content-Bloecke bzw. rawOutput), tolerant und gekappt. Rein. */
+export function werkzeugErgebnisText(update: Record<string, unknown>): string {
+  const teile: string[] = [];
+  for (const c of Array.isArray(update.content) ? update.content : []) {
+    const b = (c ?? {}) as { type?: unknown; text?: unknown; content?: { type?: unknown; text?: unknown } };
+    if (typeof b.text === 'string') teile.push(b.text);
+    else if (b.content && typeof b.content.text === 'string') teile.push(b.content.text);
+  }
+  if (!teile.length && update.rawOutput !== undefined) {
+    teile.push(typeof update.rawOutput === 'string' ? update.rawOutput : JSON.stringify(update.rawOutput));
+  }
+  return teile.join('\n').slice(0, 200_000);
+}
 type Antwort = Record<string, unknown>;
 
 export function agyUmgebung(env: Record<string, string | undefined>) {
@@ -48,7 +66,7 @@ export async function verbindeAgy(kind: Kanal, cwd: string, zugang: SynapseZugan
   let geschlossen = false;
   let sessionId = '';
   let offen: { id: number; ok: (r: Antwort) => void; fehler: (e: Error) => void } | undefined;
-  let turn: { text: string; ping: () => void } | undefined;
+  let turn: { text: string; ping: () => void; werkzeug?: (e: WerkzeugEreignis) => void; offen: Set<string> } | undefined;
   const zeilen = createInterface({ input: kind.stdout, crlfDelay: Infinity });
 
   function stop(grund = 'agy_acp_beendet') {
@@ -103,6 +121,27 @@ export async function verbindeAgy(kind: Kanal, cwd: string, zugang: SynapseZugan
           if (typeof update.content.text !== 'string') return stop('agy_acp_protokoll');
           turn.text += update.content.text;
         }
+        // User 14.12.2026: Werkzeugschritte fuer den Verlauf (Aufruf einmal je toolCallId, Ergebnis bei completed/failed).
+        if (turn.werkzeug && typeof update.toolCallId === 'string') {
+          try {
+            if (update.sessionUpdate === 'tool_call' && !turn.offen.has(update.toolCallId)) {
+              turn.offen.add(update.toolCallId);
+              let name = typeof update.name === 'string' ? update.name : typeof update.title === 'string' ? update.title : 'werkzeug';
+              let input: unknown = update.rawInput ?? update.args ?? null;
+              // MCP-Aufrufe meldet agy als call_mcp_tool {ServerName, ToolName, Arguments}: wie bei Claude als mcp__<server>__<tool>.
+              const roh = (input ?? {}) as { ServerName?: unknown; ToolName?: unknown; Arguments?: unknown };
+              if (name === 'call_mcp_tool' && typeof roh.ToolName === 'string') {
+                name = typeof roh.ServerName === 'string' ? 'mcp__' + roh.ServerName + '__' + roh.ToolName : roh.ToolName;
+                input = roh.Arguments ?? null;
+              }
+              turn.werkzeug({ art: 'aufruf', id: update.toolCallId, name, input });
+            }
+            if ((update.status === 'completed' || update.status === 'failed') && turn.offen.has(update.toolCallId)) {
+              turn.offen.delete(update.toolCallId);
+              turn.werkzeug({ art: 'ergebnis', id: update.toolCallId, text: werkzeugErgebnisText(update), fehler: update.status === 'failed' });
+            }
+          } catch { /* Verlauf ist Beiwerk: nie den Turn stoeren */ }
+        }
         turn.ping();
         return;
       }
@@ -131,9 +170,9 @@ export async function verbindeAgy(kind: Kanal, cwd: string, zugang: SynapseZugan
     if (modellId) await frage('session/set_model', { sessionId, modelId: modellId });
   } catch (e) { stop(); throw e; }
 
-  async function prompt(text: string, ping: () => void): Promise<string> {
+  async function prompt(text: string, ping: () => void, werkzeug?: (e: WerkzeugEreignis) => void): Promise<string> {
     if (turn) throw new Error('agy_acp_belegt');
-    turn = { text: '', ping };
+    turn = { text: '', ping, werkzeug, offen: new Set() };
     try {
       const ende = await frage('session/prompt', { sessionId, prompt: [{ type: 'text', text }] });
       // Befund b4e0f25d: Grund mitgeben (nur Code, kein Inhalt), sonst ist der Abbruch im Container nicht diagnostizierbar.

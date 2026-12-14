@@ -187,7 +187,7 @@ async function runWrapperMode(): Promise<void> {
 
 async function bedieneWrapper(
   env: WrapperEnv, fullId: string, systemPrompt: string,
-  acp?: (text: string, fortschritt: () => void) => Promise<string>,
+  acp?: (text: string, fortschritt: () => void, werkzeug?: (e: import('./container-acp.js').WerkzeugEreignis) => void) => Promise<string>,
 ): Promise<void> {
   // Init-Event MUSS die allererste stdout-Zeile sein.
   emitStdout({ type: 'system', subtype: 'init', session_id: env.sessionId, cwd: env.projectPath, model: fullId });
@@ -216,9 +216,11 @@ async function bedieneWrapper(
     const pingTimer = acp ? undefined : setInterval(ping, 30_000);
 
     let result: AgyResult;
+    // User 14.12.2026: Werkzeugschritte des Turns in Reihenfolge, fuer den Agenten-Verlauf (tool_use/tool_result unten).
+    const schritte: import('./container-acp.js').WerkzeugEreignis[] = [];
     try {
       result = acp
-        ? { text: await acp(prompt, ping), code: 0 }
+        ? { text: await acp(prompt, ping, (e) => { schritte.push(e); }), code: 0 }
         : await runAgy(prompt, { projectPath: env.projectPath, firstTurn });
     } finally {
       clearInterval(pingTimer);
@@ -234,9 +236,16 @@ async function bedieneWrapper(
     // sitzungsEintraegeAus: uuid, type user|assistant, timestamp, message.content). Frueher nur ein usage-Stub -> Antworten
     // von Antigravity erschienen nie. Eingabe ohne Startprompt; usage an der Antwort (syncTokens liest message.usage).
     const jetzt = new Date().toISOString();
+    // Werkzeugschritte wie Claude Code: Aufruf als assistant tool_use, Ergebnis als user tool_result (verlauf-melden.ts).
+    const werkzeugZeilen = schritte.map((s) => JSON.stringify(s.art === 'aufruf'
+      ? { uuid: randomUUID(), type: 'assistant', timestamp: jetzt, sessionId: env.sessionId,
+          message: { id: 'agy-' + randomUUID(), role: 'assistant', model: fullId, content: [{ type: 'tool_use', id: s.id, name: s.name, input: s.input }] } }
+      : { uuid: randomUUID(), type: 'user', timestamp: jetzt, sessionId: env.sessionId,
+          message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: s.id, content: s.text, is_error: s.fehler }] } }) + '\n').join('');
     await appendFile(jsonlPath,
       JSON.stringify({ uuid: randomUUID(), type: 'user', timestamp: jetzt, sessionId: env.sessionId,
         message: { role: 'user', content: [{ type: 'text', text: userInput }] } }) + '\n'
+      + werkzeugZeilen
       + JSON.stringify({ uuid: randomUUID(), type: 'assistant', timestamp: new Date().toISOString(), sessionId: env.sessionId,
         message: { id: 'agy-' + randomUUID(), role: 'assistant', model: fullId, content: [{ type: 'text', text: result.text }],
           usage: { input_tokens: estIn, output_tokens: estOut, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } } }) + '\n');
