@@ -1290,8 +1290,20 @@ export async function agentRuntimeRoutes(fastify: FastifyInstance): Promise<void
    */
   fastify.post<{ Body: { runtime?: unknown; modell?: unknown; effort?: unknown; grund?: unknown; hands_off?: unknown } }>('/api/main-agent/wechsel', async (request, reply) => {
     const b = request.body ?? {};
-    const runtime = typeof b.runtime === 'string' ? b.runtime : '';
+    let runtime = typeof b.runtime === 'string' ? b.runtime : '';
     let modell = typeof b.modell === 'string' && b.modell.trim() ? b.modell.trim() : null;
+    // User 14.12.2026: Hauptagent mit Antigravity. runtime 'agy' (bzw. Modell agy/<id>) -> Transport des gemeinsamen CLI-Containers
+    // (wie bei allen anderen Agenten, plattform-agent-modellwechsel.ts); Freigabe je Modell unter Anbindungen.
+    if (runtime === 'agy' || (modell && /^agy\//.test(modell))) {
+      if (!modell || !/^agy\/[a-z0-9._-]{1,80}$/.test(modell)) {
+        return reply.status(400).send({ success: false, error: { code: 'modell_passt_nicht', message: 'Antigravity-Modelle heissen agy/<id>', details: { modell, runtime } } });
+      }
+      try {
+        const { agyTransport, pruefeCliAnbindung, HAUPTAGENT_PROJEKT } = await import('@synapse/core');
+        await pruefeCliAnbindung('agy', modell);
+        runtime = await agyTransport(HAUPTAGENT_PROJEKT);
+      } catch (error) { return sendFachFehler(reply, error); }
+    }
     if (!manager.listDrivers().some((d) => d.runtime === runtime)) {
       return reply.status(400).send({ success: false, error: { code: 'runtime_unbekannt', message: 'runtime_unbekannt' } });
     }

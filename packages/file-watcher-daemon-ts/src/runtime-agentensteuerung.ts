@@ -133,9 +133,11 @@ export async function fuehreRuntimeAuftragAus(a: RuntimeAuftrag, runtime: string
     // P22-T65: modellwechsel mit gewuenschter Stufe; neustart behaelt die gespeicherte Stufe des konfigurierten Modells.
     const effort = typeof a.gewuenscht.effort === 'string' ? a.gewuenscht.effort
       : a.art === 'neustart' && typeof a.effort_konfiguriert === 'string' && a.effort_konfiguriert ? a.effort_konfiguriert : undefined;
+    // User 14.12.2026: Antigravity (agy/<id>) im gemeinsamen CLI-Container: cli_id 'agy', keine Effort-Stufe.
+    const agy = /^agy\/[a-z0-9._-]{1,80}$/.test(modell);
     const spawn = erfolg(await dispatchSpecialistAction(alsJob(a, 'spawn', {
       model: modell, expertise: HAUPTAGENT_EXPERTISE, task: HAUPTAGENT_AUFGABE, project: a.project, project_path: pfad,
-      keep_alive: true, target_runtime: runtime, ...(effort ? { effort } : {}),
+      keep_alive: true, target_runtime: runtime, ...(effort && !agy ? { effort } : {}), ...(agy ? { cli_id: 'agy' } : {}),
     }), { lokalerProjektpfad: pfad }));
     if (!spawn.ok) throw new Error(spawn.meldung ?? 'spawn fehlgeschlagen');
     // tatsaechlich erst nach erfolgreichem Neustart (spawnSpecialistTool kehrt erst mit laufendem Wrapper zurueck).

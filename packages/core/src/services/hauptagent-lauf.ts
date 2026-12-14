@@ -89,8 +89,12 @@ export function istMainLaufRuntime(runtime: unknown): runtime is SpecialistZielR
  * andere (claude-CLI-Aliase und api-* Node-Runtimes). Verhindert, dass nach einem Wechsel das Modell der alten Runtime startet.
  * P22-T62: Altregel (Schalter hauptagent_cli_modelle AUS); EIN prueft pruefeModellFuerRuntime gegen die CLI-Liste.
  */
+/** User 14.12.2026: Antigravity-Modell (agy/<id>) - Spawn mit cli_id 'agy' ueber den Transport des gemeinsamen CLI-Containers. */
+export const istAgyModell = (modell: string | null | undefined): boolean => !!modell && /^agy\/[a-z0-9._-]{1,80}$/.test(modell);
+
 export function modellPasstZuRuntime(modell: string | null | undefined, runtime: SpecialistZielRuntime): boolean {
   if (!modell) return false;
+  if (istAgyModell(modell)) return runtime === 'claude' || runtime === 'codex';
   return runtime === 'codex' ? /^codex/.test(modell) : !/^codex/.test(modell);
 }
 
@@ -312,13 +316,14 @@ export async function stelleMainLaufSicher(e: MainStartEingabe): Promise<{ zusta
       }
       // P22-T65 (Schalter EIN): ohne ausdrueckliche Stufe die gespeicherte Wahl dieses Modells bzw. sein standard_effort.
       let effort = e.effort ?? null;
-      if (ein && !effort && (e.runtime === 'claude' || e.runtime === 'codex')) effort = (await effortFuerStart(e.runtime, modell)).effort;
+      if (istAgyModell(modell)) effort = null;
+      else if (ein && !effort && (e.runtime === 'claude' || e.runtime === 'codex')) effort = (await effortFuerStart(e.runtime, modell)).effort;
       const job = await enqueueSpecialistJob({
         project: HAUPTAGENT_PROJEKT, action: 'spawn',
         args: {
           name: HAUPTAGENT_AGENT_ID, identity_id: e.identity_id, model: modell, expertise: HAUPTAGENT_EXPERTISE,
           task: HAUPTAGENT_AUFGABE, project: HAUPTAGENT_PROJEKT, project_path: hauptagentContainerPfad(), keep_alive: true,
-          target_runtime: e.runtime, ...(effort ? { effort } : {}),
+          target_runtime: e.runtime, ...(effort ? { effort } : {}), ...(istAgyModell(modell) ? { cli_id: 'agy' } : {}),
         },
       });
       jobId = job.id;

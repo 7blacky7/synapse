@@ -128,7 +128,8 @@ export function HauptagentModellChip({ kompakt = true, status: anzeige, identity
       anfrage<ApiAuswahlStand>(API_BASIS + '/auswahl?identity_id=' + encodeURIComponent(identityId)).catch(() => null),
       anfrage<AnbindungKurz>('/api/anbindungen/freigaben').catch(() => null),
     ]);
-    const agyStand = istMain ? null : await anfrage<AgyAnbieter>('/api/anbindungen/modelle?anbieter=agy').catch(() => null);
+    // User 14.12.2026: Antigravity auch fuer den Hauptagenten (Wechsel ueber /api/main-agent/wechsel mit runtime 'agy').
+    const agyStand = await anfrage<AgyAnbieter>('/api/anbindungen/modelle?anbieter=agy').catch(() => null);
     // P22-T289 Nachbesserung (User-Befund deepseek-umsetzer): ein API-Lauf (api_agent_laeufe) entsteht auch ohne Laufwahl, z. B. per
     // specialist spawn. Frueher wurde er nur mit Wahl gelesen -> Chip 'extern · nicht identifizierbar'. Quelle unveraendert GET api/laeufe?project.
     const laufProjekt = st?.identity?.project ?? (istMain ? null : project ?? null);
@@ -183,7 +184,7 @@ export function HauptagentModellChip({ kompakt = true, status: anzeige, identity
     return () => { document.removeEventListener('pointerdown', zu); document.removeEventListener('keydown', taste); };
   }, [offen, laden]);
 
-  const runtimes: MainAgentModellRuntime[] = istMain ? (modelle?.runtimes ?? []) : [katalogGruppe('claude', claudeKatalog), katalogGruppe('codex', codexKatalog), agyGruppe(agy)];
+  const runtimes: MainAgentModellRuntime[] = istMain ? [...(modelle?.runtimes ?? []), ...(modelle ? [agyGruppe(agy)] : [])] : [katalogGruppe('claude', claudeKatalog), katalogGruppe('codex', codexKatalog), agyGruppe(agy)];
   const i = status?.identitaet ?? null;
   const zugewiesen = modelle?.runtimes.find((r) => r.zugewiesen)?.runtime ?? null;
   const ortRt = !istMain && ort ? (/codex/i.test(ort) ? 'codex' : /claude/i.test(ort) ? 'claude' : null) : null;

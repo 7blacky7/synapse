@@ -1076,6 +1076,8 @@ export {
   fuehreContainerAdminAus,
 } from './services/agent-container.js';
 export type { SpawnOrt, ContainerKontingent, ContainerSpawnEingabe } from './services/agent-container.js';
+// User 14.12.2026: Hauptagent mit Antigravity (Route /api/main-agent/wechsel).
+export { agyTransport } from './services/agent-container.js';
 export { AGENT_CONTAINER_SCHEMA_SQL } from './db/agent-container-schema.js';
 // P22-T334: Hilfen beim Anlegen/Starten von Agenten (K4 Spawn-Ort, K6 Stand Agentenverwaltung, K10 Aufruf-Hilfen; je Schalter, Std AUS).
 export {

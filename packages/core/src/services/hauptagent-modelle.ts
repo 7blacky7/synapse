@@ -145,6 +145,12 @@ export interface ModellPruefung {
 export async function pruefeModellFuerRuntime(modellRoh: string | null | undefined, runtime: string,
   o: { schalter?: boolean } = {}): Promise<ModellPruefung> {
   const modell = typeof modellRoh === 'string' ? modellRoh.trim() : '';
+  // User 14.12.2026: Antigravity (agy/<id>) laeuft ueber den Transport des gemeinsamen CLI-Containers (claude|codex), unabhaengig
+  // vom Schalter; die Freigabe je Modell prueft pruefeCliAnbindung (Anbindungen), nicht die Claude-/Codex-Liste.
+  if (/^agy\/[a-z0-9._-]{1,80}$/.test(modell)) {
+    const passt = runtime === 'claude' || runtime === 'codex';
+    return { passt, modell, gelistet: null, grund: passt ? null : 'agy_nur_cli_container', quelle: 'alias' };
+  }
   const ein = o.schalter ?? (await leseCliModelleSchalter()).aktiv;
   if (!ein) return { passt: modellPasstAltregel(modell, runtime), modell, gelistet: null, grund: null, quelle: 'schalter_aus' };
   if (!modell) return { passt: false, modell, gelistet: null, grund: 'modell_leer', quelle: 'ohne_liste' };
