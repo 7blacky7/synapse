@@ -589,7 +589,18 @@ async function fuehreWechselAus(w: { z: Awaited<ReturnType<typeof ladeSteuerZiel
   // auf dem Desktop), ist KEIN Modellwechsel erlaubt - unabhaengig vom Rezept-Schalter und ohne Uebernahme. Sonst startete der Wechsel
   // eine zweite Instanz im Container und ueberschrieb das Modell (Audit 5010/5011). Nur Laeufe auf der Plattform sind wechselbar.
   if (!laeuft) {
-    const lokal = externerLaufAktiv(await leseAktivenLauf(z.identity_id), laeuft, Date.now(), grenzen.veraltet_ms);
+    let lokal = externerLaufAktiv(await leseAktivenLauf(z.identity_id), laeuft, Date.now(), grenzen.veraltet_ms);
+    // Befund t107 (14.12.): ein Container-Agent, dessen Wrapper gerade abgestuerzt ist, hat ebenfalls einen aktiven Lauf ohne laufenden
+    // Wrapper. Stammt die letzte Aktivitaet vom Plattform-Wrapper selbst (dessen last_activity bis 2 min vor zuletzt_aktiv), ist es kein
+    // lokaler CLI-Lauf -> Wechsel erlaubt. Lesefehler = wie bisher sperren.
+    if (lokal) {
+      try {
+        const w = await getPool().query<{ la: Date | null }>(
+          'SELECT MAX(last_activity) AS la FROM agent_identitaet_wrapper_status WHERE identity_id::text = $1', [z.identity_id]);
+        const la = w.rows[0]?.la ? new Date(w.rows[0].la).getTime() : NaN;
+        if (Number.isFinite(la) && Date.parse(lokal.zuletzt_aktiv) - la <= 120_000) lokal = null;
+      } catch { /* sperren wie bisher */ }
+    }
     if (lokal) {
       return { success: false, error: 'modellwechsel_lokale_cli', identity_id: z.identity_id, agent: z.agent_id, project: z.project, modell, runtime, effort, extern: lokal,
         hinweis: 'Dieser Agent laeuft lokal in einer CLI (' + lokal.herkunftsort + '). Das Modell kann nur dort gewechselt werden; erst wenn er auf der Synapse-Plattform laeuft, ist der Wechsel hier moeglich.',

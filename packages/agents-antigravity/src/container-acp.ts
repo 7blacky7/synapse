@@ -137,11 +137,12 @@ export async function verbindeAgy(kind: Kanal, cwd: string, zugang: SynapseZugan
     try {
       const ende = await frage('session/prompt', { sessionId, prompt: [{ type: 'text', text }] });
       // Befund b4e0f25d: Grund mitgeben (nur Code, kein Inhalt), sonst ist der Abbruch im Container nicht diagnostizierbar.
-      if (ende.stopReason !== 'end_turn' || !turn.text.trim()) {
-        const grund = ende.stopReason !== 'end_turn' ? String(ende.stopReason ?? 'ohne').toLowerCase().replace(/[^a-z_]/g, '_').slice(0, 40) : 'leer';
-        throw new Error('agy_acp_turn_unvollstaendig_' + grund);
+      if (ende.stopReason !== 'end_turn') {
+        throw new Error('agy_acp_turn_unvollstaendig_' + String(ende.stopReason ?? 'ohne').toLowerCase().replace(/[^a-z_]/g, '_').slice(0, 40));
       }
-      return turn.text;
+      // Befund t107 (14.12., agy_acp_turn_unvollstaendig_leer): agy beendet einen Turn regulaer (end_turn) oft nur mit Werkzeugaufrufen,
+      // ohne Schlusstext. Das ist kein Absturz; frueher fuehrte es zu 3 Crashes in 60 s und zum Wrapper-Ende.
+      return turn.text.trim() ? turn.text : '(Turn ohne Textantwort beendet)';
     } catch (e) { stop(); throw e; }
     finally { turn = undefined; }
   }
