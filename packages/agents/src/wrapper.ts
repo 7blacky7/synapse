@@ -104,11 +104,16 @@ const ZUSTELLUNG_DAEMON = process.env.SYNAPSE_ZUSTELLUNG_DAEMON === '1'
 // (SYNAPSE_CACHE_WAECHTER_START=1) schaltet die wrapper_stream-Meldung frei, runtime_synapse_mods EIN die Mod-Bruecke.
 // Beides AUS (Standard): kein Beobachter, kein Abruf von /cache-waechter, der Wrapper verhaelt sich wie live.
 const CACHE_WAECHTER_START = process.env.SYNAPSE_CACHE_WAECHTER_START === '1'
-const CACHE_MOD_START = process.env.SYNAPSE_RUNTIME_MOD_POLICY === '1' && runtimeModStartStand(process.env).aktiv
-const cacheStream = (CACHE_WAECHTER_START || CACHE_MOD_START)
-  && process.env.SYNAPSE_CLI_RECHTE === 'container' && resolveModel(AGENT_MODEL)?.provider === 'anthropic'
-  && process.env.SYNAPSE_AGENT_IDENTITY_ID && process.env.SYNAPSE_AGENT_TOKEN
-  ? new CacheStreamBeobachter(process.env.SYNAPSE_AGENT_IDENTITY_ID, process.env.SYNAPSE_AGENT_TOKEN) : null
+// P29-T20: der Mod-Stand wird vor jedem CLI-Start frisch gelesen (aktualisiereRuntimeModStand); deshalb hier eine Funktion statt
+// eines festen Werts beim Modulstart, und cacheStream darf spaeter entstehen, wenn runtime_synapse_mods erst danach EIN wird.
+const cacheModStart = (): boolean => process.env.SYNAPSE_RUNTIME_MOD_POLICY === '1' && runtimeModStartStand(process.env).aktiv
+function neuerCacheStream(): CacheStreamBeobachter | null {
+  return (CACHE_WAECHTER_START || cacheModStart())
+    && process.env.SYNAPSE_CLI_RECHTE === 'container' && resolveModel(AGENT_MODEL)?.provider === 'anthropic'
+    && process.env.SYNAPSE_AGENT_IDENTITY_ID && process.env.SYNAPSE_AGENT_TOKEN
+    ? new CacheStreamBeobachter(process.env.SYNAPSE_AGENT_IDENTITY_ID, process.env.SYNAPSE_AGENT_TOKEN) : null
+}
+let cacheStream: CacheStreamBeobachter | null = neuerCacheStream()
 let offeneCacheMeldung: CacheStreamMeldung | null = null
 let cacheSendend = false
 let cacheModBruecke: Awaited<ReturnType<typeof starteCacheModBruecke>> | null = null
@@ -902,17 +907,39 @@ function startSocketServer(): Promise<void> {
 // Part 2: ProcessManager Integration
 // ---------------------------------------------------------------------------
 
+/**
+ * P29-T20: Vor jedem CLI-Start (erster Start, Crash-Neustart, Rotation) den Stand von runtime_synapse_mods frisch ueber den
+ * vorhandenen Weg GET /cache-waechter lesen (Feld runtime_synapse_mods = voller RuntimeModStand, PG je Projekt). Vorher galt nur der
+ * Stand aus agent_start beim Wrapper-Start, ein spaeter umgelegter Schalter wirkte erst nach einem kompletten Wrapper-Neustart.
+ * Nur API-Transport und nur im verwalteten Image; ein Lesefehler laesst den bisherigen Stand stehen (nie ein Startabbruch).
+ */
+async function aktualisiereRuntimeModStand(): Promise<void> {
+  if (transport.art !== 'api' || process.env.SYNAPSE_RUNTIME_MOD_POLICY !== '1' || !transport.leseCacheModFreigabe) return
+  try {
+    const s = (await transport.leseCacheModFreigabe()).runtime_synapse_mods as { aktiv?: unknown } | null | undefined
+    if (s && typeof s === 'object' && typeof s.aktiv === 'boolean') {
+      process.env.SYNAPSE_RUNTIME_SYNAPSE_MODS_STAND = JSON.stringify(s)
+      log('runtime-mods: Startstand frisch gelesen (aktiv=%s)', s.aktiv)
+    }
+  } catch (err) {
+    log('runtime-mods: Startstand nicht lesbar, bisheriger Stand bleibt: %s', (err as Error).message)
+  }
+  if (!cacheStream) cacheStream = neuerCacheStream()
+}
+
 async function startAgentProcess(systemPrompt: string): Promise<void> {
   // P22-T66: fehlt der Arbeitsordner, meldet Node nur "spawn claude ENOENT" - als fehle die CLI. Grund klar benennen.
   if (!existsSync(PROJECT_PATH)) throw new Error(`Projektordner fehlt: ${PROJECT_PATH}`)
   letzteCliMeldung = ''
   cliHatGeantwortet = false
   cliGestartetUm = Date.now()
-  if (cacheStream && transport.art === 'api' && process.env.SYNAPSE_RUNTIME_MOD_POLICY === '1'
+  await aktualisiereRuntimeModStand()
+  const strom = cacheStream
+  if (strom && transport.art === 'api' && process.env.SYNAPSE_RUNTIME_MOD_POLICY === '1'
     && runtimeModStartStand(process.env).aktiv && !cacheModBruecke) {
     const socket = join(dirname(SOCKET_PATH), 'cache-' + process.pid + '.sock')
     cacheModBruecke = await starteCacheModBruecke(socket, {
-      bindung: () => cacheStream.bindungsStand(),
+      bindung: () => strom.bindungsStand(),
       freigabe: () => transport.leseCacheModFreigabe ? transport.leseCacheModFreigabe() : Promise.resolve({ aktiv: false }),
       melden: m => transport.meldeCacheWaechterMod ? transport.meldeCacheWaechterMod(m) : Promise.reject(Error('cache_mod_transport_fehlt')),
       // P29-T17 Teil D: Kontingent-Zahlen der Mod; ein Fehler der Freigabe heisst 'nicht frei', nie ein Abbruch des Wrappers.

@@ -834,6 +834,15 @@ export const STANDARD_AKTIVE_PROJEKTE_AUSNAHMEN: Readonly<Record<string, string>
   asset_transfer_generisch: 'Transferlast aller Projekt-Assets ohne Inspector', anker_umrechnung: 'rechnet Plan-Zeilenangaben still um',
   // P32-T16 Live-Abnahme: blender_bruecke stand in NUR_AUSDRUECKLICH, galt aber ueber den Katalog-Standard in jedem aktiven Projekt als EIN ('vorher true').
   blender_bruecke: 'startet Blender-Container (CPU/Speicher) je Auftrag, nur ausdruecklich je Projekt/global',
+  // P22-T382 Schritt 0 (Koordinator 14.12.2026): nach der Mechanik (08.11.) neu, nie bewusst entschieden, galten ueber den Katalog-Standard still als EIN.
+  // synapse behaelt antwort_zusatz_frist (Zeile 508) und wechsel_uebergabe_agent (Zeile 522) ueber die ausdrueckliche Projektzeile EIN.
+  embedding_knoten_direkt: 'Last auf Embedding-Knoten, nur ausdruecklich je Projekt/global',
+  antwort_zusatz_frist: 'veraendert das Antwortverhalten (Wartefrist fuer Zusatzhinweise), nur ausdruecklich je Projekt/global',
+  work_jobs_beenden: 'beendet haengende work_jobs (schreibend), nur ausdruecklich je Kennung',
+  runtime_knoten: 'Runtime-Knoten-Auftraege (Rechte/Last), nur ausdruecklich',
+  anbindungen_waechter: 'Waechter ueber Anbindungen (Meldungen/Last), nur ausdruecklich',
+  wechsel_uebergabe_agent: 'Agent schreibt vor dem Modellwechsel seine Uebergabe (Frist 120 s), nur ausdruecklich je Projekt/global',
+  cli_katalog: 'CLI-Katalog aus der Datenbank statt Bestand, nur ausdruecklich',
   // Koordinator 08.11.2026: agenten_ausweis, mehrprojekt, main_agentenverwaltung, kontingent_delegiert sind KEINE Ausnahme (User will
   // Ausweis und Visum in allen Projekten; Kontingent kostet nur mit container_agenten_max > 0 und User-Auftrag).
 };

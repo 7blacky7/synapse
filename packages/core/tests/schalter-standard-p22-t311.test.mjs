@@ -79,6 +79,10 @@ try {
   // P32-T16 (Befund ba63f568, Plan 39048): blender_bruecke war ueber den Standard in aktiven Projekten EIN; jetzt Ausnahme mit Grund.
   ok(!k('blender_bruecke').standard_aktive_projekte && typeof k('blender_bruecke').ausnahme_grund === 'string' && k('blender_bruecke').ausnahme_grund.length > 5,
     'P32-T16 A blender_bruecke ist Ausnahme mit Grund (nur ausdruecklich)', k('blender_bruecke'));
+  // P22-T382 Schritt 0 (Plan 39050): sieben nach der Mechanik neu hinzugekommene, nie bewusst entschiedene Schalter sind Ausnahme mit Grund.
+  const T382_AUSNAHMEN = ['embedding_knoten_direkt', 'antwort_zusatz_frist', 'work_jobs_beenden', 'runtime_knoten', 'anbindungen_waechter', 'wechsel_uebergabe_agent', 'cli_katalog'];
+  ok(T382_AUSNAHMEN.every(f => S.PROFIL_PRODUKT_FUNKTIONEN.includes(f) && !k(f).standard_aktive_projekte && typeof k(f).ausnahme_grund === 'string' && k(f).ausnahme_grund.length > 5),
+    'P22-T382 A sieben Schalter sind Ausnahme mit Grund (nur ausdruecklich)', T382_AUSNAHMEN.map(k));
   ok(S.schalterKatalog().length === S.PROFIL_PRODUKT_FUNKTIONEN.length, 'P22-T311 A schalterKatalog deckt alle Produkt-Schalter ab');
 
   // B Mechanik AUS = Bestand
