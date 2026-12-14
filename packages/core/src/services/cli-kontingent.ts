@@ -156,6 +156,81 @@ export function parseCodexKontingent(stdout: string, jetzt: number = Date.now(),
   };
 }
 
+/**
+ * P29-T20 (User-Idee 14.12.2026, Koordinator): Claude-Kontingent im Container per 'claude -p /usage' (feste Vorlage, kein Nutzertext).
+ * Belege Koordinator 14.12.2026: '--output-format json' zeigt total_cost_usd 0, input/output_tokens 0, num_turns 0 (kein Modellaufruf); keine
+ * Synapse-Anmeldung, -Sitzung oder tool_calls (P1); .credentials.json unveraendert, auth status loggedIn (P2). Je Aufruf entsteht aber eine
+ * Sitzungsdatei unter /root/.claude/projects/<cwd>/ -> eigenes Arbeitsverzeichnis, dessen Sitzungsordner nach jedem Aufruf geloescht wird
+ * (nur dieser feste Ordner); der Exit-Code der CLI bleibt. Gelesen werden NUR Prozent und Reset der Wochenzeilen, keine Konto-Daten.
+ */
+export const CLAUDE_USAGE_ARBEITSORDNER = '/tmp/synapse-usage';
+export function baueClaudeKontingentBefehl(): string[] {
+  const sitzungen = '/root/.claude/projects/' + CLAUDE_USAGE_ARBEITSORDNER.replace(/[^A-Za-z0-9]/g, '-');
+  return ['sh', '-c', `mkdir -p ${CLAUDE_USAGE_ARBEITSORDNER} && cd ${CLAUDE_USAGE_ARBEITSORDNER} && claude -p /usage; rc=$?; rm -rf ${sitzungen}; exit $rc`];
+}
+const MONATE: Record<string, number> = { jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5, jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11 };
+/** 'Dec 19, 5am' bzw. 'Dec 19, 5:30pm' (UTC) -> ms; Jahr aus jetzt, liegt das Datum mehr als 1 Tag zurueck, das naechste Jahr. null = nicht lesbar. */
+export function claudeResetZuMs(text: string, jetzt: number): number | null {
+  const m = /^([A-Za-z]{3})[a-z]*\.?\s+(\d{1,2}),?\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)$/i.exec(text.trim());
+  if (!m) return null;
+  const monat = MONATE[m[1].toLowerCase()];
+  const tag = Number(m[2]), std12 = Number(m[3]), min = m[4] ? Number(m[4]) : 0;
+  if (monat === undefined || tag < 1 || tag > 31 || std12 < 1 || std12 > 12 || min > 59) return null;
+  const std = (std12 % 12) + (m[5].toLowerCase() === 'pm' ? 12 : 0);
+  const jahr = new Date(jetzt).getUTCFullYear();
+  let ms = Date.UTC(jahr, monat, tag, std, min);
+  if (ms < jetzt - 24 * 60 * 60_000) ms = Date.UTC(jahr + 1, monat, tag, std, min);
+  return ms;
+}
+/** Ausgabe von 'claude -p /usage' pruefen. Wirft nie. Messzeit = jetzt (Live-Abfrage). Nur Wochenzeilen; 'all models' zuerst, weitere Modelle mit Namen im Label. */
+export function parseClaudeKontingent(stdout: string, jetzt: number = Date.now(), meta: KontingentMeta = {}): KontingentEintrag {
+  const debug = { ausgabe_bytes: stdout.length, exit_code: meta.exitCode ?? null, dauer_ms: meta.dauerMs ?? null, fehler: meta.fehler ?? null };
+  const ohne = (status: KontingentStatus, grund: string): KontingentEintrag => ({ ...leer(status, grund, debug), quelle: 'usage_befehl' });
+  if (meta.fehler) return ohne('unbekannt', 'lesen_fehlgeschlagen');
+  if (stdout.length > KONTINGENT_AUSGABE_MAX) return ohne('unbekannt', 'ausgabe_zu_gross');
+  if (!stdout.trim()) return ohne('unbekannt', meta.exitCode ? 'lesen_fehlgeschlagen' : 'keine_ausgabe');
+  const fenster: KontingentFenster[] = [];
+  const zeile = /Current week \(([^)]{1,40})\):\s*(\d{1,3}(?:\.\d+)?)\s*%\s*used[^\n]*?resets\s+([^(\n]{3,40}?)\s*\(UTC\)/gi;
+  for (const m of stdout.matchAll(zeile)) {
+    const name = m[1].trim(), p = Number(m[2]);
+    if (!Number.isFinite(p) || p < 0 || p > 100) continue;
+    const alle = /^all models$/i.test(name);
+    if (!alle && !/^[A-Za-z0-9 .-]{1,20}$/.test(name)) continue;
+    const label = alle ? fensterLabel(10080) : fensterLabel(10080) + ' (' + name + ')';
+    if (fenster.some((f) => f.label === label)) continue;
+    let reset = claudeResetZuMs(m[3], jetzt);
+    // Unplausibel: Reset weiter als eine Woche in der Zukunft -> ohne Reset, nichts raten.
+    if (reset !== null && reset > jetzt + 10080 * 60_000 * 1.01) reset = null;
+    const f: KontingentFenster = { label, fenster_minuten: 10080, prozent: Math.round(p * 10) / 10, reset_am: reset === null ? null : new Date(reset).toISOString(), abgelaufen: reset !== null && reset < jetzt };
+    if (alle) fenster.unshift(f); else fenster.push(f);
+    if (fenster.length >= 4) break;
+  }
+  if (!fenster.some((f) => f.label === fensterLabel(10080))) return ohne('unbekannt', 'kein_fenster');
+  const plan = /using your subscription/i.test(stdout) ? 'abo' : null;
+  return { status: 'gemessen', quelle: 'usage_befehl', grund: null, plan, gemessen_am: new Date(jetzt).toISOString(), fenster, tag_geliefert: false, erreicht_text: null, debug };
+}
+/** Gemessene Woche (all models) in die Form der gespeicherten Mod-Messung (kind seven_day); null = nichts zu speichern. */
+export function claudeUsageAlsModMessung(e: KontingentEintrag): { gemessen_ms: number; fenster: Array<{ kind: 'seven_day'; prozent: number; reset_am: string | null }> } | null {
+  if (e.status !== 'gemessen' || !e.gemessen_am) return null;
+  const woche = e.fenster.find((f) => f.label === fensterLabel(10080));
+  const ms = Date.parse(e.gemessen_am);
+  if (!woche || !Number.isFinite(ms)) return null;
+  return { gemessen_ms: ms, fenster: [{ kind: 'seven_day', prozent: woche.prozent, reset_am: woche.reset_am }] };
+}
+/**
+ * Taktregel (User-Vorgabe 14.12.2026): bedingung 'aus' = nie; 'immer' = nach Abstand; 'aktiver_agent' (Standard) = nach Abstand UND nur, wenn
+ * ein Agent im Container in den letzten aktivMin Minuten aktiv war (sonst gilt Synapse als nicht aktiv: keine Abfrage). Klick 'Erneut pruefen' ist davon frei.
+ */
+export function claudeUsageFaellig(o: { bedingung: string; abstandMin: number; aktivMin: number; letzteMessungMs: number | null; letzteAktivitaetMs: number | null; jetzt: number;
+  /** F1 ahorn: letzter VERSUCH (auch fehlgeschlagen) dieses Prozesses; der Abstand gilt ab dem juengeren von Messung und Versuch (Backoff). */
+  letzterVersuchMs?: number | null }): boolean {
+  if (o.bedingung === 'aus') return false;
+  const zuletzt = Math.max(o.letzteMessungMs ?? -Infinity, o.letzterVersuchMs ?? -Infinity);
+  if (Number.isFinite(zuletzt) && o.jetzt - zuletzt < o.abstandMin * 60_000) return false;
+  if (o.bedingung === 'immer') return true;
+  return o.letzteAktivitaetMs !== null && o.jetzt - o.letzteAktivitaetMs <= o.aktivMin * 60_000;
+}
+
 export interface KontingentAntwort {
   schalter: { an: boolean; quelle: string | null };
   status: 'funktion_aus' | 'aktiv';

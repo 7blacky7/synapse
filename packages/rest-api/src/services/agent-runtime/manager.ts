@@ -115,6 +115,10 @@ export class AgentRuntimeManager {
     let naechster = UEBERWACHUNG_START_MS;
     try {
       await fuehreUeberwachungsTaktAus(this.ueberwachungsDienste);
+      // P29-T20: Claude-Kontingent per /usage nach der Taktregel (eigene Pruefung von Schalter, Abstand und Aktivitaet; wirft nie).
+      const { fuehreClaudeUsageTaktAus } = await import('./cli-kontingent-probe.js');
+      const { runtimeZugriff } = await import('./container-zugriff.js');
+      await fuehreClaudeUsageTaktAus(runtimeZugriff('claude') ?? null);
       naechster = (await leseRuntimeUeberwachungWerte()).takt_sekunden * 1000;
     } catch (error) {
       console.error('[agent-runtime] Runtime-Ueberwachung:', (error as Error).message);

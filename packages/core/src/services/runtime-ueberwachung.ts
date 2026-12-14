@@ -166,6 +166,12 @@ export const RUNTIME_UEBERWACHUNG_EINSTELLUNGEN = {
   user_inbox_abgleich_sekunden: { art: 'zahl', standard: 15, min: 5, max: 300 },
   user_inbox_text_max: { art: 'zahl', standard: 20000, min: 100, max: 100000 },
   takt_sekunden: { art: 'zahl', standard: 15, min: 5, max: 300 },
+  // P29-T20 (User-Vorgabe 14.12.2026): Claude-Kontingent per 'claude -p /usage' im Container (kostet nichts). Bedingung 'aktiver_agent' = nur wenn
+  // ein Container-Agent in den letzten claude_usage_aktiv_min Minuten aktiv war; Abstand zwischen zwei Abfragen; Klick 'Erneut pruefen' immer.
+  claude_usage_bedingung: { art: 'liste', standard: ['aktiver_agent'], erlaubt: ['aktiver_agent', 'immer', 'aus'] },
+  // Standard 15 min = User-Nachschaerfung 14.12.2026 ('wenn es 0 kostet, dann oefter', zuerst 5 h genannt); gilt ab letzter Messung ODER letztem Versuch.
+  claude_usage_abstand_min: { art: 'zahl', standard: 15, min: 1, max: 1440 },
+  claude_usage_aktiv_min: { art: 'zahl', standard: 15, min: 1, max: 1440 },
   // P9-T35: exakter Daemon-Hostname für Project-Init ohne aufrufenden PC. Leer = kein Standardhost.
   projekt_init_standard_host: { art: 'hostname', standard: '' },
   // P22-T113 (Abnahme R6): Takt und Menge der Zustellung ueber den Startort-Daemon (agent-startort-zustellung.ts).

@@ -20,7 +20,7 @@ export * from './services/cache-waechter.js';
 // P29-T15: gemeinsame Quelle der agy-Statusprobe (Daemon-Spawn-Check und API-Probe).
 export { AGY_STATUS_PFAD, AGY_STATUS_ARGS, AGY_STATUS_ENV, baueAgyStatusBefehl } from './services/agy-status.js';
 // P29-T17: Kontingent je CLI (Parser, Vorlage, Schalter, Antwort-Baustein).
-export { CLI_KONTINGENT_FUNKTION, KONTINGENT_CACHE_MS, KONTINGENT_VERALTET_MS, KONTINGENT_ZEITLIMIT_MS, KONTINGENT_AUSGABE_MAX, CODEX_SITZUNGEN_VERZEICHNIS, leseCliKontingentSchalter, kontingentCacheGueltig, baueCodexKontingentBefehl, parseCodexKontingent, fensterLabel, resetEpochZuMs, baueKontingentAntwort } from './services/cli-kontingent.js';
+export { CLI_KONTINGENT_FUNKTION, KONTINGENT_CACHE_MS, KONTINGENT_VERALTET_MS, KONTINGENT_ZEITLIMIT_MS, KONTINGENT_AUSGABE_MAX, CODEX_SITZUNGEN_VERZEICHNIS, leseCliKontingentSchalter, kontingentCacheGueltig, baueCodexKontingentBefehl, parseCodexKontingent, CLAUDE_USAGE_ARBEITSORDNER, baueClaudeKontingentBefehl, parseClaudeKontingent, claudeResetZuMs, claudeUsageAlsModMessung, claudeUsageFaellig, fensterLabel, resetEpochZuMs, baueKontingentAntwort } from './services/cli-kontingent.js';
 export type { KontingentStatus, KontingentFenster, KontingentEintrag, KontingentMeta, KontingentAntwort } from './services/cli-kontingent.js';
 // P29-T17 Teil D2: Ablage der Claude-Messung der Mod in der Runtime-Statuszeile.
 export { MOD_KONTINGENT_RUNTIME, speichereModKontingent, leseModKontingent } from './services/cli-kontingent-mod-speicher.js';

@@ -5,6 +5,61 @@
  * alle gleichzeitigen Aufrufe; wirft nie, Fehler = 'unbekannt' ohne Fehlertext nach aussen.
  */
 import { CLI_CONTAINER_STANDARD, baueCodexKontingentBefehl, parseCodexKontingent, baueKontingentAntwort, kontingentCacheGueltig, KONTINGENT_ZEITLIMIT_MS, type KontingentAntwort, type KontingentEintrag } from '@synapse/core';
+import { baueClaudeKontingentBefehl, parseClaudeKontingent, claudeUsageAlsModMessung, claudeUsageFaellig, speichereModKontingent, leseRuntimeUeberwachungWerte, leseCliKontingentSchalter } from '@synapse/core';
+import { getPool } from '@synapse/core';
+
+/**
+ * P29-T20: EINE /usage-Abfrage im Container (Zeitlimit KONTINGENT_ZEITLIMIT_MS), Ergebnis als gespeicherte Claude-Messung (runtime_ueberwachung_stand),
+ * die Anzeige liest nur diesen Wert. Eine Abfrage fuer alle gleichzeitigen Ausloeser. Wirft nie.
+ */
+let usageLaeuft: Promise<KontingentEintrag> | null = null;
+export function fuehreClaudeUsageAus(zugriff: KontingentZugriff, speichere: (m: NonNullable<ReturnType<typeof claudeUsageAlsModMessung>>) => Promise<unknown> = (m) => speichereModKontingent('claude', m)): Promise<KontingentEintrag> {
+  if (!usageLaeuft) {
+    const t0 = Date.now();
+    usageLaeuft = zugriff.execCapture(CLI_CONTAINER_STANDARD, baueClaudeKontingentBefehl(), [], KONTINGENT_ZEITLIMIT_MS)
+      .then((r): KontingentEintrag => parseClaudeKontingent(r.stdout ?? '', Date.now(), { exitCode: r.exitCode ?? null, dauerMs: Date.now() - t0 }),
+        (): KontingentEintrag => parseClaudeKontingent('', Date.now(), { fehler: 'exec_fehlgeschlagen', dauerMs: Date.now() - t0 }))
+      .then(async (e) => { const m = claudeUsageAlsModMessung(e); if (m) await speichere(m).catch(() => undefined); return e; })
+      .finally(() => { usageLaeuft = null; });
+  }
+  return usageLaeuft;
+}
+
+/**
+ * Letzte gespeicherte Messung und letzte Agenten-Aktivitaet (Wrapper-Status running/idle). Bewusst ueber ALLE Wrapper aller Projekte und Container:
+ * die Regel fragt 'arbeitet Synapse gerade', nicht nur der Claude-Container (ahorn a). Lesefehler -> null.
+ */
+async function usageLage(): Promise<{ letzteMessungMs: number | null; letzteAktivitaetMs: number | null }> {
+  try {
+    const r = await getPool().query<{ m: Date | null; a: Date | null }>(
+      `SELECT (SELECT kontingent_messung_am FROM runtime_ueberwachung_stand WHERE runtime = 'claude') AS m,
+              (SELECT max(last_activity) FROM agent_identitaet_wrapper_status WHERE status IN ('running','idle')) AS a`);
+    const z = r.rows[0];
+    return { letzteMessungMs: z?.m ? new Date(z.m).getTime() : null, letzteAktivitaetMs: z?.a ? new Date(z.a).getTime() : null };
+  } catch { return { letzteMessungMs: null, letzteAktivitaetMs: null }; }
+}
+
+/** F1 ahorn: Zeitpunkt des letzten Takt-Versuchs (Erfolg oder Fehler) dieses Prozesses; nach einem Fehlschlag erst wieder nach dem Abstand. */
+let letzterUsageVersuchMs: number | null = null;
+/** Nur fuer Tests. */
+export function leereClaudeUsageStand(): void { letzterUsageVersuchMs = null; usageLaeuft = null; }
+
+/**
+ * P29-T20: Takt-Schritt (aus dem bestehenden Runtime-Ueberwachungstakt der API). Fragt nur bei Schalter cli_kontingent_anzeige EIN und erfuellter
+ * Taktregel ab. F2 ahorn: die Abfrage wird NICHT abgewartet (der Ueberwachungstakt haengt nie daran), es laeuft hoechstens eine zugleich. Wirft nie.
+ */
+export async function fuehreClaudeUsageTaktAus(zugriff: KontingentZugriff | null, jetzt: number = Date.now()): Promise<'gestartet' | 'laeuft_schon' | 'nicht_faellig' | 'aus'> {
+  try {
+    if (!zugriff || !(await leseCliKontingentSchalter(null)).aktiv) return 'aus';
+    if (usageLaeuft) return 'laeuft_schon';
+    const w = await leseRuntimeUeberwachungWerte();
+    const lage = await usageLage();
+    if (!claudeUsageFaellig({ bedingung: w.claude_usage_bedingung[0] ?? 'aktiver_agent', abstandMin: w.claude_usage_abstand_min, aktivMin: w.claude_usage_aktiv_min, ...lage, letzterVersuchMs: letzterUsageVersuchMs, jetzt })) return 'nicht_faellig';
+    letzterUsageVersuchMs = jetzt;
+    void fuehreClaudeUsageAus(zugriff).catch(() => undefined);
+    return 'gestartet';
+  } catch { return 'aus'; }
+}
 
 export interface KontingentZugriff {
   execCapture(name: string, command: string[], env: string[], timeoutMs: number): Promise<{ exitCode?: number | null; stdout?: string }>;
@@ -50,6 +105,8 @@ export async function ermittleKontingent(e: {
     geprueft = new Date(cache.zeit).toISOString();
   }
   let claude: KontingentEintrag | null = null;
+  // P29-T20: Klick 'Erneut pruefen' (neu) fragt immer live ab (kostet nichts) und speichert; sonst nur der gespeicherte Wert (Takt im Hintergrund).
+  if (e.schalter.aktiv && e.neu === true && e.containerLaeuft && e.zugriff) await fuehreClaudeUsageAus(e.zugriff).catch(() => undefined);
   if (e.schalter.aktiv && e.leseClaude) claude = await e.leseClaude().catch((): null => null);
   return baueKontingentAntwort({ schalter: e.schalter, codex, claude, geprueftAm: geprueft, containerLaeuft: e.containerLaeuft });
 }
