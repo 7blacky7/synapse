@@ -269,7 +269,7 @@ async function vorhandeneIdentitaet(project: string, name: string): Promise<{ id
 
 // P29-T3: agy ist der Provider. Die vorhandenen Runtime-Kinder desselben
 // Containers übernehmen nur den Transport und die bestehende Ausweisbindung.
-async function agyTransport(project: string): Promise<SpecialistZielRuntime> {
+export async function agyTransport(project: string): Promise<SpecialistZielRuntime> {
   const {leseCliContainerSchalter} = await import('./cli-container-schalter.js');
   const {leseCliKatalogSchalter, CLI_CONTAINER_STANDARD} = await import('./cli-katalog-dienst.js');
   const {getModel} = await import('./model-registry.js');

@@ -552,7 +552,7 @@ export const PLATTFORM_AGENT_RUNTIMES = ['claude', 'codex'] as const;
 /** P22-T117: Modell/CLI-Anbieter eines Plattform-Agenten wechseln (Schalter plattform_agent_modellwechsel). */
 /** P22-T326: uebernahmeBestaetigt=true loest einen extern aktiven Lauf bewusst ab (Antwort externer_lauf_aktiv zuvor). */
 /** P22-T326 Fix 2: apiLaufBeenden=true -> der Server beendet einen laufenden API-Lauf selbst, erst nach seinen Pruefungen. */
-export async function wechsleAgentModellUi(identityId: string, runtime: typeof PLATTFORM_AGENT_RUNTIMES[number], modell: string, grund: string, uebernahmeBestaetigt = false, apiLaufBeenden = false): Promise<Record<string, unknown>> {
+export async function wechsleAgentModellUi(identityId: string, runtime: typeof PLATTFORM_AGENT_RUNTIMES[number] | 'agy', modell: string, grund: string, uebernahmeBestaetigt = false, apiLaufBeenden = false): Promise<Record<string, unknown>> {
   return jsonRequest<Record<string, unknown>>('/api/agent-runtimes/runtime-agenten/modellwechsel', { method: 'POST', body: JSON.stringify({ identity_id: identityId, runtime, modell, grund,
     ...(uebernahmeBestaetigt ? { uebernahme_bestaetigt: true } : {}), ...(apiLaufBeenden ? { api_lauf_beenden: true } : {}) }) });
 }

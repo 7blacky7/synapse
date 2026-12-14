@@ -518,6 +518,22 @@ async function wechsleIntern(e: ModellwechselEingabe, akteur: SteuerAkteur | nul
   const rezept = wahl.rezept;
   const erzeugt = wahl.quelle === 'erzeugt';
   const bisherRt = text(rezept.target_runtime, 32) ?? z.runtime;
+  // User 14.12.2026: Antigravity in jeder Agentenauswahl. runtime 'agy' bzw. Modell agy/<id> laeuft im gemeinsamen CLI-Container ueber
+  // den Transport von spawneImContainer (agyTransport, cli_id agy); Freigabe je Modell unter Anbindungen (pruefeCliAnbindung oben).
+  const { AGY_MODELL_SCHLUESSEL } = await import('./anbindung-freigaben.js');
+  if (text(e.runtime, 32) === 'agy' || AGY_MODELL_SCHLUESSEL.test(modell!)) {
+    if (!AGY_MODELL_SCHLUESSEL.test(modell!)) fehler('modell_passt_nicht', { modell, runtime: 'agy', hinweis: 'Antigravity-Modelle heissen agy/<id>' });
+    const { agyTransport } = await import('./agent-container.js');
+    const transport = await agyTransport(z.project);
+    if (LAUFENDE_WECHSEL.has(z.identity_id)) fehler('wechsel_laeuft', { identity_id: z.identity_id });
+    LAUFENDE_WECHSEL.add(z.identity_id);
+    try {
+      return await fuehreWechselAus({ z, rezept, wer, grund, modell: modell!, runtime: transport, effort: null, bisherRt, imContainer: true, pruefQuelle: 'agy',
+        rezeptAn, rezeptQuelle: wahl.quelle, uebernahme: e.uebernahme_bestaetigt === true, cliId: 'agy',
+        vorAusfuehrung: apiNachPruefung ? opt.vorAusfuehrung : undefined, apiLaufVorher,
+        nachFehlschlag: apiNachPruefung ? opt.nachFehlschlag : undefined });
+    } finally { LAUFENDE_WECHSEL.delete(z.identity_id); }
+  }
   const runtime = text(e.runtime, 32) ?? bisherRt ?? 'claude';
   if (z.ort !== 'container' && !rezept.target_runtime && text(e.runtime, 32) && runtime !== (z.runtime ?? runtime)) fehler('runtime_wechsel_nur_container', { ort: z.ort });
   const kosten = kostenEntscheidung(runtime);
@@ -553,7 +569,9 @@ async function wechsleIntern(e: ModellwechselEingabe, akteur: SteuerAkteur | nul
 async function fuehreWechselAus(w: { z: Awaited<ReturnType<typeof ladeSteuerZiel>>; rezept: Record<string, unknown>; wer: string; grund: string; modell: string; runtime: string;
   effort: string | null; bisherRt: string | null; imContainer: boolean; pruefQuelle: unknown; rezeptAn: boolean; rezeptQuelle: RezeptQuelle; uebernahme: boolean;
   vorAusfuehrung?: () => Promise<Record<string, unknown>>; apiLaufVorher?: Record<string, unknown> | null;
-  nachFehlschlag?: (vorher: ApiVorher) => Promise<Record<string, unknown>> }): Promise<Record<string, unknown>> {
+  nachFehlschlag?: (vorher: ApiVorher) => Promise<Record<string, unknown>>;
+  /** 'agy' = Antigravity im gemeinsamen CLI-Container (runtime ist dann der Transport claude|codex). */
+  cliId?: 'agy' }): Promise<Record<string, unknown>> {
   const { z, rezept, wer, grund, modell, runtime, effort, imContainer, rezeptAn } = w;
   const grenzen = await leseRuntimeAgentenGrenzen();
   const audit: Record<string, unknown> = { wer, grund, am: new Date().toISOString(), von: { modell: rezept.model ?? null, runtime: w.bisherRt }, nach: { modell, runtime, effort }, ort: z.ort, kosten_art: kostenArt(runtime),
@@ -608,6 +626,8 @@ async function fuehreWechselAus(w: { z: Awaited<ReturnType<typeof ladeSteuerZiel
   if (!abbruch) {
     const { audit: _a, effort: _e, ...rest } = rezept as Record<string, unknown>;
     const spawnArgs: Record<string, unknown> = { ...rest, name, identity_id: z.identity_id, model: modell, ...(effort ? { effort } : {}), audit };
+    // Antigravity: cli_id agy setzen; beim Wechsel weg von Antigravity eine alte cli_id aus dem Rezept entfernen.
+    if (w.cliId) spawnArgs.cli_id = w.cliId; else delete spawnArgs.cli_id;
     if (imContainer) { spawnArgs.target_runtime = runtime; spawnArgs.project_path = runtimeProjektPfad(z.project); delete spawnArgs.target_hostname; }
     const j = await fuehreJob(z.project, 'spawn', spawnArgs, grenzen.modellwechsel_spawn_warte_ms);
     schritte.push({ schritt: 'spawn', ...j });

@@ -30,7 +30,18 @@ interface StatusKurz {
   auftraege_offen: Array<{ art: string; status: string }>;
 }
 
-export const CLI_GRUPPE: Record<string, string> = { claude: 'Claude Code', codex: 'Codex' };
+export const CLI_GRUPPE: Record<string, string> = { claude: 'Claude Code', codex: 'Codex', agy: 'Antigravity' };
+/** User 14.12.2026: Antigravity in jeder Agentenauswahl. Modelle aus GET /api/anbindungen/modelle?anbieter=agy (agy/<id>, nur freigegebene). */
+interface AgyAnbieter { anbieter?: Array<{ id: string; anmeldung?: string; grund_code?: string | null; modelle?: Array<{ modell: string; name: string; frei?: boolean }> }> }
+function agyGruppe(d: AgyAnbieter | null): MainAgentModellRuntime {
+  const a = d?.anbieter?.find((x) => x.id === 'agy');
+  const modelle = (a?.modelle ?? []).filter((m) => m.frei !== false)
+    .map((m) => ({ id: m.modell.replace(/^agy\//, ''), modell: m.modell, name: m.name, sichtbar: true, effort_stufen: [], standard_effort: null }));
+  const grund = !a ? 'Modellliste nicht ladbar' : a.anmeldung === 'not_authenticated' ? 'nicht angemeldet' : modelle.length ? null : (a.grund_code ?? 'keine_modelle');
+  return { runtime: 'agy', label: 'Antigravity', bereit: modelle.length > 0, zugewiesen: false, grund,
+    standard: { modell: null, quelle: 'keins', grund: null, user_wahl: null }, user_wahl: null, pruefung: null,
+    quelle: null, quelle_detail: null, stand: null, cli_version: null, hinweise: [], modelle } as unknown as MainAgentModellRuntime;
+}
 const STANDARD_QUELLE: Record<string, string> = { user_wahl: 'deine Wahl', profil: 'gespeichertes Modell', kleinstes: 'kleinstes Modell', schalter_aus: 'Altstandard', keins: 'keins' };
 
 async function anfrage<T>(pfad: string, body?: unknown): Promise<T> {
@@ -87,6 +98,7 @@ export function HauptagentModellChip({ kompakt = true, status: anzeige, identity
   const [api, setApi] = useState<ApiAuswahlStand | null>(null);
   const [lauf, setLauf] = useState<ApiLauf | null>(null);
   const [anbindung, setAnbindung] = useState<AnbindungKurz | null>(null);
+  const [agy, setAgy] = useState<AgyAnbieter | null>(null);
   const [offen, setOffen] = useState(false);
   const [pos, setPos] = useState<{ x: number; y: number } | null>(null);
   const [apiZiel, setApiZiel] = useState<ApiModell | null>(null);
@@ -116,6 +128,7 @@ export function HauptagentModellChip({ kompakt = true, status: anzeige, identity
       anfrage<ApiAuswahlStand>(API_BASIS + '/auswahl?identity_id=' + encodeURIComponent(identityId)).catch(() => null),
       anfrage<AnbindungKurz>('/api/anbindungen/freigaben').catch(() => null),
     ]);
+    const agyStand = istMain ? null : await anfrage<AgyAnbieter>('/api/anbindungen/modelle?anbieter=agy').catch(() => null);
     // P22-T289 Nachbesserung (User-Befund deepseek-umsetzer): ein API-Lauf (api_agent_laeufe) entsteht auch ohne Laufwahl, z. B. per
     // specialist spawn. Frueher wurde er nur mit Wahl gelesen -> Chip 'extern · nicht identifizierbar'. Quelle unveraendert GET api/laeufe?project.
     const laufProjekt = st?.identity?.project ?? (istMain ? null : project ?? null);
@@ -129,6 +142,7 @@ export function HauptagentModellChip({ kompakt = true, status: anzeige, identity
     setStatus(s);
     setApi(st);
     setAnbindung(an);
+    setAgy(agyStand);
     setLauf(l);
     // Neuester Wechsel-Auftrag: schlug er fehl (abgelehnt/fehlgeschlagen), zeigt der Chip den Grund, bis ein neuer Wechsel kommt oder quittiert wird.
     const wechsel = (a?.auftraege ?? []).filter((x) => x.art === 'modellwechsel' || x.art === 'runtime_wechsel')
@@ -169,7 +183,7 @@ export function HauptagentModellChip({ kompakt = true, status: anzeige, identity
     return () => { document.removeEventListener('pointerdown', zu); document.removeEventListener('keydown', taste); };
   }, [offen, laden]);
 
-  const runtimes: MainAgentModellRuntime[] = istMain ? (modelle?.runtimes ?? []) : [katalogGruppe('claude', claudeKatalog), katalogGruppe('codex', codexKatalog)];
+  const runtimes: MainAgentModellRuntime[] = istMain ? (modelle?.runtimes ?? []) : [katalogGruppe('claude', claudeKatalog), katalogGruppe('codex', codexKatalog), agyGruppe(agy)];
   const i = status?.identitaet ?? null;
   const zugewiesen = modelle?.runtimes.find((r) => r.zugewiesen)?.runtime ?? null;
   const ortRt = !istMain && ort ? (/codex/i.test(ort) ? 'codex' : /claude/i.test(ort) ? 'claude' : null) : null;
@@ -225,11 +239,11 @@ export function HauptagentModellChip({ kompakt = true, status: anzeige, identity
       if (istMain) await anfrage('/api/main-agent/wechsel', { runtime, modell, ...(effort ? { effort } : {}), grund: 'Modellwahl im Hauptagent-Chat' });
       else {
         // P22-T326 F4: externer Lauf -> Rueckfrage, danach mit uebernahme_bestaetigt; fachlicher Fehler (auch Rueckfall) als Meldung.
-        let r = await wechsleAgentModellUi(identityId, runtime as 'claude' | 'codex', modell, AUTO_GRUND, false, apiBeenden);
+        let r = await wechsleAgentModellUi(identityId, runtime as 'claude' | 'codex' | 'agy', modell, AUTO_GRUND, false, apiBeenden);
         const ext = externerLauf(r);
         if (ext) {
           if (!window.confirm(uebernahmeFrage(ext))) { setMeldung({ text: 'Wechsel abgebrochen, der Lauf auf ' + ext.herkunftsort + ' bleibt.', fehler: false }); return; }
-          r = await wechsleAgentModellUi(identityId, runtime as 'claude' | 'codex', modell, AUTO_GRUND, true, apiBeenden);
+          r = await wechsleAgentModellUi(identityId, runtime as 'claude' | 'codex' | 'agy', modell, AUTO_GRUND, true, apiBeenden);
         }
         const f = modellwechselFehler(r);
         if (f) throw new Error(f);
