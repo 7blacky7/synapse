@@ -29,6 +29,7 @@ import { join } from 'node:path'
 import { ProcessManager } from './process.js'
 import { CacheStreamBeobachter, type CacheStreamMeldung } from './cache-waechter-stream.js'
 import { starteCacheModBruecke } from './cache-waechter-mod-bruecke.js'
+import { uebernimmFrischenRuntimeModStand } from './runtime-mod-stand-frisch.js'
 import { runtimeModStartStand } from '@synapse/core'
 import { dirname } from 'node:path'
 import { readStatus, updateSpecialist } from './status.js'
@@ -914,16 +915,8 @@ function startSocketServer(): Promise<void> {
  * Nur API-Transport und nur im verwalteten Image; ein Lesefehler laesst den bisherigen Stand stehen (nie ein Startabbruch).
  */
 async function aktualisiereRuntimeModStand(): Promise<void> {
-  if (transport.art !== 'api' || process.env.SYNAPSE_RUNTIME_MOD_POLICY !== '1' || !transport.leseCacheModFreigabe) return
-  try {
-    const s = (await transport.leseCacheModFreigabe()).runtime_synapse_mods as { aktiv?: unknown } | null | undefined
-    if (s && typeof s === 'object' && typeof s.aktiv === 'boolean') {
-      process.env.SYNAPSE_RUNTIME_SYNAPSE_MODS_STAND = JSON.stringify(s)
-      log('runtime-mods: Startstand frisch gelesen (aktiv=%s)', s.aktiv)
-    }
-  } catch (err) {
-    log('runtime-mods: Startstand nicht lesbar, bisheriger Stand bleibt: %s', (err as Error).message)
-  }
+  const lese = transport.leseCacheModFreigabe ? () => transport.leseCacheModFreigabe!() : undefined
+  await uebernimmFrischenRuntimeModStand({ env: process.env, apiTransport: transport.art === 'api', lese, log: s => log('%s', s) })
   if (!cacheStream) cacheStream = neuerCacheStream()
 }
 
