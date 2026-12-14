@@ -38,6 +38,7 @@ import { spawn } from 'node:child_process';
 import { readFile, writeFile, appendFile, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
+import { randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import { resolveModel } from '@synapse/agents';
 
@@ -229,9 +230,16 @@ async function bedieneWrapper(
     // Token-Schaetzung (agy liefert keine echten Zahlen — ~4 Zeichen/Token).
     const estIn = Math.ceil(prompt.length / 4);
     const estOut = Math.ceil(result.text.length / 4);
-    await appendFile(jsonlPath, JSON.stringify({
-      message: { usage: { input_tokens: estIn, output_tokens: estOut, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } },
-    }) + '\n');
+    // User 14.12.2026: Der Agenten-Verlauf der Web-UI liest diese Datei im Claude-JSONL-Format (verlauf-melden.ts
+    // sitzungsEintraegeAus: uuid, type user|assistant, timestamp, message.content). Frueher nur ein usage-Stub -> Antworten
+    // von Antigravity erschienen nie. Eingabe ohne Startprompt; usage an der Antwort (syncTokens liest message.usage).
+    const jetzt = new Date().toISOString();
+    await appendFile(jsonlPath,
+      JSON.stringify({ uuid: randomUUID(), type: 'user', timestamp: jetzt, sessionId: env.sessionId,
+        message: { role: 'user', content: [{ type: 'text', text: userInput }] } }) + '\n'
+      + JSON.stringify({ uuid: randomUUID(), type: 'assistant', timestamp: new Date().toISOString(), sessionId: env.sessionId,
+        message: { id: 'agy-' + randomUUID(), role: 'assistant', model: fullId, content: [{ type: 'text', text: result.text }],
+          usage: { input_tokens: estIn, output_tokens: estOut, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } } }) + '\n');
 
     // Result-Event: Turn-Ende-Signal fuer wrapper.ts.
     emitStdout({ type: 'result', result: result.text, usage: { input_tokens: estIn, output_tokens: estOut } });
