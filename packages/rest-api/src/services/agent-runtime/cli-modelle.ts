@@ -66,17 +66,22 @@ export const CLI_MODELLE_SKRIPT = [
   "  const r = { runtime, cli_version: version('claude'), katalog: null, fehler: null, verzeichnis: dir };",
   "  let dateien = [];",
   "  try { dateien = fs.readdirSync(dir).filter((f) => f.endsWith('.json') && !f.startsWith('published-')); } catch (e) { r.fehler = 'verzeichnis_fehlt: ' + kurz(e); return r; }",
-  "  let best = null;",
+  "  let best = null, neuesterStand = null;",
   "  for (const f of dateien) {",
   "    try {",
   "      const k = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8'));",
   "      if (!k || !k.catalog || k.catalog.surface !== 'cc' || !k.catalog.config || !Array.isArray(k.catalog.config.models)) continue;",
-  "      if (!best || Number(k.fetchedAt) > Number(best.k.fetchedAt)) best = { f, k };",
+  "      const stand = Number.isFinite(Number(k.fetchedAt)) ? Number(k.fetchedAt) : Date.parse(k.fetchedAt);",
+  "      const zeit = Number.isFinite(stand) ? stand : -Infinity;",
+  "      neuesterStand = Math.max(neuesterStand ?? -Infinity, zeit);",
+  "      const models = k.catalog.config.models.filter(m => m && typeof m.id === 'string' && m.id.trim());",
+  "      if (models.length && (!best || zeit > best.zeit)) best = { f, k, zeit, models };",
   "    } catch {}",
   "  }",
-  "  if (!best) { r.fehler = 'kein_katalog_cc'; return r; }",
+  "  if (!best) { r.fehler = neuesterStand === null ? 'kein_katalog_cc' : 'katalog_ohne_modelle'; return r; }",
+  "  r.neuerer_katalog_leer = neuesterStand > best.zeit;",
   "  r.katalog = { datei: best.f, version: best.k.version ?? null, fetchedAt: best.k.fetchedAt ?? null, staleAt: best.k.staleAt ?? null,",
-  "    models: best.k.catalog.config.models.map((m) => ({ id: m.id, name: m.name, short_name: m.short_name, description: m.description, section: m.section,",
+  "    models: best.models.map((m) => ({ id: m.id, name: m.name, short_name: m.short_name, description: m.description, section: m.section,",
   "      effort_options: ((m.thinking && m.thinking.effort_options) || []).map((o) => o && o.id).filter(Boolean),",
   "      effort_details: ((m.thinking && m.thinking.effort_options) || []).filter((o) => o && o.id).map((o) => ({ stufe: o.id, name: o.name || null,",
   "        hinweis: [o.badge && o.badge.message, o.tooltip && o.tooltip.content].filter(Boolean).join(' – ') || null })),",
@@ -194,6 +199,7 @@ export function normalisiereClaudeModelle(roh: Record<string, unknown>, jetzt = 
   }
   const veraltetAb = isoOderNull(katalog.staleAt);
   const hinweise: string[] = [];
+  if (roh.neuerer_katalog_leer === true) hinweise.push('Neuerer Claude-Katalog ohne Modell-IDs. Angezeigt wird der letzte nutzbare Stand.');
   if (veraltetAb && Date.parse(veraltetAb) < jetzt.getTime()) {
     hinweise.push('Katalog veraltet seit ' + veraltetAb + ' (die CLI erneuert ihn beim naechsten Lauf); angezeigt wird der letzte Stand.');
   }

@@ -5,6 +5,9 @@
  *  C Projekte ohne Eintrag: projekteDerRuntime / listeRuntimeProjekte.
  *  D Daemon-Routen (Fastify inject, echte Tokens): Runtime-Zweig, gesperrte PC-Routen, PC-Weg unveraendert.
  *  E User-Routen /api/agent-runtimes/:runtime/daemon-zugang (Guard), F Schreibskript config.json (temp-Datei).
+ *  G P29-T3: daemon-jobs.ts GET /api/daemon/specialist/jobs mit zwei Runtime-Zugängen am selben Host.
+ *    specialist-queue.ts claimPendingSpecialistJob trennt Claude und Codex über target_runtime in beiden Projekten.
+ *    Nur Fastify inject im privaten Testschema, kein Browser.
  * Nur synapse_test:5433, eigenes privates Schema, kein Docker/Netz.
  *   node packages/rest-api/tests/runtime-daemon-p22-t5.test.mjs
  */
@@ -239,6 +242,41 @@ try{
   check(r.statusCode===401,'widerrufener Token -> 401');
   check(await err(()=>Z.widerrufeRuntimeDaemonZugangKomplett('claude','Test Widerruf 2',deps))==='zugang_fehlt','zweiter Widerruf -> zugang_fehlt');
   check((await auth.validateToken(PCT))!==null,'Tray-Token unberuehrt');
+ });
+ // P29-T3: Gleicher Host und gleiche Projekte. Nur der gebundene Runtime-Zugang bestimmt das Ziel.
+ await section('P29-T3 daemon-jobs.ts GET /api/daemon/specialist/jobs gemeinsamer CLI-Host',async()=>{
+  const host='synapse-runtime-cli';
+  await pool.query("UPDATE agent_runtime_instances SET container_name=$1 WHERE runtime IN ('claude','codex')",[host]);
+  const zugang=async(runtime,pid)=>{
+   geschrieben=[];
+   await Z.stelleRuntimeDaemonZugangAus(runtime,'P29-T3 gemeinsamer Testhost',deps);
+   const token=geschrieben[0].felder.synapse_api_token;
+   const daemonId='daemon-'+host+'-'+pid;
+   return async(project)=>{
+    const label='P29-T3 daemon-jobs.ts specialist/jobs '+runtime+' '+project;
+    const query=new URLSearchParams({host,daemon_id:daemonId,projekte:project,warte:'0'});
+    const antwort=await req('GET','/api/daemon/specialist/jobs?'+query,token);
+    check(antwort.statusCode===200,label+' erwartet HTTP 200, erhalten '+antwort.statusCode);
+    const jobs=antwort.json().jobs;
+    if(!Array.isArray(jobs)) throw Error(label+' erwartet jobs[], erhalten '+typeof jobs);
+    return jobs;
+   };
+  };
+  const abruf={claude:await zugang('claude',4713),codex:await zugang('codex',4714)};
+  for(const project of [PC,API]){
+   for(const [ziel,fremd] of [['claude','codex'],['codex','claude']]){
+    const pfad='/projects/'+project;
+    const {id}=await C.enqueueSpecialistJob({project,action:'status',args:{target_runtime:ziel,project_path:pfad}});
+    const label='P29-T3 specialist-queue.ts claimPendingSpecialistJob '+project+' '+ziel+' Job '+id;
+    const andere=await abruf[fremd](project);
+    check(andere.length===0,label+' erwartet 0 für '+fremd+', erhalten '+andere.length);
+    const jobs=await abruf[ziel](project);
+    check(jobs.length===1&&jobs[0].id===id,label+' erwartet genau diesen Job, erhalten '+JSON.stringify(jobs.map(j=>j.id)));
+    check(jobs[0]?.lokaler_projektpfad===pfad,label+' erwartet '+pfad+', erhalten '+jobs[0]?.lokaler_projektpfad);
+    const erneut=await abruf[ziel](project);
+    check(erneut.length===0,label+' erwartet 0 beim zweiten Abruf, erhalten '+erneut.length);
+   }
+  }
  });
  await app.close();
 

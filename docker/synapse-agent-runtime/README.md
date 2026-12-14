@@ -31,7 +31,43 @@ Bei der Abnahme prüft Deploy zuerst `/usr/local/bin/agy --version` und danach d
 
 Der Container startet `node /opt/synapse/current/dist/runtime-main.js` ([runtime-main.ts](../../packages/file-watcher-daemon-ts/src/runtime-main.ts), [startprofile/runtime.ts](../../packages/file-watcher-daemon-ts/src/startprofile/runtime.ts)). Gestartet werden nur Runtime-Fähigkeiten: Bereitstellung des CLI-Bundles, CLI-Autoupdate, Anzeige des API-Zugangs und die Statusdatei `/state/executor/status.json`. Watcher, Sync, Shell-Worker, Project-Init, PC-Heartbeat, Tray-Dateien, die lokale PC-API und die API-Weiterleitung (7879) laufen hier nicht. Der DB-Zugang ist gesperrt, auch wenn eine `DATABASE_URL` gesetzt wäre.
 
-Die Agentensteuerung (Aufträge holen, Wrapper starten) ist in diesem Stand noch aus: Sie kommt mit dem Runtime-Daemon-Zugang und Runtime-`agent_start` (P22-T5) und dem persistenten Wrapper (P22-T6). Den API-Zugang liest der Daemon wie am PC aus `~/.synapse/file-watcher/config.json` (`synapse_api_url`, `synapse_api_token`); im Container schreibt ihn die API, nachdem der User den Runtime-Daemon-Zugang in der Web-UI ausgestellt hat.
+Die Agentensteuerung braucht einen ausgestellten, an die Runtime gebundenen Daemon-Zugang. Im Einzelbetrieb liest sie `~/.synapse/file-watcher/config.json`. Die API schreibt den Zugang nach der Freigabe in der Web-UI.
+
+### Gemeinsamer CLI-Container je Rechner (P29-T3)
+
+Der gemeinsame Container `synapse-runtime-cli` steht den Projekten desselben Synapse-Accounts auf dem gewählten Rechner zur Verfügung. Beim Start eines Spezialisten bleiben Kennung, Projekt und Projektverzeichnis maßgeblich. Eine weitere Instanz auf einem anderen Rechner braucht einen eigenen persistenten Root und eine passende Host-Bindung.
+
+**Build durch Deploy auf Unraid.** Aus dem freigegebenen Repo-Stand bauen. Für einen wiederholbaren Build die freigegebenen Versionen, das Basisimage mit Digest und den Tag im Laufprotokoll festhalten. Der folgende Aufruf setzt diese Werte voraus und enthält die oben beschriebene agy-Prüfung.
+
+```sh
+docker build -f docker/synapse-agent-runtime/Dockerfile \
+  --build-arg NODE_IMAGE="${NODE_IMAGE:?}" --build-arg SYNAPSE_REVISION="${REVISION:?}" \
+  --build-arg CLAUDE_VERSION="${CLAUDE_VERSION:?}" --build-arg CODEX_VERSION="${CODEX_VERSION:?}" \
+  --build-arg GEMINI_VERSION="${GEMINI_VERSION:?}" \
+  --build-context agy-paket="${AGY_ORDNER:?}" --build-arg AGY_SHA256="${AGY_SHA256:?}" \
+  -t "synapse-agent-runtime:${REVISION}" .
+```
+
+**Start über die API.** Das freigegebene Image am Zielhost bereitstellen und in der Runtime-Konfiguration zulassen. Für die gemeinsame Instanz gilt der Schalter `cli_container_gemeinsam`. Die [Containerspezifikation](../../packages/rest-api/src/services/agent-runtime/runtime-container-spez.ts) überschreibt das Standardkommando des Images mit `node /opt/synapse/current/dist/runtime-multi.js`. Der [Launcher](../../packages/file-watcher-daemon-ts/src/runtime-multi.ts) startet bei `SYNAPSE_RUNTIME_NAMES=claude,codex` zwei getrennte Daemon-Prozesse unter `SYNAPSE_RUNTIME_HOST=synapse-runtime-cli`. Gemini liegt als CLI im Image. Die Verfügbarkeit von Gemini, OpenCode und Antigravity als Agenten ist separat zu prüfen.
+
+| Bindung am Zielhost | Zweck im Container |
+|---|---|
+| `<root>/home:/root` | CLI-Installationen, Anmeldungen und Daemon-Konfiguration |
+| `<root>/projects:/projects` | Getrennte Projektverzeichnisse |
+| `<root>/state:/state` | Status je Kind unter `/state/executor/<runtime>/status.json` |
+| `<root>/attachments:/attachments` | Persistente Anhänge |
+
+Für Claude und Codex je einen Zugang ausstellen. Die [API](../../packages/rest-api/src/services/agent-runtime/daemon-zugang.ts) schreibt `/root/.synapse/file-watcher/<runtime>/config.json` je Runtime getrennt. Auf dem Server gilt `SYNAPSE_RUNTIME_DAEMON_API_URL` mit Standard `http://synapse-api:3456`. Ein Knoten setzt seine eigene erreichbare API-Adresse ein. Konfigurationsdateien und Anmeldeausgaben vertraulich behandeln.
+
+**Anmeldung im interaktiven Terminal der freigegebenen Instanz.** Zuerst den bestehenden Anmeldestatus prüfen. Nur bei fehlender Anmeldung den jeweiligen Login starten und die vom Anbieter angezeigten Schritte im Browser abschließen. Keine Anmeldecodes oder Sitzungsausgaben in Protokolle übernehmen.
+
+| CLI | Privater Bereich | Anmeldung und Kontrolle |
+|---|---|---|
+| Claude Code | `/root/.claude`, `/root/.claude.json` | `claude auth login`, danach `claude auth status --json` auf `loggedIn` prüfen |
+| Codex | `/root/.codex` | `codex login --device-auth`, danach `codex login status` prüfen |
+| Gemini | `/root/.gemini` | `gemini` öffnen und dem Anmeldedialog folgen. Nach Neustart erneut aufrufen und den Anmeldestatus prüfen. |
+
+Für agy gelten die gesonderte Login- und ACP-Abnahme oben. Nach dem freigegebenen Neustart mit denselben Bindungen jede Anmeldung einzeln erneut prüfen. Ein erfolgreicher Versionsaufruf belegt nur die Installation.
 
 ### CLI-Versionen
 
@@ -58,7 +94,7 @@ Ausgabe ist JSON. `install` installiert nur, `update` installiert und schaltet u
 
 | Variable | Standard | Bedeutung |
 |---|---|---|
-| `SYNAPSE_RUNTIME_NAME` | – | `claude` bzw. `codex`; setzt der Containerstart (nicht das Image, das für beide Runtimes gilt). Ohne den Wert startet die Agentensteuerung (P22-T6) nicht. Der Daemon meldet sich damit als `synapse-runtime-<name>` (= `container_name`, daran ist der Runtime-Daemon-Zugang gebunden; Daemon-ID `daemon-synapse-runtime-<name>-<pid>`). Ein `--hostname` ist nicht nötig. |
+| `SYNAPSE_RUNTIME_NAME` | – | Im Einzelbetrieb setzt der Containerstart `claude` oder `codex`. Im gemeinsamen Betrieb setzt der Launcher den Namen je Kind. `SYNAPSE_RUNTIME_HOST` bestimmt dann den gemeinsamen Host. |
 | `SYNAPSE_RUNTIME_CLI_AUTOUPDATE` | an | Automatisches Update von Claude und Codex durch den Daemon. Von der API angelegte Container setzen `0`: Das Update entscheidet dort die API (`synapse-runtime cli update` per docker exec, immer an, unabhängig vom Schalter `runtime_ueberwachung`; abschaltbar nur über die Einstellung `cli_update_automatisch`). |
 | `SYNAPSE_RUNTIME_CLI_AUTOUPDATE_STUNDEN` | `24` | Abstand der Autoupdate-Läufe; erster Lauf 5 Minuten nach dem Start. |
 | `SYNAPSE_RUNTIME_CLI_KANAL_CLAUDE` / `_CODEX` | `latest` | npm-dist-tag oder exakte Version als Ziel des Autoupdates. Das Autoupdate stuft nie zurück und ersetzt keinen fremden Launcher. |
@@ -73,6 +109,16 @@ Die Statusdatei zeigt Profil, Image-Revision, Daemon- und Node-Version, jeden Ko
 Ob der Hauptagent überhaupt arbeitet, entscheidet weiter allein der Produkt-Schalter `hauptagent` auf der API (Standard AUS, mit befristetem intern-Override). Ohne ausgestellten Zugang bekommt der Daemon keine Arbeit.
 
 ## Umstellung bestehender Container
+
+### Von zwei Runtimes zum gemeinsamen CLI-Container
+
+1. **Vorbereiten.** Für das freigegebene Wartungsfenster laufende Agenten und ihre Übergaben nach P22-T58 erfassen. Vorherigen Host, Container, Image, Root, Zugangsbindung und Schalterstand je Runtime dauerhaft und geschützt sichern. Unter vergleichbarer Last RAM für beide Container, Anzahl der Agenten und Zeitpunkt erfassen.
+2. **Daten übernehmen.** Erst nach Freigabe der Umschaltung die bisherigen Schreibzugriffe anhalten. Separate Sicherung außerhalb von `/tmp` verwenden. UID und GID gegen den Image-Benutzer prüfen. Gleiche Projektordner je Eintrag vergleichen, abweichende Dateien vor der Übernahme klären. Beim Zusammenführen weder bestehende Logins überschreiben noch `.codex/.codex` erzeugen.
+3. **Umschalten.** Container-, Image- und Daemon-Zuordnung gemeinsam umstellen. Den gemeinsamen Container mit den obigen Bindungen starten. Seit diesem Start müssen die Logzeilen `[runtime-multi] claude gestartet` und `[runtime-multi] codex gestartet` erscheinen. Auf Neustartschleifen prüfen und für beide Runtimes aktuelle Heartbeats und getrennte Auftragsannahme nachweisen.
+4. **Abnehmen.** Nach Pilotfreigabe in „Spezialist starten“ je einen Claude- und Codex-Agenten aus dem Projekt synapse starten. Je eine unterscheidbare Testnachricht senden und für die richtige Kennung die Zustellung über `specialist_inbox` und die sichtbare Antwort belegen. Anmeldungen nach Neustart erneut prüfen. Den gemeinsamen RAM-Verbrauch unter gleicher Last mit der Summe der beiden Ausgangswerte vergleichen und die wirksame Grenze `container_memory_mb_cli` festhalten.
+5. **Rückweg.** Bei falscher Projektzuordnung, fehlender Bindung, ausbleibendem Heartbeat oder verlorener Anmeldung den Pilot anhalten. Nach Freigabe des Rückwegs den gemeinsamen Betrieb stoppen, gesicherte Roots, Images, Host- und Daemon-Bindungen sowie Schalter wiederherstellen. Beide ursprünglichen Runtimes getrennt prüfen und übergebene Agenten nach P22-T58 wieder aufnehmen.
+
+### Imagewechsel bei getrennten Runtimes
 
 Die laufenden Runtime-Container (`synapse-runtime-claude`, `synapse-runtime-codex`) bleiben unverändert; `claude-driver.ts` und `codex-driver.ts` installieren dort weiterhin wie bisher. Der Wechsel auf dieses Image ist ein eigener, vom User freigegebener Betriebsschritt: Image bauen und taggen, in `AGENT_RUNTIME_ALLOWED_IMAGES` aufnehmen, Runtime mit demselben Root (`/mnt/z/dockdata/synapse-agent-runtime/<runtime>`, siehe [runtime-root.ts](../../packages/rest-api/src/services/agent-runtime/runtime-root.ts)) neu konfigurieren. Auth (`/root/.claude`, `/root/.claude.json`, `/root/.codex`) und die bisherige Installation unter `/root/.local` bleiben dabei erhalten; der Launcher wechselt erst mit einem ausdrücklichen `synapse-runtime cli use|update`.
 
