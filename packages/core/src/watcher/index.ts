@@ -30,7 +30,7 @@ import chokidar, { FSWatcher } from 'chokidar';
 import { Ignore } from 'ignore';
 import { FileEvent } from '../types/index.js';
 import { getConfig } from '../config.js';
-import { loadGitignore, istGesperrt, shouldIgnore, aktualisiereIgnoreRegeln } from './ignore.js';
+import { loadGitignore, istGesperrt, shouldIgnore, aktualisiereIgnoreRegeln, ermittleRegelwirkung } from './ignore.js';
 import { isBinaryFile, isExtractableDocument, isMultimodalFile, getFileType, MAX_MEDIA_SIZE_MB, assetArt, leseDateiKopf } from './binary.js';
 import { workerPausiert } from '../services/worker-steuerung.js';
 import { liegtImProjekt } from '../services/projekt-pfad.js';
@@ -103,7 +103,7 @@ export function startFileWatcher(options: FileWatcherOptions): FileWatcherInstan
   // damit der Start des Watchers nicht an der Datenbank haengt.
   void aktualisiereIgnoreRegeln(projectName).then((anzahl) => {
     if (anzahl > 0) {
-      ig = loadGitignore(projectPath, projectName);
+      setzeIg(loadGitignore(projectPath, projectName));
 
       console.error(`[Synapse] ${anzahl} Ignore-Regeln aus der Datenbank uebernommen ("${projectName}")`);
     }
@@ -142,7 +142,8 @@ export function startFileWatcher(options: FileWatcherOptions): FileWatcherInstan
   let initialScanFertig = false;
   function handleEvent(type: FileEvent['type'], filePath: string): void {
     // Bei Eingang festhalten: der Debounce kann erst nach ready ablaufen.
-    const scanPhase: 'initial' | 'live' = type === 'add' && !initialScanFertig ? 'initial' : 'live';
+    // P22-T368 (V1): ein nachgelesener Teilbaum laeuft wie der Erstscan (Drosselung/Asset-Routing der Phase 'initial').
+    const scanPhase: 'initial' | 'live' = type === 'add' && (!initialScanFertig || istNachlese(path.relative(projectPath, filePath))) ? 'initial' : 'live';
     // Relativen Pfad berechnen
     const relativePath = path.relative(projectPath, filePath);
 
@@ -151,7 +152,7 @@ export function startFileWatcher(options: FileWatcherOptions): FileWatcherInstan
       console.error(`[Synapse] Ignore-Datei geaendert: ${relativePath}`);
 
       // Ignore-Patterns neu laden
-      ig = loadGitignore(projectPath, projectName);
+      setzeIg(loadGitignore(projectPath, projectName));
       // Die Sperre braucht hier nichts: istGesperrt() erneuert sich selbst,
       // sobald sich die Regelliste aendert.
 
@@ -332,6 +333,68 @@ export function startFileWatcher(options: FileWatcherOptions): FileWatcherInstan
   // diese Meta trotz weggenommener Datei mitloggen koennen (fuer Move-Detection).
   const lastKnownMeta = new Map<string, Record<string, unknown>>();
 
+  // ═══ P22-T368: Regelaenderung -> betroffene Teilbaeume nachziehen ═══
+  // chokidar wertet `ignored` nur beim Betreten eines Ordners aus: ein neu freigegebener Teilbaum blieb bisher bis zum Neustart
+  // ungelesen (Befund a0179be1). Schalter ignore_nachlesen (Produkt-Schalter je Projekt, Standard AUS = bisheriges Verhalten).
+  // V1 Nachlesen ueber watcher.add (derselbe Weg wie der Erstscan), V3 erst nach ready, V4 posix-Pfade, ein Lauf nach dem anderen.
+  // Neu ausgeblendete Teilbaeume werden nur abgemeldet; aus der Datenbank wird NICHT sofort geloescht (Cleanup wie bisher).
+  const NACHLESE_RUHE_MS = 30_000;
+  const nachlesePraefixe = new Map<string, NodeJS.Timeout>();
+  let nachleseVorgemerkt: { alt: Ignore; neu: Ignore } | null = null;
+  let nachleseKette: Promise<void> = Promise.resolve();
+
+  function merkeNachlese(praefix: string): void {
+    const vorher = nachlesePraefixe.get(praefix);
+    if (vorher) clearTimeout(vorher);
+    const t = setTimeout(() => { nachlesePraefixe.delete(praefix); }, NACHLESE_RUHE_MS);
+    t.unref?.();
+    nachlesePraefixe.set(praefix, t);
+  }
+  /** Liegt der Pfad in einem gerade nachgelesenen Teilbaum? Haelt den Teilbaum bei jedem Treffer weitere 30 s offen. */
+  function istNachlese(rel: string): boolean {
+    if (nachlesePraefixe.size === 0) return false;
+    const p = rel.split(path.sep).join('/');
+    for (const praefix of nachlesePraefixe.keys()) {
+      if (p === praefix || p.startsWith(praefix + '/')) { merkeNachlese(praefix); return true; }
+    }
+    return false;
+  }
+  async function wendeRegelwirkungAn(alt: Ignore, neu: Ignore): Promise<void> {
+    const schalter = await (datenweg.nachlesenSchalter?.(projectName) ?? Promise.resolve({ aktiv: false, quelle: null })).catch(() => ({ aktiv: false, quelle: null as string | null }));
+    if (!schalter.aktiv) {
+      console.error(`[Synapse] Ignore-Regeln geaendert ("${projectName}"), Nachlesen aus (Schalter ignore_nachlesen AUS)`);
+      datenweg.ereignisProtokollieren(projectName, 'IGNORE_REGELWIRKUNG_AUS', '', { schalter: false });
+      return;
+    }
+    const w = ermittleRegelwirkung(alt, neu, projectPath);
+    console.error(`[Synapse] Ignore-Regeln geaendert ("${projectName}"): ${w.freigegeben.length} Teilbaeume freigegeben, ${w.neuAusgeblendet.length} ausgeblendet, ${w.verzeichnisse} Verzeichnisse gelesen${w.abgebrochen ? ' (Grenze erreicht, unvollstaendig)' : ''}`);
+    datenweg.ereignisProtokollieren(projectName, 'IGNORE_REGELWIRKUNG', '', { freigegeben: w.freigegeben.slice(0, 50), neu_ausgeblendet: w.neuAusgeblendet.slice(0, 50), anzahl_freigegeben: w.freigegeben.length, anzahl_ausgeblendet: w.neuAusgeblendet.length, verzeichnisse: w.verzeichnisse, abgebrochen: w.abgebrochen });
+    for (const rel of w.neuAusgeblendet) watcher.unwatch(path.join(projectPath, ...rel.split('/')));
+    for (const rel of w.freigegeben) {
+      merkeNachlese(rel);
+      watcher.add(path.join(projectPath, ...rel.split('/')));
+    }
+  }
+  function regelnGeaendert(alt: Ignore, neu: Ignore): void {
+    if (alt === neu) return;
+    // V3: vor ready nichts anfassen; der Stand wird nach ready einmal gegen den Ausgangsstand abgeglichen.
+    if (!initialScanFertig) { nachleseVorgemerkt = { alt: nachleseVorgemerkt?.alt ?? alt, neu }; return; }
+    nachleseKette = nachleseKette
+      .then(() => wendeRegelwirkungAn(alt, neu))
+      .catch((error) => { console.error(`[Synapse] Nachlesen nach Regelaenderung fehlgeschlagen:`, error); });
+  }
+  function setzeIg(neu: Ignore): void {
+    const alt = ig;
+    ig = neu;
+    regelnGeaendert(alt, neu);
+  }
+  /** Aenderung der DB-Regeln: loadGitignore liefert nur bei geaenderter Signatur eine neue Instanz (billig, kein Neuaufbau). */
+  function pruefeRegelInstanz(): void {
+    if (process.env.SYNAPSE_IGNORE_CACHE === '0') return;
+    const neu = loadGitignore(projectPath, projectName);
+    if (neu !== ig) setzeIg(neu);
+  }
+
   // Chokidar Watcher erstellen
   const watcher: FSWatcher = chokidar.watch(projectPath, {
     ignored: (filePath: string) => {
@@ -391,6 +454,7 @@ export function startFileWatcher(options: FileWatcherOptions): FileWatcherInstan
 
   watcher.on('ready', () => {
     initialScanFertig = true;
+    if (nachleseVorgemerkt) { const v = nachleseVorgemerkt; nachleseVorgemerkt = null; regelnGeaendert(v.alt, v.neu); }
     console.error(`[Synapse] FileWatcher bereit fuer "${projectName}"`);
     // Ab hier ist jedes 'add' ein Laufzeit-Ereignis und kein Erstscan mehr.
     // Dynamischer Import, weil services/code.ts seinerseits watcher/binary.js
@@ -451,6 +515,7 @@ export function startFileWatcher(options: FileWatcherOptions): FileWatcherInstan
 
       pgPollInterval = setInterval(async () => {
         if (pgPollBusy) return;  // vorheriger Poll laeuft noch → diesen Tick ueberspringen
+        pruefeRegelInstanz();    // P22-T368: DB-Regeln geaendert? (nur Vergleich der Instanz, kein Neuaufbau)
         // P15-T12: Worker sync_pg_fs pausiert (intern, prozess daemon) -> Tick auslassen; lastPgCheck
         // bleibt stehen, nach der Pause holt der naechste Tick alles nach.
         if (workerPausiert('sync_pg_fs')) return;

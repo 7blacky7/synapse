@@ -9,20 +9,23 @@ import {
   assignMainAgentRuntime, configureAgentRuntime, controlAgentRuntime, getAgentRuntimeStatus,
   type AgentRuntimeName, type AgentRuntimeStatus,
 } from '../../api/agent-runtime';
-import { starteNeu } from '../../api/anbindungen';
+import { starteNeu, ladeCliContainerZustand } from '../../api/anbindungen';
 import { AgentRuntimeTerminal } from '../../components/CodexTerminal';
 import { runtimeTerminalBlockReason } from '../../components/runtime-feedback';
 import {
   CLI_KONTO, CLI_NAME, ZUSTAND_TEXT, aktionen, cliMeta, cliStatusText, containerZustand, gruppiereContainer, hauptAktiv,
   offeneAnmeldung, offeneInstallation, zuweisungAktiv, zustandTon, zustandsblock, type ContainerGruppe,
 } from './container-dialog-logik';
+// P29-T12: immer eine Zeile fuer den gemeinsamen CLI-Container (synapse-runtime-cli) mit Zustand, genau einer Hauptaktion und Debug-Zeile.
+import { CliContainerZeile } from './CliContainerZeile';
+import { CLI_CONTAINER_NAME, agyZeile, type CliLadeStand } from './cli-container-logik';
 import './api-dialog.css';
 import './container-dialog.css';
 
 const RUNTIMES: AgentRuntimeName[] = ['claude', 'codex'];
 const text = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
-export function ContainerDialog({ onGeaendert }: { onGeaendert?: () => void }) {
+export function ContainerDialog({ onGeaendert, project }: { onGeaendert?: () => void; project?: string }) {
   const [staende, setStaende] = useState<Array<AgentRuntimeStatus | null>>([null, null]);
   const [pfade, setPfade] = useState<Record<string, string>>({});
   const [arbeitet, setArbeitet] = useState('');
@@ -31,6 +34,18 @@ export function ContainerDialog({ onGeaendert }: { onGeaendert?: () => void }) {
   const [terminal, setTerminal] = useState<AgentRuntimeName | null>(null);
   /** Akkordeon: Name des offenen Containers (immer nur einer). */
   const [offen, setOffen] = useState<string | null>(null);
+  /** P29-T12: Zustand des gemeinsamen CLI-Containers (Server liest, nichts wird abgeleitet). */
+  const [cli, setCli] = useState<CliLadeStand>({ antwort: null, fehler: null, laedt: false });
+  const ladeCli = useCallback(async () => {
+    setCli((v) => ({ ...v, laedt: true }));
+    const r = await ladeCliContainerZustand(project ?? '');
+    setCli({ antwort: r.antwort, fehler: r.fehler, laedt: false });
+  }, [project]);
+  useEffect(() => {
+    void ladeCli();
+    const t = window.setInterval(() => void ladeCli(), 15000);
+    return () => window.clearInterval(t);
+  }, [ladeCli]);
 
   const laden = useCallback(async () => {
     const neu = await Promise.all(RUNTIMES.map((r) => getAgentRuntimeStatus(r).catch((e) => { setFehler(text(e)); return null; })));
@@ -47,7 +62,7 @@ export function ContainerDialog({ onGeaendert }: { onGeaendert?: () => void }) {
 
   const tue = async (label: string, fn: () => Promise<unknown>) => {
     setArbeitet(label); setFehler(''); setMeldung('');
-    try { await fn(); setMeldung(label + ' abgeschlossen.'); await laden(); onGeaendert?.(); }
+    try { await fn(); setMeldung(label + ' abgeschlossen.'); await laden(); await ladeCli(); onGeaendert?.(); }
     catch (e) { setFehler(text(e)); }
     finally { setArbeitet(''); }
   };
@@ -79,11 +94,31 @@ export function ContainerDialog({ onGeaendert }: { onGeaendert?: () => void }) {
     if (!r.status && !s.assignedToMain) throw new Error('Die API hat keinen Runtime-Status geliefert.');
   });
 
+  /** P29-T12: Anlegen des gemeinsamen CLI-Containers. Das Image wird VOR dem Anlegen am Zielhost erneut geprueft (kein Pull, kein Build). */
+  const cliPfad = pfade[CLI_CONTAINER_NAME] ?? staende.find((s) => s?.rootPath)?.rootPath ?? '';
+  const cliAnlegen = () => tue('Einrichtung', async () => {
+    const frisch = await ladeCliContainerZustand(project ?? '');
+    if (frisch.antwort?.image.zustand !== 'vorhanden' || !frisch.antwort.aktionen.anlegen) throw new Error('Das Image ist am Zielhost nicht bestätigt vorhanden. Bitte erneut prüfen.');
+    const bild = frisch.antwort.image.name;
+    if (!cliPfad.trim()) throw new Error('Bitte einen persistenten Speicherort angeben.');
+    for (const s of staende) {
+      if (!s) continue;
+      await configureAgentRuntime(s.runtime, { rootPath: cliPfad.trim(), ...(bild ? { image: bild } : s.image ? { image: s.image } : {}) });
+      await controlAgentRuntime(s.runtime, 'setup');
+    }
+  });
+  const cliStarten = () => {
+    const s = staende.find((x) => x);
+    if (s) void tue('Start', () => controlAgentRuntime(s.runtime, 'start'));
+  };
+
   const terminalStatus = staende.find((s) => s?.runtime === terminal) ?? null;
   const terminalGrund = terminal ? runtimeTerminalBlockReason(terminalStatus, arbeitet) : null;
 
   return <div className="ad2 cd2">
     {!gruppen.length && <p className="ad2-klein" role="status">Stand wird geladen …</p>}
+    {!gruppen.some((g) => g.name === CLI_CONTAINER_NAME) && <CliContainerZeile stand={cli} offen={offen === CLI_CONTAINER_NAME} onToggle={() => setOffen(offen === CLI_CONTAINER_NAME ? null : CLI_CONTAINER_NAME)}
+      pfad={cliPfad} onPfad={(v) => setPfade((p) => ({ ...p, [CLI_CONTAINER_NAME]: v }))} arbeitet={!!arbeitet} onAnlegen={() => void cliAnlegen()} onStarten={cliStarten} onErneut={() => void ladeCli()} />}
     {gruppen.map((g) => {
       const z = containerZustand(g);
       const ton = zustandTon(z);
@@ -118,6 +153,7 @@ export function ContainerDialog({ onGeaendert }: { onGeaendert?: () => void }) {
                 </div>;
               })}
             </div>
+            {g.name === CLI_CONTAINER_NAME && cli.antwort && <div className="ad2-reihe cd2-cli"><span><b>Antigravity</b><br /><small>{agyZeile(cli.antwort.agy)}</small></span></div>}
             <div className="ad2-reihe cd2-leiste">
               <span className="ad2-knoepfe">
                 {a.haupt && <button type="button" className="ad2-primaer" disabled={!hauptAktiv(g, !!arbeitet, !!pfadVon(g).trim())} onClick={() => haupt(g)}>{arbeitet ? 'Läuft …' : a.hauptText}</button>}

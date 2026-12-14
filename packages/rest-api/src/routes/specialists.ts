@@ -7,7 +7,7 @@ import {
   listWrapperStatus,
   waehleSpezialisten,
   kennzeichnung,
-  baueSpawnJobArgs, spawneImContainer, w1bFehlerStatus, leseSpawnOptionen, ProfilVerwaltungFehler,
+  baueSpawnJobArgs, spawneImContainer, w1bFehlerStatus, leseSpawnOptionen, leseCliContainerAgy, ProfilVerwaltungFehler,
   pruefeSpawnEffort,
   enqueueSpecialistJob,
   DaemonZielhostFehler,
@@ -151,6 +151,26 @@ export async function specialistRoutes(fastify: FastifyInstance): Promise<void> 
       if (e instanceof RouteFehler) return reply.code(e.status).send({ success: false, error: e.code });
       if (e instanceof ProfilVerwaltungFehler) return reply.code(403).send({ success: false, error: 'recht_fehlt' });
       return reply.code(503).send({ success: false, error: 'spawn_optionen_nicht_verfuegbar' });
+    }
+  });
+
+  // P29-T12: gemeinsamer CLI-Container (synapse-runtime-cli), NUR lesend. Rechte, Fehlerbild und agy-Quelle wie spawn-optionen;
+  // keine Rechte-Gruende nach aussen (403 = recht_fehlt), kein Pull, kein Build.
+  fastify.get<{ Params: { name: string } }>('/api/projects/:name/cli-container-zustand', async (request: FastifyRequest<{ Params: { name: string } }>, reply: FastifyReply) => {
+    reply.header('Cache-Control', 'no-store');
+    try {
+      const project = request.params.name;
+      const wer = await profilAkteur(request, project);
+      const lesen = async () => {
+        const basis = await leseCliContainerAgy(project, wer.akteur);
+        const { ermittleCliContainerZustand } = await import('../services/agent-runtime/cli-container-zustand.js');
+        return ermittleCliContainerZustand(basis);
+      };
+      return wer.user ? await mitUserHerkunft('web-ui-chat', lesen) : await lesen();
+    } catch (e) {
+      if (e instanceof RouteFehler) return reply.code(e.status).send({ success: false, error: e.code });
+      if (e instanceof ProfilVerwaltungFehler) return reply.code(403).send({ success: false, error: 'recht_fehlt' });
+      return reply.code(503).send({ success: false, error: 'cli_container_zustand_nicht_verfuegbar' });
     }
   });
 

@@ -1,4 +1,5 @@
 /** P5-T17: echte REST/stdio/core-Lesewege, eigene PG-Spielwiese.
+ * P22-T366: tools/list und tools/call in mcp.ts, memory.ts, files.ts und tool-antwort.ts. Nur synapse_test, kein Browser.
  * Embedding/Qdrant: lokale explizite HTTP-Test-Doubles mit deterministischer Cosinus-Rangfolge.
  * Kein Qualitätsbenchmark des produktiven Modells. Altwerte vor Produktionsänderung erfassen.
  */
@@ -117,7 +118,49 @@ try{
     console.log('P5-T17 Semantik-Golden: 10 feste Fälle × REST/stdio, Top5 Namen/Reihenfolge/Scores unverändert.');
   }
   if(!capture&&!goldenOnly){
+    // P22-T366: Echte tools/list-Schemas gegen echte Tool-Antworten validieren.
+    const {AjvJsonSchemaValidator}=await import('../../mcp-server/node_modules/@modelcontextprotocol/sdk/dist/esm/validation/ajv-provider.js');
+    const rpc=async (method,params)=>{
+      const response=await app.inject({method:'POST',url:'/',payload:{jsonrpc:'2.0',id:2,method,params}});
+      assert.equal(response.statusCode,200);
+      const body=response.json();
+      assert.ok(!body.error,JSON.stringify(body.error));
+      return body.result;
+    };
+    const restTools=(await rpc('tools/list')).tools;
+    const stdioTools=(await client.listTools()).tools;
+    const validate=(tools,name,result)=>{
+      const schema=tools.find(tool=>tool.name===name)?.outputSchema;
+      assert.ok(schema,name+' muss ein Ausgabeschema bewerben');
+      assert.ok(result.structuredContent,name+' muss strukturierte Ausgabe liefern');
+      const verdict=new AjvJsonSchemaValidator().getValidator(schema)(result.structuredContent);
+      assert.equal(verdict.valid,true,verdict.errorMessage);
+      assert.deepEqual(result.structuredContent,JSON.parse(result.content[0].text));
+      return result.structuredContent;
+    };
+    for(const names_only of [true,false]){
+      const params={name:'memory',arguments:{project,agent_id:agent,action:'list',names_only,limit:2}};
+      const restResult=validate(restTools,'memory',await rpc('tools/call',params));
+      const stdioResult=validate(stdioTools,'memory',await client.callTool(params));
+      const namen=fixtures.map(fixture=>fixture.name).sort().slice(0,2);
+      for(const result of [restResult,stdioResult]){
+        assert.equal(result.success,true);
+        assert.deepEqual(names_only?result.memories:result.memories.map(memory=>memory.name),namen);
+      }
+    }
+    const projektListe=validate(restTools,'project',await rpc('tools/call',{name:'project',arguments:{action:'list'}}));
+    assert.ok(projektListe.projects.includes(project));
     const ruleId=randomUUID();
+    // P22-T366: Beide Parameter müssen die Prüfung in unbekannte-parameter.ts passieren.
+    for(const [source,tools] of [['mcp.ts',restTools],['memory.ts/files.ts',stdioTools]]){
+      const label='P22-T366 '+source+' '+project;
+      const definition=name=>tools.find(tool=>tool.name===name);
+      assert.equal(definition('files')?.inputSchema.properties.agent_filter?.type,'string',label+' files.agent_filter');
+      assert.equal(definition('memory')?.inputSchema.properties.names_only?.type,'boolean',label+' memory.names_only');
+      // Ein offenes Schema würde auch beide Positivfälle bestehen.
+      const check=new AjvJsonSchemaValidator().getValidator(definition('memory').outputSchema);
+      assert.equal(check({success:true,memories:[42]}).valid,false,label+' memory.list Zahl ablehnen');
+    }
     await pool.query("INSERT INTO memories(id,project,name,content,category,tags) VALUES($1,$2,'nur-pg-regel','Aktuelle Regel aus PG','rules',$3)",[ruleId,project,['pflicht']]);
     assert.equal((await memory.getMemoryByName(project,'nur-pg-regel')).content,'Aktuelle Regel aus PG');
     assert((await memory.getMemoriesByNames(project,['nur-pg-regel','datenbank-wissen'])).length===2);

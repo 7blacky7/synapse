@@ -4,6 +4,7 @@ import { fehlerMeldung, type AbgleichStand, type BudgetStandAnbieter, type Anbin
 import type { ApiBudgetStand, ApiKeyStand } from '../components/api-budget-logik';
 import type { VeniceKeyStand, VeniceKeyTest } from '../views/anbindungen/venice-key-logik';
 import type { KatalogAktionAntwort, KatalogStand, AuswahlZeile } from '../views/anbindungen/cli-katalog-logik';
+import type { CliContainerAntwort, CliLadeErgebnis } from '../views/anbindungen/cli-container-logik';
 
 async function json<T>(pfad: string, init?: RequestInit): Promise<T> {
   const r = await apiFetch(pfad, init);
@@ -43,6 +44,21 @@ export const setzeKatalogAuswahl = (b: { container: string; cli_id: string; inst
   json<{ auswahl: AuswahlZeile }>('/api/anbindungen/cli-katalog/auswahl', koerper('PUT', b));
 export const fuehreKatalogAktion = (b: { container: string; cli_id: string; aktion: string; ziel: string | null }) =>
   json<KatalogAktionAntwort>('/api/anbindungen/cli-katalog/aktion', koerper('POST', b));
+/**
+ * P29-T12: Zustand des gemeinsamen CLI-Containers (nur lesend, Rechte wie spawn-optionen). Wirft nie: Fehler kommen als { code, status };
+ * 401/403 bleiben fuer die Anzeige stumm (cli-container-logik stumm()).
+ */
+export async function ladeCliContainerZustand(project: string): Promise<CliLadeErgebnis> {
+  if (!project) return { antwort: null, fehler: { code: 'kein_projekt', status: 0 } };
+  try {
+    const r = await apiFetch('/api/projects/' + encodeURIComponent(project) + '/cli-container-zustand');
+    const d = await r.json().catch(() => null) as (CliContainerAntwort & { error?: string }) | null;
+    if (!r.ok || !d || d.success === false) return { antwort: null, fehler: { code: typeof d?.error === 'string' ? d.error : 'http_' + r.status, status: r.status } };
+    return { antwort: d, fehler: null };
+  } catch {
+    return { antwort: null, fehler: { code: 'netz', status: 0 } };
+  }
+}
 export const ladeApiStand = () => json<{ budget: ApiBudgetStand; api_key: ApiKeyStand }>('/api/main-agent/api');
 export const sendeApiKey = (pfad: string, methode: string, body: Record<string, unknown>) =>
   json(pfad, koerper(methode, { ...body, grund: 'Seite Anbindungen: API-Schluessel' }));

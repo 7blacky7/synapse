@@ -268,6 +268,12 @@ function ohneInnereMetriken(payload: unknown, optionen: ToolErgebnisOptionen): u
     text: JSON.stringify(kuerzeAntwortAnhaenge(innen, false), null, block.text.includes('\n') ? 2 : undefined) }] };
 }
 
+/** memory(list) liefert je nach names_only Namen oder Metadatenobjekte. */
+export const MCP_MEMORY_OUTPUT_PROPERTIES = {
+  id: { type: 'string' },
+  memories: { type: 'array', items: { anyOf: [{ type: 'string' }, { type: 'object' }] } },
+};
+
 /** Baut die MCP-Huelle aus einem Tool-Ergebnis. */
 export function baueToolErgebnis(payload: unknown, optionen: ToolErgebnisOptionen = {}): ToolErgebnisHuelle {
   const kompakt = toolAntwortKompaktAktiv();
@@ -307,9 +313,9 @@ export function kompaktiereTextErgebnis<T extends { content?: Array<{ type: stri
   } catch {
     return resp;
   }
-  if (!toolAntwortKompaktAktiv() && (!istSchlichtesObjekt(geparst) ||
+  if (tool !== 'memory' && !toolAntwortKompaktAktiv() && (!istSchlichtesObjekt(geparst) ||
       (!('skill_hook_metrics' in geparst) && ohneInnereMetriken(geparst, { tool, action }) === geparst))) return resp;
-  const strukturiert = toolAntwortKompaktAktiv() && ((tool === 'shell' && action === 'get') || (tool === 'channel' && action === 'feed'));
+  const strukturiert = tool === 'memory' || (toolAntwortKompaktAktiv() && ((tool === 'shell' && action === 'get') || (tool === 'channel' && action === 'feed')));
   const huelle = baueToolErgebnis(geparst, { tool, action, isError: resp.isError === true, strukturiert });
   erstes.text = huelle.content[0].text;
   if (strukturiert) resp.structuredContent = huelle.structuredContent;

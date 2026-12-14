@@ -426,6 +426,17 @@ export class AssetUploadKern {
           // Der kurze PG-Prepare kann zurückgerollt sein, obwohl das FS-Journal schon vorbereitet war.
           await current(s,db,true);return;
         }
+        if(original===null){
+          // Prepare hat diese Zeile angelegt. Der FS-Rückbau ist bereits abgeschlossen.
+          const entfernt=await db.query(
+            "DELETE FROM asset_files f WHERE f.id=$1 AND f.prepared_upload_id=$2 AND f.storage_status='prepared' AND f.deleted_at IS NULL "
+            + 'AND f.storage_key IS NULL AND f.transport_revision IS NULL '
+            + 'AND NOT EXISTS (SELECT 1 FROM asset_revisionen r WHERE r.asset_id=f.id) '
+            + 'AND NOT EXISTS (SELECT 1 FROM asset_aenderungen a WHERE a.asset_id=f.id) RETURNING f.id',
+            [target.id,s.id],
+          );
+          if(entfernt.rows.length)return;
+        }
         await db.query('UPDATE asset_files SET storage_status=$2,prepared_upload_id=NULL,updated_at=clock_timestamp() WHERE id=$1',[target.id,original?.storage_status??'legacy_local']);
       },
       commit:async(_c,s,op,db)=>{

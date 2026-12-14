@@ -122,7 +122,7 @@ export async function daemonSyncRoutes(fastify: FastifyInstance, pruefeDaemon: D
 
   // ── Datei-Sync ─────────────────────────────────────────────────────────────────────────────
   const SYNC_AKTIONEN = ['datei', 'dokument', 'entfernen', 'code_zeile', 'geaenderte', 'geloeschte', 'hash_bekannt', 'inhalt',
-    'geloescht_abschliessen', 'ignore_regeln', 'ereignisse_aufraeumen', 'ereignisse', 'datei_zeile', 'bekannte_version'] as const;
+    'geloescht_abschliessen', 'ignore_regeln', 'ignore_nachlesen', 'ereignisse_aufraeumen', 'ereignisse', 'datei_zeile', 'bekannte_version'] as const;
 
   fastify.post<{ Body: Body }>('/api/daemon/sync', async (request, reply) => {
     const body = (request.body ?? {}) as Body;
@@ -214,6 +214,11 @@ export async function daemonSyncRoutes(fastify: FastifyInstance, pruefeDaemon: D
       }
       case 'ignore_regeln':
         return { success: true, aktion, regeln: await ladeIgnoreRegelZeilen(project) };
+      case 'ignore_nachlesen': {
+        // P22-T368: Produkt-Schalter je Projekt, Standard AUS; Lesefehler = AUS (kein Nachlesen).
+        const s = await pgWatcherDatenweg.nachlesenSchalter?.(project) ?? { aktiv: false, quelle: null };
+        return { success: true, aktion, aktiv: s.aktiv, quelle: s.quelle };
+      }
       case 'ereignisse_aufraeumen':
         await pgWatcherDatenweg.ereignisseAufraeumen(project);
         return { success: true, aktion };

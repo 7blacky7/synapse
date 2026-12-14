@@ -69,6 +69,24 @@ export interface RuntimeContainerZugriff {
 }
 
 export interface TerminalOptionen { cmd: string[]; env: string[]; workingDir: string; cols: number; rows: number }
+
+/** P29-T12 (M1): Image des gemeinsamen CLI-Containers am Zielhost nicht vorhanden bzw. nicht bestaetigbar. Der Code steht in der Meldung. */
+export class CliImageFehler extends Error {
+  constructor(readonly code: 'image_fehlt' | 'image_unbekannt', image: string) { super(code + ': ' + image); this.name = 'CliImageFehler'; }
+}
+
+/**
+ * P29-T12 (M1, ahorn c4673b3c / astra 47129): Setup des gemeinsamen CLI-Containers OHNE Pull. Das Image wird am Zielhost per inspect geprueft:
+ * 404 = image_fehlt, jeder andere Fehler (auch 403) und jeder Zugriff ohne lokalen Docker (Knoten) = image_unbekannt. Beides bricht ab, bevor
+ * ein Container angelegt wird. Ein fehlendes Image baut der Deploy; stelleImageSicher (mit Pull) bleibt fuer Einzelcontainer unveraendert.
+ */
+export async function pruefeCliImageOhnePull(zugriff: Pick<RuntimeContainerZugriff, 'art' | 'lokalerDocker'>, image: string): Promise<void> {
+  const docker = zugriff.lokalerDocker();
+  if (!docker) throw new CliImageFehler('image_unbekannt', image);
+  zaehle(zugriff.art, 'image-pruefen');
+  try { await docker.getImage(image).inspect(); }
+  catch (e) { throw new CliImageFehler((e as { statusCode?: number } | null)?.statusCode === 404 ? 'image_fehlt' : 'image_unbekannt', image); }
+}
 /** Gleiche Form wie TerminalSession.stream/exec (terminal-sessions.ts). */
 export interface TerminalVerbindung {
   stream: NodeJS.ReadWriteStream;

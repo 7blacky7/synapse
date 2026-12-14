@@ -292,7 +292,7 @@ function Arbeitsraum({ project: initialProject, onLogout }: Props) {
     }
     if (area === 'agents') return <ProjectAgentTeamView project={selectedProject} />;
     if (area === 'workspaces') return <InfrastructureView project={selectedProject} />;
-    if (area === 'anbindungen') return <AnbindungenView />;
+    if (area === 'anbindungen') return <AnbindungenView project={selectedProject} />;
     if (area === 'user-memories' || area === 'personal-artifacts') {
       return <KnowledgeView section={area} onNavigate={setArea} />;
     }

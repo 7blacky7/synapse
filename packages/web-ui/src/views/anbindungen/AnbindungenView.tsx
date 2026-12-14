@@ -31,7 +31,7 @@ interface Stand {
 const KUERZEL: Record<string, string> = { claude: 'CC', codex: 'CX', 'anthropic-api': 'AN', 'openrouter-api': 'OR', 'deepseek-api': 'DS', 'venice-api': 'VN' };
 const text = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
-export function AnbindungenView() {
+export function AnbindungenView({ project }: { project?: string }) {
   const [stand, setStand] = useState<Stand | null>(null);
   const [fehler, setFehler] = useState('');
   const [meldung, setMeldung] = useState('');
@@ -219,7 +219,7 @@ export function AnbindungenView() {
           <button type="button" aria-label="Schließen" onClick={() => { setDialog(null); void laden(); }}>×</button></header>
         <div className="an-dialog-inhalt">
           {dialog.art === 'container' && (stand.containerAnsicht
-            ? <ContainerDialog onGeaendert={() => void laden()} />
+            ? <ContainerDialog project={project} onGeaendert={() => void laden()} />
             : <>
               <p>Heute gibt es je CLI genau einen Container. Richte ihn ein, starte ihn und melde dich im Login-Terminal an.</p>
               <AgentRuntimeControl runtime="claude" compact />

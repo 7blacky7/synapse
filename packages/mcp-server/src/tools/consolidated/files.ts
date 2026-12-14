@@ -121,6 +121,7 @@ export const filesTool: ConsolidatedTool = {
         add_paths: { type: 'array', items: { type: 'string' }, description: 'reservation_update: neu hinzuzunehmende Pfade.' },
         expires_at: { type: 'string', description: 'reservation_add/update: optionaler ISO-Ablaufzeitpunkt; Default skaliert mit 20 Minuten je Beteiligtem (max. 120); BASE=0 aktiviert Legacy 5 Minuten.' },
         reservation_agent_id: { type: 'string', description: 'reservation_list: optionaler Besitzer-Filter. agent_id bleibt Attribution des aufrufenden Agenten.' },
+        agent_filter: { type: 'string', description: 'Expliziter Agent-Filter fuer history oder reservation_list.' },
         include_released: { type: 'boolean', description: 'reservation_list: auch bereits freigegebene Zeilen anzeigen (Default false).' },
 
         content: {

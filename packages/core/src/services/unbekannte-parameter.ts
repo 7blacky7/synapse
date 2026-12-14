@@ -22,7 +22,6 @@
  *   code_intel.semantic          560x, 33 Agenten — der lokale Server kennt es nicht (nur die
  *                               REST-Strecke). Die Agenten bekamen Volltext statt Semantik.
  *   code_intel.queries           283x — search_batch fehlt im lokalen Server ganz.
- *   memory.names_only / files.agent_filter — die zwei regressierten Paritaets-Fixes.
  * Jeder dieser Faelle war unsichtbar, solange still verworfen wurde.
  */
 
@@ -60,11 +59,6 @@ const BEKANNTE_IRRTUEMER: Record<string, string> = {
     'search_batch gibt es nur auf der REST-Strecke (synapsen-api), nicht im lokalen ' +
     'MCP-Server. Hier einzeln mit action:"search" abfragen.',
   'code_intel.limit_per_query': 'Gehoert zu search_batch — siehe queries.',
-  'memory.names_only':
-    'names_only fehlt derzeit im Schema (regressierter Paritaets-Fix vom 14.06.2026), der ' +
-    'Handler wertet es noch aus. Bis das behoben ist, ohne den Parameter arbeiten.',
-  'files.agent_filter':
-    'agent_filter fehlt derzeit im Schema (regressierter Paritaets-Fix vom 14.06.2026).',
   // P15-T38: Signatur-Felder gehoeren in erkennung{} - die Meldung zeigt das Format.
   ...Object.fromEntries(['signatur', 'gegen_signatur', 'flags', 'fenster', 'art'].map((k) => [`code_check.${k}`,
     'gehoert in erkennung, nicht auf die oberste Ebene: erkennung: {art:\'regex\', signatur:[\'A\',\'B\'] (Liste = UND), ' +

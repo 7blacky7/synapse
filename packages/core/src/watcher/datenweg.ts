@@ -56,11 +56,26 @@ export interface WatcherDatenweg {
   inhalt(project: string, filePath: string): Promise<string | null | undefined>;
   /** Nach dem Loeschen auf der Platte: Vektoren der Datei entfernen und die Zeile hart loeschen. */
   geloeschtAbschliessen(project: string, id: string, filePath: string): Promise<boolean>;
+  /**
+   * P22-T368: Produkt-Schalter ignore_nachlesen (je Projekt, Standard AUS = bisheriges Verhalten). Fehlt die Methode oder schlaegt
+   * das Lesen fehl, gilt AUS. Wirkt nur auf das Nachlesen/Abmelden von Teilbaeumen nach einer Regelaenderung.
+   */
+  nachlesenSchalter?(project: string): Promise<{ aktiv: boolean; quelle: string | null }>;
 }
 
 /** Bisheriges Verhalten: dieselben Abfragen wie vorher inline in startFileWatcher. */
 export const pgWatcherDatenweg: WatcherDatenweg = {
   art: 'pg',
+
+  async nachlesenSchalter(project) {
+    try {
+      const { leseProfilProduktSchalter } = await import('../services/agent-profil-schalter.js');
+      const s = await leseProfilProduktSchalter('ignore_nachlesen', project);
+      return { aktiv: s.aktiv === true, quelle: s.quelle ?? null };
+    } catch {
+      return { aktiv: false, quelle: null };
+    }
+  },
 
   async ereignisseAufraeumen(project) {
     await getPool().query(

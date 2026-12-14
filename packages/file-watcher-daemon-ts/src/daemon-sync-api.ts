@@ -94,6 +94,16 @@ export async function leereEreignisPuffer(): Promise<void> {
 // ── WatcherDatenweg ueber die API ────────────────────────────────────────────────────────────
 
 export const apiWatcherDatenweg: WatcherDatenweg = {
+  /** P22-T368: Produkt-Schalter ignore_nachlesen ueber die API (Standard AUS, Fehler = AUS). */
+  async nachlesenSchalter(project) {
+    try {
+      const r = await sync<{ aktiv?: boolean; quelle?: string | null }>('ignore_nachlesen', { project });
+      return { aktiv: r.aktiv === true, quelle: typeof r.quelle === 'string' ? r.quelle : null };
+    } catch {
+      return { aktiv: false, quelle: null };
+    }
+  },
+
   art: 'api',
 
   async ereignisseAufraeumen(project) {

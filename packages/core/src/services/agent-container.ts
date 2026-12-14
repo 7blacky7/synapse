@@ -149,6 +149,34 @@ function zustand(bereit: boolean | null, grund: string | null, letzte_pruefung: 
   return { bereit, grund, letzte_pruefung };
 }
 
+/**
+ * P29-T12: agy-Bereitschaft im gemeinsamen CLI-Container. Dieselbe Rechnung wie in spawn-optionen (ort_container von 'antigravity'):
+ * bereit false = nicht bereit mit Grund, null = wird beim Start geprueft (letzte_pruefung nur als historischer Beleg). sperre = schon bekannter Grund.
+ */
+export async function leseAgyContainerZustand(project: string, sperre: string | null = null) {
+  let grund: string | null = sperre;
+  if (!grund) {
+    try { await agyTransport(project); }
+    catch (e) {
+      if (!(e instanceof ProfilVerwaltungFehler)) throw e;
+      grund = e.code;
+    }
+  }
+  const stand = await letzteAgyPruefung(project);
+  return zustand(grund ? false : null, grund ?? 'pruefung_beim_start', stand);
+}
+
+/**
+ * P29-T12: nur lesend, Rechte wie leseSpawnOptionen (pruefeProfilVerwalter). Schalter cli_container_gemeinsam und agy-Bereitschaft fuer die
+ * Zeile 'synapse-runtime-cli' unter Anbindungen > Container hinzufuegen. Keine Pfade, Tokens oder Anmeldedaten.
+ */
+export async function leseCliContainerAgy(project: string, akteur: W1bAkteur) {
+  await pruefeProfilVerwalter(akteur, project);
+  const { leseCliContainerSchalter } = await import('./cli-container-schalter.js');
+  const s = await leseCliContainerSchalter(project);
+  return { schalter: { an: s.aktiv === true, quelle: s.quelle ?? null }, agy: await leseAgyContainerZustand(project) };
+}
+
 /** Nur für autorisierte Verwalter. POST entscheidet nochmals über Kontingent, Modell und Identität. */
 export async function leseSpawnOptionen(project: string, akteur: W1bAkteur) {
   await pruefeProfilVerwalter(akteur, project);
@@ -195,17 +223,11 @@ export async function leseSpawnOptionen(project: string, akteur: W1bAkteur) {
     }
   }
 
-  let agyGrund: string | null = sperre;
-  if (!agyGrund) {
-    try { await agyTransport(project); }
-    catch (e) {
-      if (!(e instanceof ProfilVerwaltungFehler)) throw e;
-      agyGrund = e.code;
-    }
-  }
-  const stand = await letzteAgyPruefung(project);
+  // P29-T12: EINE Quelle fuer die agy-Bereitschaft (auch Anbindungen/Container hinzufuegen), siehe leseAgyContainerZustand.
+  const agyZustand = await leseAgyContainerZustand(project, sperre);
+  const agyGrund: string | null = agyZustand.bereit === false ? agyZustand.grund : null;
   eintraege.set('antigravity', { id: 'antigravity', name: 'Antigravity', effort_stufen: [],
-    ort_container: zustand(agyGrund ? false : null, agyGrund ?? 'pruefung_beim_start', stand),
+    ort_container: agyZustand,
     ort_pc: registry.some(m => m.alias === 'antigravity') ? beimStart : zustand(false, 'agy_modell_fehlt') });
   const modelle = [...eintraege.values()];
   const verfuegbar = modelle.some(m => m.ort_container.bereit !== false);

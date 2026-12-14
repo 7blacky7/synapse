@@ -215,7 +215,7 @@ export {maskiereShellAntwort,maskiereShellDaten,maskiereShellText,ladeShellWerte
 export {claimHinweis,projektHinweisOption,projektHauptbranchOption,projektHauptbranchStatus} from './services/hinweis-drossel.js';
 export {pruefeGitBranch,pruefeGitBranchName} from './services/git-branch.js';
 // P10-T51: gemeinsame Tool-Antwort-Huelle (REST + stdio) und Thought-Suchvorschau.
-export { ergaenzeToolHinweise, baueToolErgebnis, kompaktiereToolAntwort, kompaktiereTextErgebnis, toolAntwortKompaktAktiv, TOOL_ANTWORT_NULL_BEHALTEN } from './services/tool-antwort.js';
+export { ergaenzeToolHinweise, baueToolErgebnis, kompaktiereToolAntwort, kompaktiereTextErgebnis, toolAntwortKompaktAktiv, TOOL_ANTWORT_NULL_BEHALTEN, MCP_MEMORY_OUTPUT_PROPERTIES } from './services/tool-antwort.js';
 export type { ToolErgebnisHuelle, ToolErgebnisOptionen } from './services/tool-antwort.js';
 export { kuerzeThoughtTreffer, thoughtVorschau, THOUGHT_VORSCHAU_ZEICHEN } from './services/thoughts.js';
 
@@ -1046,7 +1046,7 @@ export {
 } from './services/hauptagent-verlauf.js';
 // P22-T82: Spezialisten im Runtime-Container (ort container, Kontingent je Projekt, Schema 127).
 export {
-  SPEZIALISTEN_CONTAINER_FUNKTION, SPAWN_ORTE, leseSpawnOrt, runtimeFuerModell, leseContainerKontingent, belegteContainerAgenten,
+  SPEZIALISTEN_CONTAINER_FUNKTION, SPAWN_ORTE, leseSpawnOrt, runtimeFuerModell, leseContainerKontingent, belegteContainerAgenten, leseAgyContainerZustand, leseCliContainerAgy,
   leseSpawnOptionen, spawneImContainer, spawneRueckfallImContainer, spawneBatchImContainer, containerStatus, CONTAINER_ADMIN_ACTIONS, CONTAINER_ADMIN_PARAMETER, istContainerAdminAction,
   fuehreContainerAdminAus,
 } from './services/agent-container.js';

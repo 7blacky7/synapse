@@ -288,6 +288,57 @@ run('PG-Ausfall nach FS-Publish hält Ready zurück, explizite Recovery stellt B
 });
 
 
+for (const quelle of ['pc', 'share']) {
+  for (const vorhanden of [false, true]) {
+    const fall = `${quelle}-${vorhanden ? 'bestand' : 'neu'}`;
+    run(`P22-T363 Recovery ${fall}: nur selbst angelegte Dateizeile entfernen`, async () => {
+      const uploadCtx = quelle === 'share' ? {...ctx, host_id: 'user:fixture'} : ctx;
+      const pfad = `p22-t363-${fall}.png`;
+      const ziel = join(cfg.speicher.root, ctx.ziel_ref, 'assets', pfad);
+      const bytes = Buffer.from('Uploadbytes vor simuliertem PG-Ausfall');
+      const datei = async () => (await pool.query(
+        'SELECT id,storage_status,storage_key,transport_revision,prepared_upload_id FROM asset_files WHERE project=$1 AND file_path=$2',
+        [ctx.ziel_ref, pfad],
+      )).rows[0];
+      if (vorhanden) {
+        await pool.query(
+          "INSERT INTO asset_files(project,file_path,file_name,status,storage_status) VALUES($1,$2,$2,'nicht_erkannt','legacy_local')",
+          [ctx.ziel_ref, pfad],
+        );
+      }
+      const vorher = await datei();
+      const fehlerhafteDb = {query: (sql, values) => pool.query(sql, values), async connect() {
+        const c = await pool.connect();
+        return {...c, async query(sql, values) {
+          if (sql.startsWith('INSERT INTO asset_revisionen')) throw new Error('simulierter PG-Ausfall T363');
+          return c.query(sql, values);
+        }};
+      }};
+      const optionen = {konfiguration: cfg, quelle, transferGenerisch: async () => false};
+      const upload = new api.AssetUploadKern({...optionen, db: fehlerhafteDb});
+      const start = await upload.erstellen(uploadCtx, input(pfad, bytes, fall));
+      await upload.teil(uploadCtx, start.id, 0, bytes.length, [bytes]);
+      await assert.rejects(upload.finalisieren(uploadCtx, start.id), /simulierter PG-Ausfall T363/);
+      const vorbereitet = await datei();
+      assert.equal(vorbereitet?.storage_status, 'prepared');
+      assert.equal(vorbereitet.prepared_upload_id, start.id);
+      assert.equal(vorbereitet.storage_key, null);
+      assert.equal(vorbereitet.transport_revision, null);
+      assert.deepEqual(await fs.readFile(ziel), bytes);
+
+      await pool.query(
+        "UPDATE asset_upload_sitzungen SET finalisierer_bis=clock_timestamp()-interval '1 second' WHERE id=$1",
+        [start.id],
+      );
+      const recovery = new api.AssetUploadKern({...optionen, db: pool});
+      const sitzung = await recovery.recovery(uploadCtx, start.id, {istVerwaist: async () => true});
+      assert.equal(sitzung.status, 'abgebrochen');
+      await assert.rejects(fs.stat(ziel), {code: 'ENOENT'});
+      assert.deepEqual(await datei(), vorher);
+    });
+  }
+}
+
 run('Crossscope idempotency keys are serialized and conflicting ownership never accepted',async()=>{
  const a=kern(),b=kern(),bytes=Buffer.from('one'),key=randomUUID();
  const out=await Promise.allSettled([a.erstellen(ctx,input('cross.png',bytes,key)),b.erstellen({...ctx,ziel_ref:'p13_a6_other',host_id:'foreign'},input('cross.png',bytes,key))]);

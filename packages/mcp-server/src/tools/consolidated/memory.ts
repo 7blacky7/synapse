@@ -13,7 +13,7 @@
 
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 import { ConsolidatedTool, str, reqStr, bool, num, strArray, objArray } from './types.js';
-import { getProjectRecordById, bereiteRegelVor } from '@synapse/core';
+import { getProjectRecordById, bereiteRegelVor, MCP_MEMORY_OUTPUT_PROPERTIES } from '@synapse/core';
 import {
   writeMemory,
   readMemory,
@@ -29,6 +29,7 @@ import {
 const memoryTool: ConsolidatedTool = {
   definition: {
     name: 'memory',
+    outputSchema: { type: 'object', properties: MCP_MEMORY_OUTPUT_PROPERTIES, additionalProperties: true },
     description: 'Memory-Operationen: write (single oder Bulk via items[]), read per Name oder ID, read_with_code, list, delete, update, find_for_file. write akzeptiert optional items[] (1..50) fuer Bulk-Inserts in einem Call.',
     inputSchema: {
       type: 'object',

@@ -115,7 +115,14 @@ RUN corepack enable && corepack prepare pnpm@${PNPM_VERSION} --activate
 COPY --from=build /out/app /opt/synapse/${SYNAPSE_REVISION}
 COPY --from=cli-bundle /opt/synapse/cli-bundle /opt/synapse/cli-bundle
 COPY --from=cli-bundle /opt/synapse/gemini-cli /opt/synapse/gemini-cli
-RUN ln -s /opt/synapse/gemini-cli/node_modules/.bin/gemini /usr/local/bin/gemini
+# P29-T13: Der pnpm-Shim leitet sein Verzeichnis aus $0 ab und bricht ueber einen Symlink. Stattdessen Startskript
+# mit dem bin-Eintrag aus der package.json; gemini --version ist die Build-Probe (Exit != 0 bricht den Build ab).
+RUN set -eu; d=/opt/synapse/gemini-cli/node_modules/@google/gemini-cli; \
+ bin=$(node -p 'const p=require(process.argv[1]+"/package.json");typeof p.bin==="string"?p.bin:p.bin.gemini' "$d"); \
+ test -f "$d/$bin"; \
+ printf '#!/bin/sh\nexec node "%s/%s" "$@"\n' "$d" "$bin" > /usr/local/bin/gemini; \
+ chmod 0755 /usr/local/bin/gemini; \
+ gemini --version
 # P29-T3: Nur das explizit freigegebene Linux-Binary, ohne Home oder Login.
 # Die Prüfsumme bindet auch den Build-Cache an die gewählte Version.
 ARG AGY_SHA256

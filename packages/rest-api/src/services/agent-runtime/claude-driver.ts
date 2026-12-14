@@ -1,6 +1,6 @@
 import Docker from 'dockerode';
 import { RuntimeStatusProbe, runtimeProbeDiagnostic } from './probe.js';
-import { LokalDockerZugriff, setzeRuntimeZugriff, nurLokal, type ContainerRef, type RuntimeContainerZugriff, type RuntimeZugriffArt } from './container-zugriff.js';
+import { LokalDockerZugriff, setzeRuntimeZugriff, nurLokal, pruefeCliImageOhnePull, type ContainerRef, type RuntimeContainerZugriff, type RuntimeZugriffArt } from './container-zugriff.js';
 import { OrtZugriff } from './knoten-zugriff.js';
 import { PassThrough } from 'node:stream';
 import { randomUUID } from 'node:crypto';
@@ -353,7 +353,7 @@ export class ClaudeRuntimeDriver implements AgentRuntimeDriver {
     this.statusProbe.invalidate();
     const config = await this.ensureConfig();
     try {
-      await this.ensureImage(config.image);
+      await this.ensureImage(config.image, config.containerName);
       const container = await this.ensureContainer(config);
       await this.ensureRunning(container);
       await this.ensureTrustStore(container);
@@ -844,7 +844,9 @@ export class ClaudeRuntimeDriver implements AgentRuntimeDriver {
     }
   }
 
-  private async ensureImage(image: string): Promise<void> {
+  private async ensureImage(image: string, containerName?: string): Promise<void> {
+    // P29-T12 (M1): der gemeinsame CLI-Container zieht NIE ein Image (kein Pull): inspect am Zielhost, bei Fehler Abbruch vor jedem Anlegeversuch.
+    if (containerName === CLI_CONTAINER_NAME) { await pruefeCliImageOhnePull(this.zugriff, image); return; }
     await this.zugriff.stelleImageSicher(image);
   }
 

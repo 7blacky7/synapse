@@ -269,6 +269,66 @@ export function shouldIgnore(ig: Ignore, relativePath: string): boolean {
   return ig.ignores(normalized) && ig.ignores(normalized + '/');
 }
 
+/** P22-T368: Ergebnis von ermittleRegelwirkung. Alle Pfade posix und relativ zur Projektwurzel. */
+export interface RegelWirkung {
+  /** Oberste Ordner, die vorher ausgeblendet waren und jetzt betreten werden duerfen (Teilbaum muss nachgelesen werden). */
+  freigegeben: string[];
+  /** Oberste Ordner, die vorher sichtbar waren und jetzt ausgeblendet sind (Teilbaum wird nicht mehr beobachtet). */
+  neuAusgeblendet: string[];
+  /** Gelesene Verzeichnisse (Kostenmass). */
+  verzeichnisse: number;
+  /** true = eine Grenze griff, das Ergebnis ist unvollstaendig. */
+  abgebrochen: boolean;
+}
+
+export interface RegelWirkungGrenzen { maxVerzeichnisse: number; maxTiefe: number; maxMs: number; maxTreffer: number }
+
+const REGELWIRKUNG_GRENZEN: RegelWirkungGrenzen = { maxVerzeichnisse: 20000, maxTiefe: 24, maxMs: 5000, maxTreffer: 2000 };
+
+/**
+ * P22-T368 (V2): Wo aendert eine Regelaenderung die Entscheidung fuer einen ORDNER? chokidar steigt nur in Ordner ein, die
+ * shouldIgnore nicht ausblendet. Deshalb zaehlt nur der Uebergang eines Ordners (vorher/nachher) und es wird nur dort tiefer
+ * gelesen, wo der Ordner in BEIDEN Staenden sichtbar ist (nur dort kann sich fuer Kinder etwas aendern). Ordner, die in beiden
+ * Staenden ausgeblendet sind (node_modules, .git, Standard-Ignores), werden nie betreten. Symlinks werden nicht verfolgt.
+ * Grenzen (Verzeichnisse, Tiefe, Zeit, Treffer): bei Ueberschreitung abgebrochen=true, bis dahin Gefundenes bleibt gueltig.
+ */
+export function ermittleRegelwirkung(alt: Ignore, neu: Ignore, projektWurzel: string, grenzen: Partial<RegelWirkungGrenzen> = {}): RegelWirkung {
+  const g = { ...REGELWIRKUNG_GRENZEN, ...grenzen };
+  const beginn = Date.now();
+  const ergebnis: RegelWirkung = { freigegeben: [], neuAusgeblendet: [], verzeichnisse: 0, abgebrochen: false };
+  const stapel: Array<{ rel: string; tiefe: number }> = [{ rel: '', tiefe: 0 }];
+  while (stapel.length > 0) {
+    if (ergebnis.verzeichnisse >= g.maxVerzeichnisse || Date.now() - beginn > g.maxMs
+      || ergebnis.freigegeben.length + ergebnis.neuAusgeblendet.length >= g.maxTreffer) {
+      ergebnis.abgebrochen = true;
+      break;
+    }
+    const { rel, tiefe } = stapel.pop() as { rel: string; tiefe: number };
+    let eintraege: fs.Dirent[];
+    try {
+      eintraege = fs.readdirSync(rel ? path.join(projektWurzel, ...rel.split('/')) : projektWurzel, { withFileTypes: true });
+    } catch {
+      continue; // Ordner verschwunden oder nicht lesbar: nichts nachzulesen
+    }
+    ergebnis.verzeichnisse++;
+    for (const eintrag of eintraege) {
+      if (!eintrag.isDirectory()) continue;
+      const kind = rel ? rel + '/' + eintrag.name : eintrag.name;
+      const vorher = shouldIgnore(alt, kind);
+      const nachher = shouldIgnore(neu, kind);
+      if (vorher && !nachher) ergebnis.freigegeben.push(kind);
+      else if (!vorher && nachher) ergebnis.neuAusgeblendet.push(kind);
+      else if (!vorher && !nachher) {
+        if (tiefe + 1 > g.maxTiefe) ergebnis.abgebrochen = true;
+        else stapel.push({ rel: kind, tiefe: tiefe + 1 });
+      }
+    }
+  }
+  ergebnis.freigegeben.sort();
+  ergebnis.neuAusgeblendet.sort();
+  return ergebnis;
+}
+
 /**
  * Erstellt Standard-Ignore Instanz (ohne .gitignore)
  */

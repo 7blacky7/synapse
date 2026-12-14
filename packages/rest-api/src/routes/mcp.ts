@@ -7,7 +7,7 @@
  */
 
 import { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
-import { accountsErzwungen, DaemonZielhostFehler } from '@synapse/core';
+import { accountsErzwungen, DaemonZielhostFehler, MCP_MEMORY_OUTPUT_PROPERTIES } from '@synapse/core';
 import { accountMcpErlaubt, accountPrincipal } from '../services/account-autorisation.js';
 import { registriereClaudePreToolRoute } from './claude-pre-tool.js';
 import {mitShellAufrufPerId,mitShellAusgabe,SHELL_SICHERUNGS_PARAMETER,shellSicherungsParameter,shellSicherungsAntwortAus} from '@synapse/core';
@@ -1680,11 +1680,11 @@ const OUTPUT_EXTRAS: Record<string, { props?: Record<string, unknown>; example?:
     example: { success: true, channel: { id: 566, name: 'general', project: 'synapse' }, action: 'create' },
   },
   project: {
-    props: { projects: { type: 'array', items: { type: 'object' } }, job_id: { type: 'string' } },
-    example: { success: true, projects: [{ name: 'synapse', path: '/home/user/dev/synapse', enabled: true }] },
+    props: { projects: { type: 'array', items: { type: 'string' } }, job_id: { type: 'string' } },
+    example: { success: true, projects: ['synapse'], details: [{ name: 'synapse', path: '/home/user/dev/synapse', enabled: true }] },
   },
   memory: {
-    props: { id: { type: 'string' }, memories: { type: 'array', items: { type: 'object' } } },
+    props: MCP_MEMORY_OUTPUT_PROPERTIES,
     example: { success: true, id: '123', memories: [{ id: '123', title: '...', content: '...' }] },
   },
   thought: {
