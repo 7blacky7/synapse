@@ -4,7 +4,8 @@
  * am Docker des Zielhosts; Image per inspect am Zielhost (404 = bestaetigt fehlend, jeder andere Fehler = unbekannt).
  * Die agy-Bereitschaft kommt aus core leseAgyContainerZustand (DIESELBE Quelle wie spawn-optionen). Keine Pfade, Tokens oder Anmeldedaten.
  */
-import { CLI_CONTAINER_STANDARD, baueAgyStatusBefehl, baueCodexKontingentBefehl, parseCodexKontingent, baueKontingentAntwort, kontingentCacheGueltig, leseCliKontingentSchalter, KONTINGENT_ZEITLIMIT_MS, type KontingentEintrag } from '@synapse/core';
+import { CLI_CONTAINER_STANDARD, baueAgyStatusBefehl, leseCliKontingentSchalter } from '@synapse/core';
+import { ermittleKontingent } from './cli-kontingent-probe.js';
 import { getAgentRuntimeManager } from './manager.js';
 import { runtimeZugriff } from './container-zugriff.js';
 import { leseRuntimeOrt } from './knoten-zugriff.js';
@@ -27,23 +28,6 @@ function probeAgy(zugriff: { execCapture(name: string, command: string[], env: s
       .finally(() => { agyLaeuft = null; });
   }
   return agyLaeuft;
-}
-
-// P29-T17: Codex-Kontingent aus der juengsten Sitzungsdatei im Container (feste node-Vorlage aus core, Auswahl und Auslesen IM Container, nur Zahlen
-// heraus). Gleiche Bedingungen wie die agy-Probe (laufender Container, kein Knoten, Schalter EIN); Zwischenspeicher 60 s, 'Erneut pruefen' (neu) liest live.
-let kontCache: { zeit: number; wert: KontingentEintrag } | null = null;
-let kontLaeuft: Promise<KontingentEintrag> | null = null;
-
-/** Eine Probe fuer alle gleichzeitigen Aufrufe. Wirft nie: Fehler/Zeitlimit = 'unbekannt' (lesen_fehlgeschlagen), keine Fehlertexte nach aussen. */
-function probeKontingent(zugriff: { execCapture(name: string, command: string[], env: string[], timeoutMs: number): Promise<{ exitCode?: number | null; stdout?: string }> }): Promise<KontingentEintrag> {
-  if (!kontLaeuft) {
-    const t0 = Date.now();
-    kontLaeuft = zugriff.execCapture(CLI_CONTAINER_STANDARD, baueCodexKontingentBefehl(), [], KONTINGENT_ZEITLIMIT_MS)
-      .then((r): KontingentEintrag => parseCodexKontingent(r.stdout ?? '', Date.now(), { exitCode: r.exitCode ?? null, dauerMs: Date.now() - t0 }),
-        (): KontingentEintrag => parseCodexKontingent('', Date.now(), { fehler: 'exec_fehlgeschlagen', dauerMs: Date.now() - t0 }))
-      .finally(() => { kontLaeuft = null; });
-  }
-  return kontLaeuft;
 }
 
 const STATI: readonly CliContainerStatus[] = ['not_created', 'created', 'running', 'stopped', 'error'];
@@ -110,21 +94,11 @@ export async function ermittleCliContainerZustand(basis: CliContainerBasis, opt:
   const agyZeit = container.status === 'running' && basis.schalter.an && agyCache ? new Date(agyCache.zeit).toISOString() : null;
   // P29-T17: Kontingent je CLI (Schalter cli_kontingent_anzeige, Standard AUS = keine Probe).
   const kontSchalter = await leseCliKontingentSchalter(opt.project ?? null);
-  let codexK: KontingentEintrag | null = null;
-  let kontGeprueft: string | null = null;
-  if (kontSchalter.aktiv && container.status === 'running' && !knoten && zugriff) {
-    if (kontCache && kontingentCacheGueltig(kontCache.zeit, Date.now(), opt.neu === true)) codexK = kontCache.wert;
-    else {
-      codexK = await probeKontingent(zugriff).catch((): KontingentEintrag => parseCodexKontingent('', Date.now(), { fehler: 'probe_fehlgeschlagen' }));
-      kontCache = { zeit: Date.now(), wert: codexK };
-    }
-    kontGeprueft = new Date(kontCache.zeit).toISOString();
-  }
-  const kontingent = baueKontingentAntwort({ schalter: kontSchalter, codex: codexK, geprueftAm: kontGeprueft, containerLaeuft: container.status === 'running' && !knoten });
+  const kontingent = await ermittleKontingent({ schalter: kontSchalter, containerLaeuft: container.status === 'running' && !knoten, zugriff: zugriff ?? null, neu: opt.neu === true });
   const b = bewerteCliContainer({ schalter: basis.schalter, container, image, clis });
   return {
     success: true, name: CLI_CONTAINER_STANDARD, schalter: basis.schalter, container, image, clis, agy: basis.agy,
     zustand: b.zustand, aktionen: b.aktionen, hinweis: b.hinweis, agy_anmeldung: agyAnm, agy_anmeldung_geprueft_am: agyZeit, kontingent,
-    debug: { container_quelle: quelle, laufende_status_eintraege: eigene.length },
+    debug: { container_quelle: quelle, laufende_status_eintraege: eigene.length, projekt: opt.project ?? null },
   };
 }

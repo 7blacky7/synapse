@@ -1,0 +1,51 @@
+/**
+ * P29-T17: Kontingent-Probe fuer GET /api/projects/:name/cli-container-zustand (Feld kontingent). Aus cli-container-zustand.ts ausgelagert, damit sie
+ * ohne Docker und ohne Datenbank testbar ist (Zugriff und Zeit werden uebergeben). Verhalten unveraendert: nur bei Schalter EIN, laufendem Container
+ * und vorhandenem Zugriff wird gelesen (execCapture im Container, feste node-Vorlage aus core); Zwischenspeicher 60 s, 'neu' liest live; eine Probe fuer
+ * alle gleichzeitigen Aufrufe; wirft nie, Fehler = 'unbekannt' ohne Fehlertext nach aussen.
+ */
+import { CLI_CONTAINER_STANDARD, baueCodexKontingentBefehl, parseCodexKontingent, baueKontingentAntwort, kontingentCacheGueltig, KONTINGENT_ZEITLIMIT_MS, type KontingentAntwort, type KontingentEintrag } from '@synapse/core';
+
+export interface KontingentZugriff {
+  execCapture(name: string, command: string[], env: string[], timeoutMs: number): Promise<{ exitCode?: number | null; stdout?: string }>;
+}
+
+let cache: { zeit: number; wert: KontingentEintrag } | null = null;
+let laeuft: Promise<KontingentEintrag> | null = null;
+
+/** Nur fuer Tests: Zwischenspeicher und laufende Probe vergessen. */
+export function leereKontingentCache(): void { cache = null; laeuft = null; }
+
+function probe(zugriff: KontingentZugriff): Promise<KontingentEintrag> {
+  if (!laeuft) {
+    const t0 = Date.now();
+    laeuft = zugriff.execCapture(CLI_CONTAINER_STANDARD, baueCodexKontingentBefehl(), [], KONTINGENT_ZEITLIMIT_MS)
+      .then((r): KontingentEintrag => parseCodexKontingent(r.stdout ?? '', Date.now(), { exitCode: r.exitCode ?? null, dauerMs: Date.now() - t0 }),
+        (): KontingentEintrag => parseCodexKontingent('', Date.now(), { fehler: 'exec_fehlgeschlagen', dauerMs: Date.now() - t0 }))
+      .finally(() => { laeuft = null; });
+  }
+  return laeuft;
+}
+
+export async function ermittleKontingent(e: {
+  schalter: { aktiv: boolean; quelle: string | null };
+  /** Container laeuft und ist lokal erreichbar (kein Knoten). */
+  containerLaeuft: boolean;
+  zugriff: KontingentZugriff | null;
+  neu?: boolean;
+  /** Nur fuer Tests: Uhr fuer den Zwischenspeicher. */
+  jetzt?: () => number;
+}): Promise<KontingentAntwort> {
+  let codex: KontingentEintrag | null = null;
+  let geprueft: string | null = null;
+  if (e.schalter.aktiv && e.containerLaeuft && e.zugriff) {
+    const jetzt = (e.jetzt ?? Date.now)();
+    if (cache && kontingentCacheGueltig(cache.zeit, jetzt, e.neu === true)) codex = cache.wert;
+    else {
+      codex = await probe(e.zugriff).catch((): KontingentEintrag => parseCodexKontingent('', Date.now(), { fehler: 'probe_fehlgeschlagen' }));
+      cache = { zeit: jetzt, wert: codex };
+    }
+    geprueft = new Date(cache.zeit).toISOString();
+  }
+  return baueKontingentAntwort({ schalter: e.schalter, codex, geprueftAm: geprueft, containerLaeuft: e.containerLaeuft });
+}

@@ -4,7 +4,7 @@
  * die UI leitet nichts selbst ab. 'Image fehlt' zeigt der Server nur bei bestaetigtem Fehlen; sonst 'Status unbekannt' mit 'Erneut pruefen'.
  * Kein Bauen: ein fehlendes Image baut der Deploy (Hinweis statt Knopf).
  */
-import type { KontingentAntwort } from './kontingent-logik';
+import { kontingentSchalterText, type KontingentAntwort } from './kontingent-logik';
 
 export const CLI_CONTAINER_NAME = 'synapse-runtime-cli';
 
@@ -27,7 +27,7 @@ export interface CliContainerAntwort {
   hinweis: string | null;
   /** P29-T17: Kontingent je CLI (Schalter cli_kontingent_anzeige); fehlt bei aelteren Servern. */
   kontingent?: KontingentAntwort;
-  debug?: { container_quelle?: string; laufende_status_eintraege?: number };
+  debug?: { container_quelle?: string; laufende_status_eintraege?: number; /** Projekt, mit dem die Route die Schalter gelesen hat. */ projekt?: string | null };
 }
 export interface CliLadeFehler { code: string; status: number }
 export interface CliLadeStand { antwort: CliContainerAntwort | null; fehler: CliLadeFehler | null; laedt: boolean }
@@ -94,5 +94,5 @@ export function debugText(s: CliLadeStand): string | null {
   const a = s.antwort;
   if (!a) return s.fehler ? 'Debug: Zustand nicht lesbar (' + s.fehler.code + ').' : null;
   return 'Debug: Container ' + a.container.status + (a.debug?.container_quelle ? ' (Quelle ' + a.debug.container_quelle + ')' : '') + ', Image ' + a.image.zustand + (a.image.grund ? ' (' + a.image.grund + ')' : '')
-    + ', Schalter cli_container_gemeinsam ' + (a.schalter.an ? 'AN' : 'AUS') + (a.schalter.quelle ? ' (' + a.schalter.quelle + ')' : '') + ', Ansicht anbindungen_container_ansicht AN.';
+    + ', Schalter cli_container_gemeinsam ' + (a.schalter.an ? 'AN' : 'AUS') + (a.schalter.quelle ? ' (' + a.schalter.quelle + ')' : '') + ', Ansicht anbindungen_container_ansicht AN.' + (kontingentSchalterText(a.kontingent, a.debug?.projekt) ? ' ' + kontingentSchalterText(a.kontingent, a.debug?.projekt) : '');
 }

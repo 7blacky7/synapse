@@ -64,8 +64,8 @@ export function kontingentCacheGueltig(zeit: number, jetzt: number, neu: boolean
  * Feste Vorlage fuer docker exec (Env leer lassen, das Container-Env gilt): node -e <Skript>. Das Skript enthaelt KEINEN Nutzertext.
  * Ausgabe: genau eine JSON-Zeile oder '{}', wenn keine Datei/Zeile gefunden wurde.
  */
-const CODEX_AUSZUG_SKRIPT = String.raw`const fs=require('fs');
-const W=${JSON.stringify(CODEX_SITZUNGEN_VERZEICHNIS)};
+const codexAuszugSkript = (wurzel: string): string => String.raw`const fs=require('fs');
+const W=${JSON.stringify(wurzel)};
 const ls=d=>{try{return fs.readdirSync(d).sort().reverse()}catch(e){return []}};
 const num=x=>typeof x==='number'&&isFinite(x)?x:null;
 const txt=x=>typeof x==='string'?x.slice(0,40):null;
@@ -88,8 +88,9 @@ process.stdout.write(JSON.stringify({timestamp:txt(o.timestamp),rate_limits:{lim
 process.exit(0)}}
 process.stdout.write('{}');`;
 
-export function baueCodexKontingentBefehl(): string[] {
-  return ['node', '-e', CODEX_AUSZUG_SKRIPT];
+/** `wurzel` nur fuer Tests (Temp-Verzeichnis); der Standard ist der feste Pfad im Container. */
+export function baueCodexKontingentBefehl(wurzel: string = CODEX_SITZUNGEN_VERZEICHNIS): string[] {
+  return ['node', '-e', codexAuszugSkript(wurzel)];
 }
 
 const FENSTER_MAX_MIN = 525_600;

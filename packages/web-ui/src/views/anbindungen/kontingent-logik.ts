@@ -107,6 +107,17 @@ export function kontingentAnsicht(k: KontingentAntwort | null | undefined, runti
   return { status: e.status, ton: veraltet && schlimmster !== 'fehler' ? 'warn' : schlimmster, fenster, tagText: e.tag_geliefert === false ? 'Tag: vom Anbieter nicht geliefert' : null, hinweis: null, meta };
 }
 
+/**
+ * Debug-Hinweis NUR dort, wo die Anzeige sonst unsichtbar bleibt: Schalter AUS (fuer das Projekt der Anfrage) oder Feld fehlt (aelterer Server).
+ * Bei AN steht der Stand schon unter der Codex-Zeile (kontingentDebugText), dann leer. `projekt` = Projekt, mit dem die Route den Schalter las.
+ */
+export function kontingentSchalterText(k: KontingentAntwort | null | undefined, projekt?: string | null): string {
+  if (k && k.status === 'aktiv') return '';
+  const wo = projekt ? ' (gelesen fuer Projekt ' + projekt + ')' : '';
+  if (!k) return 'Kontingent: Feld fehlt (älterer Server)' + wo + '.';
+  return 'Kontingent: Schalter cli_kontingent_anzeige AUS' + (k.schalter.quelle ? ' (' + k.schalter.quelle + ')' : '') + wo + '.';
+}
+
 /** Debug-Zeile wie bei den anderen neuen Funktionen (Schalter mit Quelle, Zustand der Probe, Dauer, Fehler). */
 export function kontingentDebugText(k: KontingentAntwort | null | undefined): string | null {
   if (!k) return null;
