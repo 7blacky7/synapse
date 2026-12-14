@@ -846,9 +846,36 @@ export const STANDARD_AKTIVE_PROJEKTE_AUSNAHMEN: Readonly<Record<string, string>
   // Koordinator 08.11.2026: agenten_ausweis, mehrprojekt, main_agentenverwaltung, kontingent_delegiert sind KEINE Ausnahme (User will
   // Ausweis und Visum in allen Projekten; Kontingent kostet nur mit container_agenten_max > 0 und User-Auftrag).
 };
-/** Noch nicht abgenommen: mit der Freigabe (Zeile entfernen) automatisch EIN in aktiven Projekten. */
+/** Noch nicht abgenommen: bleibt AUS. P22-T382: mit der Freigabe (Zeile entfernen) wird der Schalter NICHT mehr automatisch EIN, er muss zusaetzlich in STANDARD_EIN_AKTIVE_PROJEKTE stehen. */
 export const NICHT_FREIGEGEBEN: readonly string[] = ['teilprojekt_auszug', 'ignore_nachlesen', 'anmelde_modell', 'inbox_empfaenger_pruefen', 'spawn_ort_ableiten', 'agentenverwaltung_stand', 'aufruf_hilfen', 'kontingent_unbegrenzt', 'api_runtime_koordinatoren', 'visum_nachrichten', 'api_laufwahl_robust', 'sse_gemeinsamer_listen', 'zustellung_verlauf_beleg', 'modellwechsel_ablehnung_audit', 'lauf_ende_bei_wrapper_ende', 'modellwechsel_rezept_erzeugen', 'schalter_identitaet', 'profil_antwortanpassung', 'kontextprofil_bruecke',
   'tool_liste_je_verbindung', 'tool_ausgabe_seiten', 'api_tool_ausgabe', SCHALTER_STANDARD_FUNKTION];
+/**
+ * P22-T382 Schritt 1+2 (Koordinator 14.12.2026, Positivliste statt Ausnahmeliste): NUR diese Funktionen sind in aktiven Projekten ohne Zeile
+ * Standard EIN (Mechanik schalter_standard_aktive_projekte). Ein neuer Schalter ist ohne Eintrag hier automatisch AUS.
+ * PFLICHT fuer Plaene mit neuen Schaltern, die ohne Zeile in aktiven Projekten EIN sein sollen: Name HIER UND in T382_VORHER_EIN
+ * (packages/core/tests/schalter-standard-p22-t311.test.mjs) eintragen; sonst ist der Konsistenztest rot bzw. der Schalter AUS.
+ * Jede Funktion aus PROFIL_PRODUKT_FUNKTIONEN braucht eine dieser Einordnungen: Positivliste, STANDARD_AKTIVE_PROJEKTE_AUSNAHMEN, NICHT_FREIGEGEBEN,
+ * STANDARD_EIN, reverse_* oder die Mechanik selbst (Test P22-T382 Schritt 3).
+ * Inhalt = der am 14.12.2026 (Stand live t341, thought f6a21ba5) wirksame Katalogstand 'standard_aktive_projekte' ohne die sieben Ausnahmen
+ * aus Plan 39050; keine Verhaltensaenderung. Eintraege mit globaler Zeile sind enthalten, damit der Katalog unveraendert bleibt (die Zeile gewinnt ohnehin).
+ */
+export const STANDARD_EIN_AKTIVE_PROJEKTE: readonly string[] = [
+  'team_ausweis_zeigen', 'agentennetzwerk', 'netzwerk_datengrundlage', 'profilverwaltung', 'typkatalog', 'task_bindung', 'agenten_ausweis', 'mehrprojekt',
+  'hex_lesen', 'hex_adressen', 'hex_formate', 'hex_entschluesseln', 'tool_beschreibungen_kurz', 'fall_skill_hinweis', 'tool_antworten_schlank', 'claude_tool_regeln',
+  'fall_skill_faelle', 'shell_fremde_ergebnisse', 'verbrauch', 'runtime_ueberwachung', 'user_inbox', 'zeilen_anmerkungen', 'hauptagent_cli_modelle', 'runtime_status_stabil',
+  'verlauf_token_zaehlung', 'verlauf_alle_richtungen', 'main_korridor', 'verlauf_uebergabe', 'main_warteschlange', 'agenten_entfernung', 'spezialisten_container',
+  'agent_anmeldungen', 'db_lesen', 'ausweis_channels', 'kontingent_delegiert', 'plattform_agent_chat', 'koordinator_mehrfenster', 'artefakt_dateien', 'tool_antwort_ueberlauf',
+  'log_strom', 'main_agentenverwaltung', 'koordinator_heartbeat', 'agent_start_ort', 'runtime_agenten_uebersicht', 'runtime_agenten_steuerung', 'plattform_agent_modellwechsel',
+  'main_turn_wake_frist', 'ausweis_zielmodell', 'modell_lauf_bindung', 'wake_echter_absender', 'wake_antwort_identitaet', 'runtime_agenten_panel_neu', 'verlauf_tool_karten',
+  'wrapper_status_ursache', 'agent_chat_einheitlich', 'agent_kennung_werbung', 'regeln_mit_inhalt', 'regel_anlass_pflicht', 'task_bindung_loesen_bei_done', 'artefakt_bewertung',
+  'artefakt_vorlagen', 'artefakt_vorlagen_live', 'artefakt_ausweis_zeigen', 'artefakt_verweise', 'artefakt_skripte', 'verlauf_einbetten', 'verlauf_suche', 'chat_zitate',
+  'agent_aktuelle_task', 'agent_lauf_herkunft', 'agent_umbenennung', 'anbindungen_seite', 'anbindungen_container_ansicht', 'anbindungen_abgleich', 'anbindungen_budget',
+  'wiederkehr_plaene', 'speicher_aehnlichkeit', 'speicher_aehnlichkeit_pruefen', 'task_pins', 'api_agenten_auswahl', 'api_verlauf_hauptverlauf', 'web_ui_neue_oberflaeche',
+  'seitenleiste_projekt_tasks', 'web_ui_arbeitsbereich', 'web_ui_channel_suche', 'web_ui_agententeam_suche', 'web_ui_agentfenster', 'web_ui_agentfenster_alle',
+  'web_ui_netzwerk_details', 'web_ui_live_artefakte', 'editor_modul', 'editor_plan_strom', 'editor_syntax', 'editor_plan_leinwand', 'netzwerk_visum_sonnen', 'datei_vertrag',
+  'uebersicht_netzwerk', 'warteschlangen_stau', 'warteschlangen_altbestand', 'asset_publish_recovery', 'shell_ausgabe_voll', 'zwangs_pin', 'schalter_setzen_ohne_ausweis',
+  'embedding_knoten_auftrag', 'pruefknoten', 'pruefcontainer_server_aus', 'runtime_server_aus', 'workspace_server_aus', 'pruefknoten_quellen_cache',
+];
 export interface SchalterKatalogEintrag { funktion: string; freigegeben: boolean; standard_aktive_projekte: boolean; ausnahme_grund: string | null }
 /** P22-T311 Katalogfeld je Schalter: freigegeben + Standard in aktiven Projekten. reverse_* bleiben wie sie sind (global). */
 export function schalterKatalogEintrag(funktion: string): SchalterKatalogEintrag {
@@ -857,7 +884,7 @@ export function schalterKatalogEintrag(funktion: string): SchalterKatalogEintrag
   const ausnahme = funktion === SCHALTER_STANDARD_FUNKTION ? 'Mechanik selbst, nur ausdruecklich'
     : STANDARD_AKTIVE_PROJEKTE_AUSNAHMEN[funktion] ?? (funktion.startsWith('reverse_') ? 'globaler Reverse-Schalter bleibt wie er ist' : null);
   const freigegeben = !NICHT_FREIGEGEBEN.includes(funktion);
-  return { funktion, freigegeben, standard_aktive_projekte: freigegeben && ausnahme === null && !STANDARD_EIN.includes(funktion as ProfilProduktFunktion), ausnahme_grund: ausnahme };
+  return { funktion, freigegeben, standard_aktive_projekte: freigegeben && ausnahme === null && !STANDARD_EIN.includes(funktion as ProfilProduktFunktion) && STANDARD_EIN_AKTIVE_PROJEKTE.includes(funktion), ausnahme_grund: ausnahme };
 }
 export function schalterKatalog(): SchalterKatalogEintrag[] {
   return (PROFIL_PRODUKT_FUNKTIONEN as readonly string[]).map(schalterKatalogEintrag);

@@ -83,6 +83,39 @@ try {
   const T382_AUSNAHMEN = ['embedding_knoten_direkt', 'antwort_zusatz_frist', 'work_jobs_beenden', 'runtime_knoten', 'anbindungen_waechter', 'wechsel_uebergabe_agent', 'cli_katalog'];
   ok(T382_AUSNAHMEN.every(f => S.PROFIL_PRODUKT_FUNKTIONEN.includes(f) && !k(f).standard_aktive_projekte && typeof k(f).ausnahme_grund === 'string' && k(f).ausnahme_grund.length > 5),
     'P22-T382 A sieben Schalter sind Ausnahme mit Grund (nur ausdruecklich)', T382_AUSNAHMEN.map(k));
+  // P22-T382 Schritt 1+2: Positivliste. VORHER = wirksamer Katalogstand live t341 vom 14.12.2026 (thought f6a21ba5, 195 Eintraege, Koordinator) ohne die sieben aus Plan 39050.
+  // Der Katalog 'Standard EIN in aktiven Projekten' muss GENAU diese Menge sein (keine Verhaltensaenderung); ein neuer Schalter ohne Eintrag ist AUS.
+  const T382_VORHER_EIN = ['team_ausweis_zeigen', 'agentennetzwerk', 'netzwerk_datengrundlage', 'profilverwaltung', 'typkatalog', 'task_bindung', 'agenten_ausweis', 'mehrprojekt',
+    'hex_lesen', 'hex_adressen', 'hex_formate', 'hex_entschluesseln', 'tool_beschreibungen_kurz', 'fall_skill_hinweis', 'tool_antworten_schlank', 'claude_tool_regeln',
+    'fall_skill_faelle', 'shell_fremde_ergebnisse', 'verbrauch', 'runtime_ueberwachung', 'user_inbox', 'zeilen_anmerkungen', 'hauptagent_cli_modelle', 'runtime_status_stabil',
+    'verlauf_token_zaehlung', 'verlauf_alle_richtungen', 'main_korridor', 'verlauf_uebergabe', 'main_warteschlange', 'agenten_entfernung', 'spezialisten_container',
+    'agent_anmeldungen', 'db_lesen', 'ausweis_channels', 'kontingent_delegiert', 'plattform_agent_chat', 'koordinator_mehrfenster', 'artefakt_dateien', 'tool_antwort_ueberlauf',
+    'log_strom', 'main_agentenverwaltung', 'koordinator_heartbeat', 'agent_start_ort', 'runtime_agenten_uebersicht', 'runtime_agenten_steuerung', 'plattform_agent_modellwechsel',
+    'main_turn_wake_frist', 'ausweis_zielmodell', 'modell_lauf_bindung', 'wake_echter_absender', 'wake_antwort_identitaet', 'runtime_agenten_panel_neu', 'verlauf_tool_karten',
+    'wrapper_status_ursache', 'agent_chat_einheitlich', 'agent_kennung_werbung', 'regeln_mit_inhalt', 'regel_anlass_pflicht', 'task_bindung_loesen_bei_done', 'artefakt_bewertung',
+    'artefakt_vorlagen', 'artefakt_vorlagen_live', 'artefakt_ausweis_zeigen', 'artefakt_verweise', 'artefakt_skripte', 'verlauf_einbetten', 'verlauf_suche', 'chat_zitate',
+    'agent_aktuelle_task', 'agent_lauf_herkunft', 'agent_umbenennung', 'anbindungen_seite', 'anbindungen_container_ansicht', 'anbindungen_abgleich', 'anbindungen_budget',
+    'wiederkehr_plaene', 'speicher_aehnlichkeit', 'speicher_aehnlichkeit_pruefen', 'task_pins', 'api_agenten_auswahl', 'api_verlauf_hauptverlauf', 'web_ui_neue_oberflaeche',
+    'seitenleiste_projekt_tasks', 'web_ui_arbeitsbereich', 'web_ui_channel_suche', 'web_ui_agententeam_suche', 'web_ui_agentfenster', 'web_ui_agentfenster_alle',
+    'web_ui_netzwerk_details', 'web_ui_live_artefakte', 'editor_modul', 'editor_plan_strom', 'editor_syntax', 'editor_plan_leinwand', 'netzwerk_visum_sonnen', 'datei_vertrag',
+    'uebersicht_netzwerk', 'warteschlangen_stau', 'warteschlangen_altbestand', 'asset_publish_recovery', 'shell_ausgabe_voll', 'zwangs_pin', 'schalter_setzen_ohne_ausweis',
+    'embedding_knoten_auftrag', 'pruefknoten', 'pruefcontainer_server_aus', 'runtime_server_aus', 'workspace_server_aus', 'pruefknoten_quellen_cache'];
+  const T382_WIRKSAM = S.schalterKatalog().filter(e => e.standard_aktive_projekte).map(e => e.funktion).sort();
+  ok(JSON.stringify(T382_WIRKSAM) === JSON.stringify([...T382_VORHER_EIN].sort()), 'P22-T382 A Katalog Standard EIN == Stand vor der Umstellung (Positivliste, keine Verhaltensaenderung)',
+    {nur_wirksam: T382_WIRKSAM.filter(f => !T382_VORHER_EIN.includes(f)), nur_vorher: T382_VORHER_EIN.filter(f => !T382_WIRKSAM.includes(f))});
+  ok(new Set(T382_VORHER_EIN).size === T382_VORHER_EIN.length && T382_VORHER_EIN.every(f => S.PROFIL_PRODUKT_FUNKTIONEN.includes(f)), 'P22-T382 A Positivliste ohne Doppelte, jede Funktion ist ein Produkt-Schalter');
+  ok(k('t382_neue_funktion_ohne_eintrag').freigegeben && !k('t382_neue_funktion_ohne_eintrag').standard_aktive_projekte, 'P22-T382 A neue Funktion ohne Eintrag in der Positivliste ist AUS');
+  // P22-T382 Schritt 3 (Konsistenz): jede Produkt-Funktion hat eine ausdrueckliche Einordnung; die Positivliste ueberschneidet sich mit keiner Gegenklasse.
+  // Eine neue Funktion ohne Eintrag macht diesen Test rot (verhindert die stille Standard-Wirkung wie bei den sieben aus Plan 39050 und blender_bruecke).
+  const T382_KLASSEN = f => [
+    ['AUSNAHME', S.STANDARD_AKTIVE_PROJEKTE_AUSNAHMEN[f] !== undefined], ['NICHT_FREIGEGEBEN', S.NICHT_FREIGEGEBEN.includes(f)],
+    ['STANDARD_EIN', S.STANDARD_EIN.includes(f)], ['REVERSE', f.startsWith('reverse_')], ['MECHANIK', f === S.SCHALTER_STANDARD_FUNKTION],
+    ['POSITIVLISTE', S.STANDARD_EIN_AKTIVE_PROJEKTE.includes(f)],
+  ].filter(([, drin]) => drin).map(([name]) => name);
+  const T382_OHNE_KLASSE = S.PROFIL_PRODUKT_FUNKTIONEN.filter(f => T382_KLASSEN(f).length === 0);
+  ok(T382_OHNE_KLASSE.length === 0, 'P22-T382 A Konsistenz: jede Produkt-Funktion ist eingeordnet (Positivliste, Ausnahme, nicht freigegeben, Standard EIN, reverse_*, Mechanik)', T382_OHNE_KLASSE);
+  const T382_UEBERSCHNEIDUNG = S.STANDARD_EIN_AKTIVE_PROJEKTE.filter(f => T382_KLASSEN(f).some(n => n !== 'POSITIVLISTE'));
+  ok(T382_UEBERSCHNEIDUNG.length === 0, 'P22-T382 A Konsistenz: Positivliste ohne Ueberschneidung mit Ausnahme/nicht freigegeben/Standard EIN/reverse_*/Mechanik', T382_UEBERSCHNEIDUNG.map(f => [f, T382_KLASSEN(f)]));
   ok(S.schalterKatalog().length === S.PROFIL_PRODUKT_FUNKTIONEN.length, 'P22-T311 A schalterKatalog deckt alle Produkt-Schalter ab');
 
   // B Mechanik AUS = Bestand
