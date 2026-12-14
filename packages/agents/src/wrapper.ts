@@ -30,7 +30,7 @@ import { ProcessManager } from './process.js'
 import { CacheStreamBeobachter, type CacheStreamMeldung } from './cache-waechter-stream.js'
 import { starteCacheModBruecke } from './cache-waechter-mod-bruecke.js'
 import { uebernimmFrischenRuntimeModStand } from './runtime-mod-stand-frisch.js'
-import { runtimeModStartStand } from '@synapse/core'
+import { runtimeModStartStand, providerHatRuntimeMods } from '@synapse/core'
 import { dirname } from 'node:path'
 import { readStatus, updateSpecialist } from './status.js'
 import { erzeugeTransport } from './transport/index.js'
@@ -110,7 +110,7 @@ const CACHE_WAECHTER_START = process.env.SYNAPSE_CACHE_WAECHTER_START === '1'
 const cacheModStart = (): boolean => process.env.SYNAPSE_RUNTIME_MOD_POLICY === '1' && runtimeModStartStand(process.env).aktiv
 function neuerCacheStream(): CacheStreamBeobachter | null {
   return (CACHE_WAECHTER_START || cacheModStart())
-    && process.env.SYNAPSE_CLI_RECHTE === 'container' && resolveModel(AGENT_MODEL)?.provider === 'anthropic'
+    && process.env.SYNAPSE_CLI_RECHTE === 'container' && providerHatRuntimeMods(resolveModel(AGENT_MODEL)?.provider)
     && process.env.SYNAPSE_AGENT_IDENTITY_ID && process.env.SYNAPSE_AGENT_TOKEN
     ? new CacheStreamBeobachter(process.env.SYNAPSE_AGENT_IDENTITY_ID, process.env.SYNAPSE_AGENT_TOKEN) : null
 }
@@ -916,6 +916,9 @@ function startSocketServer(): Promise<void> {
  */
 async function aktualisiereRuntimeModStand(): Promise<void> {
   const lese = transport.leseCacheModFreigabe ? () => transport.leseCacheModFreigabe!() : undefined
+  // Befund t107 (14.12.): Mods und /cache-waechter gibt es nur fuer Claude-Wrapper (Route prueft provider 'anthropic' -> sonst 403,
+  // im Log faelschlich als 'TOKEN ABGELEHNT'). Andere Provider (antigravity, codex) lesen den Stand nicht.
+  if (!providerHatRuntimeMods(resolveModel(AGENT_MODEL)?.provider)) return
   await uebernimmFrischenRuntimeModStand({ env: process.env, apiTransport: transport.art === 'api', lese, log: s => log('%s', s) })
   if (!cacheStream) cacheStream = neuerCacheStream()
 }

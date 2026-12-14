@@ -38,7 +38,7 @@
 import { FastifyInstance } from 'fastify';
 import { registriereAgentTransportKontext } from '../services/agent-transport-kontext.js';
 import { aktuelleAgentIdentityId, aktuellerAgentAufruf, aktuellerAgentPrincipal, loeseRuntimeDaemonZugang,
-  cacheWaechterSchalter, meldeCacheWaechter, normalisiereCacheMessung, CacheWaechterFehler, leseRuntimeSynapseMods, leseCliKontingentSchalter, normalisiereModKontingent, speichereModKontingent } from '@synapse/core';
+  cacheWaechterSchalter, meldeCacheWaechter, normalisiereCacheMessung, CacheWaechterFehler, leseRuntimeSynapseMods, leseCliKontingentSchalter, normalisiereModKontingent, speichereModKontingent, PROVIDER_MIT_RUNTIME_MODS } from '@synapse/core';
 import { validateToken } from '../services/auth.js';
 import {
   getPool,
@@ -268,8 +268,8 @@ export async function wrapperBridgeRoutes(fastify: FastifyInstance): Promise<voi
        JOIN LATERAL (SELECT claimed_by,args FROM specialist_jobs
          WHERE target_identity_id=w.identity_id AND project=w.project AND action='spawn'
            AND status IN ('running','done') ORDER BY created_at DESC LIMIT 1) j ON true
-       WHERE w.identity_id::text=$1 AND w.project=$2 AND w.status IN ('running','idle') AND w.provider='anthropic'`,
-      [p.identity_id,p.project])).rows[0];
+       WHERE w.identity_id::text=$1 AND w.project=$2 AND w.status IN ('running','idle') AND w.provider = ANY($3::text[])`,
+      [p.identity_id,p.project,[...PROVIDER_MIT_RUNTIME_MODS]])).rows[0];
     if (!w || w.ziel !== bindung.runtime || !Number.isSafeInteger(w.wrapper_pid) || !w.daemon_id?.startsWith('daemon-'+bindung.host+'-')
       || !/^\d+$/.test(w.daemon_id.slice(('daemon-'+bindung.host+'-').length))) throw new CacheWaechterFehler('cache_wrapper_nicht_gebunden');
     return {p,w,bindung};

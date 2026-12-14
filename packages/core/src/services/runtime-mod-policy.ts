@@ -2,6 +2,16 @@
 import { claudeToolAusgabe } from './runtime-tool-ausgabe-regeln.js';
 import type { RuntimeModStand } from './runtime-synapse-mods.js';
 export const RUNTIME_MOD_PLUGIN = 'synapse-inbox@synapse-runtime';
+/**
+ * User 14.12.2026 (erweiterbar fuer weitere CLIs im Container): Provider, deren CLI die Synapse-Runtime-Mods und den
+ * Cache-Waechter (/cache-waechter) unterstuetzt. Eine neue CLI mit Mod-Unterstuetzung wird NUR hier ergaenzt; Wrapper
+ * (Mod-Stand lesen) und Server-Route (Wrapper-Bindung) lesen beide diese Liste. Andere Provider (z. B. antigravity) fragen
+ * nicht an und werden nicht abgewiesen-geloggt (Befund t107: 403 'TOKEN ABGELEHNT').
+ */
+export const PROVIDER_MIT_RUNTIME_MODS: readonly string[] = ['anthropic'];
+export function providerHatRuntimeMods(provider: string | null | undefined): boolean {
+  return !!provider && PROVIDER_MIT_RUNTIME_MODS.includes(provider);
+}
 export function runtimeModStartStand(env: NodeJS.ProcessEnv, jetzt = Date.now()): RuntimeModStand {
   const aus: RuntimeModStand = { aktiv: false, quelle: 'standard', bis: null, letzter_fehler: null,
     produkt: { aktiv: false, quelle: 'standard', letzter_fehler: null } };
