@@ -157,7 +157,7 @@ const ABFRAGEN: Record<ZustellWeg, { max: string; neu: (modus: ZustellOptionen['
     max: 'SELECT COALESCE(MAX(id),0)::bigint AS m FROM chat_messages WHERE recipient_identity_id=$1',
     neu: () => `SELECT c.id, c.sender_id AS agent_id, c.sender_identity_id AS identity_id, s.rolle, c.project, c.content AS inhalt,
         c.timestamp AS gesendet FROM chat_messages c LEFT JOIN agent_identitaeten s ON s.id=c.sender_identity_id
-       WHERE c.recipient_identity_id=$1 AND c.id>$2 ORDER BY c.id LIMIT ${JE_WEG}`,
+       WHERE c.recipient_identity_id=$1 AND c.id>$2 AND c.timestamp >= NOW() - interval '${CHAT_CHANNEL_MAX_ALTER}' ORDER BY c.id LIMIT ${JE_WEG}`,
   },
   event: {
     max: 'SELECT COALESCE(MAX(id),0)::bigint AS m FROM agent_events WHERE target_identity_id=$1',
@@ -180,11 +180,14 @@ const ABFRAGEN: Record<ZustellWeg, { max: string; neu: (modus: ZustellOptionen['
        FROM specialist_channel_messages m JOIN specialist_channels c ON c.id=m.channel_id
        JOIN agent_identitaet_channel_mitglieder k ON k.channel_id=m.channel_id AND k.identity_id=$1
        LEFT JOIN agent_identitaeten s ON s.id=m.sender_identity_id
-       WHERE m.id>$2 AND m.created_at >= k.joined_at AND m.sender_identity_id IS DISTINCT FROM $1
+       WHERE m.id>$2 AND m.created_at >= k.joined_at AND m.created_at >= NOW() - interval '${CHAT_CHANNEL_MAX_ALTER}' AND m.sender_identity_id IS DISTINCT FROM $1
          ${adressiert ? 'AND m.content ~* $3' : modus === 'erwaehnung' ? `AND m.content ILIKE '%@${HAUPTAGENT_AGENT_ID}%'` : ''}
        ORDER BY m.id LIMIT ${JE_WEG}`,
   },
 };
+
+/** Hoechstalter fuer nachgeholte chat/channel-Zustellungen (Fix Nachrichtenflut 14.12.2026). Fester SQL-Ausdruck, keine Eingabe. */
+export const CHAT_CHANNEL_MAX_ALTER = '24 hours';
 
 /**
  * P22-T113 Abnahme R4: verlustfreie Erstuebernahme fuer Nicht-Main-Identitaeten. inbox (unverarbeitet) und event (ohne ACK)
@@ -223,10 +226,25 @@ export async function raeumeChannelVorBeitritt(identityId: string): Promise<numb
   return r.rowCount ?? 0;
 }
 
+/**
+ * Fix Nachrichtenflut (User-Befund 14.12.2026, koordinator-test-t107): chat/channel haben keinen Erledigt-Stand. Ein wochenlang
+ * ungenutzter Wasserstand (Agent lief als API-Lauf ohne diese Zustellung) holte beim naechsten Container-Start 524 Channel-Nachrichten
+ * seit dem 9.11. einzeln nach. Offene chat/channel-Zustellungen aelter als CHAT_CHANNEL_MAX_ALTER werden nicht mehr zugestellt
+ * (status 'fehler', letzter_grund 'zu_alt'; nichts geloescht). Aeltere liest der Agent selbst (channel feed / chat get).
+ */
+export async function raeumeChatChannelZuAlt(identityId: string): Promise<number> {
+  const r = await getPool().query(
+    `UPDATE agent_zustellungen SET status='fehler', letzter_grund='zu_alt'
+      WHERE identity_id=$1 AND weg IN ('channel','chat') AND status='pending'
+        AND COALESCE((zustellung->>'gesendet_am')::timestamptz, erstellt_am) < NOW() - interval '${CHAT_CHANNEL_MAX_ALTER}'`, [identityId]);
+  return r.rowCount ?? 0;
+}
+
 /** Neue Nachrichten an die Identitaet in den Ledger uebernehmen. Rueckgabe: neu aufgenommene Zustellungen. */
 export async function sammleZustellungen(identityId: string, opt: ZustellOptionen = leseZustellOptionen(), empfaengerAgentId: string = HAUPTAGENT_AGENT_ID, verlustfrei = false): Promise<number> {
   let neu = 0;
   await raeumeChannelVorBeitritt(identityId);
+  await raeumeChatChannelZuAlt(identityId);
   for (const weg of ZUSTELL_WEGE) {
     const bis = await wasserstand(identityId, weg, verlustfrei);
     const adressiert = opt.nur_adressiert === true;
@@ -360,6 +378,13 @@ export async function fuehreIdentitaetsZustellungAus(o: {
   const opt = o.optionen ?? leseZustellOptionen();
   const erg: ZustellErgebnis = { gesammelt: 0, zugestellt: 0, verschoben: 0, fehler: 0 };
   erg.gesammelt = await sammleZustellungen(o.identity_id, opt, o.agent_id, true);
+  // User 14.12.2026: Channel-Nachrichten wecken den Agenten NICHT einzeln. Nur wer ihn mit @Name anspricht, bekommt einen eigenen Turn;
+  // alle anderen sieht er ueber die Hinweise in seinen Werkzeug-Antworten (bzw. channel feed). Nicht adressierte offene Channel-
+  // Zustellungen -> 'ausgeblendet' (nichts geloescht, gleicher Status wie P22-T223).
+  await getPool().query(
+    `UPDATE agent_zustellungen SET status='ausgeblendet', letzter_grund='channel_nicht_adressiert (kommt ueber Werkzeug-Hinweise)'
+      WHERE identity_id=$1 AND weg='channel' AND status='pending' AND NOT (zustellung->>'inhalt' ~* $2)`,
+    [o.identity_id, erwaehnungsMuster(o.agent_id)]);
   const mitQuittung = await inboxQuittungAktiv(o.project);
   const belegAn = await verlaufBelegAktiv(o.project);
   const faellig = await getPool().query<{ id: string; zustellung: Zustellung; versuche: number; erstellt_am: Date }>(
