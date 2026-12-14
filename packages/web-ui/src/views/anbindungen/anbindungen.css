@@ -67,6 +67,8 @@
 /* P29-T27: Modell-Chips der Antigravity-Zeile, nur Anzeige (kein Klick, keine Freigabe); Theme-Variablen, hell und dunkel. */
 .anbindungen-page .an-chip-lesen{display:flex;align-items:center;height:26px;padding:0 9px;border:1px solid var(--border);background:var(--soft);color:var(--muted);font-size:11px;cursor:default}
 .anbindungen-page .an-chips>small{flex:1 0 100%}
+/* P29-T26 Layout: die Antigravity-Zeile hat keinen Freigabe-Schalter; der unsichtbare Platzhalter (Klasse switch, gleiche Breite wie der echte Schalter) haelt die rechte Spalte bei Claude, Codex und Antigravity buendig. */
+.anbindungen-page .an-schalter-platz{visibility:hidden}
 .anbindungen-page .an-kosten span{color:var(--muted);font-size:11px}
 .anbindungen-page .an-kosten b{color:var(--text)}
 /* P29-T23: Wochenlimit je CLI-Zeile. Mono, 1px-Hairline-Balken, nur Theme-Variablen (hell und dunkel); Fuellung Akzent, ab 80 % Warnton, ab 95 % Fehlerton. */

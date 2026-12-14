@@ -246,7 +246,7 @@ export function AnbindungenView({ project }: { project?: string }) {
           <small>{agyModelleHinweis(agyModelle, alterText)}</small>
         </div>
         <div className="an-kosten"><span>Im Abo</span><small>keine Einzelabrechnung</small><KontingentWochen k={kontingent} runtime="agy" /></div>
-        <span />
+        <span className="switch an-schalter-platz" aria-hidden="true" />
       </div>}
     </div>
     <div className="an-abschnitt"><div><h2>APIs</h2><p>Anbieter mit Schlüssel. Sie laufen über die Synapse-API.</p></div><button type="button" className="secondary-action" onClick={() => setDialog({ art: 'api' })}>+ API hinzufügen</button></div>
