@@ -347,7 +347,7 @@ export async function anbindungenRoutes(fastify: FastifyInstance, deps: Anbindun
           .then((r) => r.rows[0]?.n ?? 0).catch(() => null);
         const knoten = ort?.ort === 'knoten';
         return {
-          art: 'cli' as const, runtime: rt, name: d.label, ort: knoten ? 'knoten' : 'server', rechner: knoten ? ort?.knoten_id ?? null : 'server',
+          art: 'cli' as const, runtime: rt, name: d.label, container_name: s?.container.name ?? null, ort: knoten ? 'knoten' : 'server', rechner: knoten ? ort?.knoten_id ?? null : 'server',
           status: s?.container.status ?? 'not_created', image: s?.image ?? null, gestartet_am: gestartet,
           laufzeit_s: gestartet ? Math.max(0, Math.round((Date.now() - Date.parse(gestartet)) / 1000)) : null,
           ram_bytes: ram, ram_grenze_bytes: ramGrenze, messung_grund: messGrund, agenten,

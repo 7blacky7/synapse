@@ -112,6 +112,29 @@ export function kontingentAnsicht(k: KontingentAntwort | null | undefined, runti
 }
 
 /**
+ * P29-T23: Wochenlimit einer CLI fuer die CLI-Zeile auf der Seite Anbindungen ('Woche 44 %', schmaler Balken, Reset). Dieselben Werte und Regeln wie
+ * kontingentAnsicht (nur gemessener oder veralteter Stand, nichts geschaetzt): das kuerzeste Fenster ab 7 Tagen; ohne solches Fenster, bei unbekanntem Stand,
+ * Schalter AUS oder fehlendem Feld = null (nichts sichtbar).
+ */
+export interface KontingentWocheAnsicht { label: 'Woche'; prozent: number; prozentText: string; ton: KontingentTon; resetText: string | null; ariaText: string; meta: string }
+const WOCHE_MINUTEN = 7 * 24 * 60;
+export function kontingentWoche(k: KontingentAntwort | null | undefined, runtime: KontingentRuntime, jetzt: number = Date.now()): KontingentWocheAnsicht | null {
+  if (!k || k.status !== 'aktiv') return null;
+  const e = k[runtime];
+  if (!e || (e.status !== 'gemessen' && e.status !== 'veraltet')) return null;
+  const f = e.fenster.filter((x) => x.fenster_minuten >= WOCHE_MINUTEN).sort((a, b) => a.fenster_minuten - b.fenster_minuten)[0];
+  if (!f) return null;
+  const basis = fensterTon(f);
+  const veraltet = e.status === 'veraltet';
+  return {
+    label: 'Woche', prozent: f.prozent, prozentText: prozentText(f.prozent), ton: veraltet && basis !== 'fehler' ? 'warn' : basis,
+    resetText: f.reset_am ? (f.abgelaufen ? 'inzwischen zurückgesetzt' : 'Reset ' + resetKurz(f.reset_am, jetzt)) : null,
+    ariaText: 'Woche: ' + prozentText(f.prozent) + ' verbraucht',
+    meta: anbieterName[runtime] + ' · Stand ' + alterText(e.gemessen_am, jetzt) + (veraltet ? ' · veraltet' : ''),
+  };
+}
+
+/**
  * Debug-Hinweis NUR dort, wo die Anzeige sonst unsichtbar bleibt: Schalter AUS (fuer das Projekt der Anfrage) oder Feld fehlt (aelterer Server).
  * Bei AN steht der Stand schon unter der Codex-Zeile (kontingentDebugText), dann leer. `projekt` = Projekt, mit dem die Route den Schalter las.
  */

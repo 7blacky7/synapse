@@ -6,6 +6,8 @@ export interface AnbindungContainer {
   art: 'cli' | 'api'; runtime: string | null; name: string; ort: string; rechner: string | null; status: string; image: string | null;
   gestartet_am: string | null; laufzeit_s: number | null; ram_bytes: number | null; ram_grenze_bytes: number | null; messung_grund: string | null;
   agenten: number | null; clis: Array<{ runtime: string; name: string; anmeldung: string; version: string | null }>; aktionen: string[];
+  /** P29-T22: Name des Docker-Containers (fehlt bei aelteren Servern). Runtimes mit gleichem Namen teilen sich EINEN Container. */
+  container_name?: string | null;
 }
 export interface AnbindungModell {
   modell: string; name: string; kontext: number | null; preis_ein: number | null; preis_aus: number | null;
@@ -44,6 +46,40 @@ export const startartText = (c: AnbindungContainer): string =>
 
 /** Ein CLI-Container, der noch nie eingerichtet wurde, ist kein Container. */
 export const eingerichtet = (c: AnbindungContainer): boolean => c.art === 'api' || c.status !== 'not_created';
+
+/**
+ * P29-T22: Eine Karte = ein physischer Container. Die Seite bekommt je CLI-Runtime einen Eintrag; Runtimes im selben Container (gleicher Ort,
+ * Rechner und container_name, z. B. synapse-runtime-cli) werden zu EINER Karte mit den CLIs als Zeilen. Ohne container_name (aelterer Server),
+ * die API-Karte und Einzelcontainer bleiben unveraendert. Eingabe wird nicht veraendert.
+ */
+export interface AnbindungKarte extends AnbindungContainer { runtimes: string[]; geteilt: boolean }
+export function gruppiereKarten(container: AnbindungContainer[]): AnbindungKarte[] {
+  const karten: AnbindungKarte[] = [];
+  const nachSchluessel = new Map<string, AnbindungKarte>();
+  for (const c of container) {
+    const schluessel = c.art === 'cli' && c.container_name ? [c.ort, c.rechner ?? '', c.container_name].join('|') : null;
+    const karte = schluessel ? nachSchluessel.get(schluessel) : undefined;
+    if (!karte) {
+      const neu: AnbindungKarte = { ...c, clis: [...c.clis], aktionen: [...c.aktionen], runtimes: c.runtime ? [c.runtime] : [], geteilt: false };
+      karten.push(neu);
+      if (schluessel) nachSchluessel.set(schluessel, neu);
+      continue;
+    }
+    karte.geteilt = true;
+    karte.name = c.container_name ?? karte.name;
+    if (c.runtime && !karte.runtimes.includes(c.runtime)) karte.runtimes.push(c.runtime);
+    for (const cli of c.clis) if (!karte.clis.some((x) => x.runtime === cli.runtime)) karte.clis.push(cli);
+    for (const a of c.aktionen) if (!karte.aktionen.includes(a)) karte.aktionen.push(a);
+    karte.agenten = karte.agenten === null && c.agenten === null ? null : (karte.agenten ?? 0) + (c.agenten ?? 0);
+    karte.image = karte.image ?? c.image;
+    karte.gestartet_am = karte.gestartet_am ?? c.gestartet_am;
+    karte.laufzeit_s = karte.laufzeit_s ?? c.laufzeit_s;
+    karte.ram_bytes = karte.ram_bytes ?? c.ram_bytes;
+    karte.ram_grenze_bytes = karte.ram_grenze_bytes ?? c.ram_grenze_bytes;
+    karte.messung_grund = karte.messung_grund ?? c.messung_grund;
+  }
+  return karten;
+}
 
 export function usdText(n: number | null): string {
   return n === null ? '–' : n.toLocaleString('de-DE', { minimumFractionDigits: n > 0 && n < 1 ? 2 : 0, maximumFractionDigits: 2 }) + ' $';
@@ -140,7 +176,7 @@ export function budgetEingabe(text: string): number | null | undefined {
 export const chipAn = (m: AnbindungModell, wirksam: boolean): boolean => (wirksam ? m.frei : m.eintrag ?? m.frei);
 
 export function kennzahlen(container: AnbindungContainer[], anbieter: AnbindungAnbieter[]) {
-  const da = container.filter(eingerichtet);
+  const da = gruppiereKarten(container.filter(eingerichtet));
   return {
     container: da.length,
     laufen: da.filter((c) => c.status === 'running').length,

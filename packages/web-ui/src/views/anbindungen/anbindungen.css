@@ -66,6 +66,16 @@
 .anbindungen-page .an-chip:hover:not(:disabled){border-color:var(--accent)}
 .anbindungen-page .an-kosten span{color:var(--muted);font-size:11px}
 .anbindungen-page .an-kosten b{color:var(--text)}
+/* P29-T23: Wochenlimit je CLI-Zeile. Mono, 1px-Hairline-Balken, nur Theme-Variablen (hell und dunkel); Fuellung Akzent, ab 80 % Warnton, ab 95 % Fehlerton. */
+.anbindungen-page .an-woche{display:grid;gap:4px;margin-top:8px}
+.anbindungen-page .an-woche-kopf{display:flex;align-items:baseline;justify-content:space-between;gap:8px;color:var(--muted);font:700 9px "IBM Plex Mono",monospace;letter-spacing:.08em;text-transform:uppercase}
+.anbindungen-page .an-woche-kopf b{color:var(--text);font-size:11px;letter-spacing:0}
+.anbindungen-page .an-woche-balken{display:block;height:4px;border:1px solid var(--border2);background:var(--strong)}
+.anbindungen-page .an-woche-balken i{display:block;height:100%;background:var(--accent)}
+.anbindungen-page .an-woche[data-ton="warn"] .an-woche-balken i{background:var(--warning)}
+.anbindungen-page .an-woche[data-ton="fehler"] .an-woche-balken i{background:var(--danger)}
+.anbindungen-page .an-woche[data-ton="leer"] .an-woche-balken i{background:var(--faint)}
+.anbindungen-page .an-woche small{margin-top:0;color:var(--faint);font:9px "IBM Plex Mono",monospace}
 .anbindungen-page .an-preise{padding:4px 14px 10px 62px;border:1px solid var(--border);border-top:0;background:var(--soft)}
 .anbindungen-page .an-balken.warnung i,.anbindungen-page .an-balken.kritisch i{background:var(--warning)}
 .anbindungen-page .an-balken.gesperrt i{background:var(--danger)}

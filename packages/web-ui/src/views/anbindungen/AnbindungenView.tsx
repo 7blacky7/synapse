@@ -9,14 +9,16 @@ import { Switch } from '../../components/gemeinsam/Switch';
 import { AgentRuntimeControl } from '../../components/CodexRuntimeControl';
 import { ApiKeyFeld } from '../../components/ApiKeyFeld';
 import type { ApiBudgetStand, ApiKeyStand } from '../../components/api-budget-logik';
-import { ladeAbgleich, ladeApiStand, ladeContainer, ladeKosten, ladeLogs, ladeModelle, sendeApiKey, setzeFreigabe, starteAbgleich, starteNeu, ladeBudgets, setzeBudget, setzeSchwelle } from '../../api/anbindungen';
+import { ladeAbgleich, ladeApiStand, ladeCliContainerZustand, ladeContainer, ladeKosten, ladeLogs, ladeModelle, sendeApiKey, setzeFreigabe, starteAbgleich, starteNeu, ladeBudgets, setzeBudget, setzeSchwelle } from '../../api/anbindungen';
 import {
-  anbieterKosten, anmeldungText, chipAn, dauerText, eingerichtet, kennzahlen, kontextText, rechnerText, speicherAnteil, speicherText,
+  anbieterKosten, anmeldungText, chipAn, dauerText, eingerichtet, gruppiereKarten, kennzahlen, kontextText, rechnerText, speicherAnteil, speicherText,
   startartText, statusText, usdText, abgleichHinweise, guthabenText, schwelleEingabe, aenderungText, zeitText, budgetEingabe, budgetZeileAnbieter, type AbgleichStand, type BudgetStandAnbieter, type AnbindungAnbieter, type AnbindungContainer, type AnbindungModell, type ApiKosten,
 } from './anbindungen-logik';
 import { VeniceKeyFeld } from './VeniceKeyFeld';
 import { CliKatalogAbschnitt } from './CliKatalogAbschnitt';
 import { ContainerDialog } from './ContainerDialog';
+import { KontingentWoche } from './KontingentWoche';
+import type { KontingentAntwort } from './kontingent-logik';
 import { ApiDialog } from './ApiDialog';
 import { ModellListe } from './ModellListe';
 import { PREIS_HINWEIS, preisStatus } from './modell-liste-logik';
@@ -39,6 +41,20 @@ export function AnbindungenView({ project }: { project?: string }) {
   const [dialog, setDialog] = useState<Dialog>(null);
   const [preise, setPreise] = useState<Record<string, boolean>>({});
   const [preiseAlle, setPreiseAlle] = useState<Record<string, boolean>>({});
+  const [kontingent, setKontingent] = useState<KontingentAntwort | null>(null);
+
+  /**
+   * P29-T23: Wochenlimit je CLI aus dem vorhandenen Stand (cli-container-zustand, Feld kontingent, dieselbe Quelle wie die Kontingent-Zeile im Container-Dialog).
+   * Nur lesen, nie mit 'neu' (keine neue Messung): einmal beim Oeffnen und nach dem Schliessen eines Dialogs, nicht im 30-s-Takt der Seite.
+   */
+  const ladeKontingent = useCallback(async () => {
+    if (!project) return;
+    try {
+      const r = await ladeCliContainerZustand(project);
+      setKontingent(r.antwort?.kontingent ?? null);
+    } catch { setKontingent(null); }
+  }, [project]);
+  useEffect(() => { void ladeKontingent(); }, [ladeKontingent]);
 
   const laden = useCallback(async () => {
     try {
@@ -111,7 +127,7 @@ export function AnbindungenView({ project }: { project?: string }) {
   }
 
   const z = kennzahlen(stand.container, stand.anbieter);
-  const container = stand.container.filter(eingerichtet);
+  const container = gruppiereKarten(stand.container.filter(eingerichtet));
   const hatCli = container.some((c) => c.art === 'cli');
   const gruppe = (art: 'cli' | 'api') => stand.anbieter.filter((a) => a.art === art);
 
@@ -133,7 +149,7 @@ export function AnbindungenView({ project }: { project?: string }) {
           {!a.modelle.length && <small>{a.grund_code ? 'Keine Modellliste: ' + a.grund_code.replace(/_/g, ' ') + '.' : 'Keine Modelle.'}</small>}
         </div>
         <div className="an-kosten">
-          {a.art === 'cli' ? <><span>Im Abo</span><small>keine Einzelabrechnung</small></>
+          {a.art === 'cli' ? <><span>Im Abo</span><small>keine Einzelabrechnung</small>{(a.id === 'claude' || a.id === 'codex') && <KontingentWoche k={kontingent} runtime={a.id} />}</>
             : <><span><b>{usdText(verbraucht)}</b> diesen Monat</span><small>{stand.budget?.gesetzt ? 'Budget ' + usdText(stand.budget.grenze_usd) + ' je ' + (stand.budget.zeitraum === 'tag' ? 'Tag' : stand.budget.zeitraum === 'woche' ? 'Woche' : 'Monat') + ' (alle APIs)' : 'kein Budget: keine kostenpflichtigen Aufrufe'}</small>{guthabenText(stand.abgleich, a.id) && <small className={guthabenText(stand.abgleich, a.id)?.warnung ? 'an-warnung' : undefined}>{guthabenText(stand.abgleich, a.id)?.text}</small>}
               {eigenes && <><span className={'an-balken ' + eigenes.stufe}><i style={{ width: Math.min(100, eigenes.prozent) + '%' }} /></span><small>{budgetZeileAnbieter(eigenes, wirksam)}</small></>}
               <button type="button" className="an-link" onClick={() => setDialog({ art: 'api', nur: a.id, name: a.name })}>Einstellungen</button>
@@ -183,8 +199,8 @@ export function AnbindungenView({ project }: { project?: string }) {
       {container.map((c) => {
         const anteil = speicherAnteil(c.ram_bytes, c.ram_grenze_bytes);
         return <article key={c.name} className={'an-container' + (c.status === 'running' ? '' : ' ruht')} data-container={c.runtime ?? 'api'}>
-          <header><i className={c.status === 'running' ? 'an-punkt an' : 'an-punkt'} /><strong>{c.art === 'cli' ? 'CLI-Container · ' + c.name : c.name}</strong><span>{statusText(c.status)}</span></header>
-          <div className="an-ort">Lebt auf <b>{rechnerText(c)}</b> · {startartText(c)}</div>
+          <header><i className={c.status === 'running' ? 'an-punkt an' : 'an-punkt'} /><strong>{c.art === 'cli' && !c.geteilt ? 'CLI-Container · ' + c.name : c.name}</strong><span>{statusText(c.status)}</span></header>
+          <div className="an-ort">Lebt auf <b>{rechnerText(c)}</b> · {startartText(c)}{c.geteilt ? ' · Gemeinsamer CLI-Container' : ''}</div>
           <dl className="an-werte">
             <div><dt>Laufzeit</dt><dd>{dauerText(c.laufzeit_s)}</dd></div>
             <div><dt>{c.art === 'cli' ? 'Besetzt von' : 'API-Läufe'}</dt><dd>{c.agenten ?? '–'}</dd></div>
@@ -216,7 +232,7 @@ export function AnbindungenView({ project }: { project?: string }) {
       <div className={'an-dialog' + (dialog.art === 'logs' ? ' breit' : '')} role="dialog" aria-modal="true"
         aria-label={dialogTitel}>
         <header><strong>{dialogTitel}</strong>
-          <button type="button" aria-label="Schließen" onClick={() => { setDialog(null); void laden(); }}>×</button></header>
+          <button type="button" aria-label="Schließen" onClick={() => { setDialog(null); void laden(); void ladeKontingent(); }}>×</button></header>
         <div className="an-dialog-inhalt">
           {dialog.art === 'container' && (stand.containerAnsicht
             ? <ContainerDialog project={project} onGeaendert={() => void laden()} />
