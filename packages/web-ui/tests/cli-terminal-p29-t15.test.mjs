@@ -64,7 +64,8 @@ assert.match(term, /loginCommand: 'claude auth login'/);
 assert.match(term, /loginCommand: 'codex login --device-auth'/);
 assert.match(term, /cli\?: TerminalCli/);
 assert.match(term, /terminalMeta\[cli \?\? runtime\]/);
-assert.match(term, /\}, \[runtime, cli\]\);/, 'Wechsel der CLI baut das Terminal neu auf');
+// 39005: gemeinsamer Container -> Titel ist Teil der Abhaengigkeiten (Wechsel Einzel-/Gemeinsam-Container baut neu auf), die Login-Auswahl (loginWahl) baut NICHT neu auf.
+assert.match(term, /\}, \[runtime, cli, container\?\.titel\]\);/, 'Wechsel der CLI bzw. des Container-Titels baut das Terminal neu auf');
 assert.match(dialog, /ersteOffeneAnmeldung\(g, agyFuer\(g\)\)/);
 assert.match(dialog, /<AgentRuntimeTerminal runtime=\{TERMINAL_TRANSPORT\[terminal\]\} cli=\{terminal\} \/>/);
 assert.match(dialog, /<b title=\{g\.name\}>\{terminalTitel\(g, terminal\)\}<\/b>/, 'Titel aus der Logik, technischer Name als Tooltip (F3)');

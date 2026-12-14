@@ -1269,7 +1269,7 @@ export interface ProfilUpdateDienst {
 
 // ---- W12-D: verbindliche Texte (nur Texte, keine Logik) --------------------------------------
 export const TEXT_AGENT_TOKEN_FEHLT = 'agent_token_fehlt: Dieser Agent hat eine Agenten-Kennung. Gib sie bei jedem Aufruf als '
-  + 'token mit; neuer Kontext: chat(action:"anmelden", token:<Kennung>). Kennung verloren: Koordinator/User ruft sie mit '
+  + 'token mit; neuer Kontext: chat(action:"anmelden", token:<Kennung>). Kennung verloren: aus dem Wrapper-Hinweis bzw. der Uebergabe nehmen, dann chat anmelden; sonst Koordinator/User ruft sie mit '
   + 'admin(action:"token_abrufen", project, ziel_identity_id, anlass) ab.';
 export const TEXT_NEUINSTANZ = 'Neuinstanz/Neustart/Modellwechsel mit Kennung: chat(action:"anmelden", token:<Kennung>), nie chat(register).';
 /** Konkreter Aufruf im Koordinator-Hinweis 'Schattenprofil wartet' (ersetzt SCHATTEN_ABRUF_TEXT). */

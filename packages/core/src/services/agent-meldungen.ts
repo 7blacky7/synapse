@@ -157,7 +157,8 @@ export async function waechterTakt(d: MeldeDienste = meldeDienste): Promise<stri
       if (aufgabe?.status !== 'in_progress' || !(await d.laeuft(a.project, a.identity_id))) continue;
       const grund = `seit ueber ${minuten} Minuten kein Fortschritt an ${aufgabe.task_id}`;
       if (!(await lege({ art: 'stillstand', schluessel, identity_id: a.identity_id, project: a.project, agent_name: a.agent_id, task_id: aufgabe.task_id, anfrage: null, grund, quelle: 'waechter' }))) continue;
-      await anKoordinatoren(d, a.project, `STILLSTAND: ${a.agent_id} (${a.project}) ${grund}.`, a.agent_id);
+      // P22-T370: Nach /clear verliert ein Agent seine Kennung und ist stumm (agent_token_fehlt). Der Weg steht im Text, die Kennung nicht.
+      await anKoordinatoren(d, a.project, `STILLSTAND: ${a.agent_id} (${a.project}) ${grund}. Moeglich: Kennung nach /clear verloren (agent_token_fehlt). Dann die Neuanmeldung per cc-send an den Wrapper des Agenten anstossen: chat(action:"anmelden", agent_kennung:<Kennung>); Kennung ggf. ueber admin(action:"token_abrufen").`, a.agent_id);
       neu.push(schluessel);
     } catch (err) {
       console.error('[agent-meldungen] Stillstandspruefung ' + a.agent_id + ':', (err as Error)?.message ?? err);
