@@ -3,7 +3,7 @@ import { kommunikationsAgent, aufgeloestesKommunikationsZiel, aufgeloestesSendeZ
 import type { AgentZiel } from './agent-bezug.js'
 import type { InboxMessage } from '../types/index.js'
 import { wakeAntwortIdentitaetAktiv, rueckadresseFuer, projektfreiesLesenErlaubt } from './wake-rueckadresse.js'
-import { aktuellerAgentPrincipal } from './agent-bezug.js'
+import { aktuellerAgentAufruf, aktuellerAgentPrincipal, leseAgentBezugModus, mitAgentAufrufKontext } from './agent-bezug.js'
 import { inboxNichtAusgeblendet } from './warteschlangen-altbestand.js'
 
 /**
@@ -74,6 +74,13 @@ async function identitaetProjektfrei(z: AgentZiel, project: string): Promise<boo
 
 /** opts.fromIdentityId: P22-T120 R2 - serverseitig bestimmte Rueckadresse (wakeRueckadresseVorab), atomar im INSERT. Nie aus Toolargs. */
 export async function postToInbox(fromAgent: string | AgentZiel, toAgent: string | AgentZiel, content: string, project: string, opts?: { fromIdentityId?: string | null; transaktion?: Pick<import('pg').PoolClient,'query'>; nachCommit?: Array<()=>void>; pruefeEmpfaenger?: boolean }): Promise<{ id: number; createdAt: Date; empfaenger?: InboxEmpfaenger }> {
+  // P22-T376 (Befund P22-T210, Thought a113f308): agentBezugAktiv() haengt am AsyncLocalStorage-Aufrufkontext. Ohne Kontext (Neustart, Timer, Hintergrundlaeufe ohne Request) wuerde ein NAME nie zur Identitaet aufgeloest:
+  // die Zeile bekaeme to_identity_id NULL und bliebe fuer einen Agenten MIT Ausweis unsichtbar (checkInbox liest bei aktivem Bezug nur to_identity_id), ohne Wecken. Darum: String-Empfaenger und KEIN Kontext -> Bezugsmodus selbst lesen
+  // und unter eigenem Kontext (principal null, wie user-inbox.ts) erneut senden. Modus alt, Lesefehler (leseAgentBezugModus faellt auf den Standard zurueck) oder vorhandener Kontext: unveraendertes Verhalten. Der Absender bleibt der uebergebene Name.
+  if (typeof toAgent === 'string' && !aktuellerAgentAufruf()) {
+    const bezug = await leseAgentBezugModus()
+    if (bezug.modus !== 'alt') return mitAgentAufrufKontext({ principal: null, bezug }, () => postToInbox(fromAgent, toAgent, content, project, opts))
+  }
   // P22-T195: derselbe Inbox-Weg, optional atomar mit Quellenanmerkungen; Wake erst nach COMMIT.
   const db = opts?.transaktion ?? getPool()
   const melden = (ziel: unknown) => { const f = () => apiLaufZustellung(project,ziel,content,sender.agent_id); if(opts?.nachCommit)opts.nachCommit.push(f);else f() }
