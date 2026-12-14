@@ -62,7 +62,7 @@ export function gruppiereKarten(container: AnbindungContainer[]): AnbindungKarte
     const schluessel = c.art === 'cli' && c.container_name ? [c.ort, c.rechner ?? '', c.container_name].join('|') : null;
     const karte = schluessel ? nachSchluessel.get(schluessel) : undefined;
     if (!karte) {
-      const neu: AnbindungKarte = { ...c, clis: [...c.clis], aktionen: [...c.aktionen], runtimes: c.runtime ? [c.runtime] : [], geteilt: false };
+      const neu: AnbindungKarte = { ...c, clis: [...(c.clis ?? [])], aktionen: [...(c.aktionen ?? [])], runtimes: c.runtime ? [c.runtime] : [], geteilt: false };
       karten.push(neu);
       if (schluessel) nachSchluessel.set(schluessel, neu);
       continue;
@@ -70,8 +70,8 @@ export function gruppiereKarten(container: AnbindungContainer[]): AnbindungKarte
     karte.geteilt = true;
     karte.name = c.container_name ?? karte.name;
     if (c.runtime && !karte.runtimes.includes(c.runtime)) karte.runtimes.push(c.runtime);
-    for (const cli of c.clis) if (!karte.clis.some((x) => x.runtime === cli.runtime)) karte.clis.push(cli);
-    for (const a of c.aktionen) if (!karte.aktionen.includes(a)) karte.aktionen.push(a);
+    for (const cli of c.clis ?? []) if (!karte.clis.some((x) => x.runtime === cli.runtime)) karte.clis.push(cli);
+    for (const a of c.aktionen ?? []) if (!karte.aktionen.includes(a)) karte.aktionen.push(a);
     karte.agenten = karte.agenten === null && c.agenten === null ? null : (karte.agenten ?? 0) + (c.agenten ?? 0);
     karte.image = karte.image ?? c.image;
     karte.gestartet_am = karte.gestartet_am ?? c.gestartet_am;
