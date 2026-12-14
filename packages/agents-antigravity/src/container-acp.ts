@@ -15,6 +15,24 @@ export type WerkzeugEreignis =
   | { art: 'aufruf'; id: string; name: string; input: unknown }
   | { art: 'ergebnis'; id: string; text: string; fehler: boolean };
 
+/**
+ * Befund t107 (14.12.2026, Runtime t364): agy fragt im Container fuer JEDEN Aufruf eines MCP-Werkzeugs per
+ * session/request_permission; die pauschale Absage fuehrte zu 'user denied permission for mcp(synapse/chat)' - der Agent
+ * konnte nie antworten. Freigegeben wird NUR ein Werkzeug des eigenen MCP-Servers 'synapse' (in session/new angebunden),
+ * mit der Option 'allow_once'. Alles andere (Datei, Terminal, fremde Server) bleibt abgelehnt. Rein; null = ablehnen.
+ */
+export const SYNAPSE_MCP_SERVER = 'synapse';
+export function synapseFreigabeOption(params: unknown): string | null {
+  const p = (params ?? {}) as { toolCall?: { rawInput?: { ServerName?: unknown }; title?: unknown; name?: unknown }; options?: unknown };
+  const roh = p.toolCall?.rawInput;
+  const server = roh && typeof roh.ServerName === 'string' ? roh.ServerName : null;
+  const titelServer = typeof p.toolCall?.title === 'string' ? /^mcp\s*\(?\s*synapse\//i.test(p.toolCall.title) : false;
+  if (server !== SYNAPSE_MCP_SERVER && !(server === null && titelServer)) return null;
+  const optionen = Array.isArray(p.options) ? p.options as Array<{ optionId?: unknown; kind?: unknown }> : [];
+  const einmal = optionen.find((o) => o.kind === 'allow_once' && typeof o.optionId === 'string');
+  return einmal ? einmal.optionId as string : null;
+}
+
 /** Ergebnistext eines tool_call_update (ACP: content-Bloecke bzw. rawOutput), tolerant und gekappt. Rein. */
 export function werkzeugErgebnisText(update: Record<string, unknown>): string {
   const teile: string[] = [];
@@ -107,7 +125,8 @@ export async function verbindeAgy(kind: Kanal, cwd: string, zugang: SynapseZugan
         // ACP-Clientfunktionen (Datei/Terminal) werden nicht angeboten.
         if (m.id !== undefined) {
           if (m.method === 'session/request_permission') {
-            sende({ id: m.id, result: { outcome: { outcome: 'cancelled' } } });
+            const option = synapseFreigabeOption(m.params);
+            sende({ id: m.id, result: { outcome: option ? { outcome: 'selected', optionId: option } : { outcome: 'cancelled' } } });
           } else {
             sende({ id: m.id, error: { code: -32601, message: 'Method not found' } });
           }
