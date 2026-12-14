@@ -129,6 +129,10 @@ export async function starteApiAuswahl(e: { identity_id?: unknown; modell?: unkn
   const z = s.identity!;
   const wer = await pruefeSteuerRecht(akteur,z.project);
   const w: ApiLaufWahl = { laufart:'api', modell, anbieter:m.anbieter, phase:'wechsel', grund, wer, am:new Date().toISOString(), ...(schluessel ? {idempotenz_schluessel:schluessel,auftrag_hash} : {}) };
+  // Fix Modellwechsel (User-Befund 14.12.2026): Laeuft gerade ein Turn (aktive Lease), SOFORT mit lauf_turn_aktiv ablehnen, nicht erst nach
+  // der Uebergabe-Anforderung (bis 120 s Wartezeit ohne Rueckmeldung in der UI, und ein blockierter Agent schreibt sie ohnehin nicht).
+  const vorab = await getPool().query<{ aktiv: boolean; rest_s: number | null }>("SELECT (lease_token IS NOT NULL AND lease_bis>NOW()) AS aktiv, CEIL(GREATEST(0, EXTRACT(EPOCH FROM (lease_bis - NOW()))))::int AS rest_s FROM api_agent_laeufe WHERE identity_id=$1", [z.identity_id]);
+  if (vorab.rows[0]?.aktiv) fehler('lauf_turn_aktiv', { rest_s: vorab.rows[0].rest_s, hinweis: 'Der API-Lauf arbeitet gerade (Turn aktiv). Erst Agent anhalten (Stop bricht jetzt auch laufende Werkzeuge ab), dann erneut waehlen.' });
   // P29-T8 Stufe 6b (Schalter wechsel_uebergabe_agent, Std AUS): der laufende Agent schreibt zuerst seine Uebergabe (Frist 120 s), BEVOR der Lauf pausiert wird.
   const agentUe = await fordereAgentUebergabeAn(z.identity_id, { anlass: 'Modellwechsel zu ' + modell });
   // A: serialisiert mit allen CLI-Starts; ein alter offener Start muss erst fertig sein.
@@ -140,6 +144,8 @@ export async function starteApiAuswahl(e: { identity_id?: unknown; modell?: unkn
     if (alt.rows[0]?.aktiv) fehler('lauf_turn_aktiv', { rest_s: alt.rows[0].rest_s, hinweis: 'Der bisherige API-Lauf wird noch beendet; nach Ablauf der Restzeit (Sekunden) erneut waehlen.' });
     const wahl = await db.query<{phase:string}>("SELECT startrezept->'api_lauf_wahl'->>'phase' AS phase FROM agent_identitaeten WHERE id=$1",[z.identity_id]);
     if (wahl.rows[0]?.phase === 'wechsel') fehler('wechsel_laeuft');
+    // Verwaiste Turns (ende NULL ohne aktive Lease, z. B. nach API-Neustart) abschliessen, damit Anzeige und Folgepruefungen sauber sind.
+    await db.query("UPDATE api_agent_turns SET ende='verwaist', beendet_am=NOW(), meldung=COALESCE(meldung,'Turn ohne Abschluss, beim Modellwechsel geschlossen') WHERE identity_id=$1 AND beendet_am IS NULL", [z.identity_id]);
     await schreibeApiLaufWahl(db,z.identity_id,w);
     await db.query("UPDATE api_agent_laeufe SET status='pausiert' WHERE identity_id=$1",[z.identity_id]);
   });

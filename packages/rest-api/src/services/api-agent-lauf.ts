@@ -621,7 +621,8 @@ export class LaufVerwaltung {
     } catch { return null; }
   }
 
-  private async fuehreAus(l: LaufZeile, s: Sitzung, verlauf: VerlaufPg, signal: AbortSignal, toolrunden?: number): Promise<Ausfuehrung> {
+  private async fuehreAus(l: LaufZeile, s: Sitzung, verlauf: VerlaufPg, signal: AbortSignal, toolrunden?: number,
+    aufpasser?: { tokens_max: number; schwelle: number }): Promise<Ausfuehrung> {
     const [t8, modelle] = await Promise.all([leseApiEinstellungen(), leseApiModelle()]);
     const m = modelle.find(x => x.alias === l.modell);
     const direkt = new AnbieterDirekt({ kontext: { identity_id: l.identity_id, agent_id: l.agent_id, project: l.project, zugang: l.rolle === 'main' ? 'main' : 'agent' },
@@ -657,7 +658,9 @@ export class LaufVerwaltung {
     const ergebnis = await fuehreApiNachrichtAus({
       adapter, werkzeuge: s.werkzeuge, ausfuehrer, verlauf, system: s.system, signal,
       max_tokens: Math.min(MAX_TOKENS_WUNSCH, t8.max_tokens_obergrenze.wert, m?.output_limit ?? MAX_TOKENS_WUNSCH),
-      grenzen: { toolrunden_max: toolrunden ?? t8.toolrunden_max.wert, laufzeit_ms: t8.laufzeit_minuten.wert * 60_000 },
+      grenzen: { toolrunden_max: toolrunden ?? t8.toolrunden_max.wert, laufzeit_ms: t8.laufzeit_minuten.wert * 60_000,
+        // Aufpasser je Werkzeugrunde: dieselben Grenzen wie zwischen den Turns (neustart_tokens_max bzw. Schwelle x Fenster, die kleinere).
+        ...(aufpasser ? { kontext_tokens_max: Math.min(aufpasser.tokens_max, m?.context_window ? Math.floor(aufpasser.schwelle * m.context_window) : Infinity) } : {}) },
       beiNutzung: (n) => { input += n.input + n.cache_read + n.cache_creation; output += n.output; },
       beiEreignis: (art, d) => { if (art === 'anbieter_fehler') code = typeof d.code === 'string' ? d.code : 'anbieter_fehler'; },
     });
@@ -862,7 +865,7 @@ export class LaufVerwaltung {
     if (ctx.verlaufAn && !ctx.mainChat) {
       await this.schreibeHauptverlauf(l, [{ ref: eingangRef, art: 'eingabe', inhalt: eingangText(eing.rows), modell: l.modell }]);
     }
-    const a = await this.fuehreAus(l, s, verlauf, signal);
+    const a = await this.fuehreAus(l, s, verlauf, signal, undefined, { tokens_max: e.neustart_tokens_max.wert, schwelle: e.neustart_schwelle_prozent.wert / 100 });
     this.stat.turns += 1;
 
     if (a.ergebnis.ende === 'anbieter_fehler' && a.aufrufe === 0) {
@@ -940,7 +943,7 @@ export class LaufVerwaltung {
     // P29-T8: zusaetzlich absolute Grenze (das Prozent-Fenster allein liegt bei DeepSeek 1M bei 800k, bei Haiku bei 160k Tokens je Aufruf);
     // nur bei einem Verlauf ueber 6 Nachrichten, damit ein grosser Systemprompt allein keinen Dauer-Neustart ausloest.
     const ueberTokens = a.kontext !== null && a.kontext >= e.neustart_tokens_max.wert && verlauf.nachrichten().length > 6;
-    if (((a.anteil !== null && a.anteil >= schwelle) || ueberTokens) && a.ergebnis.ende !== 'abgebrochen' && !signal.aborted) {
+    if (((a.anteil !== null && a.anteil >= schwelle) || ueberTokens || a.ergebnis.ende === 'grenze_kontext') && a.ergebnis.ende !== 'abgebrochen' && !signal.aborted) {
       if (ueberTokens && !(a.anteil !== null && a.anteil >= schwelle)) this.stat.neustart_tokens += 1;
       turns += 1;
       // P22-T286/R3: der Uebergabe-Turn laeuft NICHT als Chat-Antwort des Users - Uebergabe gehoert als api-Zeilen in den Verlauf.

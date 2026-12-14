@@ -59,8 +59,12 @@ export class AnbieterFehler extends Error {
 }
 
 export interface WerkzeugAusfuehrer {
-  rufe(name: string, eingabe: Record<string, unknown>): Promise<{ inhalt: Array<TextBlock | BildBlock>; fehler: boolean }>
+  /** opt.signal (Fix Stop 14.12.2026): Ausfuehrer, die abbrechen koennen, sollen es nutzen; Pflicht ist es nicht. */
+  rufe(name: string, eingabe: Record<string, unknown>, opt?: { signal?: AbortSignal }): Promise<{ inhalt: Array<TextBlock | BildBlock>; fehler: boolean }>
 }
+
+/** Text des Werkzeugergebnisses, wenn ein Stop waehrend des Werkzeugs kommt (Turn endet sofort, das Werkzeug kann serverseitig weiterlaufen). */
+export const WERKZEUG_ABGEBROCHEN_TEXT = 'Abgebrochen durch Stop, waehrend das Werkzeug lief. Das Werkzeug kann noch weiterlaufen (z. B. ein shell-Job): vor einer Wiederholung den Stand pruefen.'
 
 export interface VerlaufSpeicher {
   nachrichten(): Nachricht[]
@@ -69,9 +73,11 @@ export interface VerlaufSpeicher {
   vermerkeAufruf(a: WerkzeugAufruf): Promise<void>
 }
 
-export interface Grenzen { toolrunden_max: number; laufzeit_ms: number }
+/** kontext_tokens_max (Aufpasser, User-Befund 14.12.2026): Kontextgrenze JE WERKZEUGRUNDE. Ein Turn mit vielen Runden lief vorher ungebremst
+ *  ueber die Neustartgrenze (36 Runden, 53k > 40k), weil der Lauf die Grenze nur zwischen Turns prueft. Fehlt = keine Pruefung (Bestand). */
+export interface Grenzen { toolrunden_max: number; laufzeit_ms: number; kontext_tokens_max?: number }
 
-export type NachrichtEnde = 'fertig' | 'grenze_toolrunden' | 'grenze_laufzeit' | 'max_tokens' | 'abgelehnt' | 'kontext_voll' | 'anbieter_fehler' | 'abgebrochen'
+export type NachrichtEnde = 'fertig' | 'grenze_toolrunden' | 'grenze_laufzeit' | 'grenze_kontext' | 'max_tokens' | 'abgelehnt' | 'kontext_voll' | 'anbieter_fehler' | 'abgebrochen'
 
 export interface NachrichtErgebnis {
   /** gesamter sichtbarer Text dieser Nachricht (alle Runden) */
@@ -160,16 +166,39 @@ export async function fuehreNachrichtAus(o: SchleifenOptionen): Promise<Nachrich
     runden += 1
     // Vermerk VOR der Ausfuehrung, Ausfuehrung parallel, Ergebnisse gesammelt in EINER user-Nachricht.
     for (const a of aufrufe) await o.verlauf.vermerkeAufruf(a)
-    const ergebnisse = await Promise.all(aufrufe.map(async (a): Promise<WerkzeugErgebnis> => {
+    const alle = Promise.all(aufrufe.map(async (a): Promise<WerkzeugErgebnis> => {
       o.beiEreignis?.('werkzeug_aufruf', { name: a.name, id: a.id })
       try {
-        const r = await o.ausfuehrer.rufe(a.name, a.eingabe)
+        const r = await o.ausfuehrer.rufe(a.name, a.eingabe, { signal: o.signal })
         return { typ: 'werkzeug_ergebnis', aufruf_id: a.id, inhalt: r.inhalt.length ? r.inhalt : [{ typ: 'text', text: '(leeres Ergebnis)' }], fehler: r.fehler }
       } catch (err) {
         return { typ: 'werkzeug_ergebnis', aufruf_id: a.id, inhalt: [{ typ: 'text', text: `Werkzeugfehler: ${err instanceof Error ? err.message : String(err)}` }], fehler: true }
       }
     }))
+    // Fix Stop (User-Befund 14.12.2026): bisher wurde signal.aborted nur ZWISCHEN den Runden geprueft; ein langes Werkzeug (shell mit
+    // sleep/ssh) hielt den Stop bis zu dessen Ende auf. Jetzt gewinnt der Abbruch das Rennen: jeder offene Aufruf bekommt ein Fehler-Ergebnis
+    // (Verlauf bleibt gueltig: zu jedem tool_use ein tool_result), der Turn endet sofort mit 'abgebrochen'.
+    let ergebnisse: WerkzeugErgebnis[]
+    if (o.signal) {
+      const sig = o.signal
+      let loesen: (() => void) | null = null
+      const abbruch = new Promise<null>(res => { loesen = () => res(null); if (sig.aborted) res(null); else sig.addEventListener('abort', loesen, { once: true }) })
+      const r = await Promise.race([alle, abbruch])
+      if (loesen) sig.removeEventListener('abort', loesen)
+      if (r === null) {
+        alle.catch(() => undefined)
+        o.beiEreignis?.('werkzeug_abgebrochen', { anzahl: aufrufe.length, namen: aufrufe.map(a => a.name) })
+        await o.verlauf.fuegeHinzu({ rolle: 'user', inhalt: aufrufe.map((a): WerkzeugErgebnis => ({ typ: 'werkzeug_ergebnis', aufruf_id: a.id, inhalt: [{ typ: 'text', text: WERKZEUG_ABGEBROCHEN_TEXT }], fehler: true })) })
+        return ende('abgebrochen', 'Abgebrochen (Stop waehrend eines Werkzeugs).')
+      }
+      ergebnisse = r
+    } else ergebnisse = await alle
     await o.verlauf.fuegeHinzu({ rolle: 'user', inhalt: ergebnisse })
+    const grenzeK = o.grenzen.kontext_tokens_max
+    if (grenzeK && nutzung && nutzung.input + nutzung.cache_read + nutzung.cache_creation >= grenzeK) {
+      o.beiEreignis?.('grenze_kontext', { tokens: nutzung.input + nutzung.cache_read + nutzung.cache_creation, grenze: grenzeK, runden })
+      return ende('grenze_kontext', `Kontextgrenze erreicht (${grenzeK} Tokens) nach ${runden} Werkzeugrunden. Uebergabe und Neustart folgen; Stand steht im Verlauf.`)
+    }
     if (runden >= o.grenzen.toolrunden_max) {
       return ende('grenze_toolrunden', `Toolrunden-Grenze erreicht (${o.grenzen.toolrunden_max}, Einstellwert toolrunden_max). Nicht fertig - Stand steht im Verlauf, naechste Nachricht setzt fort.`)
     }
