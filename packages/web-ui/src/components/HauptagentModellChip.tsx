@@ -187,12 +187,14 @@ export function HauptagentModellChip({ kompakt = true, status: anzeige, identity
   const i = status?.identitaet ?? null;
   const zugewiesen = modelle?.runtimes.find((r) => r.zugewiesen)?.runtime ?? null;
   const ortRt = !istMain && ort ? (/codex/i.test(ort) ? 'codex' : /claude/i.test(ort) ? 'claude' : null) : null;
-  const herkunftRt = herkunft?.art === 'cli' ? 'claude' : herkunft?.art === 'codex' ? 'codex' : herkunft?.art === 'api' ? null : ortRt;
-  const rt = istMain ? i?.runtime_gewuenscht ?? zugewiesen : herkunftRt;
+  // User 14.12.2026: Antigravity laeuft ueber den Claude-Transport im CLI-Container; angezeigt wird die CLI (Modell agy/<id>), nicht der Transport.
+  const agyRt = (m: string | null | undefined, sonst: string | null): string | null => (m && /^agy\//.test(m) ? 'agy' : sonst);
+  const herkunftRt = agyRt(herkunft?.modell, herkunft?.art === 'cli' ? 'claude' : herkunft?.art === 'codex' ? 'codex' : herkunft?.art === 'api' ? null : ortRt);
+  const rt = istMain ? agyRt(i?.modell_gewuenscht, i?.runtime_gewuenscht ?? zugewiesen) : herkunftRt;
   const rtEintrag = runtimes.find((r) => r.runtime === rt) ?? null;
   const gewaehlt = istMain ? i?.modell_gewuenscht ?? rtEintrag?.standard.modell ?? null : herkunftRt ? herkunft?.modell ?? null : null;
   const laeuft = istMain ? i?.modell_tatsaechlich ?? null : gewaehlt;
-  const laufRt = istMain ? i?.runtime_tatsaechlich ?? null : herkunftRt;
+  const laufRt = istMain ? agyRt(i?.modell_tatsaechlich, i?.runtime_tatsaechlich ?? null) : herkunftRt;
   // P22-T65: Effort des gewaehlten Modells = gespeicherte Stufe, sonst standard_effort aus dem Katalog.
   const effortVon = (m: { effort_wahl?: string | null; standard_effort: string | null }): string | null => m.effort_wahl ?? m.standard_effort ?? null;
   const gleich = (a: string | null | undefined, b: string | null | undefined): boolean => !!a && !!b && (a === b || kurz(a) === kurz(b));

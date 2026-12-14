@@ -1777,8 +1777,11 @@ function setupProcessManagerEvents() {
         crashTimestamps = crashTimestamps.filter(t => now - t < 60000);
         crashTimestamps.push(now);
 
-        if (crashTimestamps.length >= 3) {
-          log('Kritische Crash-Rate — Abbruch nach 3 Crashes innerhalb 60s');
+        // User 14.12.2026 (Kontingent): Antigravity kostet je Neustart den vollen Startprompt aus dem Pro-Kontingent. Dort kein
+        // Auto-Respawn nach einem Crash: Wrapper endet nach dem ersten, Grund steht im Log (agy_acp_*). Andere Provider wie bisher (3/60 s).
+        const crashGrenze = resolveModel(AGENT_MODEL)?.provider === 'antigravity' ? 1 : 3
+        if (crashTimestamps.length >= crashGrenze) {
+          log('Kritische Crash-Rate — Abbruch nach %d Crash(es) innerhalb 60s', crashGrenze);
           void cleanup().then(() => process.exit(1));
           return;
         }
