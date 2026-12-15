@@ -954,6 +954,8 @@ export type { ApiFreigabe } from './services/api-agent-freigabe.js';
 export { API_AGENT_FREIGABEN_SCHEMA_SQL } from './db/api-agent-freigaben-schema.js';
 export { ANBINDUNG_FREIGABEN_SCHEMA_SQL } from './db/anbindung-freigaben-schema.js';
 export * from './services/anbindung-freigaben.js';
+// P33: eigene Modell-Endpunkte (LAN/extern), Schalter modell_endpunkte.
+export * from './services/modell-endpunkte.js';
 export * from './services/asset-paket.js';
 export * from './services/blender-bruecke.js';
 export * from './services/blender-pfade.js';
@@ -978,7 +980,7 @@ export * from './services/agent-meldungen.js';
 export { AGENT_MELDUNGEN_SCHEMA_SQL } from './db/agent-meldungen-schema.js';
 export * from './services/api-venice.js';
 export { VENICE_SCHEMA_SQL } from './db/venice-schema.js';
-export { API_ANBIETER_VENICE } from './services/api-agent-dienst.js';
+export { API_ANBIETER_VENICE, API_ANBIETER_ENDPUNKT } from './services/api-agent-dienst.js';
 export * from './services/api-venice-schluessel.js';
 export { ANBINDUNG_ABGLEICH_SCHEMA_SQL } from './db/anbindung-abgleich-schema.js';
 // P22-T183: API-Agenten-Lauf im API-Prozess (Laeufe, PG-Verlauf, Eingang, Turns, Lauf-Einstellwerte, Preisstand), Schema 164.

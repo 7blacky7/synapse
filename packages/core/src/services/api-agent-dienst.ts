@@ -53,8 +53,10 @@ export const API_ANBIETER_OPENROUTER = 'openrouter-api' as const;
 export const API_ANBIETER_DEEPSEEK = 'deepseek-api' as const;
 /** P29-T10: Venice.ai (OpenAI-Format, eigener Key; Preise je Modell aus GET /models, api-venice.ts). */
 export const API_ANBIETER_VENICE = 'venice-api' as const;
+/** P33: eigene Modell-Endpunkte (OpenAI-Format, Basis-URL/Key je Endpunkt aus modell_endpunkte; modell-endpunkte.ts). Preis 0 zulaessig (LAN). */
+export const API_ANBIETER_ENDPUNKT = 'endpunkt-api' as const;
 /** P22-T183: alle Provider mit Budget, Freigabe und Reservierung (model_registry.provider). */
-export const API_ANBIETER_ALLE = [API_ANBIETER, API_ANBIETER_OPENROUTER, API_ANBIETER_DEEPSEEK, API_ANBIETER_VENICE] as const;
+export const API_ANBIETER_ALLE = [API_ANBIETER, API_ANBIETER_OPENROUTER, API_ANBIETER_DEEPSEEK, API_ANBIETER_VENICE, API_ANBIETER_ENDPUNKT] as const;
 export type ApiAnbieter = typeof API_ANBIETER_ALLE[number];
 export const API_ZEITRAEUME = ['tag', 'woche', 'monat'] as const;
 export type ApiZeitraum = typeof API_ZEITRAEUME[number];
@@ -225,6 +227,8 @@ export async function leseApiModelle(): Promise<ApiModellPreis[]> {
 }
 
 function preisBekannt(m: ApiModellPreis | undefined): m is ApiModellPreis & { eingabe: number; ausgabe: number } {
+  // P33: eigene Endpunkte duerfen kostenlos sein (LAN, Preis 0 gesetzt); alle anderen Anbieter brauchen einen Preis > 0.
+  if (m && m.anbieter === API_ANBIETER_ENDPUNKT) return m.eingabe !== null && m.ausgabe !== null && m.eingabe >= 0 && m.ausgabe >= 0;
   return !!m && m.eingabe !== null && m.ausgabe !== null && m.eingabe > 0 && m.ausgabe > 0;
 }
 

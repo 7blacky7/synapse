@@ -122,6 +122,7 @@ import { PLAN_TASK_SCHEMA_SQL } from './plan-task-schema.js';
 import { ASSET_UPLOAD_SCHEMA_SQL } from './asset-upload-schema.js';
 import { ASSET_MANIFEST_SCHEMA_SQL } from './asset-manifest-schema.js';
 import { BLENDER_SCHEMA_SQL } from './blender-schema.js';
+import { MODELL_ENDPUNKTE_SCHEMA_SQL } from './modell-endpunkte-schema.js';
 import { ASSET_INSPEKTIONS_SCHEMA_SQL } from './asset-inspektions-schema.js';
 import {ASSET_KONFLIKT_SCHEMA_SQL} from './asset-konflikt-schema.js';
 // P22-T237: Zustellung Share -> Projektordner (asset_host_checkpoints-Spalten, daemon_heartbeats.asset_sync_aktiv).
@@ -2868,6 +2869,8 @@ ${ASSET_UPLOAD_SCHEMA_SQL}
 -- P13-T25/A7: konsistente Seiten, Pfadmutationen und historische Deltametadaten.
 ${ASSET_MANIFEST_SCHEMA_SQL}
 ${BLENDER_SCHEMA_SQL}
+-- P33: Spiegel schema-sql/201_modell_endpunkte.sql (nach model_registry).
+${MODELL_ENDPUNKTE_SCHEMA_SQL}
 ${ASSET_INSPEKTIONS_SCHEMA_SQL}
 ${ASSET_KONFLIKT_SCHEMA_SQL}
 ${ASSET_PC_ZUSTELLUNG_SCHEMA_SQL}

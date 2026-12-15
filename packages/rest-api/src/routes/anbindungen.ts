@@ -9,6 +9,7 @@
  *   GET|PUT /api/anbindungen/router/:identity_id       P30-T8: Auto-Router eines Agenten (Rechte wie die Agentensteuerung)
  *   GET /api/anbindungen/meldungen, POST …/:id/erledigt, PUT /api/anbindungen/waechter   P30-T9: Ablehnungen und Stillstand
  *   GET /api/anbindungen/cli-katalog[?container=], PUT …/cli-katalog/auswahl, POST …/cli-katalog/aktion   P29-T3: CLI-Katalog (Schalter cli_katalog, Standard AUS)
+ *   GET|POST /api/anbindungen/endpunkte, PUT|DELETE …/:id, POST …/:id/test, POST …/:id/importieren   P33-T2: eigene Modell-Endpunkte (Schalter modell_endpunkte, Standard AUS; nur User)
  * RECHTE: User, Koordinator von synapse, Hauptagent ohne API-Freigaben (core pruefeAnbindungRecht).
  * DEBUG: Schalter mit Quelle in jeder Antwort; fehlende Werte stehen als null mit Grund da, nie geraten.
  */
@@ -23,6 +24,7 @@ import {
   waechterTakt, leseMeldungen, erledigeMeldung, setzeStillstandMinuten,
   leseVeniceKeyStand, setzeVeniceKey, entferneVeniceKey,
   CliKatalogFehler, leseCliKatalogSchalter, stelleKatalogSicher, listeKatalog, leseAuswahl, setzeAuswahl, CLI_CONTAINER_STANDARD, normalisiereInstanz, gleicheInstanz, waehleInstanz,
+  EndpunktFehler, leseEndpunkteSchalter, listeEndpunkte, speichereEndpunkt, loescheEndpunkt, testeEndpunkt, importiereModelle, ENDPUNKT_PARAMETER, ENDPUNKT_TYPEN,
 } from '@synapse/core';
 import { testeVeniceKey } from '../services/venice-key-test.js';
 import { routerDienste } from '../services/anbindung-router-wechsel.js';
@@ -471,5 +473,74 @@ export async function anbindungenRoutes(fastify: FastifyInstance, deps: Anbindun
       // success=true auch bei fehlgeschlagener Aktion (ok/fehler stehen im Koerper), damit die Web-UI Ausgabe und Fehlertext anzeigen kann.
       return { ...e, success: true };
     } catch (error) { return deps.fehler(reply, katalogFehler(error)); }
+  });
+
+  // P33-T2: eigene Modell-Endpunkte (OpenAI-kompatibel, LAN oder extern). Schalter modell_endpunkte (Standard AUS, prueft der core-Dienst).
+  // Nur die interaktive User-Sitzung: Endpunkte tragen Schluessel und Kosten, Agenten verwalten sie nicht.
+  const endpunktUser = async (request: FastifyRequest) => {
+    const a = await deps.akteur(request);
+    if (a?.art !== 'user') throw new ProfilVerwaltungFehler('recht_fehlt', { grund: 'Eigene Endpunkte verwaltet nur der User in der Web-Sitzung.' });
+  };
+  const endpunktFehler = async (reply: FastifyReply, error: unknown) => {
+    if (!(error instanceof EndpunktFehler)) return deps.fehler(reply, error);
+    const status = /nicht_gefunden|unbekannt$/.test(error.code) ? 404 : /funktion_aus|vergeben|existiert|konflikt/.test(error.code) ? 409 : 400;
+    const schalter = await leseEndpunkteSchalter().catch(() => null);
+    return reply.code(status).send({ success: false, error: { code: error.code, message: error.code, details: error.details ?? null }, schalter });
+  };
+
+  fastify.get('/api/anbindungen/endpunkte', async (request, reply) => {
+    try {
+      await endpunktUser(request);
+      const schalter = await leseEndpunkteSchalter();
+      if (!schalter.aktiv) return { success: true, schalter, endpunkte: [], parameter_katalog: ENDPUNKT_PARAMETER, typen: ENDPUNKT_TYPEN, hinweis: 'Schalter modell_endpunkte ist AUS (Standard).' };
+      return { success: true, schalter, endpunkte: await listeEndpunkte(), parameter_katalog: ENDPUNKT_PARAMETER, typen: ENDPUNKT_TYPEN };
+    } catch (error) { return endpunktFehler(reply, error); }
+  });
+
+  fastify.post<{ Body: Record<string, unknown> }>('/api/anbindungen/endpunkte', async (request, reply) => {
+    try {
+      await endpunktUser(request);
+      const { id: _ohneId, ...b } = request.body ?? {};
+      const e = await speichereEndpunkt(b, 'user');
+      request.log.info({ endpunkt: e.id }, 'endpunkte: angelegt');
+      return reply.code(201).send({ success: true, endpunkt: e, schalter: await leseEndpunkteSchalter() });
+    } catch (error) { return endpunktFehler(reply, error); }
+  });
+
+  fastify.put<{ Params: { id: string }; Body: Record<string, unknown> }>('/api/anbindungen/endpunkte/:id', async (request, reply) => {
+    try {
+      await endpunktUser(request);
+      const e = await speichereEndpunkt({ ...(request.body ?? {}), id: request.params.id }, 'user');
+      request.log.info({ endpunkt: e.id }, 'endpunkte: geaendert');
+      return { success: true, endpunkt: e, schalter: await leseEndpunkteSchalter() };
+    } catch (error) { return endpunktFehler(reply, error); }
+  });
+
+  fastify.delete<{ Params: { id: string } }>('/api/anbindungen/endpunkte/:id', async (request, reply) => {
+    try {
+      await endpunktUser(request);
+      const r = await loescheEndpunkt(request.params.id);
+      request.log.info({ endpunkt: request.params.id, ...r }, 'endpunkte: geloescht');
+      return { success: true, ...r, schalter: await leseEndpunkteSchalter() };
+    } catch (error) { return endpunktFehler(reply, error); }
+  });
+
+  fastify.post<{ Params: { id: string } }>('/api/anbindungen/endpunkte/:id/test', async (request, reply) => {
+    try {
+      await endpunktUser(request);
+      // Ergebnis des Tests (auch fehlgeschlagen) steht im Koerper, success=true damit die Web-UI es zeigen kann.
+      return { success: true, test: await testeEndpunkt(request.params.id), schalter: await leseEndpunkteSchalter() };
+    } catch (error) { return endpunktFehler(reply, error); }
+  });
+
+  fastify.post<{ Params: { id: string }; Body: { modelle?: unknown } }>('/api/anbindungen/endpunkte/:id/importieren', async (request, reply) => {
+    try {
+      await endpunktUser(request);
+      const m = request.body?.modelle;
+      const nur = Array.isArray(m) ? m.filter((x): x is string => typeof x === 'string' && x.trim() !== '') : undefined;
+      const r = await importiereModelle(request.params.id, nur);
+      request.log.info({ endpunkt: request.params.id, importiert: r.importiert.length, aktualisiert: r.aktualisiert.length }, 'endpunkte: Modelle importiert');
+      return { success: true, ...r, schalter: await leseEndpunkteSchalter() };
+    } catch (error) { return endpunktFehler(reply, error); }
   });
 }

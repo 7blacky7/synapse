@@ -1,0 +1,302 @@
+/**
+ * MODUL: modell-endpunkte.ts (P33, User 14./15.12.2026)
+ * ZWECK: Eigene Modell-Endpunkte, die der User SELBST eintraegt (LAN wie Qwen4 auf dem Mac oder externe OpenAI-kompatible Dienste),
+ *   ZUSAETZLICH zu den festen API-Anbietern. Ein Endpunkt = Basis-URL (+ optional Schluessel) + Typ + Parameter. Die Parameter
+ *   bestimmen, wie Synapse sich gegenueber dem Endpunkt verhaelt (Kontext, Hands-off-/Rotations-/Leerungs-Schwelle, Vergabe,
+ *   Werkzeuge, Kosten ...). Neuer Endpunkt/Rechner/Modell = neuer Eintrag, kein Code.
+ * DATEN: Tabelle modell_endpunkte (Schema 201). Importierte Modelle stehen in model_registry (provider 'endpunkt-api',
+ *   alias 'ep-<endpunkt>-<modell>', endpunkt_id) und laufen damit ueber den bestehenden API-Lauf (rest-api api-agent-transport.ts
+ *   rufeEndpunkt -> rufeOpenAiFormat). Schluessel nur verschluesselt (Token-Tresor), nie in einer Antwort.
+ * SCHALTER: modell_endpunkte (Produkt-Schalter global, Standard AUS, nur ausdruecklich). AUS = Endpunkte werden weder gelesen
+ *   noch angesprochen; Bestand unveraendert.
+ * PARAMETER: gesetzt (parameter-Spalte) vor ausgelesen (letzter_test.ausgelesen) vor Standard; jeder wirksame Wert traegt seine Quelle.
+ */
+import { getPool } from '../db/client.js';
+import { leseProfilProduktSchalter } from './agent-profil-schalter.js';
+import { verschluesseleAgentToken, entschluesseleAgentToken, TokenTresorFehler } from './agent-token-tresor.js';
+
+export const MODELL_ENDPUNKTE_FUNKTION = 'modell_endpunkte' as const;
+export const ENDPUNKT_ANBIETER = 'endpunkt-api' as const;
+const ZEITLIMIT_MS = 10_000;
+
+export class EndpunktFehler extends Error {
+  constructor(readonly code: string, readonly details?: Record<string, unknown>) { super(code); }
+}
+const fehler = (code: string, details?: Record<string, unknown>): never => { throw new EndpunktFehler(code, details); };
+
+export async function leseEndpunkteSchalter(): Promise<{ aktiv: boolean; quelle: string; letzter_fehler: string | null }> {
+  const s = await leseProfilProduktSchalter(MODELL_ENDPUNKTE_FUNKTION, null);
+  return { aktiv: s.aktiv && !s.letzter_fehler, quelle: s.quelle, letzter_fehler: s.letzter_fehler };
+}
+async function schalterPflicht(): Promise<void> {
+  const s = await leseEndpunkteSchalter();
+  if (!s.aktiv) fehler('funktion_aus', { schalter: MODELL_ENDPUNKTE_FUNKTION, quelle: s.quelle });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Parameter (Katalog, erweiterbar: neuer Eintrag hier = neuer Parameter, kein Schema)
+// ---------------------------------------------------------------------------------------------
+type ParamArt = 'ganzzahl' | 'zahl' | 'prozent' | 'bool' | 'text';
+interface ParamDef { art: ParamArt; standard: unknown; min?: number; max?: number; werte?: readonly string[]; beschreibung: string }
+export const ENDPUNKT_PARAMETER: Readonly<Record<string, ParamDef>> = {
+  kontext_tokens: { art: 'ganzzahl', standard: null, min: 512, max: 10_000_000, beschreibung: 'Kontextgroesse in Tokens (auslesbar)' },
+  max_ausgabe: { art: 'ganzzahl', standard: null, min: 16, max: 1_000_000, beschreibung: 'Maximale Ausgabe-Tokens je Antwort' },
+  handoff_prozent: { art: 'prozent', standard: 73, min: 10, max: 98, beschreibung: 'Ab diesem Kontextstand wird zum Hands-off gedraengt' },
+  rotation_prozent: { art: 'prozent', standard: 88, min: 10, max: 99, beschreibung: 'Ab diesem Kontextstand wird der Kontext gewechselt (Uebergabe + neuer Lauf)' },
+  leeren_prozent: { art: 'prozent', standard: 97, min: 10, max: 100, beschreibung: 'Ab diesem Kontextstand wird hart geleert' },
+  wechsel_art: { art: 'text', standard: 'uebergabe', werte: ['uebergabe', 'leeren'], beschreibung: 'Beim Kontextwechsel: mit Uebergabe oder nur leeren' },
+  vergabe: { art: 'text', standard: 'parallel', werte: ['exklusiv', 'parallel'], beschreibung: 'exklusiv: ein Agent projektuebergreifend, vergeben bis Freigabe; parallel: bis max_parallel' },
+  max_parallel: { art: 'ganzzahl', standard: 1, min: 1, max: 64, beschreibung: 'Gleichzeitige Agenten bei vergabe parallel' },
+  werkzeuge: { art: 'bool', standard: true, beschreibung: 'Gegenseite kann Werkzeugaufrufe (Tool-Calling)' },
+  streaming: { art: 'bool', standard: false, beschreibung: 'Gegenseite streamt Antworten' },
+  vision: { art: 'bool', standard: false, beschreibung: 'Gegenseite versteht Bilder' },
+  temperatur: { art: 'zahl', standard: null, min: 0, max: 2, beschreibung: 'Sampling-Temperatur (leer = Standard der Gegenseite)' },
+  zeitlimit_s: { art: 'ganzzahl', standard: 600, min: 5, max: 7200, beschreibung: 'Zeitlimit je Anfrage in Sekunden' },
+  preis_ein: { art: 'zahl', standard: null, min: 0, max: 1000, beschreibung: 'USD je 1 Mio. Eingabe-Tokens (LAN: 0)' },
+  preis_aus: { art: 'zahl', standard: null, min: 0, max: 1000, beschreibung: 'USD je 1 Mio. Ausgabe-Tokens (LAN: 0)' },
+};
+export const ENDPUNKT_TYPEN: readonly string[] = ['llm', 'embedding', '3d', 'bild', 'sprache', 'reranker', 'sonstig'];
+
+/** Rein, testbar: prueft und normalisiert gesetzte Parameter; unbekannte Schluessel -> Fehler, null = Wert entfernen. */
+export function normalisiereParameter(roh: unknown): Record<string, unknown> {
+  if (roh === undefined || roh === null) return {};
+  if (typeof roh !== 'object' || Array.isArray(roh)) fehler('parameter_ungueltig', { grund: 'kein Objekt' });
+  const aus: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(roh as Record<string, unknown>)) {
+    const d = ENDPUNKT_PARAMETER[k];
+    if (!d) fehler('parameter_unbekannt', { parameter: k, erlaubt: Object.keys(ENDPUNKT_PARAMETER) });
+    if (v === null || v === '') continue;
+    if (d.art === 'bool') { if (typeof v !== 'boolean') fehler('parameter_ungueltig', { parameter: k, erwartet: 'true|false' }); aus[k] = v; continue; }
+    if (d.art === 'text') { if (typeof v !== 'string' || !d.werte?.includes(v)) fehler('parameter_ungueltig', { parameter: k, erlaubt: d.werte }); aus[k] = v; continue; }
+    const n = typeof v === 'number' ? v : typeof v === 'string' ? Number(v) : NaN;
+    if (!Number.isFinite(n) || (d.art !== 'zahl' && !Number.isInteger(n)) || (d.min !== undefined && n < d.min) || (d.max !== undefined && n > d.max)) {
+      fehler('parameter_ungueltig', { parameter: k, min: d.min, max: d.max });
+    }
+    aus[k] = n;
+  }
+  const h = (aus.handoff_prozent ?? ENDPUNKT_PARAMETER.handoff_prozent.standard) as number;
+  const r = (aus.rotation_prozent ?? ENDPUNKT_PARAMETER.rotation_prozent.standard) as number;
+  const l = (aus.leeren_prozent ?? ENDPUNKT_PARAMETER.leeren_prozent.standard) as number;
+  if (!(h < r && r <= l)) fehler('parameter_ungueltig', { grund: 'Schwellen muessen steigen: handoff < rotation <= leeren', handoff_prozent: h, rotation_prozent: r, leeren_prozent: l });
+  return aus;
+}
+
+export type ParamQuelle = 'gesetzt' | 'ausgelesen' | 'standard';
+/** Rein: wirksame Parameter mit Quelle je Wert (gesetzt vor ausgelesen vor Standard). */
+export function wirksameParameter(gesetzt: Record<string, unknown>, ausgelesen: Record<string, unknown> | null | undefined, art: 'lan' | 'extern'):
+  Record<string, { wert: unknown; quelle: ParamQuelle }> {
+  const aus: Record<string, { wert: unknown; quelle: ParamQuelle }> = {};
+  for (const [k, d] of Object.entries(ENDPUNKT_PARAMETER)) {
+    if (gesetzt[k] !== undefined) aus[k] = { wert: gesetzt[k], quelle: 'gesetzt' };
+    else if (ausgelesen && ausgelesen[k] !== undefined && ausgelesen[k] !== null) aus[k] = { wert: ausgelesen[k], quelle: 'ausgelesen' };
+    else aus[k] = { wert: (k === 'preis_ein' || k === 'preis_aus') && art === 'lan' ? 0 : d.standard, quelle: 'standard' };
+  }
+  return aus;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Lesen / Schreiben
+// ---------------------------------------------------------------------------------------------
+interface Zeile {
+  id: string; name: string; anzeige_name: string | null; basis_url: string; art: 'lan' | 'extern'; typ: string; herkunft: string; rechner: string | null;
+  chiffre: string | null; schluessel_id: string | null; parameter: Record<string, unknown>; aktiv: boolean; letzter_test: Record<string, unknown> | null;
+  erstellt_am: Date; geaendert_am: Date;
+}
+const tresorId = (id: string) => 'modell-endpunkt:' + id;
+const basisNorm = (u: string) => u.trim().replace(/\/+$/, '');
+
+export interface EndpunktSicht {
+  id: string; name: string; anzeige_name: string | null; basis_url: string; art: 'lan' | 'extern'; typ: string; herkunft: string; rechner: string | null;
+  hat_schluessel: boolean; aktiv: boolean; parameter: Record<string, { wert: unknown; quelle: ParamQuelle }>; letzter_test: Record<string, unknown> | null;
+  modelle: Array<{ alias: string; modell: string; kontext: number | null; aktiv: boolean }>; erstellt_am: string; geaendert_am: string;
+}
+
+function sicht(z: Zeile, modelle: EndpunktSicht['modelle']): EndpunktSicht {
+  const ausgelesen = (z.letzter_test?.ausgelesen ?? null) as Record<string, unknown> | null;
+  return { id: z.id, name: z.name, anzeige_name: z.anzeige_name, basis_url: z.basis_url, art: z.art, typ: z.typ, herkunft: z.herkunft, rechner: z.rechner,
+    hat_schluessel: !!z.chiffre, aktiv: z.aktiv, parameter: wirksameParameter(z.parameter ?? {}, ausgelesen, z.art), letzter_test: z.letzter_test,
+    modelle, erstellt_am: z.erstellt_am.toISOString(), geaendert_am: z.geaendert_am.toISOString() };
+}
+
+export async function listeEndpunkte(): Promise<EndpunktSicht[]> {
+  await schalterPflicht();
+  const r = await getPool().query<Zeile>('SELECT * FROM modell_endpunkte ORDER BY name');
+  const m = await getPool().query<{ endpunkt_id: string; alias: string; full_id: string; context_window: number | null; enabled: boolean }>(
+    `SELECT endpunkt_id::text, alias, full_id, context_window, enabled FROM model_registry WHERE endpunkt_id IS NOT NULL ORDER BY alias`);
+  return r.rows.map((z) => sicht(z, m.rows.filter((x) => x.endpunkt_id === z.id).map((x) => ({ alias: x.alias, modell: x.full_id, kontext: x.context_window, aktiv: x.enabled }))));
+}
+
+async function zeile(id: string): Promise<Zeile> {
+  if (!/^[0-9a-f-]{36}$/i.test(id)) fehler('endpunkt_unbekannt', { id });
+  const r = await getPool().query<Zeile>('SELECT * FROM modell_endpunkte WHERE id = $1', [id]);
+  return r.rows[0] ?? fehler('endpunkt_unbekannt', { id });
+}
+
+export interface EndpunktEingabe {
+  id?: string; name?: unknown; anzeige_name?: unknown; basis_url?: unknown; art?: unknown; typ?: unknown; rechner?: unknown;
+  /** string = setzen/ersetzen, null = entfernen, undefined = unveraendert */
+  schluessel?: unknown; parameter?: unknown; aktiv?: unknown;
+}
+
+/** Anlegen (ohne id) oder aendern (mit id). Nur der User (Route prueft die interaktive Sitzung). */
+export async function speichereEndpunkt(e: EndpunktEingabe, von = 'user'): Promise<EndpunktSicht> {
+  await schalterPflicht();
+  const alt = e.id ? await zeile(e.id) : null;
+  const name = e.name === undefined && alt ? alt.name : typeof e.name === 'string' ? e.name.trim().toLowerCase() : '';
+  if (!/^[a-z0-9][a-z0-9-]{0,39}$/.test(name)) fehler('name_ungueltig', { erlaubt: 'a-z, 0-9, Bindestrich, bis 40 Zeichen' });
+  const basis = e.basis_url === undefined && alt ? alt.basis_url : typeof e.basis_url === 'string' ? basisNorm(e.basis_url) : '';
+  let url: URL | null = null;
+  try { url = new URL(basis); } catch { /* unten */ }
+  if (!url || !/^https?:$/.test(url.protocol)) fehler('url_ungueltig', { beispiel: 'http://192.168.50.20:8094/v1' });
+  const art = (e.art === undefined && alt ? alt.art : e.art ?? 'lan') as string;
+  if (art !== 'lan' && art !== 'extern') fehler('art_ungueltig', { erlaubt: ['lan', 'extern'] });
+  const typ = (e.typ === undefined && alt ? alt.typ : typeof e.typ === 'string' ? e.typ.trim().toLowerCase() : 'llm') as string;
+  if (!/^[a-z0-9_-]{1,32}$/.test(typ)) fehler('typ_ungueltig', { beispiele: ENDPUNKT_TYPEN });
+  const parameter = e.parameter === undefined && alt ? alt.parameter : normalisiereParameter(e.parameter);
+  const aktiv = e.aktiv === undefined ? (alt?.aktiv ?? true) : e.aktiv === true;
+  const anzeige = e.anzeige_name === undefined ? (alt?.anzeige_name ?? null) : typeof e.anzeige_name === 'string' && e.anzeige_name.trim() ? e.anzeige_name.trim().slice(0, 80) : null;
+  const rechner = e.rechner === undefined ? (alt?.rechner ?? null) : typeof e.rechner === 'string' && e.rechner.trim() ? e.rechner.trim().slice(0, 80) : null;
+  const pool = getPool();
+  try {
+    const r = alt
+      ? await pool.query<Zeile>(`UPDATE modell_endpunkte SET name=$2, anzeige_name=$3, basis_url=$4, art=$5, typ=$6, rechner=$7, parameter=$8::jsonb, aktiv=$9,
+          geaendert_am=NOW() WHERE id=$1 RETURNING *`, [alt.id, name, anzeige, basis, art, typ, rechner, JSON.stringify(parameter), aktiv])
+      : await pool.query<Zeile>(`INSERT INTO modell_endpunkte (name, anzeige_name, basis_url, art, typ, rechner, parameter, aktiv, erstellt_von)
+          VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9) RETURNING *`, [name, anzeige, basis, art, typ, rechner, JSON.stringify(parameter), aktiv, von]);
+    let z = r.rows[0];
+    if (e.schluessel !== undefined) {
+      if (e.schluessel === null || e.schluessel === '') {
+        z = (await pool.query<Zeile>('UPDATE modell_endpunkte SET chiffre=NULL, schluessel_id=NULL, geaendert_am=NOW() WHERE id=$1 RETURNING *', [z.id])).rows[0];
+      } else {
+        if (typeof e.schluessel !== 'string' || e.schluessel.length > 4096) fehler('schluessel_ungueltig');
+        const v = verschluesseleAgentToken((e.schluessel as string).trim(), tresorId(z.id));
+        z = (await pool.query<Zeile>('UPDATE modell_endpunkte SET chiffre=$2, schluessel_id=$3, geaendert_am=NOW() WHERE id=$1 RETURNING *', [z.id, v.chiffre, v.schluessel_id])).rows[0];
+      }
+    }
+    // Registry der importierten Modelle mitziehen (Kontext/Korridor/Preise/aktiv aus den wirksamen Parametern).
+    await zieheRegistryNach(z);
+    return (await listeEndpunkte()).find((x) => x.id === z.id)!;
+  } catch (err) {
+    if (err instanceof EndpunktFehler || err instanceof TokenTresorFehler) throw err;
+    const code = (err as { code?: string }).code;
+    if (code === '23505') fehler('endpunkt_doppelt', { grund: 'Name oder Adresse schon eingetragen' });
+    throw err;
+  }
+}
+
+export async function loescheEndpunkt(id: string): Promise<{ geloescht: boolean; modelle_entfernt: number }> {
+  await schalterPflicht();
+  await zeile(id);
+  const m = await getPool().query('DELETE FROM model_registry WHERE endpunkt_id = $1', [id]);
+  const r = await getPool().query('DELETE FROM modell_endpunkte WHERE id = $1', [id]);
+  return { geloescht: (r.rowCount ?? 0) > 0, modelle_entfernt: m.rowCount ?? 0 };
+}
+
+/** Fuer den Transport: Basis-URL und Schluessel eines importierten Modells (alias). Wirft EndpunktFehler mit klarem Code. */
+export async function endpunktZugang(alias: string): Promise<{ endpunkt_id: string; name: string; basis: string; key: string | null; parameter: Record<string, { wert: unknown; quelle: ParamQuelle }> }> {
+  await schalterPflicht();
+  const r = await getPool().query<Zeile>(
+    'SELECT e.* FROM model_registry m JOIN modell_endpunkte e ON e.id = m.endpunkt_id WHERE m.alias = $1', [alias]);
+  const z = r.rows[0] ?? fehler('endpunkt_unbekannt', { alias });
+  if (!z.aktiv) fehler('endpunkt_aus', { name: z.name });
+  let key: string | null = null;
+  if (z.chiffre) {
+    try { key = entschluesseleAgentToken(z.chiffre, tresorId(z.id), z.schluessel_id); } catch (err) { fehler('schluessel_nicht_lesbar', { code: (err as { code?: string }).code ?? 'tresor' }); }
+  }
+  return { endpunkt_id: z.id, name: z.name, basis: basisNorm(z.basis_url), key, parameter: wirksameParameter(z.parameter ?? {}, (z.letzter_test?.ausgelesen ?? null) as Record<string, unknown> | null, z.art) };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Test (auslesen) und Import
+// ---------------------------------------------------------------------------------------------
+/** Rein, testbar: Modelle und Kontext aus einer /v1/models-Antwort (OpenAI, llama.cpp, vLLM, Ollama-kompatibel). */
+export function modelleAusAntwort(d: unknown): Array<{ id: string; kontext: number | null }> {
+  const liste = Array.isArray((d as { data?: unknown })?.data) ? (d as { data: unknown[] }).data : Array.isArray((d as { models?: unknown })?.models) ? (d as { models: unknown[] }).models : [];
+  const zahl = (v: unknown): number | null => (typeof v === 'number' && Number.isInteger(v) && v > 0 ? v : null);
+  return liste.map((m) => m as Record<string, unknown>).map((m) => {
+    const id = typeof m.id === 'string' ? m.id : typeof m.name === 'string' ? m.name : typeof m.model === 'string' ? m.model : '';
+    const meta = (m.meta ?? {}) as Record<string, unknown>;
+    const kontext = zahl(m.context_length) ?? zahl(m.max_model_len) ?? zahl(m.context_window) ?? zahl(meta.n_ctx) ?? zahl(meta.n_ctx_train);
+    return { id, kontext };
+  }).filter((m) => m.id && m.id.length <= 200);
+}
+
+export async function testeEndpunkt(id: string, holen: typeof fetch = fetch): Promise<Record<string, unknown>> {
+  await schalterPflicht();
+  const z = await zeile(id);
+  const basis = basisNorm(z.basis_url);
+  let key: string | null = null;
+  if (z.chiffre) { try { key = entschluesseleAgentToken(z.chiffre, tresorId(z.id), z.schluessel_id); } catch { /* unten im Ergebnis */ } }
+  const kopf: Record<string, string> = { Accept: 'application/json', ...(key ? { Authorization: 'Bearer ' + key } : {}) };
+  const ergebnis: Record<string, unknown> = { am: new Date().toISOString(), basis };
+  const start = Date.now();
+  try {
+    const r = await holen(basis + '/models', { headers: kopf, signal: AbortSignal.timeout(ZEITLIMIT_MS) });
+    ergebnis.models_http = r.status;
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const modelle = modelleAusAntwort(await r.json());
+    ergebnis.modelle = modelle;
+    ergebnis.models_ms = Date.now() - start;
+    const kontext = modelle.find((m) => m.kontext)?.kontext ?? null;
+    ergebnis.ausgelesen = { ...(kontext ? { kontext_tokens: kontext } : {}) };
+    if (modelle[0] && z.typ === 'llm') {
+      const t = Date.now();
+      const c = await holen(basis + '/chat/completions', { method: 'POST', headers: { ...kopf, 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(Math.max(ZEITLIMIT_MS, 60_000)),
+        body: JSON.stringify({ model: modelle[0].id, messages: [{ role: 'user', content: 'Antworte nur mit: OK' }], max_tokens: 16, stream: false }) });
+      ergebnis.chat_http = c.status;
+      ergebnis.chat_ms = Date.now() - t;
+      const j = c.ok ? await c.json().catch(() => null) as { choices?: Array<{ message?: { content?: unknown } }> } | null : null;
+      const text = j?.choices?.[0]?.message?.content;
+      ergebnis.chat_antwort = typeof text === 'string' ? text.slice(0, 200) : null;
+    }
+    ergebnis.ok = (ergebnis.models_http === 200) && (z.typ !== 'llm' || ergebnis.chat_http === 200);
+  } catch (err) {
+    ergebnis.ok = false;
+    const t = err instanceof Error ? err.message : String(err);
+    ergebnis.fehler = (key ? t.split(key).join('***') : t).slice(0, 300);
+  }
+  await getPool().query('UPDATE modell_endpunkte SET letzter_test=$2::jsonb, geaendert_am=NOW() WHERE id=$1', [z.id, JSON.stringify(ergebnis)]);
+  return ergebnis;
+}
+
+/** Rein: Registry-Alias eines Endpunkt-Modells. */
+export function endpunktAlias(endpunkt: string, modell: string): string {
+  const s = (modell.split('/').pop() ?? modell).toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 100) || 'modell';
+  return ('ep-' + endpunkt + '-' + s).slice(0, 160);
+}
+
+/** Uebernimmt Modelle (Standard: alle aus dem letzten Test) in model_registry; vorhandene werden aktualisiert. */
+export async function importiereModelle(id: string, nur?: string[]): Promise<{ importiert: string[]; aktualisiert: string[] }> {
+  await schalterPflicht();
+  const z = await zeile(id);
+  const modelle = ((z.letzter_test?.modelle ?? []) as Array<{ id: string; kontext: number | null }>).filter((m) => !nur?.length || nur.includes(m.id));
+  if (!modelle.length) fehler('keine_modelle', { hinweis: 'Erst testen: POST /api/anbindungen/endpunkte/<id>/test' });
+  const importiert: string[] = [], aktualisiert: string[] = [];
+  for (const m of modelle) {
+    const alias = endpunktAlias(z.name, m.id);
+    const r = await getPool().query<{ neu: boolean }>(
+      `INSERT INTO model_registry (alias, full_id, provider, runtime_binary, runtime_path, corridor_min, corridor_max, endpunkt_id, enabled)
+       VALUES ($1,$2,$3,'node','@synapse/agents/api-worker',73,88,$4,true)
+       ON CONFLICT (alias) DO UPDATE SET full_id=EXCLUDED.full_id, endpunkt_id=EXCLUDED.endpunkt_id, updated_at=NOW()
+       WHERE model_registry.provider = $3 RETURNING (xmax = 0) AS neu`, [alias, m.id, ENDPUNKT_ANBIETER, z.id]);
+    if (!r.rows[0]) fehler('alias_belegt', { alias, hinweis: 'Alias gehoert einem anderen Anbieter' });
+    (r.rows[0].neu ? importiert : aktualisiert).push(alias);
+  }
+  await zieheRegistryNach(z);
+  return { importiert, aktualisiert };
+}
+
+/** Kontext, Korridor (Hands-off/Rotation), Ausgabelimit, Preise und aktiv der importierten Modelle aus den wirksamen Parametern. */
+async function zieheRegistryNach(z: Zeile): Promise<void> {
+  const p = wirksameParameter(z.parameter ?? {}, (z.letzter_test?.ausgelesen ?? null) as Record<string, unknown> | null, z.art);
+  const zahl = (k: string): number | null => (typeof p[k]?.wert === 'number' ? p[k].wert as number : null);
+  const testModelle = ((z.letzter_test?.modelle ?? []) as Array<{ id: string; kontext: number | null }>);
+  const modelle = await getPool().query<{ alias: string; full_id: string }>('SELECT alias, full_id FROM model_registry WHERE endpunkt_id = $1', [z.id]);
+  for (const m of modelle.rows) {
+    const kontext = p.kontext_tokens?.quelle === 'gesetzt' ? zahl('kontext_tokens') : (testModelle.find((t) => t.id === m.full_id)?.kontext ?? zahl('kontext_tokens'));
+    await getPool().query(
+      `UPDATE model_registry SET context_window=$2, output_limit=$3, corridor_min=$4, corridor_max=$5, pricing_input_usd_per_mtok=$6,
+         pricing_output_usd_per_mtok=$7, enabled=$8, updated_at=NOW() WHERE alias=$1 AND provider=$9`,
+      [m.alias, kontext, zahl('max_ausgabe'), zahl('handoff_prozent') ?? 73, zahl('rotation_prozent') ?? 88, zahl('preis_ein'), zahl('preis_aus'), z.aktiv, ENDPUNKT_ANBIETER]);
+  }
+}

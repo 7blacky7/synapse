@@ -19,7 +19,7 @@ import Anthropic from '@anthropic-ai/sdk';
 import { anthropicWerkzeuge } from './api-anthropic-schema.js';
 import {
   reserviereApiAufruf, schliesseApiAufrufAb, leseApiModelle, aktuellerApiKey, ausweichApiKey, anthropicKopfzeilenAktuell, istWorkspaceFehlt, API_WORKSPACE_HINWEIS,
-  API_ANBIETER, API_ANBIETER_OPENROUTER, API_ANBIETER_DEEPSEEK, API_DEEPSEEK_FUNKTION, leseDeepseekSchalter, API_ANBIETER_VENICE, API_VENICE_FUNKTION, leseVeniceSchalter, aktuellerVeniceKey, nachAnthropic, vonAnthropic, stopAusAnthropic, nachOpenAi, werkzeugeNachOpenAi, antwortAusOpenAi,
+  API_ANBIETER, API_ANBIETER_OPENROUTER, API_ANBIETER_DEEPSEEK, API_DEEPSEEK_FUNKTION, leseDeepseekSchalter, API_ANBIETER_VENICE, API_VENICE_FUNKTION, API_ANBIETER_ENDPUNKT, endpunktZugang, EndpunktFehler, leseVeniceSchalter, aktuellerVeniceKey, nachAnthropic, vonAnthropic, stopAusAnthropic, nachOpenAi, werkzeugeNachOpenAi, antwortAusOpenAi,
   nutzungAusOpenAi,
   type ApiAnbieter, type ApiNachricht, type ApiWerkzeugDef, type ApiAnbieterAntwort, type ApiUsage, type ApiNutzung,
 } from '@synapse/core';
@@ -176,6 +176,7 @@ export async function rufeApiTransport(a: TransportAnfrage): Promise<TransportEr
   if (anbieter === API_ANBIETER_OPENROUTER) return rufeOpenRouter(a);
   if (anbieter === API_ANBIETER_DEEPSEEK) return rufeDeepSeek(a);
   if (anbieter === API_ANBIETER_VENICE) return rufeVenice(a);
+  if (anbieter === API_ANBIETER_ENDPUNKT) return rufeEndpunkt(a);
   return rufeAnthropic(a);
 }
 
@@ -358,6 +359,32 @@ async function rufeVenice(a: TransportAnfrage): Promise<TransportErgebnis> {
     anbieter: API_ANBIETER_VENICE, name: 'Venice', key, url: `${veniceBasis()}/chat/completions`,
     kopf: {}, zusatz: { stream: false, venice_parameters: { include_venice_system_prompt: false } }, reasoning_zurueck: false,
     key_abgelehnt: (status, meldung) => `Venice hat den API-Key abgelehnt (HTTP ${status}${meldung ? ': ' + meldung : ''})`,
+  });
+}
+
+/**
+ * P33: eigene Modell-Endpunkte (LAN/extern, vom User eingetragen). Basis-URL, Schluessel und Parameter je Modell aus
+ * modell_endpunkte (core modell-endpunkte.ts endpunktZugang); derselbe OpenAI-Format-Ablauf wie DeepSeek/Venice. Ohne Schluessel
+ * bleibt der Bearer leer (llama-server/Ollama/vLLM ohne Auth ignorieren ihn). Temperatur aus den Parametern, wenn gesetzt.
+ */
+async function rufeEndpunkt(a: TransportAnfrage): Promise<TransportErgebnis> {
+  if (a.anthropic) {
+    throw new TransportFehler('anbieter_nur_api_lauf', 400, 'Eigene Endpunkte laufen nur als API-Lauf in der synapse-api (P33), nicht ueber den Worker im Runtime-Container');
+  }
+  let z: Awaited<ReturnType<typeof endpunktZugang>>;
+  try {
+    z = await endpunktZugang(a.modell);
+  } catch (err) {
+    if (err instanceof EndpunktFehler) {
+      throw new TransportFehler(err.code, err.code === 'funktion_aus' ? 503 : 409, `Eigener Endpunkt: ${err.code}`, err.details);
+    }
+    throw err;
+  }
+  const temperatur = typeof z.parameter.temperatur?.wert === 'number' ? { temperature: z.parameter.temperatur.wert } : {};
+  return rufeOpenAiFormat(a, {
+    anbieter: API_ANBIETER_ENDPUNKT, name: 'Endpunkt ' + z.name, key: z.key ?? '', url: `${z.basis}/chat/completions`,
+    kopf: {}, zusatz: { stream: false, ...temperatur }, reasoning_zurueck: false,
+    key_abgelehnt: (status, meldung) => `Endpunkt ${z.name} hat den Zugang abgelehnt (HTTP ${status}${meldung ? ': ' + meldung : ''}) - Schluessel unter Anbindungen pruefen`,
   });
 }
 
