@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { abonniereToolKarten, getAgentChatEinheitlich, getAgentVerlauf, sendePlattformAgentChat, type MainAgentVerlaufEintrag } from '../api/agent-runtime';
 import { EinheitlicherAgentChat } from './EinheitlicherAgentChat';
+import { werkzeugeAusVerlauf } from './agent-chat-logik';
 import {CacheWaechterStatus} from './CacheWaechterStatus';
 
 /**
@@ -59,7 +60,8 @@ function PlattformAgentChatIdentitaet({ identityId, name, pollMs, sendeGesperrt 
       const karten = v.tool_karten?.aktiv === true;
       setToolKartenAn(karten);
       // P30-T7: Systemzeilen nur fuer den Modellwechsel zeigen (alle anderen bleiben ausgeblendet).
-      setEintraege(v.eintraege.filter((e) => (SICHTBAR.has(e.rolle) || (e.rolle === 'system' && e.weg === 'wechsel')) && !(karten && e.weg === 'werkzeug')
+      // P30-T23: Werkzeugzeilen des Verlaufs als Karten an die Antwort haengen (Plattform-Agenten, jede CLI), danach ausfiltern.
+      setEintraege((karten ? werkzeugeAusVerlauf(v.eintraege) : v.eintraege).filter((e) => (SICHTBAR.has(e.rolle) || (e.rolle === 'system' && e.weg === 'wechsel')) && !(karten && e.weg === 'werkzeug')
         && (e.text.trim() || (karten && (e.werkzeuge?.calls?.length ?? 0) > 0))));
       setHinweis(v.verfuegbar ? '' : 'Verlauf nicht verfuegbar' + (v.grund ? ' (' + v.grund + ')' : ''));
     } catch (error) {

@@ -45,6 +45,49 @@ export function verlaufWerkzeuge(eintrag: MainAgentVerlaufEintrag, agentName = '
   return calls.length || phases.length ? { calls, phases } : undefined;
 }
 
+/**
+ * P30-T23 (User 14.12.2026: Werkzeugschritte bei JEDEM Agenten wie beim Hauptagenten): Bei Plattform-Agenten liest der Wrapper
+ * den Verlauf erst nach dem Zug ein (CLI-JSONL, Codex-Rollout, Antigravity) - alle Zeilen eines Zugs tragen denselben
+ * Zeitstempel, das Zeitfenster der tool_calls-Karten (verlauf-tool-karten.ts) ist dann leer. Die Werkzeugzeilen selbst enthalten
+ * alles: Aufruf (meta.art werkzeug_aufruf, name, inhalt, werkzeug_id) und Ergebnis (werkzeug_ergebnis, werkzeug_id, Text).
+ * Diese Funktion haengt sie als werkzeuge.calls an die FOLGENDE Antwort des Agenten, wenn die noch keine Karten hat (Karten aus
+ * tool_calls gehen vor, keine Doppelanzeige). Gilt fuer jede CLI gleich, auch fuer eingebaute Werkzeuge. Rein, aendert die
+ * Eingabe nicht.
+ */
+export function werkzeugeAusVerlauf(eintraege: readonly MainAgentVerlaufEintrag[]): MainAgentVerlaufEintrag[] {
+  type Call = MainAgentVerlaufEintrag['werkzeuge']['calls'][number];
+  const aus: MainAgentVerlaufEintrag[] = [];
+  let offen: Call[] = [];
+  const text = (v: unknown): string | null => typeof v === 'string' && v ? v : null;
+  for (const e of eintraege) {
+    const meta = (e.meta ?? {}) as Record<string, unknown>;
+    if (e.weg === 'werkzeug') {
+      const id = text(meta.werkzeug_id) ?? e.id;
+      if (meta.art === 'werkzeug_aufruf') {
+        offen.push({ id, name: text(meta.name) ?? undefined, input: meta.inhalt, start: e.erstellt_am, ende: null });
+      } else if (meta.art === 'werkzeug_ergebnis') {
+        const aufruf = offen.find((c) => c.id === id && c.ende === null);
+        const ergebnis = { output: e.text, isError: meta.fehler === true, ende: e.erstellt_am };
+        if (aufruf) Object.assign(aufruf, ergebnis);
+        else offen.push({ id, name: 'Ergebnis', start: e.erstellt_am, ...ergebnis });
+      }
+      aus.push(e);
+      continue;
+    }
+    const antwort = (e.rolle === 'agent' || e.rolle === 'ausgabe') && e.richtung !== 'ein';
+    if (antwort && offen.length && !(e.werkzeuge?.calls?.length)) {
+      aus.push({ ...e, werkzeuge: { ...(e.werkzeuge ?? { phasen: [] }), calls: offen, phasen: e.werkzeuge?.phasen ?? [] } });
+      offen = [];
+      continue;
+    }
+    // Neue Eingabe ohne Antwort dazwischen: offene Schritte gehoeren zum vorigen Zug und verfallen nicht still, sie haengen an der
+    // naechsten Antwort; nur eine Antwort mit eigenen Karten verwirft sie (dort zeigt tool_calls schon die Schritte).
+    if (antwort) offen = [];
+    aus.push(e);
+  }
+  return aus;
+}
+
 export const tausender = (n: number): string => n >= 1000 ? (n / 1000).toFixed(n >= 10_000 ? 0 : 1) + 'k' : String(n);
 
 const fensterQuelleText = (q: 'registry' | 'cli' | 'fallback' | undefined): string => q === 'cli' ? 'CLI' : q === 'fallback' ? 'Rückfall' : q === 'registry' ? 'Registry' : 'Quelle unbekannt';
