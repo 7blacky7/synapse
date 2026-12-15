@@ -5,6 +5,7 @@ import type { ApiBudgetStand, ApiKeyStand } from '../components/api-budget-logik
 import type { VeniceKeyStand, VeniceKeyTest } from '../views/anbindungen/venice-key-logik';
 import type { KatalogAktionAntwort, KatalogStand, AuswahlZeile } from '../views/anbindungen/cli-katalog-logik';
 import type { CliContainerAntwort, CliLadeErgebnis } from '../views/anbindungen/cli-container-logik';
+import type { EndpunkteAntwort, EndpunktSicht, EndpunktTest } from '../views/anbindungen/endpunkt-logik';
 
 async function json<T>(pfad: string, init?: RequestInit): Promise<T> {
   const r = await apiFetch(pfad, init);
@@ -62,3 +63,13 @@ export async function ladeCliContainerZustand(project: string, neu = false): Pro
 export const ladeApiStand = () => json<{ budget: ApiBudgetStand; api_key: ApiKeyStand }>('/api/main-agent/api');
 export const sendeApiKey = (pfad: string, methode: string, body: Record<string, unknown>) =>
   json(pfad, koerper(methode, { ...body, grund: 'Seite Anbindungen: API-Schluessel' }));
+
+// P33-T2: eigene Modell-Endpunkte (Schalter modell_endpunkte; nur User-Sitzung).
+const EP = '/api/anbindungen/endpunkte';
+export const ladeEndpunkte = () => json<EndpunkteAntwort>(EP);
+export const speichereEndpunkt = (id: string | null, body: Record<string, unknown>) =>
+  json<{ endpunkt: EndpunktSicht }>(id ? EP + '/' + encodeURIComponent(id) : EP, koerper(id ? 'PUT' : 'POST', body));
+export const loescheEndpunkt = (id: string) => json<{ geloescht: boolean; modelle_entfernt: number }>(EP + '/' + encodeURIComponent(id), { method: 'DELETE' });
+export const testeEndpunkt = (id: string) => json<{ test: EndpunktTest }>(EP + '/' + encodeURIComponent(id) + '/test', { method: 'POST' });
+export const importiereEndpunktModelle = (id: string, modelle: string[]) =>
+  json<{ importiert: string[]; aktualisiert: string[] }>(EP + '/' + encodeURIComponent(id) + '/importieren', koerper('POST', { modelle }));

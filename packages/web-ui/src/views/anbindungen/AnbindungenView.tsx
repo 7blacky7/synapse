@@ -16,6 +16,7 @@ import {
 } from './anbindungen-logik';
 import { VeniceKeyFeld } from './VeniceKeyFeld';
 import { CliKatalogAbschnitt } from './CliKatalogAbschnitt';
+import { EndpunktAbschnitt } from './EndpunktAbschnitt';
 import { ContainerDialog } from './ContainerDialog';
 import { KontingentWoche } from './KontingentWoche';
 import { KontingentWochen } from './KontingentWochen';
@@ -252,6 +253,7 @@ export function AnbindungenView({ project }: { project?: string }) {
     </div>
     <div className="an-abschnitt"><div><h2>APIs</h2><p>Anbieter mit Schlüssel. Sie laufen über die Synapse-API.</p></div><button type="button" className="secondary-action" onClick={() => setDialog({ art: 'api' })}>+ API hinzufügen</button></div>
     <div className="an-liste">{gruppe('api').map(zeile)}</div>
+    <EndpunktAbschnitt />
     <CliKatalogAbschnitt />
 
     {dialog && <div className="an-schleier" onPointerDown={(e) => { if (e.target === e.currentTarget) setDialog(null); }}>

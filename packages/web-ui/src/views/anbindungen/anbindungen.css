@@ -111,3 +111,23 @@
 .anbindungen-page .an-apizeile small{margin-left:auto;color:var(--muted);font-size:10px}
 @media (max-width:1280px){.anbindungen-page .an-anbieter{grid-template-columns:34px 190px minmax(0,1fr) auto}.anbindungen-page .an-kosten{grid-column:2/4;grid-row:2}}
 @media (max-width:760px){.anbindungen-page .an-raster{grid-template-columns:1fr}.anbindungen-page .an-anbieter{grid-template-columns:34px minmax(0,1fr) auto}.anbindungen-page .an-chips,.anbindungen-page .an-kosten{grid-column:1/-1;grid-row:auto}.anbindungen-page .an-preise{padding-left:14px;overflow-x:auto}.anbindungen-page .an-preiszeile{min-width:520px}}
+/* P33-T2: Dialog „Eigener Endpunkt“ – nur Layout, Farben/Schriften aus dem Thema (hell und dunkel ueber die Variablen). */
+.anbindungen-page .an-ep{display:grid;gap:14px}
+.anbindungen-page .an-ep-felder{display:grid;gap:12px}
+.anbindungen-page .an-ep-raster{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));align-items:end;gap:12px}
+.anbindungen-page .an-ep-raster label{min-width:0}
+.anbindungen-page .an-ep-raster input,.anbindungen-page .an-ep-raster select{width:100%;min-width:0;box-sizing:border-box}
+.anbindungen-page .an-ep-raster .an-ep-breit{grid-column:span 2}
+.anbindungen-page .an-ep-zeile{display:flex;align-items:center;gap:18px;flex-wrap:wrap}
+.anbindungen-page .an-ep-zeile strong{font-size:13px}
+.anbindungen-page .an-ep-haken{display:inline-flex;align-items:center;gap:7px;color:var(--text);font-size:12px;cursor:pointer}
+.anbindungen-page .an-ep-haken input{accent-color:var(--accent)}
+.anbindungen-page .an-ep-knoepfe{display:flex;gap:10px;flex-wrap:wrap}
+.anbindungen-page .an-ep-modelle{display:grid;gap:10px;padding-top:12px;border-top:1px solid var(--border2)}
+.anbindungen-page .an-ep-liste{list-style:none;margin:0;padding:0;border:1px solid var(--border)}
+.anbindungen-page .an-ep-liste li{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 12px;border-top:1px solid var(--border2)}
+.anbindungen-page .an-ep-liste li:first-child{border-top:0}
+.anbindungen-page .an-ep-liste code,.anbindungen-page .an-kosten code{font:11px "IBM Plex Mono",monospace;color:var(--text);overflow-wrap:anywhere}
+.anbindungen-page .an-ep-liste small{color:var(--muted);font:10px "IBM Plex Mono",monospace;white-space:nowrap}
+@media (max-width:640px){.anbindungen-page .an-ep-raster .an-ep-breit{grid-column:auto}}
+
