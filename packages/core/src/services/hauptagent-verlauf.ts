@@ -46,6 +46,12 @@ import type { ThoughtSource } from '../types/index.js';
 import type { AusweisAkteur } from './agent-profil-vertrag.js';
 import { verlaufZitatAnhang, type VerlaufZitatAnhang } from './chat-zitate.js';
 
+/** Anzeige eines Laufs 'runtime/modell' im Wechseltext: Antigravity (Transport claude|codex + agy/<id>) als 'Antigravity · <id>'. Rein. */
+export function wechselAnzeige(lauf: string): string {
+  const m = /^(?:claude|codex)\/agy\/(.+)$/.exec(lauf) ?? /^agy\/(.+)$/.exec(lauf);
+  return m ? 'Antigravity · ' + m[1] : lauf;
+}
+
 export const HAUPTAGENT_VERLAUF_FUNKTION = 'hauptagent_verlauf' as const;
 /** P22-T81: Verlauf aller aktiven Identitaeten (Produkt-Schalter global, Standard EIN). */
 export const AGENT_VERLAUF_ALLE_FUNKTION = 'agent_verlauf_alle' as const;
@@ -771,7 +777,8 @@ export async function erzeugeVerlaufUebergabe(identity_id: string, ziel: { runti
     await pool.query(
       `INSERT INTO hauptagent_verlauf (identity_id, rolle, richtung, weg, status, text, meta, zaehlt, runtime, modell)
        VALUES ($1,'system','intern','wechsel','fertig',$2,$3::jsonb,false,$4,$5)`,
-      [identity_id, `Wechsel ${von} -> ${nach}${effortText}, Kontext uebergeben (${bloecke.length} Zuege, ~${summe} Tokens)`,
+      // User 14.12.2026: Antigravity laeuft ueber den Transport des CLI-Containers; angezeigt wird 'Antigravity · <modell>' statt 'claude/agy/<modell>'.
+      [identity_id, `Wechsel ${wechselAnzeige(von)} -> ${wechselAnzeige(nach)}${effortText}, Kontext uebergeben (${bloecke.length} Zuege, ~${summe} Tokens)`,
         JSON.stringify({ von, nach, ...(ziel.effort ? { effort_von: vonEffort, effort: ziel.effort } : {}), anlass, thought_id: thought.id, zuege: bloecke.length, tokens: summe, verfahren: familie, budget, verwiesen: verwiesen.length }),
         ziel.runtime ?? (nach.startsWith('API · ') ? 'api' : vonRuntime), zielModell]);
     letzteUebergabe = { thought_id: thought.id, anlass, zuege: bloecke.length, tokens: summe, am: new Date().toISOString() };
@@ -913,7 +920,7 @@ export async function schreibeWechselZeile(identity_id: string, e: { von?: strin
     const r = await getPool().query<{ id: string }>(
       `INSERT INTO hauptagent_verlauf (identity_id, rolle, richtung, weg, status, text, meta, zaehlt, runtime, modell)
        VALUES ($1,'system','intern','wechsel','fertig',$2,$3::jsonb,false,$4,$5) RETURNING id::text AS id`,
-      [identity_id, `Wechsel ${e.von ?? '?'} -> ${e.nach ?? '?'} (${e.anlass})`,
+      [identity_id, `Wechsel ${e.von ? wechselAnzeige(e.von) : '?'} -> ${e.nach ? wechselAnzeige(e.nach) : '?'} (${e.anlass})`,
         JSON.stringify({ von: e.von ?? null, nach: e.nach ?? null, anlass: e.anlass, ...(e.thought_id ? { thought_id: e.thought_id } : {}) }),
         e.runtime ?? null, e.modell ?? null]);
     const id = r.rows[0]?.id ?? null;

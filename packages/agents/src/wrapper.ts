@@ -748,7 +748,9 @@ async function handleStop(id?: number, o: { ohneSicherung?: boolean } = {}): Pro
   shuttingDown = true
 
   // Ask agent to save before stopping
-  if (processAlive && !agentBusy && !o.ohneSicherung) {
+  // User 14.12.2026 (Kontingent): Antigravity kostet jeder Turn aus dem Pro-Kontingent; der Stand steht im Verlauf/der Uebergabe,
+  // deshalb keine Speicherrunde vor dem Stopp.
+  if (processAlive && !agentBusy && !o.ohneSicherung && resolveModel(AGENT_MODEL)?.provider !== 'antigravity') {
     try {
       let saveTimer: ReturnType<typeof setTimeout> | undefined
       try { await Promise.race([wakeAgent(

@@ -184,7 +184,9 @@ export function baueAgentChatNachrichten(eintraege: MainAgentVerlaufEintrag[], n
     if (!text.trim() && !toolRun && e.status !== 'laeuft' && !artefakte.length) continue;
     const kopf = e.rolle === 'system' ? 'System · ' + e.weg
       : vomAgent ? name + (artefakte.length && !text.trim() ? ' · Artefakt' : e.rolle === 'ausgabe' ? ' · ' + e.weg : '')
-        : e.rolle === 'nachricht' ? herkunftKopf(e.absender) ?? (e.absender?.agent_id || 'unbekannt') + ' · ' + e.weg + (e.absender?.channel ? ' #' + e.absender.channel : '') : 'Du';
+        // User 14.12.2026 (Screenshot 'UNBEKANNT · LAUF'): ohne absender den Absender der Zustellhuelle nehmen (user -> Du);
+        // ohne beides ist es eine Anweisung des Wrappers (Anmelden, Speichern vor Stopp) -> System.
+        : e.rolle === 'nachricht' ? herkunftKopf(e.absender) ?? (e.absender?.agent_id || (huelle?.von ? (huelle.von === 'user' ? 'Du' : huelle.von) : 'System')) + ' · ' + e.weg + (e.absender?.channel ? ' #' + e.absender.channel : '') : 'Du';
     const kennung = huelle?.id ?? undefined;
     aus.push({ id: e.id, role: vomAgent ? 'agent' : 'user', text, kopf, info: [verlaufInfo(e), kennung].filter(Boolean).join(' · '), toolRun,
       laeuft: e.status === 'laeuft', hinweise: e.hinweise?.length ? e.hinweise : [], zugInfo: vomAgent ? verlaufZugInfo(e) : undefined,
