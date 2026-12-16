@@ -4,10 +4,20 @@
  * und core services/modell-endpunkte.ts (Parameter-Katalog, Quellen gesetzt|ausgelesen|standard).
  */
 export type ParamQuelle = 'gesetzt' | 'ausgelesen' | 'standard';
-export interface ParamDef { art: 'ganzzahl' | 'zahl' | 'prozent' | 'bool' | 'text'; standard: unknown; min?: number; max?: number; werte?: readonly string[]; beschreibung: string }
+export type ParamGruppe = 'kontext' | 'verhalten' | 'sampling' | 'kosten' | 'frei';
+export interface ParamDef {
+  art: 'ganzzahl' | 'zahl' | 'prozent' | 'bool' | 'text' | 'liste' | 'objekt'; standard: unknown; min?: number; max?: number; werte?: readonly string[]; beschreibung: string;
+  gruppe?: ParamGruppe; anfrage?: string;
+}
+export interface ModellRegel { max_parallel?: number; sperrt?: string[] }
+export const GRUPPEN: Array<{ id: ParamGruppe; titel: string }> = [
+  { id: 'sampling', titel: 'Sampling' }, { id: 'kontext', titel: 'Kontext' }, { id: 'verhalten', titel: 'Verhalten' }, { id: 'kosten', titel: 'Kosten' }, { id: 'frei', titel: 'Frei (eigene Felder)' },
+];
+/** Werden nicht im allgemeinen Raster gezeigt, sondern eigens (Regeln je Modell bei den Modellen). */
+export const EIGENE_ANZEIGE: readonly string[] = ['modell_regeln'];
 export interface EndpunktTest {
   am?: string; ok?: boolean; fehler?: string; models_http?: number; chat_http?: number; models_ms?: number; chat_ms?: number;
-  chat_antwort?: string | null; modelle?: Array<{ id: string; kontext: number | null }>;
+  chat_antwort?: string | null; modelle?: Array<{ id: string; kontext: number | null; parameter?: string[] | null }>;
 }
 export interface EndpunktSicht {
   id: string; name: string; anzeige_name: string | null; basis_url: string; art: 'lan' | 'extern'; typ: string; herkunft: string; rechner: string | null;
@@ -29,17 +39,27 @@ export const PARAM_NAMEN: Record<string, string> = {
   kontext_tokens: 'Kontext (Tokens)', max_ausgabe: 'Max. Ausgabe (Tokens)', handoff_prozent: 'Übergabe ab %', rotation_prozent: 'Kontextwechsel ab %',
   leeren_prozent: 'Hart leeren ab %', wechsel_art: 'Beim Kontextwechsel', vergabe: 'Vergabe', max_parallel: 'Gleichzeitige Agenten', werkzeuge: 'Werkzeugaufrufe',
   streaming: 'Streaming', vision: 'Bilder', temperatur: 'Temperatur', zeitlimit_s: 'Zeitlimit je Anfrage (s)', preis_ein: 'Preis Eingabe ($/1 Mio.)', preis_aus: 'Preis Ausgabe ($/1 Mio.)',
+  top_p: 'Top-p', top_k: 'Top-k', min_p: 'Min-p', repeat_penalty: 'Wiederholungsstrafe', presence_penalty: 'Themen-Strafe', frequency_penalty: 'Häufigkeits-Strafe',
+  seed: 'Seed', stop: 'Stop-Folgen (eine je Zeile)', aufwand: 'Aufwand (reasoning_effort)', anfrage_felder: 'Eigene Anfrage-Felder (JSON)', kopfzeilen: 'Eigene Kopfzeilen (JSON)',
+  modell_regeln: 'Regeln je Modell',
 };
-export const WERT_NAMEN: Record<string, string> = { uebergabe: 'mit Übergabe', leeren: 'nur leeren', exklusiv: 'exklusiv (ein Agent)', parallel: 'parallel', true: 'ja', false: 'nein' };
+export const WERT_NAMEN: Record<string, string> = { uebergabe: 'mit Übergabe', leeren: 'nur leeren', exklusiv: 'exklusiv (ein Agent)', parallel: 'parallel', true: 'ja', false: 'nein', low: 'niedrig', medium: 'mittel', high: 'hoch' };
+
+/** Text im Feld fuer Listen (Zeilen) und Objekte (JSON, eingerueckt). */
+function feldText(d: ParamDef | undefined, w: unknown): string {
+  if (Array.isArray(w)) return w.join('\n');
+  if (w && typeof w === 'object') return JSON.stringify(w, null, d?.art === 'objekt' ? 2 : 0);
+  return String(w);
+}
 
 export function leeresFormular(): EndpunktFormular {
   return { name: '', anzeige_name: '', basis_url: '', art: 'lan', typ: 'llm', rechner: '', aktiv: true, schluessel: '', schluessel_entfernen: false, parameter: {} };
 }
 
 /** Formular aus einem gespeicherten Endpunkt: nur selbst gesetzte Parameter stehen im Feld, der Rest erscheint als Platzhalter. */
-export function formularAus(e: EndpunktSicht): EndpunktFormular {
+export function formularAus(e: EndpunktSicht, katalog: Record<string, ParamDef> = {}): EndpunktFormular {
   const parameter: Record<string, string> = {};
-  for (const [k, p] of Object.entries(e.parameter)) if (p.quelle === 'gesetzt' && p.wert !== null && p.wert !== undefined) parameter[k] = String(p.wert);
+  for (const [k, p] of Object.entries(e.parameter)) if (p.quelle === 'gesetzt' && p.wert !== null && p.wert !== undefined) parameter[k] = feldText(katalog[k], p.wert);
   return { name: e.name, anzeige_name: e.anzeige_name ?? '', basis_url: e.basis_url, art: e.art, typ: e.typ, rechner: e.rechner ?? '', aktiv: e.aktiv,
     schluessel: '', schluessel_entfernen: false, parameter };
 }
@@ -51,6 +71,17 @@ export function formularFehler(f: EndpunktFormular, katalog: Record<string, Para
   for (const [k, roh] of Object.entries(f.parameter)) {
     const d = katalog[k]; const v = roh.trim();
     if (!d || v === '' || d.art === 'bool' || d.art === 'text') continue;
+    if (d.art === 'liste') {
+      const z = v.split('\n').filter((x) => x !== '');
+      if (z.length > (d.max ?? 8)) return (PARAM_NAMEN[k] ?? k) + ': höchstens ' + (d.max ?? 8) + ' Einträge.';
+      continue;
+    }
+    if (d.art === 'objekt') {
+      let o: unknown;
+      try { o = JSON.parse(v); } catch { return (PARAM_NAMEN[k] ?? k) + ': kein gültiges JSON.'; }
+      if (!o || typeof o !== 'object' || Array.isArray(o)) return (PARAM_NAMEN[k] ?? k) + ': ein JSON-Objekt { … } erwartet.';
+      continue;
+    }
     const n = Number(v.replace(',', '.'));
     if (!Number.isFinite(n) || (d.art !== 'zahl' && !Number.isInteger(n)) || (d.min !== undefined && n < d.min) || (d.max !== undefined && n > d.max)) {
       return (PARAM_NAMEN[k] ?? k) + ': ' + (d.min !== undefined && d.max !== undefined ? 'erlaubt ' + d.min + ' bis ' + d.max : 'ungültige Zahl') + (d.art !== 'zahl' ? ', ganze Zahl' : '') + '.';
@@ -65,7 +96,8 @@ export function sendeKoerper(f: EndpunktFormular, katalog: Record<string, ParamD
   for (const [k, roh] of Object.entries(f.parameter)) {
     const d = katalog[k]; const v = roh.trim();
     if (!d || v === '') continue;
-    parameter[k] = d.art === 'bool' ? v === 'true' : d.art === 'text' ? v : Number(v.replace(',', '.'));
+    parameter[k] = d.art === 'bool' ? v === 'true' : d.art === 'text' ? v : d.art === 'liste' ? v.split('\n').map((x) => x.replace(/\r$/, '')).filter((x) => x !== '')
+      : d.art === 'objekt' ? JSON.parse(v) as unknown : Number(v.replace(',', '.'));
   }
   const body: Record<string, unknown> = {
     name: f.name.trim().toLowerCase(), anzeige_name: f.anzeige_name.trim() || null, basis_url: f.basis_url.trim(), art: f.art, typ: f.typ,
@@ -110,7 +142,50 @@ export const fehlerText = (e: unknown): string => {
   return ENDPUNKT_FEHLER[t] ?? t;
 };
 
+/**
+ * Vom Dienst gemeldete Parameter (supported_parameters aller Modelle des letzten Tests, vereinigt).
+ * null = der Dienst meldet nichts, dann sind alle Regler frei.
+ */
+export function gemeldeteParameter(e: EndpunktSicht | null): string[] | null {
+  const listen = (e?.letzter_test?.modelle ?? []).map((m) => m.parameter).filter((p): p is string[] => Array.isArray(p));
+  return listen.length ? [...new Set(listen.flat())].sort() : null;
+}
+/** Regler frei? Nur Sampling-Felder mit Body-Namen haengen an der Meldung; alles andere ist immer frei. */
+export function reglerFrei(d: ParamDef, gemeldet: string[] | null): boolean {
+  return !d.anfrage || gemeldet === null || gemeldet.includes(d.anfrage);
+}
+/** Gemeldete Parameter, fuer die Synapse keinen eigenen Regler hat (gehen ueber Eigene Anfrage-Felder). */
+export function weitereGemeldete(gemeldet: string[] | null, katalog: Record<string, ParamDef>): string[] {
+  const bekannt = new Set(Object.values(katalog).map((d) => d.anfrage).filter(Boolean));
+  return (gemeldet ?? []).filter((p) => !bekannt.has(p) && !['model', 'messages', 'tools', 'tool_choice', 'max_tokens', 'stream'].includes(p));
+}
+
+/** Regeln je Modell aus dem Formularfeld (JSON-Text); Unlesbares = leer. */
+export function regelnAus(text: string | undefined): Record<string, ModellRegel> {
+  if (!text?.trim()) return {};
+  try { const o = JSON.parse(text) as unknown; return o && typeof o === 'object' && !Array.isArray(o) ? o as Record<string, ModellRegel> : {}; } catch { return {}; }
+}
+/** Eine Regel aendern; leere Regeln fallen weg, Ergebnis als JSON-Text fuers Formular ('' = keine Regeln). */
+export function setzeRegel(text: string | undefined, modell: string, teil: Partial<ModellRegel>): string {
+  const alle = { ...regelnAus(text) };
+  const r: ModellRegel = { ...alle[modell], ...teil };
+  if (r.max_parallel === undefined || r.max_parallel === null || Number.isNaN(r.max_parallel)) delete r.max_parallel;
+  if (!r.sperrt?.length) delete r.sperrt;
+  if (r.max_parallel === undefined && !r.sperrt) delete alle[modell]; else alle[modell] = r;
+  return Object.keys(alle).length ? JSON.stringify(alle) : '';
+}
+/** Kurztext einer Regel fuer die Liste. */
+export function regelText(r: ModellRegel | undefined): string {
+  if (!r) return 'keine Regel';
+  const teile: string[] = [];
+  if (r.max_parallel === 0) teile.push('gesperrt');
+  else if (r.max_parallel === 1) teile.push('nur einmal');
+  else if (r.max_parallel !== undefined) teile.push('höchstens ' + r.max_parallel + '×');
+  if (r.sperrt?.length) teile.push('sperrt ' + r.sperrt.length);
+  return teile.join(' · ') || 'keine Regel';
+}
+
 /** Modelle des letzten Tests mit Status „schon übernommen“. */
-export function testModelle(e: EndpunktSicht): Array<{ id: string; kontext: number | null; uebernommen: boolean }> {
-  return (e.letzter_test?.modelle ?? []).map((m) => ({ ...m, uebernommen: e.modelle.some((x) => x.modell === m.id) }));
+export function testModelle(e: EndpunktSicht): Array<{ id: string; kontext: number | null; parameter: string[] | null; uebernommen: boolean }> {
+  return (e.letzter_test?.modelle ?? []).map((m) => ({ id: m.id, kontext: m.kontext, parameter: m.parameter ?? null, uebernommen: e.modelle.some((x) => x.modell === m.id) }));
 }

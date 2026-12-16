@@ -1,32 +1,55 @@
 /**
- * P33-T2: Abschnitt „Eigene Endpunkte“ der Seite Anbindungen mit Dialog „Eigener Endpunkt“ (anlegen, ändern, testen, Modelle übernehmen, löschen).
+ * P33-T2: Abschnitt „Eigene Endpunkte“ der Seite Anbindungen mit Dialog „Eigener Endpunkt“ (anlegen, ändern, testen, Modelle übernehmen, Regeln, löschen).
  * Erscheint nur, wenn der Produkt-Schalter modell_endpunkte an ist (GET /api/anbindungen/endpunkte liefert schalter); sonst nichts.
- * Gestaltung im vorhandenen Thema der Seite: an-* (Liste, Formular, Dialog) und ad2-* (Rueckmeldung, Erweitert) aus api-dialog.css,
- * dazu nur Layout-Regeln .an-ep-* in anbindungen.css (Theme-Variablen, hell und dunkel).
- * Schluessel gehen genau einmal an den Server und kommen nie zurueck (Anzeige nur „hinterlegt“).
+ * Der Knopf „+ Eigener Endpunkt“ sitzt im Seitenkopf (AnbindungenView, User 16.12.): neu = Zaehler, jeder Anstieg oeffnet den Dialog; onSchalter meldet, ob er sichtbar sein soll.
+ * Parameter (User 16.12.): nach Gruppen; meldet der Dienst supported_parameters, sind nur diese Sampling-Regler frei (Synapse schickt auch nur diese).
+ * Regeln je Modell: wie oft gleichzeitig, welche anderen Modelle gesperrt sind, solange es laeuft (Parameter modell_regeln).
+ * Gestaltung im vorhandenen Thema: an-* und ad2-* (api-dialog.css), Layout .an-ep-* in anbindungen.css (Theme-Variablen, hell und dunkel).
  */
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { importiereEndpunktModelle, ladeEndpunkte, loescheEndpunkt, speichereEndpunkt, testeEndpunkt } from '../../api/anbindungen';
 import {
-  fehlerText, formularAus, formularFehler, leeresFormular, PARAM_NAMEN, platzhalter, sendeKoerper, testModelle, testText, WERT_NAMEN,
-  type EndpunkteAntwort, type EndpunktFormular, type EndpunktSicht,
+  EIGENE_ANZEIGE, GRUPPEN, fehlerText, formularAus, formularFehler, gemeldeteParameter, leeresFormular, PARAM_NAMEN, platzhalter, regelnAus, regelText, reglerFrei,
+  sendeKoerper, setzeRegel, testModelle, testText, weitereGemeldete, WERT_NAMEN,
+  type EndpunkteAntwort, type EndpunktFormular, type EndpunktSicht, type ParamDef,
 } from './endpunkt-logik';
 import './api-dialog.css';
 
 interface Rueck { ton: 'ok' | 'fehler'; text: string }
 const ART_TEXT: Record<string, string> = { lan: 'LAN', extern: 'Extern' };
 
+function ParamFeld({ k, d, wert, wirksam, frei, setze }: {
+  k: string; d: ParamDef; wert: string; wirksam: EndpunktSicht['parameter'][string] | undefined; frei: boolean; setze: (v: string) => void;
+}) {
+  const titel = d.beschreibung + (d.min !== undefined && d.art !== 'liste' && d.art !== 'objekt' ? ' (' + d.min + '–' + d.max + ')' : '')
+    + (frei ? '' : ' – vom Dienst nicht gemeldet, darum gesperrt');
+  const name = <>{PARAM_NAMEN[k] ?? k}{!frei && <em className="an-ep-gesperrt"> · nicht gemeldet</em>}</>;
+  if (d.art === 'liste' || d.art === 'objekt') {
+    return <label className="an-ep-breit" title={titel}>{name}
+      <textarea value={wert} disabled={!frei} spellCheck={false} rows={d.art === 'objekt' ? 4 : 3} onChange={(ev) => setze(ev.target.value)}
+        placeholder={d.art === 'objekt' ? (k === 'kopfzeilen' ? '{"X-Moo-Modus": "kreativ"}' : '{"moo_modus": "kreativ"}') : 'eine Folge je Zeile'} /></label>;
+  }
+  if (d.art === 'bool' || d.art === 'text') {
+    const werte = d.art === 'bool' ? ['true', 'false'] : [...(d.werte ?? [])];
+    return <label title={titel}>{name}<select value={wert} disabled={!frei} onChange={(ev) => setze(ev.target.value)}>
+      <option value="">{platzhalter(wirksam ?? (d.standard === null ? undefined : { wert: d.standard, quelle: 'standard' }))}</option>
+      {werte.map((w) => <option key={w} value={w}>{WERT_NAMEN[w] ?? w}</option>)}</select></label>;
+  }
+  return <label title={titel}>{name}<input inputMode="decimal" value={wert} disabled={!frei} onChange={(ev) => setze(ev.target.value)}
+    placeholder={platzhalter(wirksam ?? (d.standard === null ? undefined : { wert: d.standard, quelle: 'standard' }))} /></label>;
+}
+
 function EndpunktDialog({ daten, e, onGespeichert, onGeloescht }: {
   daten: EndpunkteAntwort; e: EndpunktSicht | null; onGespeichert: (e: EndpunktSicht) => void; onGeloescht: () => void;
 }) {
-  const [f, setF] = useState<EndpunktFormular>(() => (e ? formularAus(e) : leeresFormular()));
+  const katalog = daten.parameter_katalog;
+  const [f, setF] = useState<EndpunktFormular>(() => (e ? formularAus(e, katalog) : leeresFormular()));
   const [arbeitet, setArbeitet] = useState<null | 'speichern' | 'testen' | 'importieren' | 'loeschen'>(null);
   const [rueck, setRueck] = useState<Rueck | null>(null);
   const [wahl, setWahl] = useState<Record<string, boolean>>({});
   const [sicher, setSicher] = useState(false);
-  const katalog = daten.parameter_katalog;
   const setze = (teil: Partial<EndpunktFormular>) => { setF((alt) => ({ ...alt, ...teil })); setRueck(null); };
-  const setzeParam = (k: string, v: string) => setF((alt) => ({ ...alt, parameter: { ...alt.parameter, [k]: v } }));
+  const setzeParam = (k: string, v: string) => { setF((alt) => ({ ...alt, parameter: { ...alt.parameter, [k]: v } })); setRueck(null); };
 
   const lauf = async (art: NonNullable<typeof arbeitet>, fn: () => Promise<Rueck>) => {
     setArbeitet(art); setRueck(null);
@@ -44,7 +67,7 @@ function EndpunktDialog({ daten, e, onGespeichert, onGeloescht }: {
     if (!e) return { ton: 'fehler', text: 'Erst speichern.' };
     const t = (await testeEndpunkt(e.id)).test;
     const neu = (await ladeEndpunkte()).endpunkte.find((x) => x.id === e.id);
-    if (neu) { onGespeichert(neu); setWahl(Object.fromEntries(testModelle(neu).map((m) => [m.id, !m.uebernommen]))); }
+    if (neu) { onGespeichert(neu); setWahl({}); }
     const tt = testText(t);
     return { ton: tt.ton === 'ok' ? 'ok' : 'fehler', text: tt.text + (t.chat_antwort ? ' · „' + t.chat_antwort + '“' : '') };
   });
@@ -62,7 +85,13 @@ function EndpunktDialog({ daten, e, onGespeichert, onGeloescht }: {
 
   const test = e?.letzter_test ?? null;
   const modelle = e ? testModelle(e) : [];
+  const uebernommen = e?.modelle ?? [];
   const tt = testText(test);
+  const gemeldet = gemeldeteParameter(e);
+  const weitere = weitereGemeldete(gemeldet, katalog);
+  const regeln = regelnAus(f.parameter.modell_regeln);
+  const gruppen = GRUPPEN.map((g) => ({ ...g, felder: Object.entries(katalog).filter(([k, d]) => (d.gruppe ?? 'verhalten') === g.id && !EIGENE_ANZEIGE.includes(k)) }))
+    .filter((g) => g.felder.length);
 
   return <div className="an-ep">
     <form className="an-ep-felder" onSubmit={(ev) => { ev.preventDefault(); if (arbeitet === null) void speichern(); }}>
@@ -90,20 +119,17 @@ function EndpunktDialog({ daten, e, onGespeichert, onGeloescht }: {
         <summary>Parameter</summary>
         <div className="ad2-erweitert-inhalt">
           <p className="ad2-klein">Leere Felder: Wert vom Dienst (ausgelesen) oder Standard, steht grau im Feld. Gesetzte Werte gehen vor.</p>
-          <div className="an-formular an-ep-raster">
-            {Object.entries(katalog).map(([k, d]) => {
-              const wirksam = e?.parameter[k];
-              const titel = d.beschreibung + (d.min !== undefined ? ' (' + d.min + '–' + d.max + ')' : '');
-              if (d.art === 'bool' || d.art === 'text') {
-                const werte = d.art === 'bool' ? ['true', 'false'] : [...(d.werte ?? [])];
-                return <label key={k} title={titel}>{PARAM_NAMEN[k] ?? k}<select value={f.parameter[k] ?? ''} onChange={(ev) => setzeParam(k, ev.target.value)}>
-                  <option value="">{platzhalter(wirksam ?? { wert: d.standard, quelle: 'standard' })}</option>
-                  {werte.map((w) => <option key={w} value={w}>{WERT_NAMEN[w] ?? w}</option>)}</select></label>;
-              }
-              return <label key={k} title={titel}>{PARAM_NAMEN[k] ?? k}<input inputMode="decimal" value={f.parameter[k] ?? ''} onChange={(ev) => setzeParam(k, ev.target.value)}
-                placeholder={platzhalter(wirksam ?? (d.standard === null ? undefined : { wert: d.standard, quelle: 'standard' }))} /></label>;
-            })}
-          </div>
+          <p className="ad2-klein an-ep-gemeldet">{gemeldet === null
+            ? 'Der Dienst meldet keine eigenen Parameter (supported_parameters in /v1/models) – alle Regler sind frei.'
+            : <>Der Dienst meldet: {gemeldet.map((p) => <code key={p}>{p}</code>)}. Nur diese Sampling-Regler sind frei; Synapse schickt nur sie mit.</>}
+            {weitere.length > 0 && <> Ohne eigenen Regler: {weitere.map((p) => <code key={p}>{p}</code>)} – unter „Eigene Anfrage-Felder“ setzen.</>}</p>
+          {gruppen.map((g) => <section key={g.id} className="an-ep-gruppe" aria-label={g.titel}>
+            <h4>{g.titel}</h4>
+            <div className="an-formular an-ep-raster">
+              {g.felder.map(([k, d]) => <ParamFeld key={k} k={k} d={d} wert={f.parameter[k] ?? ''} wirksam={e?.parameter[k]} frei={reglerFrei(d, gemeldet)}
+                setze={(v) => setzeParam(k, v)} />)}
+            </div>
+          </section>)}
         </div>
       </details>
 
@@ -115,6 +141,28 @@ function EndpunktDialog({ daten, e, onGespeichert, onGeloescht }: {
 
     {rueck && <p className={'ad2-rueck ' + rueck.ton} role="status">{rueck.text}</p>}
 
+    {e && uebernommen.length > 0 && <section className="an-ep-modelle" aria-label="Regeln je Modell">
+      <div className="an-ep-zeile"><strong>Regeln je Modell</strong><span className="ad2-klein">Wie oft gleichzeitig, und welche Modelle gesperrt sind, solange es läuft. Mit „Speichern“ übernehmen.</span></div>
+      <ul className="an-ep-liste">{uebernommen.map((m) => {
+        const r = regeln[m.modell];
+        return <li key={m.alias} className="an-ep-regel">
+          <div><code>{m.modell}</code><small>{regelText(r)}</small></div>
+          <label className="an-ep-zahl">gleichzeitig
+            <input inputMode="numeric" value={r?.max_parallel ?? ''} placeholder="beliebig" aria-label={'Gleichzeitig für ' + m.modell}
+              onChange={(ev) => { const v = ev.target.value.trim(); setzeParam('modell_regeln', setzeRegel(f.parameter.modell_regeln, m.modell, { max_parallel: v === '' ? undefined : Number(v) })); }} /></label>
+          {uebernommen.length > 1 && <div className="an-ep-sperrt" role="group" aria-label={'Sperrt, solange ' + m.modell + ' läuft'}>
+            <span>sperrt</span>
+            {uebernommen.filter((x) => x.modell !== m.modell).map((x) => {
+              const an = r?.sperrt?.includes(x.modell) ?? false;
+              return <button key={x.alias} type="button" className="an-chip-lesen an-ep-schalter" aria-pressed={an}
+                onClick={() => setzeParam('modell_regeln', setzeRegel(f.parameter.modell_regeln, m.modell, { sperrt: an ? (r?.sperrt ?? []).filter((s) => s !== x.modell) : [...(r?.sperrt ?? []), x.modell] }))}>{x.modell}</button>;
+            })}
+          </div>}
+        </li>;
+      })}</ul>
+      <p className="ad2-klein">0 = nie starten, 1 = nur einmal. Eine Sperre gilt in beide Richtungen.</p>
+    </section>}
+
     {e && <section className="an-ep-modelle" aria-label="Modelle des Endpunkts">
       <div className="an-ep-zeile"><strong>Modelle</strong><span className={'ad2-punkt ' + (tt.ton === 'ok' ? 'ok' : tt.ton === 'fehler' ? 'warn' : 'aus')}>{tt.text}</span></div>
       {modelle.length === 0
@@ -123,7 +171,7 @@ function EndpunktDialog({ daten, e, onGespeichert, onGeloescht }: {
           <ul className="an-ep-liste">{modelle.map((m) => <li key={m.id}>
             <label className="an-ep-haken"><input type="checkbox" checked={wahl[m.id] ?? false} onChange={(ev) => setWahl({ ...wahl, [m.id]: ev.target.checked })} />
               <code>{m.id}</code></label>
-            <small>{m.kontext ? m.kontext.toLocaleString('de-DE') + ' Tokens' : 'Kontext unbekannt'}{m.uebernommen ? ' · übernommen' : ''}</small>
+            <small>{m.kontext ? m.kontext.toLocaleString('de-DE') + ' Tokens' : 'Kontext unbekannt'}{m.parameter ? ' · ' + m.parameter.length + ' Parameter gemeldet' : ''}{m.uebernommen ? ' · übernommen' : ''}</small>
           </li>)}</ul>
           <button type="button" className="secondary-action" disabled={arbeitet !== null || !Object.values(wahl).some(Boolean)} onClick={() => void importieren()}>
             {arbeitet === 'importieren' ? 'Übernimmt …' : 'Ausgewählte übernehmen'}</button>
@@ -143,35 +191,42 @@ function EndpunktDialog({ daten, e, onGespeichert, onGeloescht }: {
   </div>;
 }
 
-/** Abschnitt fuer die Seite Anbindungen; laedt selbst und ist unsichtbar, solange der Schalter aus ist oder der Stand nicht lesbar ist. */
-export function EndpunktAbschnitt() {
+/**
+ * Abschnitt fuer die Seite Anbindungen; laedt selbst und ist unsichtbar, solange der Schalter aus ist oder der Stand nicht lesbar ist.
+ * neu: Zaehler aus dem Seitenkopf (jeder Anstieg oeffnet „Eigener Endpunkt“); onSchalter: ob der Kopf-Knopf sichtbar sein soll.
+ */
+export function EndpunktAbschnitt({ neu = 0, onSchalter }: { neu?: number; onSchalter?: (an: boolean) => void }) {
   const [daten, setDaten] = useState<EndpunkteAntwort | null>(null);
   /** sitzung: je Oeffnen neu, bleibt beim Anlegen/Testen gleich (Formular und Meldung bleiben stehen). */
   const [dialog, setDialog] = useState<{ id: string | null; sitzung: number } | null>(null);
   const laden = useCallback(async () => { try { setDaten(await ladeEndpunkte()); } catch { setDaten(null); } }, []);
   useEffect(() => { void laden(); }, [laden]);
-  if (!daten?.schalter.aktiv) return null;
+  const an = daten?.schalter.aktiv === true;
+  useEffect(() => { onSchalter?.(an); }, [an, onSchalter]);
+  const letztesNeu = useRef(neu);
+  useEffect(() => { if (neu !== letztesNeu.current) { letztesNeu.current = neu; if (an) setDialog({ id: null, sitzung: Date.now() }); } }, [neu, an]);
+  if (!daten || !an) return null;
 
   const offen = dialog?.id ? daten.endpunkte.find((x) => x.id === dialog.id) ?? null : null;
   const schliessen = () => { setDialog(null); void laden(); };
-  const ersetze = (neu: EndpunktSicht) => {
-    setDaten((alt) => alt && ({ ...alt, endpunkte: alt.endpunkte.some((x) => x.id === neu.id) ? alt.endpunkte.map((x) => (x.id === neu.id ? neu : x)) : [...alt.endpunkte, neu] }));
-    setDialog((d) => ({ id: neu.id, sitzung: d?.sitzung ?? Date.now() }));
+  const ersetze = (e: EndpunktSicht) => {
+    setDaten((alt) => alt && ({ ...alt, endpunkte: alt.endpunkte.some((x) => x.id === e.id) ? alt.endpunkte.map((x) => (x.id === e.id ? e : x)) : [...alt.endpunkte, e] }));
+    setDialog((d) => ({ id: e.id, sitzung: d?.sitzung ?? Date.now() }));
   };
 
   return <>
-    <div className="an-abschnitt"><div><h2>Eigene Endpunkte</h2><p>Modelle auf deinen Rechnern oder bei anderen OpenAI-kompatiblen Diensten. Sie laufen über die Synapse-API.</p></div>
-      <button type="button" className="secondary-action" onClick={() => setDialog({ id: null, sitzung: Date.now() })}>+ Eigener Endpunkt</button></div>
+    <div className="an-abschnitt"><div><h2>Eigene Endpunkte</h2><p>Modelle auf deinen Rechnern oder bei anderen OpenAI-kompatiblen Diensten. Sie laufen über die Synapse-API. Neu über „+ Eigener Endpunkt“ oben.</p></div></div>
     <div className="an-liste">
       {daten.endpunkte.length === 0 && <div className="an-anbieter"><span className="an-kuerzel" aria-hidden="true">EP</span>
         <div><strong>Noch kein Endpunkt</strong><small>z. B. ein Modell im LAN</small></div><div /><div /><span className="switch an-schalter-platz" aria-hidden="true" /></div>}
       {daten.endpunkte.map((e) => {
         const t = testText(e.letzter_test);
+        const regeln = (e.parameter.modell_regeln?.wert ?? {}) as Record<string, { max_parallel?: number; sperrt?: string[] }>;
         return <div key={e.id} className={'an-anbieter' + (e.aktiv ? '' : ' aus')} data-endpunkt={e.name}>
           <span className="an-kuerzel" aria-hidden="true">{e.name.slice(0, 2).toUpperCase()}</span>
           <div><strong>{e.anzeige_name ?? e.name}</strong><small>{ART_TEXT[e.art] ?? e.art} · {e.typ}{e.rechner ? ' · ' + e.rechner : ''}</small></div>
           <div className="an-chips">{e.modelle.length
-            ? e.modelle.map((m) => <span key={m.alias} className="an-chip-lesen" title={m.alias}>{m.modell}</span>)
+            ? e.modelle.map((m) => <span key={m.alias} className="an-chip-lesen" title={m.alias + ' · ' + regelText(regeln[m.modell])}>{m.modell}</span>)
             : <small>Noch keine Modelle übernommen</small>}</div>
           <div className="an-kosten"><span className={'ad2-punkt ' + (t.ton === 'ok' ? 'ok' : t.ton === 'fehler' ? 'warn' : 'aus')}>{t.text}</span><small><code>{e.basis_url}</code></small></div>
           <button type="button" className="secondary-action" onClick={() => setDialog({ id: e.id, sitzung: Date.now() })}>Einstellungen</button>
@@ -185,7 +240,7 @@ export function EndpunktAbschnitt() {
         <header><strong>{offen ? 'Endpunkt · ' + (offen.anzeige_name ?? offen.name) : 'Eigener Endpunkt'}</strong>
           <button type="button" aria-label="Schließen" onClick={schliessen}>×</button></header>
         <div className="an-dialog-inhalt">
-          {!offen && <p>Trage die Adresse eines OpenAI-kompatiblen Dienstes ein (llama.cpp, vLLM, Ollama, LM Studio …). Danach testest du die Verbindung und übernimmst die Modelle.</p>}
+          {!offen && <p>Trage die Adresse eines OpenAI-kompatiblen Dienstes ein (llama.cpp, vLLM, Ollama, LM Studio, eigenes moo-Programm …). Danach testest du die Verbindung und übernimmst die Modelle.</p>}
           <EndpunktDialog key={dialog.sitzung} daten={daten} e={offen} onGespeichert={ersetze} onGeloescht={schliessen} />
         </div>
       </div>

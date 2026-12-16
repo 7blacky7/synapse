@@ -36,24 +36,46 @@ async function schalterPflicht(): Promise<void> {
 // ---------------------------------------------------------------------------------------------
 // Parameter (Katalog, erweiterbar: neuer Eintrag hier = neuer Parameter, kein Schema)
 // ---------------------------------------------------------------------------------------------
-type ParamArt = 'ganzzahl' | 'zahl' | 'prozent' | 'bool' | 'text';
-interface ParamDef { art: ParamArt; standard: unknown; min?: number; max?: number; werte?: readonly string[]; beschreibung: string }
+type ParamArt = 'ganzzahl' | 'zahl' | 'prozent' | 'bool' | 'text' | 'liste' | 'objekt';
+/** gruppe: nur fuer die Anzeige (Web-UI ordnet danach). anfrage: Feldname im OpenAI-Body, wenn der Parameter 1:1 mitgeschickt wird. */
+interface ParamDef {
+  art: ParamArt; standard: unknown; min?: number; max?: number; werte?: readonly string[]; beschreibung: string;
+  gruppe: 'kontext' | 'verhalten' | 'sampling' | 'kosten' | 'frei'; anfrage?: string;
+}
+/** Body-Felder, die Synapse selbst setzt; freie Anfrage-Felder duerfen sie nicht ueberschreiben. */
+export const ENDPUNKT_FELDER_GESPERRT: readonly string[] = ['model', 'messages', 'tools', 'tool_choice', 'max_tokens', 'stream'];
+/** Kopfzeilen, die Synapse selbst setzt (Schluessel, Format). */
+export const ENDPUNKT_KOPF_GESPERRT: readonly string[] = ['authorization', 'content-type', 'content-length', 'host'];
 export const ENDPUNKT_PARAMETER: Readonly<Record<string, ParamDef>> = {
-  kontext_tokens: { art: 'ganzzahl', standard: null, min: 512, max: 10_000_000, beschreibung: 'Kontextgroesse in Tokens (auslesbar)' },
-  max_ausgabe: { art: 'ganzzahl', standard: null, min: 16, max: 1_000_000, beschreibung: 'Maximale Ausgabe-Tokens je Antwort' },
-  handoff_prozent: { art: 'prozent', standard: 73, min: 10, max: 98, beschreibung: 'Ab diesem Kontextstand wird zum Hands-off gedraengt' },
-  rotation_prozent: { art: 'prozent', standard: 88, min: 10, max: 99, beschreibung: 'Ab diesem Kontextstand wird der Kontext gewechselt (Uebergabe + neuer Lauf)' },
-  leeren_prozent: { art: 'prozent', standard: 97, min: 10, max: 100, beschreibung: 'Ab diesem Kontextstand wird hart geleert' },
-  wechsel_art: { art: 'text', standard: 'uebergabe', werte: ['uebergabe', 'leeren'], beschreibung: 'Beim Kontextwechsel: mit Uebergabe oder nur leeren' },
-  vergabe: { art: 'text', standard: 'parallel', werte: ['exklusiv', 'parallel'], beschreibung: 'exklusiv: ein Agent projektuebergreifend, vergeben bis Freigabe; parallel: bis max_parallel' },
-  max_parallel: { art: 'ganzzahl', standard: 1, min: 1, max: 64, beschreibung: 'Gleichzeitige Agenten bei vergabe parallel' },
-  werkzeuge: { art: 'bool', standard: true, beschreibung: 'Gegenseite kann Werkzeugaufrufe (Tool-Calling)' },
-  streaming: { art: 'bool', standard: false, beschreibung: 'Gegenseite streamt Antworten' },
-  vision: { art: 'bool', standard: false, beschreibung: 'Gegenseite versteht Bilder' },
-  temperatur: { art: 'zahl', standard: null, min: 0, max: 2, beschreibung: 'Sampling-Temperatur (leer = Standard der Gegenseite)' },
-  zeitlimit_s: { art: 'ganzzahl', standard: 600, min: 5, max: 7200, beschreibung: 'Zeitlimit je Anfrage in Sekunden' },
-  preis_ein: { art: 'zahl', standard: null, min: 0, max: 1000, beschreibung: 'USD je 1 Mio. Eingabe-Tokens (LAN: 0)' },
-  preis_aus: { art: 'zahl', standard: null, min: 0, max: 1000, beschreibung: 'USD je 1 Mio. Ausgabe-Tokens (LAN: 0)' },
+  kontext_tokens: { gruppe: 'kontext', art: 'ganzzahl', standard: null, min: 512, max: 10_000_000, beschreibung: 'Kontextgroesse in Tokens (auslesbar)' },
+  max_ausgabe: { gruppe: 'kontext', art: 'ganzzahl', standard: null, min: 16, max: 1_000_000, beschreibung: 'Maximale Ausgabe-Tokens je Antwort' },
+  handoff_prozent: { gruppe: 'kontext', art: 'prozent', standard: 73, min: 10, max: 98, beschreibung: 'Ab diesem Kontextstand wird zum Hands-off gedraengt' },
+  rotation_prozent: { gruppe: 'kontext', art: 'prozent', standard: 88, min: 10, max: 99, beschreibung: 'Ab diesem Kontextstand wird der Kontext gewechselt (Uebergabe + neuer Lauf)' },
+  leeren_prozent: { gruppe: 'kontext', art: 'prozent', standard: 97, min: 10, max: 100, beschreibung: 'Ab diesem Kontextstand wird hart geleert' },
+  wechsel_art: { gruppe: 'kontext', art: 'text', standard: 'uebergabe', werte: ['uebergabe', 'leeren'], beschreibung: 'Beim Kontextwechsel: mit Uebergabe oder nur leeren' },
+  vergabe: { gruppe: 'verhalten', art: 'text', standard: 'parallel', werte: ['exklusiv', 'parallel'], beschreibung: 'exklusiv: ein Agent projektuebergreifend, vergeben bis Freigabe; parallel: bis max_parallel' },
+  max_parallel: { gruppe: 'verhalten', art: 'ganzzahl', standard: 1, min: 1, max: 64, beschreibung: 'Gleichzeitige Agenten bei vergabe parallel' },
+  werkzeuge: { gruppe: 'verhalten', art: 'bool', standard: true, beschreibung: 'Gegenseite kann Werkzeugaufrufe (Tool-Calling)' },
+  streaming: { gruppe: 'verhalten', art: 'bool', standard: false, beschreibung: 'Gegenseite streamt Antworten' },
+  vision: { gruppe: 'verhalten', art: 'bool', standard: false, beschreibung: 'Gegenseite versteht Bilder' },
+  modell_regeln: { gruppe: 'verhalten', art: 'objekt', standard: null, max: 16384, beschreibung: 'Je Modell: wie oft gleichzeitig (max_parallel, 0 = nie) und welche Modelle gesperrt sind, solange es laeuft (sperrt). {"<modell>": {"max_parallel": 1, "sperrt": ["<anderes modell>"]}}' },
+  zeitlimit_s: { gruppe: 'verhalten', art: 'ganzzahl', standard: 600, min: 5, max: 7200, beschreibung: 'Zeitlimit je Anfrage in Sekunden' },
+  // Sampling: wird 1:1 im OpenAI-Body mitgeschickt (Feldname anfrage); leer = Standard der Gegenseite.
+  temperatur: { gruppe: 'sampling', art: 'zahl', standard: null, min: 0, max: 2, anfrage: 'temperature', beschreibung: 'Sampling-Temperatur' },
+  top_p: { gruppe: 'sampling', art: 'zahl', standard: null, min: 0, max: 1, anfrage: 'top_p', beschreibung: 'Nucleus-Sampling: nur die wahrscheinlichsten Tokens bis zu diesem Anteil' },
+  top_k: { gruppe: 'sampling', art: 'ganzzahl', standard: null, min: 0, max: 100_000, anfrage: 'top_k', beschreibung: 'Nur die k wahrscheinlichsten Tokens (llama.cpp, vLLM, Ollama)' },
+  min_p: { gruppe: 'sampling', art: 'zahl', standard: null, min: 0, max: 1, anfrage: 'min_p', beschreibung: 'Mindestwahrscheinlichkeit relativ zum besten Token (llama.cpp, vLLM)' },
+  repeat_penalty: { gruppe: 'sampling', art: 'zahl', standard: null, min: 0, max: 5, anfrage: 'repeat_penalty', beschreibung: 'Strafe fuer Wiederholungen (llama.cpp, Ollama)' },
+  presence_penalty: { gruppe: 'sampling', art: 'zahl', standard: null, min: -2, max: 2, anfrage: 'presence_penalty', beschreibung: 'Strafe fuer bereits vorgekommene Themen (OpenAI)' },
+  frequency_penalty: { gruppe: 'sampling', art: 'zahl', standard: null, min: -2, max: 2, anfrage: 'frequency_penalty', beschreibung: 'Strafe fuer haeufige Tokens (OpenAI)' },
+  seed: { gruppe: 'sampling', art: 'ganzzahl', standard: null, min: 0, max: 2_147_483_647, anfrage: 'seed', beschreibung: 'Fester Startwert fuer reproduzierbare Antworten' },
+  aufwand: { gruppe: 'sampling', art: 'text', standard: null, werte: ['low', 'medium', 'high'], anfrage: 'reasoning_effort', beschreibung: 'Denkaufwand bei Modellen mit Reasoning (reasoning_effort)' },
+  stop: { gruppe: 'sampling', art: 'liste', standard: null, max: 8, anfrage: 'stop', beschreibung: 'Stop-Folgen, eine je Zeile (hoechstens 8)' },
+  preis_ein: { gruppe: 'kosten', art: 'zahl', standard: null, min: 0, max: 1000, beschreibung: 'USD je 1 Mio. Eingabe-Tokens (LAN: 0)' },
+  preis_aus: { gruppe: 'kosten', art: 'zahl', standard: null, min: 0, max: 1000, beschreibung: 'USD je 1 Mio. Ausgabe-Tokens (LAN: 0)' },
+  // Frei: fuer Gegenseiten mit eigenen Parametern (z. B. ein eigenes moo-Programm). Kein Schema noetig.
+  anfrage_felder: { gruppe: 'frei', art: 'objekt', standard: null, max: 8192, beschreibung: 'Eigene Felder als JSON-Objekt, gehen unveraendert in jede Anfrage (model, messages, tools, max_tokens, stream sind gesperrt)' },
+  kopfzeilen: { gruppe: 'frei', art: 'objekt', standard: null, max: 4096, beschreibung: 'Eigene HTTP-Kopfzeilen als JSON-Objekt {"Name":"Wert"} (Authorization ist gesperrt, dafuer das Schluesselfeld)' },
 };
 export const ENDPUNKT_TYPEN: readonly string[] = ['llm', 'embedding', '3d', 'bild', 'sprache', 'reranker', 'sonstig'];
 
@@ -68,6 +90,8 @@ export function normalisiereParameter(roh: unknown): Record<string, unknown> {
     if (v === null || v === '') continue;
     if (d.art === 'bool') { if (typeof v !== 'boolean') fehler('parameter_ungueltig', { parameter: k, erwartet: 'true|false' }); aus[k] = v; continue; }
     if (d.art === 'text') { if (typeof v !== 'string' || !d.werte?.includes(v)) fehler('parameter_ungueltig', { parameter: k, erlaubt: d.werte }); aus[k] = v; continue; }
+    if (d.art === 'liste') { aus[k] = normalisiereListe(k, v, d.max ?? 8); continue; }
+    if (d.art === 'objekt') { aus[k] = k === 'kopfzeilen' ? normalisiereKopf(v, d.max ?? 4096) : k === 'modell_regeln' ? normalisiereModellRegeln(v, d.max ?? 16384) : normalisiereFelder(v, d.max ?? 8192); continue; }
     const n = typeof v === 'number' ? v : typeof v === 'string' ? Number(v) : NaN;
     if (!Number.isFinite(n) || (d.art !== 'zahl' && !Number.isInteger(n)) || (d.min !== undefined && n < d.min) || (d.max !== undefined && n > d.max)) {
       fehler('parameter_ungueltig', { parameter: k, min: d.min, max: d.max });
@@ -79,6 +103,105 @@ export function normalisiereParameter(roh: unknown): Record<string, unknown> {
   const l = (aus.leeren_prozent ?? ENDPUNKT_PARAMETER.leeren_prozent.standard) as number;
   if (!(h < r && r <= l)) fehler('parameter_ungueltig', { grund: 'Schwellen muessen steigen: handoff < rotation <= leeren', handoff_prozent: h, rotation_prozent: r, leeren_prozent: l });
   return aus;
+}
+
+function normalisiereListe(k: string, v: unknown, max: number): string[] {
+  const roh = Array.isArray(v) ? v : typeof v === 'string' ? v.split('\n') : null;
+  if (!roh || roh.some((x) => typeof x !== 'string')) return fehler('parameter_ungueltig', { parameter: k, erwartet: 'Liste von Texten' });
+  const liste = (roh as string[]).map((x) => x.replace(/\r$/, '')).filter((x) => x !== '');
+  if (liste.length > max || liste.some((x) => x.length > 200)) return fehler('parameter_ungueltig', { parameter: k, max_eintraege: max, max_laenge: 200 });
+  return liste;
+}
+function alsObjekt(k: string, v: unknown, maxBytes: number): Record<string, unknown> {
+  let o = v;
+  if (typeof v === 'string') { try { o = JSON.parse(v); } catch { return fehler('parameter_ungueltig', { parameter: k, grund: 'kein gueltiges JSON' }); } }
+  if (!o || typeof o !== 'object' || Array.isArray(o)) return fehler('parameter_ungueltig', { parameter: k, grund: 'JSON-Objekt erwartet, z. B. {"feld": 1}' });
+  if (Buffer.byteLength(JSON.stringify(o)) > maxBytes) return fehler('parameter_ungueltig', { parameter: k, max_bytes: maxBytes });
+  return o as Record<string, unknown>;
+}
+function normalisiereFelder(v: unknown, maxBytes: number): Record<string, unknown> {
+  const o = alsObjekt('anfrage_felder', v, maxBytes);
+  const gesperrt = Object.keys(o).filter((x) => ENDPUNKT_FELDER_GESPERRT.includes(x));
+  if (gesperrt.length) fehler('parameter_ungueltig', { parameter: 'anfrage_felder', gesperrt, grund: 'Diese Felder setzt Synapse selbst' });
+  return o;
+}
+export interface ModellRegel { max_parallel?: number; sperrt?: string[] }
+/** {"<modell>": {max_parallel 0..64, sperrt: [<modell>, ...]}}; leere Regeln fallen weg, ein Modell sperrt sich nicht selbst. */
+function normalisiereModellRegeln(v: unknown, maxBytes: number): Record<string, ModellRegel> {
+  const o = alsObjekt('modell_regeln', v, maxBytes);
+  const aus: Record<string, ModellRegel> = {};
+  for (const [modell, roh] of Object.entries(o)) {
+    const r = roh as Record<string, unknown> | null;
+    if (!modell || modell.length > 200 || !r || typeof r !== 'object' || Array.isArray(r)) fehler('parameter_ungueltig', { parameter: 'modell_regeln', modell, grund: 'je Modell ein Objekt {max_parallel, sperrt}' });
+    const fremd = Object.keys(r!).filter((x) => x !== 'max_parallel' && x !== 'sperrt');
+    if (fremd.length) fehler('parameter_ungueltig', { parameter: 'modell_regeln', modell, unbekannt: fremd });
+    const regel: ModellRegel = {};
+    if (r!.max_parallel !== undefined && r!.max_parallel !== null && r!.max_parallel !== '') {
+      const n = Number(r!.max_parallel);
+      if (!Number.isInteger(n) || n < 0 || n > 64) fehler('parameter_ungueltig', { parameter: 'modell_regeln', modell, max_parallel: 'ganze Zahl 0 bis 64' });
+      regel.max_parallel = n;
+    }
+    if (r!.sperrt !== undefined && r!.sperrt !== null) {
+      if (!Array.isArray(r!.sperrt) || r!.sperrt.length > 64 || r!.sperrt.some((x) => typeof x !== 'string' || !x || x.length > 200)) fehler('parameter_ungueltig', { parameter: 'modell_regeln', modell, sperrt: 'Liste von Modellnamen (hoechstens 64)' });
+      const s = [...new Set((r!.sperrt as string[]).filter((x) => x !== modell))];
+      if (s.length) regel.sperrt = s;
+    }
+    if (regel.max_parallel !== undefined || regel.sperrt) aus[modell] = regel;
+  }
+  return aus;
+}
+
+/**
+ * Rein, testbar: darf `modell` starten, waehrend `laufend` (Modell-IDs der laufenden Agenten dieses Endpunkts, mit Wiederholung) laeuft?
+ * Sperre gilt in beide Richtungen: A sperrt B heisst, B startet nicht neben A und A nicht neben B.
+ */
+export function modellStartErlaubt(regeln: Record<string, ModellRegel> | null | undefined, modell: string, laufend: readonly string[]):
+  { erlaubt: true } | { erlaubt: false; grund: 'modell_nie' | 'modell_voll' | 'modell_gesperrt'; durch?: string; max?: number } {
+  const r = regeln ?? {};
+  const max = r[modell]?.max_parallel;
+  if (max === 0) return { erlaubt: false, grund: 'modell_nie', max: 0 };
+  if (max !== undefined && laufend.filter((m) => m === modell).length >= max) return { erlaubt: false, grund: 'modell_voll', max };
+  for (const m of new Set(laufend)) {
+    if (m === modell) continue;
+    if (r[m]?.sperrt?.includes(modell) || r[modell]?.sperrt?.includes(m)) return { erlaubt: false, grund: 'modell_gesperrt', durch: m };
+  }
+  return { erlaubt: true };
+}
+
+function normalisiereKopf(v: unknown, maxBytes: number): Record<string, string> {
+  const o = alsObjekt('kopfzeilen', v, maxBytes);
+  for (const [name, wert] of Object.entries(o)) {
+    if (!/^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,100}$/.test(name) || typeof wert !== 'string' || /[\r\n]/.test(wert)) fehler('parameter_ungueltig', { parameter: 'kopfzeilen', kopfzeile: name, grund: 'Name ohne Sonderzeichen, Wert als Text ohne Zeilenumbruch' });
+    if (ENDPUNKT_KOPF_GESPERRT.includes(name.toLowerCase())) fehler('parameter_ungueltig', { parameter: 'kopfzeilen', gesperrt: name });
+  }
+  return o as Record<string, string>;
+}
+
+/**
+ * Rein, testbar: was der Transport zusaetzlich schickt. body = Sampling-Parameter (Feldname anfrage) + freie Anfrage-Felder;
+ * kopf = freie Kopfzeilen. Gesperrte Felder/Kopfzeilen werden hier noch einmal ausgefiltert (Altbestand, Handeintrag in der DB).
+ */
+export function anfrageZusatz(parameter: Record<string, { wert: unknown; quelle: ParamQuelle }>, unterstuetzt?: readonly string[] | null):
+  { body: Record<string, unknown>; kopf: Record<string, string>; weggelassen: string[] } {
+  const body: Record<string, unknown> = {};
+  const weggelassen: string[] = [];
+  for (const [k, d] of Object.entries(ENDPUNKT_PARAMETER)) {
+    const w = parameter[k]?.wert;
+    if (!d.anfrage || w === null || w === undefined || (Array.isArray(w) && w.length === 0)) continue;
+    // Meldet der Dienst seine Parameter, gehen nur gemeldete raus (sonst lehnen strenge Server die Anfrage ab).
+    if (unterstuetzt && !unterstuetzt.includes(d.anfrage)) { weggelassen.push(d.anfrage); continue; }
+    body[d.anfrage] = w;
+  }
+  const frei = parameter.anfrage_felder?.wert;
+  if (frei && typeof frei === 'object' && !Array.isArray(frei)) {
+    for (const [k, w] of Object.entries(frei as Record<string, unknown>)) if (!ENDPUNKT_FELDER_GESPERRT.includes(k)) body[k] = w;
+  }
+  const kopf: Record<string, string> = {};
+  const kz = parameter.kopfzeilen?.wert;
+  if (kz && typeof kz === 'object' && !Array.isArray(kz)) {
+    for (const [k, w] of Object.entries(kz as Record<string, unknown>)) if (typeof w === 'string' && !ENDPUNKT_KOPF_GESPERRT.includes(k.toLowerCase())) kopf[k] = w;
+  }
+  return { body, kopf, weggelassen };
 }
 
 export type ParamQuelle = 'gesetzt' | 'ausgelesen' | 'standard';
@@ -193,31 +316,44 @@ export async function loescheEndpunkt(id: string): Promise<{ geloescht: boolean;
 }
 
 /** Fuer den Transport: Basis-URL und Schluessel eines importierten Modells (alias). Wirft EndpunktFehler mit klarem Code. */
-export async function endpunktZugang(alias: string): Promise<{ endpunkt_id: string; name: string; basis: string; key: string | null; parameter: Record<string, { wert: unknown; quelle: ParamQuelle }> }> {
+export async function endpunktZugang(alias: string): Promise<{
+  endpunkt_id: string; name: string; basis: string; key: string | null; parameter: Record<string, { wert: unknown; quelle: ParamQuelle }>;
+  modell: string; unterstuetzt: string[] | null; regeln: Record<string, ModellRegel>;
+}> {
   await schalterPflicht();
-  const r = await getPool().query<Zeile>(
-    'SELECT e.* FROM model_registry m JOIN modell_endpunkte e ON e.id = m.endpunkt_id WHERE m.alias = $1', [alias]);
+  const r = await getPool().query<Zeile & { modell_full_id: string }>(
+    'SELECT e.*, m.full_id AS modell_full_id FROM model_registry m JOIN modell_endpunkte e ON e.id = m.endpunkt_id WHERE m.alias = $1', [alias]);
   const z = r.rows[0] ?? fehler('endpunkt_unbekannt', { alias });
   if (!z.aktiv) fehler('endpunkt_aus', { name: z.name });
   let key: string | null = null;
   if (z.chiffre) {
     try { key = entschluesseleAgentToken(z.chiffre, tresorId(z.id), z.schluessel_id); } catch (err) { fehler('schluessel_nicht_lesbar', { code: (err as { code?: string }).code ?? 'tresor' }); }
   }
-  return { endpunkt_id: z.id, name: z.name, basis: basisNorm(z.basis_url), key, parameter: wirksameParameter(z.parameter ?? {}, (z.letzter_test?.ausgelesen ?? null) as Record<string, unknown> | null, z.art) };
+  const parameter = wirksameParameter(z.parameter ?? {}, (z.letzter_test?.ausgelesen ?? null) as Record<string, unknown> | null, z.art);
+  const testModell = ((z.letzter_test?.modelle ?? []) as Array<{ id: string; parameter?: string[] | null }>).find((m) => m.id === z.modell_full_id);
+  return { endpunkt_id: z.id, name: z.name, basis: basisNorm(z.basis_url), key, parameter, modell: z.modell_full_id,
+    unterstuetzt: testModell?.parameter ?? null, regeln: (parameter.modell_regeln?.wert ?? {}) as Record<string, ModellRegel> };
 }
 
 // ---------------------------------------------------------------------------------------------
 // Test (auslesen) und Import
 // ---------------------------------------------------------------------------------------------
 /** Rein, testbar: Modelle und Kontext aus einer /v1/models-Antwort (OpenAI, llama.cpp, vLLM, Ollama-kompatibel). */
-export function modelleAusAntwort(d: unknown): Array<{ id: string; kontext: number | null }> {
+/**
+ * Rein, testbar: Modelle, Kontext und gemeldete Parameter aus einer /v1/models-Antwort (OpenAI, llama.cpp, vLLM, Ollama-kompatibel).
+ * parameter: Konvention supported_parameters (wie OpenRouter), Liste der Body-Feldnamen, die das Modell versteht
+ * (z. B. temperature, top_p, stop, reasoning_effort). null = Dienst meldet nichts, dann sind alle Regler frei.
+ */
+export function modelleAusAntwort(d: unknown): Array<{ id: string; kontext: number | null; parameter: string[] | null }> {
   const liste = Array.isArray((d as { data?: unknown })?.data) ? (d as { data: unknown[] }).data : Array.isArray((d as { models?: unknown })?.models) ? (d as { models: unknown[] }).models : [];
   const zahl = (v: unknown): number | null => (typeof v === 'number' && Number.isInteger(v) && v > 0 ? v : null);
   return liste.map((m) => m as Record<string, unknown>).map((m) => {
     const id = typeof m.id === 'string' ? m.id : typeof m.name === 'string' ? m.name : typeof m.model === 'string' ? m.model : '';
     const meta = (m.meta ?? {}) as Record<string, unknown>;
     const kontext = zahl(m.context_length) ?? zahl(m.max_model_len) ?? zahl(m.context_window) ?? zahl(meta.n_ctx) ?? zahl(meta.n_ctx_train);
-    return { id, kontext };
+    const sp = m.supported_parameters;
+    const parameter = Array.isArray(sp) ? [...new Set(sp.filter((x): x is string => typeof x === 'string' && /^[A-Za-z0-9_.-]{1,64}$/.test(x)))].slice(0, 100) : null;
+    return { id, kontext, parameter };
   }).filter((m) => m.id && m.id.length <= 200);
 }
 

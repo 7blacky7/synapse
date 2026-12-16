@@ -42,6 +42,9 @@ export function AnbindungenView({ project }: { project?: string }) {
   const [meldung, setMeldung] = useState('');
   const [busy, setBusy] = useState(false);
   const [dialog, setDialog] = useState<Dialog>(null);
+  /** P33: Kopf-Knopf „+ Eigener Endpunkt“ (sichtbar nur mit Schalter modell_endpunkte; der Abschnitt meldet ihn) und Oeffnen-Zaehler. */
+  const [endpunkteAn, setEndpunkteAn] = useState(false);
+  const [endpunktNeu, setEndpunktNeu] = useState(0);
   const [preise, setPreise] = useState<Record<string, boolean>>({});
   const [preiseAlle, setPreiseAlle] = useState<Record<string, boolean>>({});
   const [kontingent, setKontingent] = useState<KontingentAntwort | null>(null);
@@ -135,6 +138,7 @@ export function AnbindungenView({ project }: { project?: string }) {
     action={<div className="an-kopfknoepfe">
       <button type="button" className="secondary-action" onClick={() => setDialog({ art: 'container' })}>+ Container hinzufügen</button>
       <button type="button" className="primary-action" onClick={() => setDialog({ art: 'api' })}>+ API hinzufügen</button>
+      {endpunkteAn && <button type="button" className="secondary-action" onClick={() => setEndpunktNeu((n) => n + 1)}>+ Eigener Endpunkt</button>}
     </div>} />;
 
   if (!stand) {
@@ -253,7 +257,7 @@ export function AnbindungenView({ project }: { project?: string }) {
     </div>
     <div className="an-abschnitt"><div><h2>APIs</h2><p>Anbieter mit Schlüssel. Sie laufen über die Synapse-API.</p></div><button type="button" className="secondary-action" onClick={() => setDialog({ art: 'api' })}>+ API hinzufügen</button></div>
     <div className="an-liste">{gruppe('api').map(zeile)}</div>
-    <EndpunktAbschnitt />
+    <EndpunktAbschnitt neu={endpunktNeu} onSchalter={setEndpunkteAn} />
     <CliKatalogAbschnitt />
 
     {dialog && <div className="an-schleier" onPointerDown={(e) => { if (e.target === e.currentTarget) setDialog(null); }}>

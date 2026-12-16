@@ -35,7 +35,7 @@ const server = createServer((req, res) => {
     anfragen.push({pfad: req.url, auth: req.headers.authorization ?? null, body});
     res.setHeader('Content-Type', 'application/json');
     if (req.headers.authorization !== 'Bearer ' + KEY) { res.statusCode = 401; return res.end('{"error":"nope"}'); }
-    if (req.url === '/v1/models') return res.end(JSON.stringify({object: 'list', data: [{id: 'Qwen/Qwen4-32B', meta: {n_ctx: 65536}}, {id: 'mini-embed'}]}));
+    if (req.url === '/v1/models') return res.end(JSON.stringify({object: 'list', data: [{id: 'Qwen/Qwen4-32B', meta: {n_ctx: 65536}, supported_parameters: ['temperature', 'reasoning_effort']}, {id: 'mini-embed'}]}));
     if (req.url === '/v1/chat/completions') return res.end(JSON.stringify({choices: [{message: {role: 'assistant', content: 'OK'}}]}));
     res.statusCode = 404; res.end('{}');
   });
@@ -66,11 +66,44 @@ try {
   assert.deepEqual(core.wirksameParameter({kontext_tokens: 4096}, {kontext_tokens: 8192}, 'lan').kontext_tokens.quelle, 'gesetzt', 'A14 gesetzt vor ausgelesen');
 
   assert.deepEqual(core.modelleAusAntwort({data: [{id: 'a', context_length: 4096}, {id: 'b', max_model_len: 8192}, {id: 'c', meta: {n_ctx_train: 100}}, {id: ''}]}),
-    [{id: 'a', kontext: 4096}, {id: 'b', kontext: 8192}, {id: 'c', kontext: 100}], 'A15 OpenAI/vLLM/llama.cpp');
-  assert.deepEqual(core.modelleAusAntwort({models: [{name: 'llama3:8b'}]}), [{id: 'llama3:8b', kontext: null}], 'A16 Ollama-artig');
+    [{id: 'a', kontext: 4096, parameter: null}, {id: 'b', kontext: 8192, parameter: null}, {id: 'c', kontext: 100, parameter: null}], 'A15 OpenAI/vLLM/llama.cpp');
+  assert.deepEqual(core.modelleAusAntwort({models: [{name: 'llama3:8b'}]}), [{id: 'llama3:8b', kontext: null, parameter: null}], 'A16 Ollama-artig');
+  assert.deepEqual(core.modelleAusAntwort({data: [{id: 'm', supported_parameters: ['temperature', 'reasoning_effort', 'temperature', 'x y', 3]}]})[0].parameter,
+    ['temperature', 'reasoning_effort'], 'A16b supported_parameters: doppelt/ungueltig raus');
   assert.deepEqual(core.modelleAusAntwort(null), [], 'A17 Unsinn');
   assert.equal(core.endpunktAlias('mac', 'Qwen/Qwen4-32B'), 'ep-mac-qwen4-32b', 'A18 Alias');
   assert.equal(core.endpunktAlias('mac', '///'), 'ep-mac-modell', 'A19 Alias leer');
+  // Neue Parameter (User 16.12.)
+  assert.deepEqual(core.normalisiereParameter({stop: 'ENDE\n\n###', aufwand: 'high', top_p: '0.9'}), {stop: ['ENDE', '###'], aufwand: 'high', top_p: 0.9}, 'A20 Liste aus Zeilen, Aufwand, top_p');
+  assert.equal(fehlerCode(() => core.normalisiereParameter({stop: Array(9).fill('x')})), 'parameter_ungueltig', 'A21 hoechstens 8 Stop-Folgen');
+  assert.equal(fehlerCode(() => core.normalisiereParameter({aufwand: 'extrem'})), 'parameter_ungueltig', 'A22 Aufwand nur low|medium|high');
+  assert.deepEqual(core.normalisiereParameter({anfrage_felder: '{"moo_modus":"kreativ","n":2}'}).anfrage_felder, {moo_modus: 'kreativ', n: 2}, 'A23 freie Felder aus JSON-Text');
+  assert.equal(fehlerCode(() => core.normalisiereParameter({anfrage_felder: '{"model":"x"}'})), 'parameter_ungueltig', 'A24 model gesperrt');
+  assert.equal(fehlerCode(() => core.normalisiereParameter({anfrage_felder: '[1]'})), 'parameter_ungueltig', 'A25 kein Array');
+  assert.equal(fehlerCode(() => core.normalisiereParameter({kopfzeilen: {Authorization: 'x'}})), 'parameter_ungueltig', 'A26 Authorization gesperrt');
+  assert.equal(fehlerCode(() => core.normalisiereParameter({kopfzeilen: {'X-A': 'a\nb'}})), 'parameter_ungueltig', 'A27 kein Zeilenumbruch im Kopf');
+  assert.deepEqual(core.normalisiereParameter({modell_regeln: {a: {max_parallel: '1', sperrt: ['b', 'a', 'b']}, c: {}}}).modell_regeln,
+    {a: {max_parallel: 1, sperrt: ['b']}}, 'A28 Regeln: Zahl, keine Selbstsperre, Dubletten und leere Regeln weg');
+  assert.equal(fehlerCode(() => core.normalisiereParameter({modell_regeln: {a: {max_parallel: 99}}})), 'parameter_ungueltig', 'A29 max_parallel 0..64');
+  assert.equal(fehlerCode(() => core.normalisiereParameter({modell_regeln: {a: {gibts: 1}}})), 'parameter_ungueltig', 'A30 unbekanntes Regelfeld');
+
+  const P = core.wirksameParameter({temperatur: 0.5, aufwand: 'low', stop: ['X'], anfrage_felder: {moo_modus: 'k', model: 'boese'}, kopfzeilen: {'X-Moo': '1', authorization: 'boese'}}, null, 'lan');
+  const z1 = core.anfrageZusatz(P);
+  assert.deepEqual(z1.body, {temperature: 0.5, reasoning_effort: 'low', stop: ['X'], moo_modus: 'k'}, 'A31 Body: Sampling + freie Felder, model gefiltert');
+  assert.deepEqual(z1.kopf, {'X-Moo': '1'}, 'A32 Kopf ohne authorization');
+  const z2 = core.anfrageZusatz(P, ['temperature', 'stop']);
+  assert.deepEqual(z2.body, {temperature: 0.5, stop: ['X'], moo_modus: 'k'}, 'A33 nur gemeldete Sampling-Felder, freie Felder immer');
+  assert.deepEqual(z2.weggelassen, ['reasoning_effort'], 'A34 weggelassen benannt');
+
+  const R = {gross: {max_parallel: 1, sperrt: ['klein']}, aus: {max_parallel: 0}, zwei: {max_parallel: 2}};
+  assert.deepEqual(core.modellStartErlaubt(R, 'gross', []), {erlaubt: true}, 'A35 frei');
+  assert.equal(core.modellStartErlaubt(R, 'gross', ['gross']).grund, 'modell_voll', 'A36 nur einmal');
+  assert.equal(core.modellStartErlaubt(R, 'aus', []).grund, 'modell_nie', 'A37 0 = nie');
+  assert.equal(core.modellStartErlaubt(R, 'zwei', ['zwei']).erlaubt, true, 'A38 zweimal erlaubt');
+  assert.equal(core.modellStartErlaubt(R, 'zwei', ['zwei', 'zwei']).grund, 'modell_voll', 'A39 drittes Mal nicht');
+  assert.deepEqual(core.modellStartErlaubt(R, 'klein', ['gross']), {erlaubt: false, grund: 'modell_gesperrt', durch: 'gross'}, 'A40 gesperrt durch laufendes');
+  assert.equal(core.modellStartErlaubt(R, 'gross', ['klein']).grund, 'modell_gesperrt', 'A41 Sperre gilt in beide Richtungen');
+  assert.equal(core.modellStartErlaubt(null, 'x', ['x', 'x']).erlaubt, true, 'A42 ohne Regeln alles frei');
   console.log('OK Teil A (rein)');
 
   // ---------------- Teil B: DB + Fake-Gegenseite ----------------
@@ -128,6 +161,8 @@ try {
   assert.equal(z.basis, basis, 'B23 Zugang Basis');
   assert.equal(z.key, KEY, 'B24 Zugang Schluessel entschluesselt');
   assert.deepEqual(z.parameter.max_parallel, {wert: 2, quelle: 'gesetzt'}, 'B25 Zugang Parameter');
+  assert.equal(z.modell, 'Qwen/Qwen4-32B', 'B25b Zugang kennt das Modell');
+  assert.deepEqual(z.unterstuetzt, ['temperature', 'reasoning_effort'], 'B25c gemeldete Parameter aus dem Test');
 
   await core.speichereEndpunkt({id: e.id, parameter: {kontext_tokens: 32768, handoff_prozent: 60, rotation_prozent: 80}});
   reg = (await pool.query("SELECT * FROM model_registry WHERE alias='ep-mac-qwen4-32b'")).rows[0];

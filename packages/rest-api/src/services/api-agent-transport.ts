@@ -19,7 +19,7 @@ import Anthropic from '@anthropic-ai/sdk';
 import { anthropicWerkzeuge } from './api-anthropic-schema.js';
 import {
   reserviereApiAufruf, schliesseApiAufrufAb, leseApiModelle, aktuellerApiKey, ausweichApiKey, anthropicKopfzeilenAktuell, istWorkspaceFehlt, API_WORKSPACE_HINWEIS,
-  API_ANBIETER, API_ANBIETER_OPENROUTER, API_ANBIETER_DEEPSEEK, API_DEEPSEEK_FUNKTION, leseDeepseekSchalter, API_ANBIETER_VENICE, API_VENICE_FUNKTION, API_ANBIETER_ENDPUNKT, endpunktZugang, EndpunktFehler, leseVeniceSchalter, aktuellerVeniceKey, nachAnthropic, vonAnthropic, stopAusAnthropic, nachOpenAi, werkzeugeNachOpenAi, antwortAusOpenAi,
+  API_ANBIETER, API_ANBIETER_OPENROUTER, API_ANBIETER_DEEPSEEK, API_DEEPSEEK_FUNKTION, leseDeepseekSchalter, API_ANBIETER_VENICE, API_VENICE_FUNKTION, API_ANBIETER_ENDPUNKT, endpunktZugang, EndpunktFehler, anfrageZusatz, leseVeniceSchalter, aktuellerVeniceKey, nachAnthropic, vonAnthropic, stopAusAnthropic, nachOpenAi, werkzeugeNachOpenAi, antwortAusOpenAi,
   nutzungAusOpenAi,
   type ApiAnbieter, type ApiNachricht, type ApiWerkzeugDef, type ApiAnbieterAntwort, type ApiUsage, type ApiNutzung,
 } from '@synapse/core';
@@ -380,10 +380,11 @@ async function rufeEndpunkt(a: TransportAnfrage): Promise<TransportErgebnis> {
     }
     throw err;
   }
-  const temperatur = typeof z.parameter.temperatur?.wert === 'number' ? { temperature: z.parameter.temperatur.wert } : {};
+  // Sampling-Parameter (temperature, top_p, stop, reasoning_effort ...), freie Anfrage-Felder und Kopfzeilen aus den Endpunkt-Parametern.
+  const zusatz = anfrageZusatz(z.parameter, z.unterstuetzt);
   return rufeOpenAiFormat(a, {
     anbieter: API_ANBIETER_ENDPUNKT, name: 'Endpunkt ' + z.name, key: z.key ?? '', url: `${z.basis}/chat/completions`,
-    kopf: {}, zusatz: { stream: false, ...temperatur }, reasoning_zurueck: false,
+    kopf: zusatz.kopf, zusatz: { ...zusatz.body, stream: false }, reasoning_zurueck: false,
     key_abgelehnt: (status, meldung) => `Endpunkt ${z.name} hat den Zugang abgelehnt (HTTP ${status}${meldung ? ': ' + meldung : ''}) - Schluessel unter Anbindungen pruefen`,
   });
 }

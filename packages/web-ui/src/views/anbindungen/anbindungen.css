@@ -129,5 +129,19 @@
 .anbindungen-page .an-ep-liste li:first-child{border-top:0}
 .anbindungen-page .an-ep-liste code,.anbindungen-page .an-kosten code{font:11px "IBM Plex Mono",monospace;color:var(--text);overflow-wrap:anywhere}
 .anbindungen-page .an-ep-liste small{color:var(--muted);font:10px "IBM Plex Mono",monospace;white-space:nowrap}
-@media (max-width:640px){.anbindungen-page .an-ep-raster .an-ep-breit{grid-column:auto}}
+.anbindungen-page .an-ep-gruppe{display:grid;gap:8px;margin-top:14px}
+.anbindungen-page .an-ep-gruppe h4{margin:0;padding-bottom:4px;border-bottom:1px solid var(--border2);color:var(--muted);font:700 10px "IBM Plex Mono",monospace;letter-spacing:.06em;text-transform:uppercase}
+.anbindungen-page .an-ep-raster textarea{width:100%;min-width:0;box-sizing:border-box;padding:8px 10px;border:1px solid var(--border);background:var(--soft);color:var(--text);font:12px/1.5 "IBM Plex Mono",monospace;resize:vertical;text-transform:none}
+.anbindungen-page .an-ep-raster :disabled{opacity:.45;cursor:not-allowed}
+.anbindungen-page .an-ep-gesperrt{font-style:normal;color:var(--faint);text-transform:none}
+.anbindungen-page .an-ep-gemeldet code{margin:0 3px;padding:1px 5px;border:1px solid var(--border2);background:var(--soft);font:10px "IBM Plex Mono",monospace;color:var(--text)}
+.anbindungen-page .an-ep-liste li.an-ep-regel{display:grid;grid-template-columns:minmax(180px,1fr) 130px minmax(0,2fr);align-items:center}
+.anbindungen-page .an-ep-regel>div:first-child{display:grid;gap:2px}
+.anbindungen-page .an-ep-zahl{display:grid;gap:3px;color:var(--muted);font:700 9px "IBM Plex Mono",monospace;text-transform:uppercase}
+.anbindungen-page .an-ep-zahl input{height:28px;width:100%;box-sizing:border-box;padding:0 8px;border:1px solid var(--border);background:var(--soft);color:var(--text);font-size:12px}
+.anbindungen-page .an-ep-sperrt{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+.anbindungen-page .an-ep-sperrt>span{color:var(--muted);font:700 9px "IBM Plex Mono",monospace;text-transform:uppercase}
+.anbindungen-page .an-ep-schalter{cursor:pointer;font:inherit;font-size:11px}
+.anbindungen-page .an-ep-schalter[aria-pressed="true"]{border-color:var(--danger);color:var(--danger);background:color-mix(in srgb,var(--danger) 10%,transparent)}
+@media (max-width:640px){.anbindungen-page .an-ep-raster .an-ep-breit{grid-column:auto}.anbindungen-page .an-ep-liste li.an-ep-regel{grid-template-columns:1fr}}
 
