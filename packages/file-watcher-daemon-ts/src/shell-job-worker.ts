@@ -51,6 +51,8 @@ import {
   meldeShellSicherungApi,
 } from './daemon-jobs-api.js';
 import type { ShellExecKontext } from '@synapse/core';
+import { passeUrlVariablenAn } from '@synapse/core';
+import { leseApiZugang } from './skills-proxy.js';
 import {starteTeilprojektAbruf} from './teilprojekt-abruf.js';
 import {anfrage, DAEMON_HOST} from './daemon-jobs-api.js';
 // P22-T243 (+P22-T208): volle Ausgabe blockweise als Teile (Schalter shell_ausgabe_voll prueft der Server beim ersten Teil).
@@ -375,6 +377,9 @@ export async function runClaimedJob(project: string, job: ShellJobRow): Promise<
       if (job.owner_identity_id && daten.agent_identity_id !== job.owner_identity_id) throw new Error('shell_job_identity_kontext_falsch');
       kontext = {
         ...daten,
+        // P33 LAN-Regel (User 16.12.): URL-Variablen zeigen auf die API-Adresse, die der Tray fuer diesen Rechner gewaehlt hat
+        // (im LAN die LAN-Adresse, sonst die oeffentliche); die oeffentliche bleibt als <NAME>_INTERNET (Rueckfall).
+        ...(daten.variablen ? { variablen: passeUrlVariablenAn(daten.variablen, (() => { try { return leseApiZugang().url; } catch { return null; } })()) } : {}),
         sicherung: ({ project: _p, command: _c, job_id: _j, ...speicher }) => meldeShellSicherungApi(job.id, DAEMON_ID, speicher),
       };
     }

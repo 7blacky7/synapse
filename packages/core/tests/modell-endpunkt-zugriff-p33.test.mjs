@@ -147,6 +147,13 @@ try {
   // Job-Variablen (Schritt 3): Quelle fuer shell-Jobs
   assert.equal(core.darfSetzen('SYNAPSE_EP_X_KEY'), true, 'V1 EP erlaubt');
   assert.equal(core.darfSetzen('SYNAPSE_SEC_UNRAID_SSH_PASSWORT'), true, 'V2 SEC erlaubt');
+  // LAN-Regel: eigene API-Adresse des Rechners einsetzen, oeffentliche als _INTERNET
+  const pu = core.passeUrlVariablenAn({SYNAPSE_EP_A_URL: 'https://syn.example/api/endpunkte/a/v1', SYNAPSE_EP_A_KEY: 'sep_x', SYNAPSE_EP_A_MODELLE: 'm'}, 'http://192.168.50.65:3456/');
+  assert.deepEqual(pu, {SYNAPSE_EP_A_URL: 'http://192.168.50.65:3456/api/endpunkte/a/v1', SYNAPSE_EP_A_URL_INTERNET: 'https://syn.example/api/endpunkte/a/v1', SYNAPSE_EP_A_KEY: 'sep_x', SYNAPSE_EP_A_MODELLE: 'm'}, 'V0a LAN-Adresse + Internet-Rueckfall');
+  assert.deepEqual(core.passeUrlVariablenAn({SYNAPSE_EP_A_URL: 'https://syn.example/api/endpunkte/a/v1'}, 'https://syn.example'), {SYNAPSE_EP_A_URL: 'https://syn.example/api/endpunkte/a/v1'}, 'V0b gleiche Adresse: kein Rueckfall noetig');
+  assert.deepEqual(core.passeUrlVariablenAn({SYNAPSE_EP_A_URL: 'https://syn.example/api/endpunkte/a/v1'}, null), {SYNAPSE_EP_A_URL: 'https://syn.example/api/endpunkte/a/v1'}, 'V0c ohne eigene Adresse unveraendert');
+  assert.deepEqual(core.passeUrlVariablenAn({SYNAPSE_EP_A_URL: 'https://fremd/x'}, 'http://lan:1'), {SYNAPSE_EP_A_URL: 'https://fremd/x'}, 'V0d nur Durchleitungspfad');
+  assert.equal(core.darfSetzen('SYNAPSE_EP_A_URL_INTERNET'), true, 'V0e Rueckfallname erlaubt');
   assert.equal(core.darfSetzen('PATH'), false, 'V3 PATH nie'); assert.equal(core.darfSetzen('DATABASE_URL'), false, 'V4 DATABASE_URL nie');
   process.env.SYNAPSE_PUBLIC_URL = 'https://synapse.test/';
   const jv = await core.ladeJobVariablen({project: P, identity_id: id.subP});

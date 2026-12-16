@@ -26,6 +26,26 @@ export function darfSetzen(name: string): boolean {
   return /^SYNAPSE_(EP|SEC)_[A-Z0-9_]{1,120}$/.test(name);
 }
 
+/**
+ * Rein, testbar. LAN-Regel (User 16.12.2026, thought 0a054a78): Der Server liefert URL-Variablen mit der oeffentlichen Adresse
+ * (SYNAPSE_PUBLIC_URL der eigenen Instanz). Der ausfuehrende Rechner setzt seine EIGENE API-Adresse ein, die der Tray gewaehlt hat
+ * (im LAN die LAN-Adresse, sonst die oeffentliche). Weicht sie ab, bleibt die oeffentliche als <NAME>_INTERNET (Rueckfall).
+ * Nur Werte mit dem Durchleitungspfad '/api/endpunkte/' werden umgeschrieben; ohne eigene Adresse bleibt alles unveraendert.
+ */
+export function passeUrlVariablenAn(werte: Record<string, string>, eigeneBasis: string | null | undefined): Record<string, string> {
+  const basis = (eigeneBasis ?? '').trim().replace(/\/+$/, '');
+  if (!/^https?:\/\/[^/\s]+/.test(basis)) return { ...werte };
+  const aus: Record<string, string> = { ...werte };
+  for (const [name, wert] of Object.entries(werte)) {
+    if (!/^SYNAPSE_EP_[A-Z0-9_]+_URL$/.test(name)) continue;
+    const i = wert.indexOf('/api/endpunkte/');
+    if (i < 0) continue;
+    const neu = basis + wert.slice(i);
+    if (neu !== wert) { aus[name] = neu; aus[name + '_INTERNET'] = wert; }
+  }
+  return aus;
+}
+
 export async function ladeJobVariablen(o: { project: string; identity_id: string | null | undefined; identity_project?: string | null }): Promise<JobVariablen> {
   const aus: JobVariablen = { werte: {}, quellen: [] };
   if (!o.identity_id) return aus;
