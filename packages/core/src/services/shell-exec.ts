@@ -258,7 +258,7 @@ export async function execShellInProject(
   for(const [n,w] of synapseVariablen)jobUmgebung.env[n]=w;
   // Kontext-Weg: Geheimnisquellen von der eigenen Platte (dieselben Dateien wie code_files), keine PG-Abfrage.
   const werte=kontext
-    ? [...new Set([...leseShellWerteVomFs(fs.existsSync(projectRoot)?projectRoot:undefined),...(kontext.werte??[]),...synapseVariablen.map(([,w])=>w)])]
+    ? [...new Set([...leseShellWerteVomFs(fs.existsSync(projectRoot)?projectRoot:undefined),...(kontext.werte??[]),...synapseVariablen.filter(([n])=>/_KEY$/.test(n)||n.startsWith('SYNAPSE_SEC_')).map(([,w])=>w)])]
     : await ladeShellWerte(args.project);
   const jobEnv = {...maskiereShellDaten(jobUmgebung.info,werte).daten,
     ...(synapseVariablen.length||kontext?.variablen_info?.length?{variablen:synapseVariablen.map(([n])=>n),...(kontext?.variablen_info?.some((q)=>q.fehler)?{variablen_fehler:kontext.variablen_info.filter((q)=>q.fehler).map((q)=>q.quelle+': '+q.fehler)}:{})}:{})};

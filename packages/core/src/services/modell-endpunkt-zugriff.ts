@@ -323,5 +323,5 @@ export async function zaehleNutzung(endpunkt_id: string, modell: string, project
      ON CONFLICT (endpunkt_id, modell, project, tag) DO UPDATE SET aufrufe = modell_endpunkt_nutzung.aufrufe + 1,
        fehler = modell_endpunkt_nutzung.fehler + EXCLUDED.fehler, tokens_ein = modell_endpunkt_nutzung.tokens_ein + EXCLUDED.tokens_ein,
        tokens_aus = modell_endpunkt_nutzung.tokens_aus + EXCLUDED.tokens_aus, dauer_ms = modell_endpunkt_nutzung.dauer_ms + EXCLUDED.dauer_ms, letzte_am = NOW()`,
-    [endpunkt_id, (modell || '?').slice(0, 200), project, n.ok ? 0 : 1, Math.max(0, Math.trunc(n.tokens_ein ?? 0)), Math.max(0, Math.trunc(n.tokens_aus ?? 0)), Math.max(0, Math.trunc(n.dauer_ms))]);
+    [endpunkt_id, (modell || '(ohne Modell)').slice(0, 200), project, n.ok ? 0 : 1, Math.max(0, Math.trunc(n.tokens_ein ?? 0)), Math.max(0, Math.trunc(n.tokens_aus ?? 0)), Math.max(0, Math.trunc(n.dauer_ms))]);
 }
