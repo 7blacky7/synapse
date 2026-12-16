@@ -5,7 +5,7 @@ import type { ApiBudgetStand, ApiKeyStand } from '../components/api-budget-logik
 import type { VeniceKeyStand, VeniceKeyTest } from '../views/anbindungen/venice-key-logik';
 import type { KatalogAktionAntwort, KatalogStand, AuswahlZeile } from '../views/anbindungen/cli-katalog-logik';
 import type { CliContainerAntwort, CliLadeErgebnis } from '../views/anbindungen/cli-container-logik';
-import type { EndpunkteAntwort, EndpunktSicht, EndpunktTest } from '../views/anbindungen/endpunkt-logik';
+import type { EndpunkteAntwort, EndpunktSicht, EndpunktTest, VerteilungAntwort } from '../views/anbindungen/endpunkt-logik';
 
 async function json<T>(pfad: string, init?: RequestInit): Promise<T> {
   const r = await apiFetch(pfad, init);
@@ -71,5 +71,9 @@ export const speichereEndpunkt = (id: string | null, body: Record<string, unknow
   json<{ endpunkt: EndpunktSicht }>(id ? EP + '/' + encodeURIComponent(id) : EP, koerper(id ? 'PUT' : 'POST', body));
 export const loescheEndpunkt = (id: string) => json<{ geloescht: boolean; modelle_entfernt: number }>(EP + '/' + encodeURIComponent(id), { method: 'DELETE' });
 export const testeEndpunkt = (id: string) => json<{ test: EndpunktTest }>(EP + '/' + encodeURIComponent(id) + '/test', { method: 'POST' });
+export const ladeEndpunktVerteilung = () => json<VerteilungAntwort>(EP + '/verteilung');
+export const gibEndpunktFrei = (name: string, project: string) => json<{ freigegeben: boolean; schon_frei: boolean }>(EP + '/' + encodeURIComponent(name) + '/projekte', koerper('POST', { project }));
+export const entzieheEndpunkt = (name: string, project: string) =>
+  json<{ entzogen: number }>(EP + '/' + encodeURIComponent(name) + '/projekte/' + encodeURIComponent(project), { method: 'DELETE' });
 export const importiereEndpunktModelle = (id: string, modelle: string[]) =>
   json<{ importiert: string[]; aktualisiert: string[] }>(EP + '/' + encodeURIComponent(id) + '/importieren', koerper('POST', { modelle }));

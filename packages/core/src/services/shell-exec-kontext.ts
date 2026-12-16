@@ -30,6 +30,7 @@ import { holeShellStartKatalog, beginneShellSicherungsJob, type ShellPruefSpeich
 import type { ShellSicherungsKatalog } from './shell-sicherung.js';
 import { pruefeShellBuildSperre, type ShellBuildPolicy } from './shell-build-sperre.js';
 import { lokalerProjektpfadFuerHost } from './daemon-jobs-vertrag.js';
+import { ladeJobVariablen, type JobVariablenQuelle } from './job-variablen.js';
 
 /** Daten, die die API fuer einen geclaimten Shell-Job liefert (JSON). */
 export interface ShellExecKontextDaten {
@@ -49,6 +50,10 @@ export interface ShellExecKontextDaten {
   datenbank_freigabe: ShellDbFreigabe;
   katalog: ShellSicherungsKatalog;
   buildPolicy?: ShellBuildPolicy;
+  /** P33/P34: Variablen, die Synapse selbst verwaltet (SYNAPSE_EP_*, spaeter SYNAPSE_SEC_*); Werte nie in Ausgaben (Maske). */
+  variablen?: Record<string, string>;
+  /** Nur Namen/Quellen/Fehler fuer job_env, nie Werte. */
+  variablen_info?: JobVariablenQuelle[];
 }
 
 /** Was execShellInProject im Kontext-Weg braucht: Daten + Schreibweg fuer das Audit. */
@@ -113,12 +118,16 @@ export async function ladeShellExecKontextFuerDaemon(
     }
   } catch { /* wie baueJobUmgebung: kein Zugang statt Raten */ }
   let agent_koordination_erlaubt:boolean|undefined;
+  let heimat=false;
   if (job.owner_identity_id) {
     const profil = await getPool().query<{rolle:string;status:string}>(
       'SELECT rolle,status FROM agent_identitaeten WHERE id=$1 AND project=$2',[job.owner_identity_id,job.project]);
     const p=profil.rows[0];
     agent_koordination_erlaubt=!!p && p.status==='aktiv' && /^(koordinator|coordinator)$/i.test(p.rolle);
+    heimat=!!p && p.status==='aktiv';
   }
+  // P33/P34: Synapse-Variablen nur fuer aktive Kennungen im eigenen Projekt (Visum-Jobs bekommen keine).
+  const variablen = heimat ? await ladeJobVariablen({ project: job.project, identity_id: job.owner_identity_id }).catch(() => null) : null;
   const [datenbank_freigabe, katalog, build] = await Promise.all([
     holeShellDbFreigabe(job.project), holeShellStartKatalog(),
     job.owner_identity_id && job.agent_id
@@ -137,6 +146,8 @@ export async function ladeShellExecKontextFuerDaemon(
       datenbank_freigabe,
       katalog,
       ...(build?.lokal ? { buildPolicy: build.lokal } : {}),
+      ...(variablen && Object.keys(variablen.werte).length ? { variablen: variablen.werte } : {}),
+      ...(variablen?.quellen.length ? { variablen_info: variablen.quellen } : {}),
     },
   };
 }

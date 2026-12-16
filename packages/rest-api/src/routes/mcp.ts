@@ -358,8 +358,8 @@ export const MCP_TOOLS = [
       properties: {
         action: {
           type: 'string',
-          enum: ['init', 'init_status', 'complete_setup', 'detect_tech', 'cleanup', 'stop', 'status', 'list', 'enable', 'disable', 'projekt_db', 'hinweise', 'host_loesen', 'loeschen'],
-          description: 'Aktion: init | init_status | complete_setup | detect_tech | cleanup | stop | status | list | enable | disable | projekt_db | host_loesen | loeschen. loeschen (P9-T31): Projekt von einem Rechner und/oder aus Synapse loeschen, NUR mit dem Loesch-Code des USERS. Schritt 1 project+hostname(+umfang rechner|zentral|komplett, Standard komplett) = Vorschau mit Zaehlung je Tabelle + loesch_auftrag_id, nichts geloescht. Schritt 2 loesch_auftrag_id+loesch_code (6 Ziffern aus der Authenticator-App des Users fuer DIESEN Rechner, ~3 Min, einmalig) = loeschen. Nur loesch_auftrag_id = Stand. Geschuetzt: synapse, reverse-bibliothek, virtuelle Projekte. Zentrale Daten erst, wenn kein anderer Rechner mehr gebunden ist. host_loesen (project, hostname, nur Koordinator/User, Standard vorschau) entfernt NUR die Registry-Zeile dieses Hosts und ueber den Daemon dessen config.json-Eintrag; andere Hosts und alle Projektdaten bleiben, kein disable, lokale Ordner werden nicht geloescht. projekt_db (project) zeigt die Projekt-DB (Spielwiese auf 192.168.50.65:5433): Host, Port, DB, User, Passwort, DATABASE_URL — oder vorhanden:false plus fertigen Aufruf; mit erstellen:true wird sie angelegt, falls keine existiert. Neue Projekte bekommen sie bei init automatisch; status zeigt nur vorhanden ja/nein. enable/disable schalten das Projekt in PG (Source of Truth) — Parser-Worker und FileWatcher-Daemon folgen.',
+          enum: ['init', 'init_status', 'complete_setup', 'detect_tech', 'cleanup', 'stop', 'status', 'list', 'enable', 'disable', 'projekt_db', 'hinweise', 'host_loesen', 'loeschen', 'endpunkte', 'endpunkt_freigeben', 'endpunkt_entziehen', 'endpunkt_einrichten'],
+          description: 'Eigene Modell-Endpunkte (P33): endpunkte = Sicht (Koordinator: Konto, Projekte, Last, letzte Nutzung; andere: nur Name/Typ/Modelle/Variablen) | endpunkt_freigeben (Koordinator, eigenes Projekt, nur mit user_zustimmung) | endpunkt_entziehen | endpunkt_einrichten (nur Hauptagent mit dem User: schritt anlegen|aendern|testen|importieren). Nutzung im shell-Befehl nur ueber $SYNAPSE_EP_<NAME>_URL/_KEY. Aktion: init | init_status | complete_setup | detect_tech | cleanup | stop | status | list | enable | disable | projekt_db | host_loesen | loeschen. loeschen (P9-T31): Projekt von einem Rechner und/oder aus Synapse loeschen, NUR mit dem Loesch-Code des USERS. Schritt 1 project+hostname(+umfang rechner|zentral|komplett, Standard komplett) = Vorschau mit Zaehlung je Tabelle + loesch_auftrag_id, nichts geloescht. Schritt 2 loesch_auftrag_id+loesch_code (6 Ziffern aus der Authenticator-App des Users fuer DIESEN Rechner, ~3 Min, einmalig) = loeschen. Nur loesch_auftrag_id = Stand. Geschuetzt: synapse, reverse-bibliothek, virtuelle Projekte. Zentrale Daten erst, wenn kein anderer Rechner mehr gebunden ist. host_loesen (project, hostname, nur Koordinator/User, Standard vorschau) entfernt NUR die Registry-Zeile dieses Hosts und ueber den Daemon dessen config.json-Eintrag; andere Hosts und alle Projektdaten bleiben, kein disable, lokale Ordner werden nicht geloescht. projekt_db (project) zeigt die Projekt-DB (Spielwiese auf 192.168.50.65:5433): Host, Port, DB, User, Passwort, DATABASE_URL — oder vorhanden:false plus fertigen Aufruf; mit erstellen:true wird sie angelegt, falls keine existiert. Neue Projekte bekommen sie bei init automatisch; status zeigt nur vorhanden ja/nein. enable/disable schalten das Projekt in PG (Source of Truth) — Parser-Worker und FileWatcher-Daemon folgen.',
         },
         hinweise: {type:'boolean',description:'project(hinweise): optionale Hinweise je Projekt gemeinsam an/aus; setzen nur Koordinator/User. Ohne Wert Status.'},
         geschuetzter_hauptbranch: {type:'string',description:'project(hinweise): geschuetzten Git-Hauptbranch je Projekt setzen; Standard main. Lesen/Setzen nur Koordinator/User, Anzeige in project(status).'},
@@ -380,6 +380,22 @@ export const MCP_TOOLS = [
         umfang: { type: 'string', enum: ['rechner', 'zentral', 'komplett'], description: 'Nur loeschen (Vorschau): rechner = nur Ordner/Registry dieses Rechners, zentral = nur Synapse-Daten, komplett = beides (Standard).' },
         loesch_auftrag_id: { type: 'string', description: 'Nur loeschen: ID aus der Vorschau. Ohne loesch_code = Stand des Auftrags.' },
         loesch_code: { type: 'string', description: 'Nur loeschen: 6-stelliger Loesch-Code, den der USER aus seiner Authenticator-App (Eintrag Synapse-Loeschen:<Rechner>) nennt. Nie selbst erzeugen oder raten; wird in Logs geschwaerzt.' },
+        // P33 Schritt 4: eigene Endpunkte (endpunkte | endpunkt_freigeben | endpunkt_entziehen | endpunkt_einrichten)
+        user_zustimmung: { type: 'string', description: 'endpunkt_freigeben (Koordinator): Wortlaut der Zustimmung des USERS (z. B. "ja"). Ohne: keine Freigabe.' },
+        grund: { type: 'string', description: 'endpunkt_freigeben: optionaler Grund (Audit).' },
+        tage: { type: 'number', description: 'endpunkte (Koordinator): Zeitraum der Last in Tagen (Standard 30).' },
+        schritt: { type: 'string', enum: ['anlegen', 'aendern', 'testen', 'importieren'], description: 'endpunkt_einrichten (nur Hauptagent): anlegen | aendern | testen | importieren.' },
+        id: { type: 'string', description: 'endpunkt_einrichten: Endpunkt-ID (aus schritt anlegen) fuer aendern/testen/importieren.' },
+        anzeige_name: { type: 'string', description: 'endpunkt_einrichten: Anzeigename.' },
+        basis_url: { type: 'string', description: 'endpunkt_einrichten: OpenAI-kompatible Adresse, z. B. http://192.168.50.20:8094/v1.' },
+        art: { type: 'string', enum: ['lan', 'extern'], description: 'endpunkt_einrichten: lan (Preis 0) | extern.' },
+        typ: { type: 'string', description: 'endpunkt_einrichten: llm | embedding | 3d | bild | sprache | reranker | sonstig.' },
+        rechner: { type: 'string', description: 'endpunkt_einrichten: Rechner (Anzeige).' },
+        schluessel: { type: ['string', 'null'], description: 'endpunkt_einrichten: API-Schluessel (geht nie zurueck); null entfernt.' },
+        parameter: { type: 'object', description: 'endpunkt_einrichten: Parameter (Katalog wie Web-UI; z. B. kontext_tokens, modell_regeln).' },
+        aktiv: { type: 'boolean', description: 'endpunkt_einrichten: aktiv.' },
+        modelle: { type: 'array', items: { type: 'string' }, description: 'endpunkt_einrichten schritt importieren: nur diese Modelle (Standard alle aus dem letzten Test).' },
+
       },
       required: ['action'],
     },
@@ -2596,6 +2612,14 @@ async function handleToolCallKern(
             return projektHauptbranchOption(reqStr(args,'project'),String(effectiveAgentId??args.agent_id??process.env.SYNAPSE_AGENT_NAME??''),args.geschuetzter_hauptbranch);
           }
           return projektHinweisOption(reqStr(args,'project'),String(effectiveAgentId??args.agent_id??process.env.SYNAPSE_AGENT_NAME??''),args.hinweise as boolean|undefined);
+        }
+        case 'endpunkte':
+        case 'endpunkt_freigeben':
+        case 'endpunkt_entziehen':
+        case 'endpunkt_einrichten': {
+          // P33 Schritt 4: Identitaet nur aus dem Ausweis-Principal (core endpunktWerkzeug), nie aus Argumenten.
+          const { endpunktWerkzeug } = await import('@synapse/core');
+          return await endpunktWerkzeug(action, args);
         }
         case 'projekt_db': {
           // Anzeigen (Standard) inkl. Passwort und DATABASE_URL; erstellen:true legt an,

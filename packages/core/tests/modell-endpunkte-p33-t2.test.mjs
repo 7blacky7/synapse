@@ -110,16 +110,22 @@ try {
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const basis = 'http://127.0.0.1:' + server.address().port + '/v1';
   await admin.query('CREATE SCHEMA ' + schema);
-  for (const t of ['agent_profil_schalter', 'model_registry']) await admin.query('CREATE TABLE ' + schema + '.' + t + ' (LIKE public.' + t + ' INCLUDING ALL)');
+  for (const t of ['agent_profil_schalter', 'model_registry', 'auth_accounts']) await admin.query('CREATE TABLE ' + schema + '.' + t + ' (LIKE public.' + t + ' INCLUDING ALL)');
   const serials = await admin.query("SELECT table_name,column_name FROM information_schema.columns WHERE table_schema=$1 AND column_default LIKE 'nextval(%'", [schema]);
   for (const [i, r] of serials.rows.entries()) {
     await admin.query('CREATE SEQUENCE ' + schema + '.s' + i);
     await admin.query('ALTER TABLE ' + schema + '.' + r.table_name + ' ALTER COLUMN ' + r.column_name + " SET DEFAULT nextval('" + schema + '.s' + i + "'::regclass)");
   }
   // Das neue Schema-Stueck selbst (wie beim Deploy) im privaten Schema ausfuehren.
-  const ddl = readFileSync(join(repo, 'packages/core/src/db/schema-sql/201_modell_endpunkte.sql'), 'utf8');
   const c = await admin.connect();
-  try { await c.query('SET search_path=' + schema + ',public'); await c.query(ddl); await c.query(ddl); } finally { c.release(); }
+  try {
+    await c.query('SET search_path=' + schema + ',public');
+    await c.query("INSERT INTO auth_accounts (id, name, rolle) VALUES ('00000000-0000-4000-8000-000000000001','Bestand','instanz_admin')");
+    for (const f of ['201_modell_endpunkte.sql', '202_modell_endpunkt_freigaben.sql']) {
+      const ddl = readFileSync(join(repo, 'packages/core/src/db/schema-sql', f), 'utf8');
+      await c.query(ddl); await c.query(ddl);
+    }
+  } finally { c.release(); }
   url.searchParams.set('options', '-c search_path=' + schema + ',public'); process.env.DATABASE_URL = url.href;
   pool = core.getPool(); // Pool entsteht erst hier (lazy), also mit dem privaten search_path
   assert.match(String((await pool.query('SHOW search_path')).rows[0].search_path), new RegExp(schema), 'B0 privates Schema');

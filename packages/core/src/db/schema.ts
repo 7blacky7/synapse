@@ -123,6 +123,7 @@ import { ASSET_UPLOAD_SCHEMA_SQL } from './asset-upload-schema.js';
 import { ASSET_MANIFEST_SCHEMA_SQL } from './asset-manifest-schema.js';
 import { BLENDER_SCHEMA_SQL } from './blender-schema.js';
 import { MODELL_ENDPUNKTE_SCHEMA_SQL } from './modell-endpunkte-schema.js';
+import { MODELL_ENDPUNKT_FREIGABEN_SCHEMA_SQL } from './modell-endpunkt-freigaben-schema.js';
 import { ASSET_INSPEKTIONS_SCHEMA_SQL } from './asset-inspektions-schema.js';
 import {ASSET_KONFLIKT_SCHEMA_SQL} from './asset-konflikt-schema.js';
 // P22-T237: Zustellung Share -> Projektordner (asset_host_checkpoints-Spalten, daemon_heartbeats.asset_sync_aktiv).
@@ -3286,6 +3287,8 @@ ${AGENT_IDENTITAET_SCHEMA_SQL}
 -- P31-Kontozuordnung und Teilprojekt-Freigaben brauchen beide Identitätstabellen.
 ${AUTH_ACCOUNT_SCHEMA_SQL}
 ${AUTH_ACCOUNT_TOTP_SCHEMA_SQL}
+-- P33: Spiegel schema-sql/202_modell_endpunkt_freigaben.sql (braucht auth_accounts und modell_endpunkte).
+${MODELL_ENDPUNKT_FREIGABEN_SCHEMA_SQL}
 ${TEILPROJEKT_FREIGABE_SCHEMA_SQL}
 ${AGENT_BEZUG_SCHEMA_SQL}
 ${AGENT_PROFIL_SCHEMA_SQL}

@@ -241,9 +241,14 @@ function sicht(z: Zeile, modelle: EndpunktSicht['modelle']): EndpunktSicht {
     modelle, erstellt_am: z.erstellt_am.toISOString(), geaendert_am: z.geaendert_am.toISOString() };
 }
 
-export async function listeEndpunkte(): Promise<EndpunktSicht[]> {
+/** konto: nur eigene + diesem Konto freigegebene Endpunkte (Schema 202). Ohne Angabe (intern): alle. */
+export async function listeEndpunkte(konto?: string | null): Promise<EndpunktSicht[]> {
   await schalterPflicht();
-  const r = await getPool().query<Zeile>('SELECT * FROM modell_endpunkte ORDER BY name');
+  const r = konto
+    ? await getPool().query<Zeile>(
+      `SELECT * FROM modell_endpunkte e WHERE e.account_id = $1 OR EXISTS (SELECT 1 FROM modell_endpunkt_freigaben f
+         WHERE f.endpunkt_id = e.id AND f.art = 'konto' AND f.account_id = $1 AND f.entzogen_am IS NULL) ORDER BY name`, [konto])
+    : await getPool().query<Zeile>('SELECT * FROM modell_endpunkte ORDER BY name');
   const m = await getPool().query<{ endpunkt_id: string; alias: string; full_id: string; context_window: number | null; enabled: boolean }>(
     `SELECT endpunkt_id::text, alias, full_id, context_window, enabled FROM model_registry WHERE endpunkt_id IS NOT NULL ORDER BY alias`);
   return r.rows.map((z) => sicht(z, m.rows.filter((x) => x.endpunkt_id === z.id).map((x) => ({ alias: x.alias, modell: x.full_id, kontext: x.context_window, aktiv: x.enabled }))));
@@ -262,7 +267,8 @@ export interface EndpunktEingabe {
 }
 
 /** Anlegen (ohne id) oder aendern (mit id). Nur der User (Route prueft die interaktive Sitzung). */
-export async function speichereEndpunkt(e: EndpunktEingabe, von = 'user'): Promise<EndpunktSicht> {
+/** konto: Besitzer beim Anlegen (Konto des Users; Hauptagent handelt fuer das Konto seines Users). Ohne Angabe: Bestand-Konto. */
+export async function speichereEndpunkt(e: EndpunktEingabe, von = 'user', konto?: string | null): Promise<EndpunktSicht> {
   await schalterPflicht();
   const alt = e.id ? await zeile(e.id) : null;
   const name = e.name === undefined && alt ? alt.name : typeof e.name === 'string' ? e.name.trim().toLowerCase() : '';
@@ -284,8 +290,8 @@ export async function speichereEndpunkt(e: EndpunktEingabe, von = 'user'): Promi
     const r = alt
       ? await pool.query<Zeile>(`UPDATE modell_endpunkte SET name=$2, anzeige_name=$3, basis_url=$4, art=$5, typ=$6, rechner=$7, parameter=$8::jsonb, aktiv=$9,
           geaendert_am=NOW() WHERE id=$1 RETURNING *`, [alt.id, name, anzeige, basis, art, typ, rechner, JSON.stringify(parameter), aktiv])
-      : await pool.query<Zeile>(`INSERT INTO modell_endpunkte (name, anzeige_name, basis_url, art, typ, rechner, parameter, aktiv, erstellt_von)
-          VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9) RETURNING *`, [name, anzeige, basis, art, typ, rechner, JSON.stringify(parameter), aktiv, von]);
+      : await pool.query<Zeile>(`INSERT INTO modell_endpunkte (name, anzeige_name, basis_url, art, typ, rechner, parameter, aktiv, erstellt_von, account_id)
+          VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10) RETURNING *`, [name, anzeige, basis, art, typ, rechner, JSON.stringify(parameter), aktiv, von, konto ?? '00000000-0000-4000-8000-000000000001']);
     let z = r.rows[0];
     if (e.schluessel !== undefined) {
       if (e.schluessel === null || e.schluessel === '') {

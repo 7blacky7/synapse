@@ -253,6 +253,9 @@ export function registerAuthHook(fastify: FastifyInstance): void {
 
     // 1) Allowlist (kein Auth) -> durchlassen.
     if (accountsErzwungen() ? istAccountBootstrap(request, pathname) : isAllowlisted(method, pathname)) return;
+    // P33: Durchleitung zu eigenen Endpunkten prueft ihr eigenes kurzlebiges Token (sep_…, routes/endpunkt-durchleitung.ts).
+    // Nur exakt diese registrierte Route; jeder andere Pfad unter /api/endpunkte bleibt geschuetzt.
+    if (request.routeOptions.url === '/api/endpunkte/:name/v1/*' && pathname.startsWith('/api/endpunkte/')) return;
 
     // 2) SSE-Sonderbehandlung: EventSource kann keinen Bearer setzen.
     //    -> ?sse_token= ODER httpOnly-Cookie synapse_session. Validiert via PG.

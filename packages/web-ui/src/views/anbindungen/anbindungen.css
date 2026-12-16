@@ -143,5 +143,9 @@
 .anbindungen-page .an-ep-sperrt>span{color:var(--muted);font:700 9px "IBM Plex Mono",monospace;text-transform:uppercase}
 .anbindungen-page .an-ep-schalter{cursor:pointer;font:inherit;font-size:11px}
 .anbindungen-page .an-ep-schalter[aria-pressed="true"]{border-color:var(--danger);color:var(--danger);background:color-mix(in srgb,var(--danger) 10%,transparent)}
-@media (max-width:640px){.anbindungen-page .an-ep-raster .an-ep-breit{grid-column:auto}.anbindungen-page .an-ep-liste li.an-ep-regel{grid-template-columns:1fr}}
+.anbindungen-page .an-ep-liste li.an-ep-projekt{display:grid;grid-template-columns:minmax(0,1fr) auto auto;align-items:center}
+.anbindungen-page .an-ep-projekt>div{display:grid;gap:2px}
+.anbindungen-page .an-ep-freigabe{align-items:flex-end}
+.anbindungen-page .an-ep-freigabe select{min-width:220px}
+@media (max-width:640px){.anbindungen-page .an-ep-raster .an-ep-breit{grid-column:auto}.anbindungen-page .an-ep-liste li.an-ep-regel,.anbindungen-page .an-ep-liste li.an-ep-projekt{grid-template-columns:1fr}}
 

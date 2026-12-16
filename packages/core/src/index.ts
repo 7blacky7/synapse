@@ -956,6 +956,11 @@ export { ANBINDUNG_FREIGABEN_SCHEMA_SQL } from './db/anbindung-freigaben-schema.
 export * from './services/anbindung-freigaben.js';
 // P33: eigene Modell-Endpunkte (LAN/extern), Schalter modell_endpunkte.
 export * from './services/modell-endpunkte.js';
+// P33 (16.12.): Sicht, Freigaben, Last, Belegung, Variablen der eigenen Endpunkte.
+export * from './services/modell-endpunkt-zugriff.js';
+export * from './services/job-variablen.js';
+export * from './services/modell-endpunkt-werkzeug.js';
+export { MODELL_ENDPUNKT_FREIGABEN_SCHEMA_SQL } from './db/modell-endpunkt-freigaben-schema.js';
 export * from './services/asset-paket.js';
 export * from './services/blender-bruecke.js';
 export * from './services/blender-pfade.js';

@@ -123,6 +123,48 @@ export function testText(t: EndpunktTest | null | undefined): { ton: 'ok' | 'feh
   return { ton: 'ok', text: 'Erreichbar · ' + n + (n === 1 ? ' Modell' : ' Modelle') + (t.chat_ms !== undefined ? ' · Antwort in ' + t.chat_ms + ' ms' : '') };
 }
 
+// ---------------------------------------------------------------------------------------------
+// P33 Schritt 5: Verteilung, Last, letzte Nutzung (GET /api/anbindungen/endpunkte/verteilung)
+// ---------------------------------------------------------------------------------------------
+export interface LastZeile { project: string; aufrufe: number; fehler: number; tokens_ein: number; tokens_aus: number; dauer_ms: number; letzte_am: string | null }
+export interface VerteilungEintrag {
+  id: string; name: string; eigen: boolean; variablen: { url: string; key: string; modelle: string };
+  projekte: Array<{ project: string; freigegeben_am: string; gesetzt_von: string }>; last: LastZeile[]; letzte_nutzung: string | null; laeuft_gerade: number;
+}
+export interface VerteilungAntwort { konto: string; endpunkte: VerteilungEintrag[]; projekte: string[] }
+
+/** „gerade eben“, „vor 5 Min.“, „vor 3 Std.“, „vor 2 Tagen“, „nie“ (rein, jetzt einspielbar). */
+export function zuletztText(iso: string | null | undefined, jetzt: number = Date.now()): string {
+  if (!iso) return 'nie genutzt';
+  const t = Date.parse(iso);
+  if (!Number.isFinite(t)) return 'unbekannt';
+  const s = Math.max(0, Math.round((jetzt - t) / 1000));
+  if (s < 60) return 'gerade eben';
+  if (s < 3600) return 'vor ' + Math.round(s / 60) + ' Min.';
+  if (s < 86_400) return 'vor ' + Math.round(s / 3600) + ' Std.';
+  const d = Math.round(s / 86_400);
+  return 'vor ' + d + (d === 1 ? ' Tag' : ' Tagen');
+}
+const zahl = (n: number): string => (n >= 1_000_000 ? (n / 1_000_000).toLocaleString('de-DE', { maximumFractionDigits: 1 }) + ' Mio.' : n >= 10_000 ? Math.round(n / 1000) + ' Tsd.' : n.toLocaleString('de-DE'));
+/** Last einer Projektzeile in einer Zeile: „12 Aufrufe · 1 Fehler · 3,4 Tsd. Tokens · Ø 420 ms“. */
+export function lastText(l: LastZeile | undefined): string {
+  if (!l || !l.aufrufe) return 'noch keine Last';
+  const t = l.tokens_ein + l.tokens_aus;
+  return [l.aufrufe + (l.aufrufe === 1 ? ' Aufruf' : ' Aufrufe'), l.fehler ? l.fehler + ' Fehler' : '', t ? zahl(t) + ' Tokens' : '',
+    'Ø ' + Math.round(l.dauer_ms / l.aufrufe) + ' ms'].filter(Boolean).join(' · ');
+}
+/** Kurzzeile fuer die Liste: „in 2 Projekten · zuletzt vor 3 Std.“. */
+export function verteilungKurz(v: VerteilungEintrag | undefined): string {
+  if (!v) return '';
+  const n = v.projekte.length;
+  return (n ? 'in ' + n + (n === 1 ? ' Projekt' : ' Projekten') : 'in keinem Projekt') + ' · ' + zuletztText(v.letzte_nutzung);
+}
+/** Projekte, die noch freigegeben werden koennen (alle sichtbaren minus bereits freigegebene). */
+export function freieProjekte(v: VerteilungEintrag | undefined, alle: string[]): string[] {
+  const schon = new Set((v?.projekte ?? []).map((p) => p.project));
+  return alle.filter((p) => !schon.has(p)).sort();
+}
+
 /** Fehlercodes des Servers (core modell-endpunkte.ts, Route anbindungen.ts) als lesbarer Text; Unbekanntes bleibt wie es ist. */
 export const ENDPUNKT_FEHLER: Record<string, string> = {
   funktion_aus: 'Eigene Endpunkte sind ausgeschaltet (Produkt-Schalter modell_endpunkte).',
@@ -136,6 +178,8 @@ export const ENDPUNKT_FEHLER: Record<string, string> = {
   parameter_ungueltig: 'Ein Parameter ist ungültig (Schwellen müssen steigen: Übergabe < Kontextwechsel ≤ Hart leeren).',
   parameter_unbekannt: 'Unbekannter Parameter.',
   schluessel_ungueltig: 'Der Schlüssel ist ungültig.',
+  projekt_fehlt: 'Bitte ein Projekt wählen.',
+  user_zustimmung_fehlt: 'Ohne deine Zustimmung gibt der Koordinator nichts frei.',
 };
 export const fehlerText = (e: unknown): string => {
   const t = e instanceof Error ? e.message : String(e);

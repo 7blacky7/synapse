@@ -69,4 +69,18 @@ r = L.setzeRegel(r, 'a', {max_parallel: undefined, sperrt: []});
 assert.equal(r, '', '36 leere Regel faellt weg');
 assert.equal(L.regelText({max_parallel: 0}), 'gesperrt', '37 0 = gesperrt');
 assert.deepEqual(L.regelnAus('{kaputt'), {}, '38 Unlesbares = leer');
+// Schritt 5: Verteilung/Last
+const J = Date.parse('2026-12-16T12:00:00Z');
+assert.equal(L.zuletztText(null, J), 'nie genutzt', '39 nie');
+assert.equal(L.zuletztText('2026-12-16T11:59:30Z', J), 'gerade eben', '40 gerade');
+assert.equal(L.zuletztText('2026-12-16T11:55:00Z', J), 'vor 5 Min.', '41 Minuten');
+assert.equal(L.zuletztText('2026-12-16T09:00:00Z', J), 'vor 3 Std.', '42 Stunden');
+assert.equal(L.zuletztText('2026-12-15T12:00:00Z', J), 'vor 1 Tag', '43 ein Tag');
+assert.equal(L.lastText(undefined), 'noch keine Last', '44 keine Last');
+assert.equal(L.lastText({project: 'p', aufrufe: 12, fehler: 1, tokens_ein: 3000, tokens_aus: 400, dauer_ms: 5040, letzte_am: null}), '12 Aufrufe · 1 Fehler · 3.400 Tokens · Ø 420 ms', '45 Lastzeile');
+assert.equal(L.lastText({project: 'p', aufrufe: 1, fehler: 0, tokens_ein: 0, tokens_aus: 0, dauer_ms: 90, letzte_am: null}), '1 Aufruf · Ø 90 ms', '46 ein Aufruf ohne Tokens');
+const v = {id: 'x', name: 'a', eigen: true, variablen: {}, projekte: [{project: 'moo', freigegeben_am: '', gesetzt_von: 'user'}, {project: 'synapse', freigegeben_am: '', gesetzt_von: 'koordinator:1'}], last: [], letzte_nutzung: null, laeuft_gerade: 0};
+assert.equal(L.verteilungKurz(v), 'in 2 Projekten · nie genutzt', '47 Kurzzeile');
+assert.equal(L.verteilungKurz({...v, projekte: []}), 'in keinem Projekt · nie genutzt', '48 kein Projekt');
+assert.deepEqual(L.freieProjekte(v, ['tv-remote', 'moo', 'synapse', 'coedit-test']), ['coedit-test', 'tv-remote'], '49 freie Projekte sortiert');
 console.log('OK endpunkt-logik-p33-t2');

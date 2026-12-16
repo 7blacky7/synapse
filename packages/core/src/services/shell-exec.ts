@@ -23,6 +23,7 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { getProjectRoot } from './project-registry.js';
 import { baueJobUmgebung } from './shell-job-umgebung.js';
+import { darfSetzen } from './job-variablen.js';
 import { ermittleShellLage, type ShellLage, type ShellLageKontext } from './shell-lage.js';
 import {pruefeShellStart,type ShellBestaetigung}from'./shell-start-sicherung.js';
 import {aktuelleShellDemaskierung,type ShellBestaetigungEingabe,type ShellDemaskierung}from'./shell-rueckfrage.js';
@@ -252,11 +253,15 @@ export async function execShellInProject(
     ? await baueJobUmgebung(args.project,{leseZugang:async()=>kontext.projekt_db,...(kontext.system_db_url?{systemUrl:kontext.system_db_url}:{})})
     : await baueJobUmgebung(args.project);
   if(kontext?.projekt_db_verworfen&&!jobUmgebung.env.DATABASE_URL)jobUmgebung.env.SYNAPSE_PROJEKT_DB_HINWEIS=verworfenHinweis(args.project);
+  // P33/P34: Variablen, die Synapse selbst verwaltet (SYNAPSE_EP_*, SYNAPSE_SEC_*). Nur diese Namen, Werte gehen in die Maske.
+  const synapseVariablen=Object.entries(kontext?.variablen??{}).filter(([n,w])=>darfSetzen(n)&&typeof w==='string');
+  for(const [n,w] of synapseVariablen)jobUmgebung.env[n]=w;
   // Kontext-Weg: Geheimnisquellen von der eigenen Platte (dieselben Dateien wie code_files), keine PG-Abfrage.
   const werte=kontext
-    ? [...new Set([...leseShellWerteVomFs(fs.existsSync(projectRoot)?projectRoot:undefined),...(kontext.werte??[])])]
+    ? [...new Set([...leseShellWerteVomFs(fs.existsSync(projectRoot)?projectRoot:undefined),...(kontext.werte??[]),...synapseVariablen.map(([,w])=>w)])]
     : await ladeShellWerte(args.project);
-  const jobEnv = maskiereShellDaten(jobUmgebung.info,werte).daten;
+  const jobEnv = {...maskiereShellDaten(jobUmgebung.info,werte).daten,
+    ...(synapseVariablen.length||kontext?.variablen_info?.length?{variablen:synapseVariablen.map(([n])=>n),...(kontext?.variablen_info?.some((q)=>q.fehler)?{variablen_fehler:kontext.variablen_info.filter((q)=>q.fehler).map((q)=>q.quelle+': '+q.fehler)}:{})}:{})};
 
   const cwd = args.cwd_relative ? path.resolve(projectRoot, args.cwd_relative) : projectRoot;
   const relCheck = path.relative(projectRoot, cwd);

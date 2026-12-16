@@ -24,6 +24,7 @@ import {
   waechterTakt, leseMeldungen, erledigeMeldung, setzeStillstandMinuten,
   leseVeniceKeyStand, setzeVeniceKey, entferneVeniceKey,
   CliKatalogFehler, leseCliKatalogSchalter, stelleKatalogSicher, listeKatalog, leseAuswahl, setzeAuswahl, CLI_CONTAINER_STANDARD, normalisiereInstanz, gleicheInstanz, waehleInstanz,
+  aktuellerAccountZugang, pruefeEndpunktKonto, koordinatorSicht, gibProjektFrei, entzieheProjekt, sichtbareUserProjekte,
   EndpunktFehler, leseEndpunkteSchalter, listeEndpunkte, speichereEndpunkt, loescheEndpunkt, testeEndpunkt, importiereModelle, ENDPUNKT_PARAMETER, ENDPUNKT_TYPEN,
 } from '@synapse/core';
 import { testeVeniceKey } from '../services/venice-key-test.js';
@@ -493,7 +494,8 @@ export async function anbindungenRoutes(fastify: FastifyInstance, deps: Anbindun
       await endpunktUser(request);
       const schalter = await leseEndpunkteSchalter();
       if (!schalter.aktiv) return { success: true, schalter, endpunkte: [], parameter_katalog: ENDPUNKT_PARAMETER, typen: ENDPUNKT_TYPEN, hinweis: 'Schalter modell_endpunkte ist AUS (Standard).' };
-      return { success: true, schalter, endpunkte: await listeEndpunkte(), parameter_katalog: ENDPUNKT_PARAMETER, typen: ENDPUNKT_TYPEN };
+      // P33 (16.12.): nur eigene + dem Konto geteilte Endpunkte (ohne Kontobetrieb: Bestand-Konto, alle).
+      return { success: true, schalter, endpunkte: await listeEndpunkte(aktuellerAccountZugang()?.accountId ?? null), parameter_katalog: ENDPUNKT_PARAMETER, typen: ENDPUNKT_TYPEN };
     } catch (error) { return endpunktFehler(reply, error); }
   });
 
@@ -501,7 +503,7 @@ export async function anbindungenRoutes(fastify: FastifyInstance, deps: Anbindun
     try {
       await endpunktUser(request);
       const { id: _ohneId, ...b } = request.body ?? {};
-      const e = await speichereEndpunkt(b, 'user');
+      const e = await speichereEndpunkt(b, 'user', aktuellerAccountZugang()?.accountId ?? null);
       request.log.info({ endpunkt: e.id }, 'endpunkte: angelegt');
       return reply.code(201).send({ success: true, endpunkt: e, schalter: await leseEndpunkteSchalter() });
     } catch (error) { return endpunktFehler(reply, error); }
@@ -510,6 +512,7 @@ export async function anbindungenRoutes(fastify: FastifyInstance, deps: Anbindun
   fastify.put<{ Params: { id: string }; Body: Record<string, unknown> }>('/api/anbindungen/endpunkte/:id', async (request, reply) => {
     try {
       await endpunktUser(request);
+      await pruefeEndpunktKonto(request.params.id, aktuellerAccountZugang()?.accountId ?? null, true);
       const e = await speichereEndpunkt({ ...(request.body ?? {}), id: request.params.id }, 'user');
       request.log.info({ endpunkt: e.id }, 'endpunkte: geaendert');
       return { success: true, endpunkt: e, schalter: await leseEndpunkteSchalter() };
@@ -519,6 +522,7 @@ export async function anbindungenRoutes(fastify: FastifyInstance, deps: Anbindun
   fastify.delete<{ Params: { id: string } }>('/api/anbindungen/endpunkte/:id', async (request, reply) => {
     try {
       await endpunktUser(request);
+      await pruefeEndpunktKonto(request.params.id, aktuellerAccountZugang()?.accountId ?? null, true);
       const r = await loescheEndpunkt(request.params.id);
       request.log.info({ endpunkt: request.params.id, ...r }, 'endpunkte: geloescht');
       return { success: true, ...r, schalter: await leseEndpunkteSchalter() };
@@ -529,7 +533,34 @@ export async function anbindungenRoutes(fastify: FastifyInstance, deps: Anbindun
     try {
       await endpunktUser(request);
       // Ergebnis des Tests (auch fehlgeschlagen) steht im Koerper, success=true damit die Web-UI es zeigen kann.
+      await pruefeEndpunktKonto(request.params.id, aktuellerAccountZugang()?.accountId ?? null, false);
       return { success: true, test: await testeEndpunkt(request.params.id), schalter: await leseEndpunkteSchalter() };
+    } catch (error) { return endpunktFehler(reply, error); }
+  });
+
+  // P33 Schritt 5: Verteilung, Last, letzte Nutzung je Endpunkt + Projektfreigabe durch den User selbst.
+  const userAkteur = () => ({ art: 'user' as const, account_id: aktuellerAccountZugang()?.accountId ?? null });
+  fastify.get<{ Querystring: { tage?: string } }>('/api/anbindungen/endpunkte/verteilung', async (request, reply) => {
+    try {
+      await endpunktUser(request);
+      const sicht = await koordinatorSicht(userAkteur(), Math.trunc(Number(request.query.tage)) || 30);
+      return { success: true, ...sicht, projekte: await sichtbareUserProjekte(), schalter: await leseEndpunkteSchalter() };
+    } catch (error) { return endpunktFehler(reply, error); }
+  });
+  fastify.post<{ Params: { name: string }; Body: { project?: unknown } }>('/api/anbindungen/endpunkte/:name/projekte', async (request, reply) => {
+    try {
+      await endpunktUser(request);
+      const r = await gibProjektFrei(userAkteur(), { name: request.params.name, project: typeof request.body?.project === 'string' ? request.body.project : '' });
+      request.log.info({ endpunkt: r.endpunkt, project: r.project, neu: r.freigegeben }, 'endpunkte: Projekt freigegeben (User)');
+      return { success: true, ...r };
+    } catch (error) { return endpunktFehler(reply, error); }
+  });
+  fastify.delete<{ Params: { name: string; project: string } }>('/api/anbindungen/endpunkte/:name/projekte/:project', async (request, reply) => {
+    try {
+      await endpunktUser(request);
+      const r = await entzieheProjekt(userAkteur(), { name: request.params.name, project: request.params.project });
+      request.log.info({ endpunkt: request.params.name, project: request.params.project, ...r }, 'endpunkte: Projektfreigabe entzogen (User)');
+      return { success: true, ...r };
     } catch (error) { return endpunktFehler(reply, error); }
   });
 
@@ -538,6 +569,7 @@ export async function anbindungenRoutes(fastify: FastifyInstance, deps: Anbindun
       await endpunktUser(request);
       const m = request.body?.modelle;
       const nur = Array.isArray(m) ? m.filter((x): x is string => typeof x === 'string' && x.trim() !== '') : undefined;
+      await pruefeEndpunktKonto(request.params.id, aktuellerAccountZugang()?.accountId ?? null, true);
       const r = await importiereModelle(request.params.id, nur);
       request.log.info({ endpunkt: request.params.id, importiert: r.importiert.length, aktualisiert: r.aktualisiert.length }, 'endpunkte: Modelle importiert');
       return { success: true, ...r, schalter: await leseEndpunkteSchalter() };

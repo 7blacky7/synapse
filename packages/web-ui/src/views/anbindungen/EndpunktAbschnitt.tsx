@@ -7,11 +7,11 @@
  * Gestaltung im vorhandenen Thema: an-* und ad2-* (api-dialog.css), Layout .an-ep-* in anbindungen.css (Theme-Variablen, hell und dunkel).
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { importiereEndpunktModelle, ladeEndpunkte, loescheEndpunkt, speichereEndpunkt, testeEndpunkt } from '../../api/anbindungen';
+import { entzieheEndpunkt, gibEndpunktFrei, importiereEndpunktModelle, ladeEndpunkte, ladeEndpunktVerteilung, loescheEndpunkt, speichereEndpunkt, testeEndpunkt } from '../../api/anbindungen';
 import {
   EIGENE_ANZEIGE, GRUPPEN, fehlerText, formularAus, formularFehler, gemeldeteParameter, leeresFormular, PARAM_NAMEN, platzhalter, regelnAus, regelText, reglerFrei,
-  sendeKoerper, setzeRegel, testModelle, testText, weitereGemeldete, WERT_NAMEN,
-  type EndpunkteAntwort, type EndpunktFormular, type EndpunktSicht, type ParamDef,
+  sendeKoerper, setzeRegel, testModelle, testText, weitereGemeldete, WERT_NAMEN, freieProjekte, lastText, verteilungKurz, zuletztText,
+  type EndpunkteAntwort, type EndpunktFormular, type EndpunktSicht, type ParamDef, type VerteilungAntwort, type VerteilungEintrag,
 } from './endpunkt-logik';
 import './api-dialog.css';
 
@@ -39,8 +39,41 @@ function ParamFeld({ k, d, wert, wirksam, frei, setze }: {
     placeholder={platzhalter(wirksam ?? (d.standard === null ? undefined : { wert: d.standard, quelle: 'standard' }))} /></label>;
 }
 
-function EndpunktDialog({ daten, e, onGespeichert, onGeloescht }: {
+/** P33 Schritt 5: wo der Endpunkt freigegeben ist, Last je Projekt, letzte Nutzung, Variablen; Freigeben/Entziehen durch den User. */
+function ProjekteUndLast({ v, alle, onGeaendert }: { v: VerteilungEintrag; alle: string[]; onGeaendert: () => Promise<void> }) {
+  const [wahl, setWahl] = useState('');
+  const [arbeitet, setArbeitet] = useState(false);
+  const [rueck, setRueck] = useState<Rueck | null>(null);
+  const tue = async (fn: () => Promise<unknown>, ok: string) => {
+    setArbeitet(true); setRueck(null);
+    try { await fn(); await onGeaendert(); setRueck({ ton: 'ok', text: ok }); } catch (err) { setRueck({ ton: 'fehler', text: fehlerText(err) }); } finally { setArbeitet(false); }
+  };
+  const frei = freieProjekte(v, alle);
+  return <section className="an-ep-modelle" aria-label="Projekte und Last">
+    <div className="an-ep-zeile"><strong>Projekte &amp; Last</strong><span className="ad2-klein">letzte 30 Tage · zuletzt genutzt {zuletztText(v.letzte_nutzung)}{v.laeuft_gerade ? ' · läuft gerade ' + v.laeuft_gerade + '×' : ''}</span></div>
+    <p className="ad2-klein an-ep-gemeldet">Agenten im Projekt nutzen nur Variablen: <code>${v.variablen.url}</code> <code>${v.variablen.key}</code> <code>${v.variablen.modelle}</code> – Adresse und Schlüssel sehen sie nie.</p>
+    {v.projekte.length === 0
+      ? <p className="ad2-klein">Noch für kein Projekt freigegeben. Ein Koordinator kann dich fragen, oder du gibst hier frei.</p>
+      : <ul className="an-ep-liste">{v.projekte.map((p) => {
+        const l = v.last.find((x) => x.project === p.project);
+        return <li key={p.project} className="an-ep-projekt">
+          <div><code>{p.project}</code><small>{lastText(l)}{l?.letzte_am ? ' · ' + zuletztText(l.letzte_am) : ''}</small></div>
+          <small title={'freigegeben am ' + new Date(p.freigegeben_am).toLocaleString('de-DE') + ' von ' + p.gesetzt_von}>{p.gesetzt_von.startsWith('koordinator') ? 'vom Koordinator' : 'von dir'}</small>
+          <button type="button" className="ad2-link ad2-gefahr-text" disabled={arbeitet} onClick={() => void tue(() => entzieheEndpunkt(v.name, p.project), 'Freigabe für ' + p.project + ' entzogen.')}>Entziehen</button>
+        </li>;
+      })}</ul>}
+    {frei.length > 0 && <div className="an-formular an-ep-freigabe">
+      <label>Für Projekt freigeben<select value={wahl} onChange={(ev) => setWahl(ev.target.value)}>
+        <option value="">Projekt wählen …</option>{frei.map((p) => <option key={p} value={p}>{p}</option>)}</select></label>
+      <button type="button" className="secondary-action" disabled={arbeitet || !wahl} onClick={() => void tue(() => gibEndpunktFrei(v.name, wahl), 'Für ' + wahl + ' freigegeben.').then(() => setWahl(''))}>Freigeben</button>
+    </div>}
+    {rueck && <p className={'ad2-rueck ' + rueck.ton} role="status">{rueck.text}</p>}
+  </section>;
+}
+
+function EndpunktDialog({ daten, e, onGespeichert, onGeloescht, verteilung, alleProjekte, onVerteilung }: {
   daten: EndpunkteAntwort; e: EndpunktSicht | null; onGespeichert: (e: EndpunktSicht) => void; onGeloescht: () => void;
+  verteilung?: VerteilungEintrag; alleProjekte: string[]; onVerteilung: () => Promise<void>;
 }) {
   const katalog = daten.parameter_katalog;
   const [f, setF] = useState<EndpunktFormular>(() => (e ? formularAus(e, katalog) : leeresFormular()));
@@ -163,6 +196,8 @@ function EndpunktDialog({ daten, e, onGespeichert, onGeloescht }: {
       <p className="ad2-klein">0 = nie starten, 1 = nur einmal. Eine Sperre gilt in beide Richtungen.</p>
     </section>}
 
+    {e && verteilung && <ProjekteUndLast v={verteilung} alle={alleProjekte} onGeaendert={onVerteilung} />}
+
     {e && <section className="an-ep-modelle" aria-label="Modelle des Endpunkts">
       <div className="an-ep-zeile"><strong>Modelle</strong><span className={'ad2-punkt ' + (tt.ton === 'ok' ? 'ok' : tt.ton === 'fehler' ? 'warn' : 'aus')}>{tt.text}</span></div>
       {modelle.length === 0
@@ -197,9 +232,11 @@ function EndpunktDialog({ daten, e, onGespeichert, onGeloescht }: {
  */
 export function EndpunktAbschnitt({ neu = 0, onSchalter }: { neu?: number; onSchalter?: (an: boolean) => void }) {
   const [daten, setDaten] = useState<EndpunkteAntwort | null>(null);
+  const [verteilung, setVerteilung] = useState<VerteilungAntwort | null>(null);
+  const ladeVerteilung = useCallback(async () => { try { setVerteilung(await ladeEndpunktVerteilung()); } catch { setVerteilung(null); } }, []);
   /** sitzung: je Oeffnen neu, bleibt beim Anlegen/Testen gleich (Formular und Meldung bleiben stehen). */
   const [dialog, setDialog] = useState<{ id: string | null; sitzung: number } | null>(null);
-  const laden = useCallback(async () => { try { setDaten(await ladeEndpunkte()); } catch { setDaten(null); } }, []);
+  const laden = useCallback(async () => { try { setDaten(await ladeEndpunkte()); } catch { setDaten(null); } void ladeVerteilung(); }, [ladeVerteilung]);
   useEffect(() => { void laden(); }, [laden]);
   const an = daten?.schalter.aktiv === true;
   useEffect(() => { onSchalter?.(an); }, [an, onSchalter]);
@@ -228,7 +265,8 @@ export function EndpunktAbschnitt({ neu = 0, onSchalter }: { neu?: number; onSch
           <div className="an-chips">{e.modelle.length
             ? e.modelle.map((m) => <span key={m.alias} className="an-chip-lesen" title={m.alias + ' · ' + regelText(regeln[m.modell])}>{m.modell}</span>)
             : <small>Noch keine Modelle übernommen</small>}</div>
-          <div className="an-kosten"><span className={'ad2-punkt ' + (t.ton === 'ok' ? 'ok' : t.ton === 'fehler' ? 'warn' : 'aus')}>{t.text}</span><small><code>{e.basis_url}</code></small></div>
+          <div className="an-kosten"><span className={'ad2-punkt ' + (t.ton === 'ok' ? 'ok' : t.ton === 'fehler' ? 'warn' : 'aus')}>{t.text}</span><small><code>{e.basis_url}</code></small>
+            {verteilung && <small>{verteilungKurz(verteilung.endpunkte.find((x) => x.id === e.id))}</small>}</div>
           <button type="button" className="secondary-action" onClick={() => setDialog({ id: e.id, sitzung: Date.now() })}>Einstellungen</button>
         </div>;
       })}
@@ -241,7 +279,8 @@ export function EndpunktAbschnitt({ neu = 0, onSchalter }: { neu?: number; onSch
           <button type="button" aria-label="Schließen" onClick={schliessen}>×</button></header>
         <div className="an-dialog-inhalt">
           {!offen && <p>Trage die Adresse eines OpenAI-kompatiblen Dienstes ein (llama.cpp, vLLM, Ollama, LM Studio, eigenes moo-Programm …). Danach testest du die Verbindung und übernimmst die Modelle.</p>}
-          <EndpunktDialog key={dialog.sitzung} daten={daten} e={offen} onGespeichert={ersetze} onGeloescht={schliessen} />
+          <EndpunktDialog key={dialog.sitzung} daten={daten} e={offen} onGespeichert={ersetze} onGeloescht={schliessen}
+            verteilung={verteilung?.endpunkte.find((x) => x.id === offen?.id)} alleProjekte={verteilung?.projekte ?? []} onVerteilung={ladeVerteilung} />
         </div>
       </div>
     </div>}

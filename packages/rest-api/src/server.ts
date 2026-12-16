@@ -45,6 +45,7 @@ import {
 } from './routes/index.js';
 import {reverseEingangRoutes} from './routes/reverse-eingang.js';
 import { verweiseRoutes } from './routes/verweise.js';
+import { endpunktDurchleitungRoutes } from './routes/endpunkt-durchleitung.js';
 import { internDaemonRoutes } from './routes/intern-daemon.js';
 // P9-T27: Shell-/Spezialisten-Jobs des lokalen Daemons ueber die API
 import { daemonJobsRoutes } from './routes/daemon-jobs.js';
@@ -97,6 +98,9 @@ export async function createServer(): Promise<FastifyInstance> {
 
   // MCP Routes (für Claude.ai Connectors)
   await fastify.register(mcpRoutes);
+
+  // P33: Durchleitung zu eigenen Endpunkten (eigene Token-Pruefung, auth-hook laesst nur diesen Pfad durch).
+  await fastify.register(endpunktDurchleitungRoutes);
 
   // REST API Routes
   await fastify.register(statusRoutes);
