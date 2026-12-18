@@ -20,7 +20,7 @@ type Roh = Record<string, unknown>;
 type PersonaWunsch = PersonaOption & { user_auftrag?: string };
 type Start = { startart: Startart; ziel: string; args: SpawnArgs; persona?: PersonaWunsch; persona_name?: string; desktop?: DesktopVorbereitung };
 type Bestaetigung = { projekt: string; agents: Start[] };
-type Kontext = { akteur?: W1bAkteur; userSitzung?: string; keepAliveStandard?: boolean };
+type Kontext = { akteur?: W1bAkteur; userSitzung?: string; keepAliveStandard?: boolean; nurDesktop?: boolean };
 
 const FALL_SKILL = 'fall-agent-start-startart';
 const HINWEIS = 'Kläre beim User, ob die CLI auf seinem PC oder ein Agent im Projekt (Container oder API, Web-UI) gemeint ist. Persona ist optional.';
@@ -204,7 +204,11 @@ export async function fuehreAgentenStartAus(e: Roh, kontext: Kontext = {}): Prom
       const grund = pflichtText(e.grund,'grund_ungueltig',10,1000);
       const project = typeof e.project === 'string' ? e.project : null;
       const offen = await db.query<{projekt:string}>(
-        'SELECT projekt FROM agenten_start_bestaetigungen WHERE id=$1 AND aufrufer=$2 AND ($3::text IS NULL OR projekt=$3) AND bestaetigt_am IS NULL AND gueltig_bis>NOW()', [id,wer,project]);
+        `SELECT projekt FROM agenten_start_bestaetigungen
+          WHERE id=$1 AND aufrufer=$2 AND ($3::text IS NULL OR projekt=$3) AND bestaetigt_am IS NULL AND gueltig_bis>NOW()
+            AND (NOT $4 OR (jsonb_array_length(agents)>0 AND NOT EXISTS (
+              SELECT 1 FROM jsonb_array_elements(agents) s WHERE s->>'startart' IS DISTINCT FROM 'desktop_cli'
+            )))`, [id,wer,project,kontext.nurDesktop === true]);
       if (!offen.rows[0]) fehler('bestaetigung_unbekannt_oder_abgelaufen');
       await pruefeProfilVerwalter(akteur, offen.rows[0].projekt);
       const r = await db.query<Bestaetigung>(
@@ -238,6 +242,7 @@ export async function fuehreAgentenStartAus(e: Roh, kontext: Kontext = {}): Prom
     if (!(await db.query('SELECT 1 FROM projects WHERE name=$1 AND enabled LIMIT 1',[project])).rows[0]) fehler('projekt_nicht_aktiv');
     const roh = e.agents ?? (e.action === 'spawn_batch' ? e.specialists : [e]);
     if (!Array.isArray(roh) || roh.length < 1 || roh.length > SPAWN_BATCH_MAX) fehler('agents_anzahl_ungueltig');
+    if (kontext.nurDesktop && roh.some(v => objekt(v).startart !== 'desktop_cli')) fehler('desktop_startart_erforderlich');
     const starts: Start[] = [];
     const namen = new Set<string>();
     for (let i=0;i<roh.length;i++) {

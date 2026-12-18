@@ -8,7 +8,7 @@ import {
   listWrapperStatus,
   waehleSpezialisten,
   kennzeichnung,
-  fuehreAgentenStartAus, leseSpawnOptionen, leseCliContainerAgy, ProfilVerwaltungFehler, leseDesktopKontext, setzeDesktopKontext, aktuellerAccountZugang,
+  fuehreAgentenStartAus, leseSpawnOptionen, leseDesktopStartOptionen, leseCliContainerAgy, ProfilVerwaltungFehler, leseDesktopKontext, setzeDesktopKontext, aktuellerAccountZugang,
   enqueueSpecialistJob,
   DaemonZielhostFehler,
   waitForSpecialistJob,
@@ -154,6 +154,24 @@ export async function specialistRoutes(fastify: FastifyInstance): Promise<void> 
     }
   });
 
+  fastify.get<{ Params: { name: string } }>('/api/projects/:name/desktop-agenten/start-optionen', async (request: FastifyRequest<{ Params: { name: string } }>, reply: FastifyReply) => {
+    reply.header('Cache-Control', 'no-store');
+    try {
+      const project = request.params.name;
+      const wer = await profilAkteur(request,project);
+      const lesen = () => leseDesktopStartOptionen(project,wer.akteur);
+      return wer.user ? await mitUserHerkunft('web-ui-chat',lesen) : await lesen();
+    } catch (e) {
+      if (e instanceof RouteFehler) return reply.code(e.status).send({ success:false, error:e.code });
+      if (e instanceof ProfilVerwaltungFehler) {
+        const code = (e as ProfilVerwaltungFehler).code;
+        const status = ['projekt_virtuell','projekt_nicht_aktiv'].includes(code) ? 409 : 403;
+        return reply.code(status).send({ success:false, error:status === 403 ? 'recht_fehlt' : code });
+      }
+      return reply.code(503).send({ success:false, error:'desktop_start_optionen_nicht_verfuegbar' });
+    }
+  });
+
   // P29-T12: gemeinsamer CLI-Container (synapse-runtime-cli), NUR lesend. Rechte, Fehlerbild und agy-Quelle wie spawn-optionen;
   // keine Rechte-Gruende nach aussen (403 = recht_fehlt), kein Pull, kein Build.
   fastify.get<{ Params: { name: string }; Querystring: { neu?: string } }>('/api/projects/:name/cli-container-zustand', async (request: FastifyRequest<{ Params: { name: string }; Querystring: { neu?: string } }>, reply: FastifyReply) => {
@@ -179,8 +197,12 @@ export async function specialistRoutes(fastify: FastifyInstance): Promise<void> 
    * POST /api/projects/:name/specialists/spawn
    * Einen neuen Spezialisten spawnen
    */
-  fastify.post<{ Params: { name: string }; Body: Record<string, unknown> }>(
-    '/api/projects/:name/specialists/spawn', async (request, reply) => {
+  const startPfade = [
+    { url:'/api/projects/:name/specialists/spawn', nurDesktop:false },
+    { url:'/api/projects/:name/desktop-agenten/start', nurDesktop:true },
+  ];
+  for (const { url, nurDesktop } of startPfade) fastify.post<{ Params: { name: string }; Body: Record<string, unknown> }>(
+    url, async (request: FastifyRequest<{ Params: { name: string }; Body: Record<string, unknown> }>, reply: FastifyReply) => {
       const project = request.params.name;
       const body = request.body ?? {};
       if (body.action !== undefined && body.action !== 'spawn' && body.action !== 'bestaetigen') {
@@ -190,7 +212,11 @@ export async function specialistRoutes(fastify: FastifyInstance): Promise<void> 
         const wer = await profilAkteur(request, project);
         const authorization = request.headers.authorization;
         const userSitzung = wer.user && authorization ? createHash('sha256').update(authorization).digest('hex') : undefined;
-        const lauf = () => fuehreAgentenStartAus({ ...body, project, action:body.action ?? 'spawn' }, { akteur:wer.akteur, userSitzung });
+        const start = { ...body, project, action:body.action ?? 'spawn' };
+        const eingabe = nurDesktop && start.action === 'spawn' && body.startart === undefined && body.agents === undefined
+          ? { ...start, startart:'desktop_cli' } : start;
+        if (nurDesktop) reply.header('Cache-Control','no-store');
+        const lauf = () => fuehreAgentenStartAus(eingabe, { akteur:wer.akteur, userSitzung, nurDesktop });
         return wer.user ? await mitUserHerkunft('web-ui-chat', lauf) : await lauf();
       } catch (error) {
         if (error instanceof RouteFehler) return reply.code(error.status).send({ success:false, error:error.code });

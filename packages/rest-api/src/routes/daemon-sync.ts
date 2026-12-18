@@ -54,7 +54,7 @@ import {
   resetProjectParse,
   reparseProject,
 } from '@synapse/core';
-import { leseDesktopCliAngebote, entscheideDesktopCliAngebot, DESKTOP_ENTSCHEIDUNGEN } from '@synapse/core';
+import { leseDesktopCliAngebote, entscheideDesktopCliAngebot, DESKTOP_ANGEBOT_ENTSCHEIDUNGEN } from '@synapse/core';
 import {cacheWaechterSchalter,meldeCacheWaechter,CacheWaechterFehler} from '@synapse/core';
 import type { WatcherEreignisEintrag, ExtractedDocument } from '@synapse/core';
 
@@ -126,7 +126,7 @@ export async function daemonSyncRoutes(fastify: FastifyInstance, pruefeDaemon: D
     const b = request.body ?? {};
     const d = await pruefeDaemon(request,reply,undefined,b.daemon_id);
     if (!d) return;
-    const wahl = DESKTOP_ENTSCHEIDUNGEN.find(w => w === b.entscheidung);
+    const wahl = DESKTOP_ANGEBOT_ENTSCHEIDUNGEN.find(w => w === b.entscheidung);
     const grund = typeof b.grund === 'string' ? b.grund.trim() : '';
     if (typeof b.angebot_id !== 'string' || !/^[\da-f]{8}(-[\da-f]{4}){3}-[\da-f]{12}$/i.test(b.angebot_id)
       || !wahl || grund.length < 10 || grund.length > 1000

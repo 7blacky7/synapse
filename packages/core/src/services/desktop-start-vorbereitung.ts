@@ -2,11 +2,16 @@ import { getPool } from '../db/client.js';
 import { aktuellerAccountZugang } from './auth-account.js';
 import type { W1bAkteur } from './agent-profil-vertrag.js';
 import { ProfilVerwaltungFehler, pruefeProfilVerwalter } from './agent-profil-verwalter.js';
-import { desktopKontoAbrufFrisch } from './desktop-konto.js';
+import { desktopKontoAbrufFrisch, desktopKontoAusAufruf, desktopProjektImKonto, listeDesktopKontoDaemons } from './desktop-konto.js';
+import { daemonProjektZiel } from './daemon-zielhost.js';
+import { listModels } from './model-registry.js';
+import { istVirtuellesProjekt } from './virtuelle-projekte.js';
 import { enqueueDesktopKontoJob, enqueueSpecialistJob, waitForSpecialistJob } from './specialist-queue.js';
 
 export const DESKTOP_ENTSCHEIDUNGEN = ['lokal','plattform','spaeter'] as const;
 type Entscheidung = typeof DESKTOP_ENTSCHEIDUNGEN[number];
+export const DESKTOP_ANGEBOT_ENTSCHEIDUNGEN = [...DESKTOP_ENTSCHEIDUNGEN, 'verwerfen'] as const;
+type AngebotEntscheidung = typeof DESKTOP_ANGEBOT_ENTSCHEIDUNGEN[number];
 type Cli = 'claude' | 'codex' | 'agy' | 'gemini';
 type Roh = Record<string, unknown>;
 
@@ -72,11 +77,7 @@ export async function desktopVorbereiten(project: string, hostname: string, prov
       `INSERT INTO desktop_cli_angebote(konto,projekt,hostname,cli,name,pruefung)
        VALUES($1,$2,$3,$4,$5,$6::jsonb)
        ON CONFLICT(konto,projekt,hostname,cli) WHERE verbraucht_am IS NULL
-       DO UPDATE SET id=CASE WHEN desktop_cli_angebote.erstellt_am<NOW()-interval '10 minutes'
-         THEN EXCLUDED.id ELSE desktop_cli_angebote.id END,
-         name=CASE WHEN desktop_cli_angebote.erstellt_am<NOW()-interval '10 minutes'
-           THEN EXCLUDED.name ELSE desktop_cli_angebote.name END,
-         pruefung=EXCLUDED.pruefung, erstellt_am=NOW()`,
+       DO UPDATE SET pruefung=EXCLUDED.pruefung`,
       [konto ?? praefKonto(),project,hostname,cli,name,JSON.stringify(pruefung)]);
   }
   return { pruefung, entscheidung, ...(konto ? {konto} : {}) };
@@ -106,15 +107,52 @@ export async function desktopCliFuerProjekt(project: string, hostname: string, p
   return bereit.filter((p): p is string => p !== null);
 }
 
+/** Gemeinsame Rechnerliste für die Desktop-Auswahl im eigenen Dialog und im bestehenden Startdialog. */
+export async function leseDesktopStartRechner(project: string, modelle: readonly { provider: string }[]) {
+  const konto = desktopKontoAusAufruf();
+  const [hostZeilen, kontoRechner]: [{ rows: { hostname: string }[] }, string[]] = await Promise.all([
+    getPool().query<{ hostname: string }>("SELECT DISTINCT hostname FROM projects WHERE name=$1 AND enabled AND path NOT LIKE '/virtual/%' ORDER BY hostname", [project]),
+    (async () => konto && await desktopProjektImKonto(project,konto)
+      ? (await listeDesktopKontoDaemons() as { desktop_konto: boolean; hostname: string }[]).filter(pc => pc.desktop_konto).map(pc => pc.hostname) : [])(),
+  ]);
+  const provider = [...new Set(modelle.map(m => m.provider).filter(p => Object.hasOwn(PROVIDER,p)))];
+  const projektRechner = await Promise.all(hostZeilen.rows.map(async ({ hostname }) => {
+    const ziel = await daemonProjektZiel(project, { hostname, heartbeatPruefen:true }).catch(() => null);
+    return { hostname, provider:ziel ? await desktopCliFuerProjekt(project,hostname,provider) : [] };
+  }));
+  const rechnerFuer = (p: string) => [...new Set([
+    ...projektRechner.filter(pc => pc.provider.includes(p)).map(pc => pc.hostname), ...kontoRechner,
+  ])];
+  const rechner = [...new Set([...projektRechner.filter(pc => pc.provider.length).map(pc => pc.hostname), ...kontoRechner])];
+  return { rechner, kontoRechner, rechnerFuer };
+}
+
+export async function leseDesktopStartOptionen(project: string, akteur: W1bAkteur) {
+  await pruefeProfilVerwalter(akteur,project);
+  if (istVirtuellesProjekt(project)) throw new ProfilVerwaltungFehler('projekt_virtuell');
+  const aktiv = await getPool().query('SELECT 1 FROM projects WHERE name=$1 AND enabled LIMIT 1',[project]);
+  if (!aktiv.rows.length) throw new ProfilVerwaltungFehler('projekt_nicht_aktiv');
+  const [{ AGENT_NAMENSREGEL }, registry] = await Promise.all([import('./agent-ausweis-dienst.js'), listModels()]);
+  const { rechner, kontoRechner, rechnerFuer } = await leseDesktopStartRechner(project,registry);
+  const modelle = registry.filter(m => Object.hasOwn(PROVIDER,m.provider)).map(m => ({
+    id:m.alias, name:m.alias, effort_stufen:m.effortStufen ?? [], rechner:rechnerFuer(m.provider),
+  }));
+  const verfuegbar = modelle.some(m => m.rechner.length > 0);
+  return {
+    success:true, startart:'desktop_cli', namensregel:AGENT_NAMENSREGEL, modelle, rechner, konto_rechner:kontoRechner,
+    verfuegbar, grund:verfuegbar ? null : modelle.length ? 'kein_pc_daemon' : 'desktop_cli_modell_fehlt',
+  };
+}
+
 type TrayAngebot = { angebot_id:string; project:string; name:string; pruefung:DesktopPruefung };
 type TrayHost = { accountId?:string | null; host:string; daemonId:string };
 
 export async function leseDesktopCliAngebote(d: TrayHost) {
   const r = await getPool().query<TrayAngebot>(
     `SELECT a.id AS angebot_id,a.projekt AS project,a.name,a.pruefung FROM desktop_cli_angebote a
-     WHERE a.konto=$1 AND a.hostname=$2 AND a.verbraucht_am IS NULL AND a.erstellt_am>NOW()-interval '10 minutes'
+     WHERE a.konto=$1 AND a.hostname=$2 AND a.verbraucht_am IS NULL
        AND ((a.pruefung->>'desktop_ohne_projekt' = 'true' AND $3) OR EXISTS (SELECT 1 FROM projects p WHERE p.name=a.projekt AND p.hostname=a.hostname AND p.enabled AND p.path NOT LIKE '/virtual/%'))
-     ORDER BY a.erstellt_am DESC LIMIT 50`, [d.accountId ?? 'legacy',d.host,!!d.accountId && await desktopKontoAbrufFrisch(d.accountId,d.host)]);
+     ORDER BY a.erstellt_am, a.id`, [d.accountId ?? 'legacy',d.host,!!d.accountId]);
   return r.rows.map(({pruefung,...a}) => ({
     ...a, desktop_ohne_projekt:pruefung.desktop_ohne_projekt === true, cli:pruefung.cli, version:pruefung.version, pfad:pruefung.pfad, shim:pruefung.shim,
     grund:pruefung.grund ?? 'projekt_freigabe_fehlt', methode:pruefung.methode,
@@ -122,28 +160,31 @@ export async function leseDesktopCliAngebote(d: TrayHost) {
 }
 
 /** Entscheidung, Audit und gegebenenfalls Installation werden atomar gespeichert. */
-export async function entscheideDesktopCliAngebot(d: TrayHost, id: string, entscheidung: Entscheidung, kontext: boolean, grund: string) {
+export async function entscheideDesktopCliAngebot(d: TrayHost, id: string, entscheidung: AngebotEntscheidung, kontext: boolean, grund: string) {
   const konto = d.accountId ?? 'legacy';
   const pool = getPool();
   const r = await pool.query<TrayAngebot>(
     `SELECT id AS angebot_id,projekt AS project,name,pruefung FROM desktop_cli_angebote
-     WHERE id=$1 AND konto=$2 AND hostname=$3 AND verbraucht_am IS NULL AND erstellt_am>NOW()-interval '10 minutes'`,[id,konto,d.host]);
+     WHERE id=$1 AND konto=$2 AND hostname=$3 AND verbraucht_am IS NULL`,[id,konto,d.host]);
   const angebot = r.rows[0];
   if (!angebot) return { success:false, error:'desktop_angebot_unbekannt' };
   const installieren = entscheidung === 'lokal' && mussEinrichten(angebot.pruefung) && angebot.pruefung.installation_anbietbar;
   const zuordnung = await pool.query<{path:string}>(
     "SELECT path FROM projects WHERE name=$1 AND hostname=$2 AND enabled AND path NOT LIKE '/virtual/%' LIMIT 1",[angebot.project,d.host]);
   const pfad = zuordnung.rows[0]?.path;
-  const ohneProjekt = angebot.pruefung.desktop_ohne_projekt === true && !!d.accountId && await desktopKontoAbrufFrisch(d.accountId,d.host);
+  const ohneProjekt = angebot.pruefung.desktop_ohne_projekt === true && !!d.accountId;
   if (!pfad && !ohneProjekt) return { success:false, error:'projekt_nicht_auf_diesem_host' };
+  if (installieren && ohneProjekt && d.accountId && !await desktopKontoAbrufFrisch(d.accountId,d.host)) {
+    return { success:false, error:'kein_pc_daemon' };
+  }
   const ergebnis = await pool.query<{ job_id:string | null }>(
     `WITH wahl AS (
        UPDATE desktop_cli_angebote SET verbraucht_am=NOW(), entscheidung=$4, grund=$5, kontext_aktiv=$6
-        WHERE id=$1 AND konto=$2 AND hostname=$3 AND verbraucht_am IS NULL AND erstellt_am>NOW()-interval '10 minutes' AND pruefung=$8::jsonb
+        WHERE id=$1 AND konto=$2 AND hostname=$3 AND verbraucht_am IS NULL AND pruefung=$8::jsonb
        RETURNING projekt,konto,hostname,name
      ), praef AS (
        INSERT INTO desktop_cli_praeferenzen(konto,projekt,hostname,entscheidung)
-        SELECT konto,projekt,hostname,$4 FROM wahl
+        SELECT konto,projekt,hostname,$4 FROM wahl WHERE $4<>'verwerfen'
        ON CONFLICT(konto,projekt,hostname) DO UPDATE SET entscheidung=EXCLUDED.entscheidung,geaendert_am=NOW()
      ), kontext AS (
        INSERT INTO desktop_cli_kontext(identity_id,aktiv)

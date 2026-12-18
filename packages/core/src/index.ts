@@ -1182,7 +1182,7 @@ export type { StartOrtZustellStand, StartOrtZustellAgent } from './services/agen
 export { fuehreIdentitaetsZustellungAus, leseVersandZustellungen } from './services/hauptagent-zustellung.js';
 export { bindeCliSitzung, bindeCliSitzungBeiAnmeldung, meldeCliSitzungen, type BezeugteCliSitzung } from './services/cli-sitzungsregister.js';
 export { AGENT_START_PROPERTIES, fuehreAgentenStartAus, istAgentStartAktion } from './services/agent-start.js';
-export { leseDesktopKontext, setzeDesktopKontext, leseDesktopCliAngebote, entscheideDesktopCliAngebot, DESKTOP_ENTSCHEIDUNGEN } from './services/desktop-start-vorbereitung.js';
+export { leseDesktopKontext, setzeDesktopKontext, leseDesktopStartOptionen, leseDesktopCliAngebote, entscheideDesktopCliAngebot, DESKTOP_ENTSCHEIDUNGEN, DESKTOP_ANGEBOT_ENTSCHEIDUNGEN } from './services/desktop-start-vorbereitung.js';
 export type { VersandZustellstatus } from './services/hauptagent-zustellung.js';
 // P22-T134: Mod-Inbox (interaktive Sitzungen ohne Wrapper ueber eine Claude-Code-Mod am lokalen Daemon).
 export { MOD_INBOX_VORPRUEFUNG_FUNKTION, MOD_INBOX_PRUEF_MAX, leseModInboxVorpruefung, pruefeModInboxErledigt, type ModInboxVorpruefung } from './services/mod-inbox.js';

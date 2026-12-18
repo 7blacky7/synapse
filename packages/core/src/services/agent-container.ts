@@ -187,30 +187,19 @@ export async function leseSpawnOptionen(project: string, akteur: W1bAkteur) {
     success: true, schalter_spezialisten_container: { an: s.aktiv, quelle: s.quelle ?? null, grund },
     namensregel: AGENT_NAMENSREGEL,
   };
-  const { daemonProjektZiel } = await import('./daemon-zielhost.js');
+  const { leseDesktopStartRechner } = await import('./desktop-start-vorbereitung.js');
   const { API_PROVIDER } = await import('./api-agent-einstieg.js');
   const { leseApiLaufSchalter } = await import('./api-agent-lauf-dienst.js');
   const { listModels } = await import('./model-registry.js');
   const { leseCliKatalog, synapseModellId } = await import('./hauptagent-modelle.js');
   const { runtimeDaemonAngemeldet } = await import('./hauptagent-lauf.js');
-  const [limit, belegt, registry, claude, codex, api, hostZeilen] = await Promise.all([
-    leseContainerKontingent(project), belegteContainerAgenten(project), listModels(),
+  const registryLaden = listModels();
+  const [limit, belegt, registry, claude, codex, api, pc] = await Promise.all([
+    leseContainerKontingent(project), belegteContainerAgenten(project), registryLaden,
     runtimeDaemonAngemeldet('claude'), runtimeDaemonAngemeldet('codex'), leseApiLaufSchalter(project),
-    getPool().query<{ hostname: string }>("SELECT DISTINCT hostname FROM projects WHERE name=$1 AND enabled AND path NOT LIKE '/virtual/%' ORDER BY hostname", [project]),
+    registryLaden.then((modelle: readonly { provider:string }[]) => leseDesktopStartRechner(project,modelle)),
   ]);
-  const { desktopKontoAusAufruf, desktopProjektImKonto, listeDesktopKontoDaemons } = await import('./desktop-konto.js');
-  const konto = desktopKontoAusAufruf();
-  const kontoRechner = konto && await desktopProjektImKonto(project,konto)
-    ? (await listeDesktopKontoDaemons()).filter(pc => pc.desktop_konto).map(pc => pc.hostname) : [];
-  const { desktopCliFuerProjekt } = await import('./desktop-start-vorbereitung.js');
-  const cliProvider = [...new Set<string>(registry.map((m: {provider:string}) => m.provider)
-    .filter((provider: string) => ['anthropic','openai','google','antigravity'].includes(provider)))];
-  const pcZeilen = await Promise.all(hostZeilen.rows.map(async ({ hostname }: { hostname: string }) => {
-    const ziel = await daemonProjektZiel(project, { hostname, heartbeatPruefen:true }).catch(() => null);
-    return { hostname, provider:ziel ? await desktopCliFuerProjekt(project,hostname,cliProvider) : [] };
-  }));
-  const rechnerFuer = (provider: string) => [...new Set([...pcZeilen.filter(e => e.provider.includes(provider)).map(e => e.hostname), ...kontoRechner])];
-  const rechner = [...new Set([...pcZeilen.filter(e => e.provider.length > 0).map(e => e.hostname), ...kontoRechner])];
+  const { rechner, kontoRechner, rechnerFuer } = pc;
   const pcStand = (provider: string) => rechnerFuer(provider).length ? zustand(true,null) : zustand(false,'desktop_nur_im_tray_einrichten');
   const apiGrund = istVirtuellesProjekt(project) ? 'projekt_virtuell' : api.aktiv ? null : 'api_start_nicht_verfuegbar';
   const sperre = grund ?? (belegt.length >= limit.container_agenten_max ? 'kontingent_erreicht' : null);
