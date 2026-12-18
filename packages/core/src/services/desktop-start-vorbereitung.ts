@@ -2,7 +2,8 @@ import { getPool } from '../db/client.js';
 import { aktuellerAccountZugang } from './auth-account.js';
 import type { W1bAkteur } from './agent-profil-vertrag.js';
 import { ProfilVerwaltungFehler, pruefeProfilVerwalter } from './agent-profil-verwalter.js';
-import { enqueueSpecialistJob, waitForSpecialistJob } from './specialist-queue.js';
+import { desktopKontoAbrufFrisch } from './desktop-konto.js';
+import { enqueueDesktopKontoJob, enqueueSpecialistJob, waitForSpecialistJob } from './specialist-queue.js';
 
 export const DESKTOP_ENTSCHEIDUNGEN = ['lokal','plattform','spaeter'] as const;
 type Entscheidung = typeof DESKTOP_ENTSCHEIDUNGEN[number];
@@ -10,6 +11,7 @@ type Cli = 'claude' | 'codex' | 'agy' | 'gemini';
 type Roh = Record<string, unknown>;
 
 export interface DesktopPruefung {
+  desktop_ohne_projekt?: boolean;
   cli: Cli; vorhanden: boolean | null; version: string | null; pfad: string | null; shim: boolean;
   desktop_aktion_erlaubt: boolean; installation_anbietbar: boolean;
   grund: string | null; desktop_grund: string | null; methode: string | null;
@@ -18,6 +20,7 @@ export interface DesktopPruefung {
 export interface DesktopVorbereitung {
   pruefung: DesktopPruefung;
   entscheidung: Entscheidung | null;
+  konto?: string;
 }
 
 const PROVIDER: Readonly<Record<string, Cli>> = { anthropic:'claude', openai:'codex', antigravity:'agy', google:'gemini' };
@@ -25,12 +28,13 @@ const text = (v: unknown): string | null => typeof v === 'string' ? v.slice(0,10
 
 function praefKonto(): string { return aktuellerAccountZugang()?.accountId ?? 'legacy'; }
 
-async function desktopCliPruefen(project: string, hostname: string, cli: Cli): Promise<DesktopPruefung> {
-  const job = await enqueueSpecialistJob({ project, hostname, action:'desktop_cli_pruefen', args:{ cli, target_hostname:hostname } });
+async function desktopCliPruefen(project: string, hostname: string, cli: Cli, konto?: string): Promise<DesktopPruefung> {
+  const job = konto ? await enqueueDesktopKontoJob({project,host:hostname,accountId:konto,action:'desktop_cli_pruefen',args:{cli}})
+    : await enqueueSpecialistJob({ project, hostname, action:'desktop_cli_pruefen', args:{ cli, target_hostname:hostname } });
   const r = await waitForSpecialistJob(job.id, 12_000);
   const d = r.status === 'done' && r.result?.success === true ? r.result : {};
   return {
-    cli, vorhanden: typeof d.vorhanden === 'boolean' ? d.vorhanden : null,
+    ...(konto ? {desktop_ohne_projekt:true} : {}), cli, vorhanden: typeof d.vorhanden === 'boolean' ? d.vorhanden : null,
     version: text(d.version), pfad: text(d.pfad), shim:d.shim === true, desktop_aktion_erlaubt:d.desktop_aktion_erlaubt === true,
     installation_anbietbar:d.installation_anbietbar === true, grund:text(d.grund) ?? (d.vorhanden === undefined ? 'cli_pruefung_nicht_verfuegbar' : null),
     desktop_grund:text(d.desktop_grund), methode:text(d.methode),
@@ -47,23 +51,23 @@ function mussEinrichten(p: DesktopPruefung): boolean {
   return ['cli_fehlt','cli_shim_fehlt','cli_zu_alt'].includes(cliFehler(p) ?? '');
 }
 
-async function lesePraeferenz(project: string, hostname: string) {
+async function lesePraeferenz(project: string, hostname: string, konto?: string) {
   const r = await getPool().query<{entscheidung: Entscheidung}>(
     'SELECT entscheidung FROM desktop_cli_praeferenzen WHERE konto=$1 AND projekt=$2 AND hostname=$3',
-    [praefKonto(),project,hostname]);
+    [konto ?? praefKonto(),project,hostname]);
   return r.rows[0];
 }
 
-export async function desktopVorbereiten(project: string, hostname: string, provider: string, name: string, r: Roh, trayAngebot: boolean): Promise<DesktopVorbereitung> {
+export async function desktopVorbereiten(project: string, hostname: string, provider: string, name: string, r: Roh, trayAngebot: boolean, konto?: string): Promise<DesktopVorbereitung> {
   const cli = PROVIDER[provider];
   if (!cli) throw new ProfilVerwaltungFehler('desktop_cli_unbekannt');
   if (r.desktop_entscheidung !== undefined || r.desktop_installieren !== undefined || r.desktop_kontext !== undefined)
     throw new ProfilVerwaltungFehler('desktop_nur_im_tray_einrichten');
-  const [pruefung, praef] = await Promise.all([desktopCliPruefen(project,hostname,cli),lesePraeferenz(project,hostname)]);
+  const [pruefung, praef] = await Promise.all([desktopCliPruefen(project,hostname,cli,konto),lesePraeferenz(project,hostname,konto)]);
   const entscheidung = praef?.entscheidung ?? null;
   const einrichtung = mussEinrichten(pruefung) && pruefung.installation_anbietbar;
   const nurFreigabe = !cliFehler(pruefung) && entscheidung === null;
-  if (trayAngebot && pruefung.desktop_aktion_erlaubt && entscheidung !== 'plattform' && (einrichtung || nurFreigabe)) {
+  if ((trayAngebot || !!konto) && pruefung.desktop_aktion_erlaubt && entscheidung !== 'plattform' && (einrichtung || nurFreigabe)) {
     await getPool().query(
       `INSERT INTO desktop_cli_angebote(konto,projekt,hostname,cli,name,pruefung)
        VALUES($1,$2,$3,$4,$5,$6::jsonb)
@@ -73,9 +77,9 @@ export async function desktopVorbereiten(project: string, hostname: string, prov
          name=CASE WHEN desktop_cli_angebote.erstellt_am<NOW()-interval '10 minutes'
            THEN EXCLUDED.name ELSE desktop_cli_angebote.name END,
          pruefung=EXCLUDED.pruefung, erstellt_am=NOW()`,
-      [praefKonto(),project,hostname,cli,name,JSON.stringify(pruefung)]);
+      [konto ?? praefKonto(),project,hostname,cli,name,JSON.stringify(pruefung)]);
   }
-  return { pruefung, entscheidung };
+  return { pruefung, entscheidung, ...(konto ? {konto} : {}) };
 }
 
 export function desktopNichtBereit(d: DesktopVorbereitung): string | null {
@@ -87,8 +91,8 @@ export function desktopNichtBereit(d: DesktopVorbereitung): string | null {
 }
 
 export async function desktopZurAusfuehrung(project: string, hostname: string, d: DesktopVorbereitung): Promise<DesktopVorbereitung> {
-  const [pruefung,praef] = await Promise.all([desktopCliPruefen(project,hostname,d.pruefung.cli),lesePraeferenz(project,hostname)]);
-  return { pruefung, entscheidung:praef?.entscheidung ?? null };
+  const [pruefung,praef] = await Promise.all([desktopCliPruefen(project,hostname,d.pruefung.cli,d.konto),lesePraeferenz(project,hostname,d.konto)]);
+  return { pruefung, entscheidung:praef?.entscheidung ?? null, konto:d.konto };
 }
 
 export async function desktopCliFuerProjekt(project: string, hostname: string, providers: readonly string[]): Promise<string[]> {
@@ -109,10 +113,10 @@ export async function leseDesktopCliAngebote(d: TrayHost) {
   const r = await getPool().query<TrayAngebot>(
     `SELECT a.id AS angebot_id,a.projekt AS project,a.name,a.pruefung FROM desktop_cli_angebote a
      WHERE a.konto=$1 AND a.hostname=$2 AND a.verbraucht_am IS NULL AND a.erstellt_am>NOW()-interval '10 minutes'
-       AND EXISTS (SELECT 1 FROM projects p WHERE p.name=a.projekt AND p.hostname=a.hostname AND p.enabled AND p.path NOT LIKE '/virtual/%')
-     ORDER BY a.erstellt_am DESC LIMIT 50`, [d.accountId ?? 'legacy',d.host]);
+       AND ((a.pruefung->>'desktop_ohne_projekt' = 'true' AND $3) OR EXISTS (SELECT 1 FROM projects p WHERE p.name=a.projekt AND p.hostname=a.hostname AND p.enabled AND p.path NOT LIKE '/virtual/%'))
+     ORDER BY a.erstellt_am DESC LIMIT 50`, [d.accountId ?? 'legacy',d.host,!!d.accountId && await desktopKontoAbrufFrisch(d.accountId,d.host)]);
   return r.rows.map(({pruefung,...a}) => ({
-    ...a, cli:pruefung.cli, version:pruefung.version, pfad:pruefung.pfad, shim:pruefung.shim,
+    ...a, desktop_ohne_projekt:pruefung.desktop_ohne_projekt === true, cli:pruefung.cli, version:pruefung.version, pfad:pruefung.pfad, shim:pruefung.shim,
     grund:pruefung.grund ?? 'projekt_freigabe_fehlt', methode:pruefung.methode,
   }));
 }
@@ -130,7 +134,8 @@ export async function entscheideDesktopCliAngebot(d: TrayHost, id: string, entsc
   const zuordnung = await pool.query<{path:string}>(
     "SELECT path FROM projects WHERE name=$1 AND hostname=$2 AND enabled AND path NOT LIKE '/virtual/%' LIMIT 1",[angebot.project,d.host]);
   const pfad = zuordnung.rows[0]?.path;
-  if (!pfad) return { success:false, error:'projekt_nicht_auf_diesem_host' };
+  const ohneProjekt = angebot.pruefung.desktop_ohne_projekt === true && !!d.accountId && await desktopKontoAbrufFrisch(d.accountId,d.host);
+  if (!pfad && !ohneProjekt) return { success:false, error:'projekt_nicht_auf_diesem_host' };
   const ergebnis = await pool.query<{ job_id:string | null }>(
     `WITH wahl AS (
        UPDATE desktop_cli_angebote SET verbraucht_am=NOW(), entscheidung=$4, grund=$5, kontext_aktiv=$6
@@ -148,24 +153,25 @@ export async function entscheideDesktopCliAngebot(d: TrayHost, id: string, entsc
        ON CONFLICT(identity_id) DO UPDATE SET aktiv=EXCLUDED.aktiv,
          seit=CASE WHEN desktop_cli_kontext.aktiv=EXCLUDED.aktiv THEN desktop_cli_kontext.seit ELSE NOW() END
      ), job AS (
-       INSERT INTO specialist_jobs(project,action,args)
-        SELECT projekt,'desktop_cli_installieren',$7::jsonb FROM wahl WHERE $7::jsonb IS NOT NULL
+       INSERT INTO specialist_jobs(project,action,args,desktop_konto_id)
+        SELECT projekt,'desktop_cli_installieren',$7::jsonb,$9 FROM wahl WHERE $7::jsonb IS NOT NULL
        RETURNING id
      ) SELECT (SELECT id FROM job) AS job_id FROM wahl`,
     [id,konto,d.host,entscheidung,grund,kontext,installieren ? JSON.stringify({
-      angebot_id:id, project:angebot.project, cli:angebot.pruefung.cli, target_hostname:d.host, project_path:pfad,
-    }) : null,JSON.stringify(angebot.pruefung)]);
+      angebot_id:id, project:angebot.project, cli:angebot.pruefung.cli, target_hostname:d.host,
+      ...(ohneProjekt ? {desktop_ohne_projekt:true} : {project_path:pfad}),
+    }) : null,JSON.stringify(angebot.pruefung),ohneProjekt ? d.accountId : null]);
   if (!ergebnis.rows[0]) return { success:false, error:'desktop_angebot_unbekannt' };
   const {job_id} = ergebnis.rows[0];
   return {success:true,entscheidung,kontext_aktiv:kontext,...(job_id ? {job_id} : {})};
 }
 
-export async function initialisiereDesktopKontext(project: string, hostname: string, name: string, identityId: string): Promise<void> {
+export async function initialisiereDesktopKontext(project: string, hostname: string, name: string, identityId: string, konto?: string): Promise<void> {
   await getPool().query(
     `INSERT INTO desktop_cli_kontext(identity_id,aktiv)
        SELECT $4,COALESCE((SELECT kontext_aktiv FROM desktop_cli_angebote WHERE konto=$1 AND projekt=$2 AND hostname=$3
          AND name=$5 AND entscheidung='lokal' ORDER BY verbraucht_am DESC LIMIT 1),FALSE)
-     ON CONFLICT(identity_id) DO NOTHING`,[praefKonto(),project,hostname,identityId,name]);
+     ON CONFLICT(identity_id) DO NOTHING`,[konto ?? praefKonto(),project,hostname,identityId,name]);
 }
 
 export async function schreibeDesktopKontext(identityId: string, aktiv: boolean): Promise<void> {

@@ -46,12 +46,16 @@ export async function bindeCliSitzungBeiAnmeldung(konto: string | null, projekt:
   // Das periodische Daemon-Snapshot kann bei einem neuen Wrapper noch unterwegs sein.
   for (const pause of [0,250,750,2000,3000,5000]) {
     if (pause) await warte(pause);
-    const { rows:[stand] } = await getPool().query<{gemeldet:boolean; aktiv:boolean}>(
+    const { rows:[stand] } = await getPool().query<{gemeldet:boolean; aktiv:boolean; desktop_start:boolean}>(
       `SELECT EXISTS (SELECT 1 FROM cli_sitzungen WHERE sitzungs_id=$1) AS gemeldet,
-        EXISTS (SELECT 1 FROM agent_identitaet_laeufe WHERE id=$2 AND identity_id=$3 AND status='aktiv') AS aktiv`,
+        EXISTS (SELECT 1 FROM agent_identitaet_laeufe WHERE id=$2 AND identity_id=$3 AND status='aktiv') AS aktiv,
+        EXISTS (SELECT 1 FROM specialist_jobs WHERE target_identity_id=$3 AND desktop_konto_id IS NOT NULL AND action='spawn' AND status='running') AS desktop_start`,
       [sitzungsId, laufId, identityId]);
     if (!stand.aktiv) return false;
-    if (stand.gemeldet) return fuehreCliBindungAus(konto, null, projekt, identityId, laufId, sitzungsId, hash);
+    if (stand.gemeldet) {
+      if (await fuehreCliBindungAus(konto,null,projekt,identityId,laufId,sitzungsId,hash)) return true;
+      if (!stand.desktop_start) return false;
+    }
   }
   return false;
 }
@@ -66,7 +70,12 @@ async function fuehreCliBindungAus(konto: string | null, host: string | null, pr
          WHERE s.sitzungs_id=$1 AND ($2::uuid IS NULL OR s.account_id=$2) AND ($3::text IS NULL OR s.host=$3)
            AND s.bind_hash=$4
            AND ($7::text IS NULL OR EXISTS (SELECT 1 FROM projects p
-             WHERE p.name=$7 AND p.hostname=s.host AND p.enabled AND p.path NOT LIKE '/virtual/%'))
+             WHERE p.name=$7 AND p.hostname=s.host AND p.enabled AND p.path NOT LIKE '/virtual/%')
+             OR EXISTS (SELECT 1 FROM specialist_jobs j
+               WHERE j.project=$7 AND i.project=$7 AND j.target_identity_id=i.id AND j.desktop_konto_id=s.account_id
+                 AND j.args->>'target_hostname'=s.host AND j.result->>'pid'=s.pid::text
+                 AND j.action='spawn' AND j.status='done' AND j.result->>'success'='true'
+                 AND j.completed_at>NOW()-interval '2 minutes'))
            AND s.gueltig_bis>NOW() AND (s.lauf_id IS NULL OR s.lauf_id=l.id)
            AND i.id=$5 AND i.account_id=s.account_id AND i.status='aktiv'
            AND l.id=$6 AND l.status='aktiv'

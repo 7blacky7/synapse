@@ -113,6 +113,20 @@ export async function getModel(alias: string, anbieter?: Provider): Promise<Mode
       a.provider.localeCompare(b.provider) || a.alias.length - b.alias.length || a.alias.localeCompare(b.alias))[0] ?? null;
 }
 
+/** Explizite Freigabe des Codex-Abo-Modells. Vorhandene fremde Aliase bleiben unangetastet. */
+export async function aktiviereCodexDesktopModell(): Promise<ModelEntry | null> {
+  const r = await getPool().query<DbRow>(
+    `INSERT INTO model_registry(alias,full_id,provider,context_window,runtime_binary,runtime_path,corridor_min,corridor_max,enabled)
+      VALUES('gpt-6.2-sol-codex','gpt-6.2-sol','openai',NULL,'node','@synapse/agents/codex-runtime',80,90,true)
+      ON CONFLICT(alias) DO UPDATE SET enabled=true,updated_at=NOW()
+      WHERE model_registry.provider=EXCLUDED.provider AND model_registry.full_id=EXCLUDED.full_id
+        AND model_registry.runtime_binary=EXCLUDED.runtime_binary AND model_registry.runtime_path=EXCLUDED.runtime_path
+      RETURNING *, cutoff_date::text AS cutoff_date`);
+  if (!r.rows[0]) return null;
+  invalidateCache();
+  return rowToEntry(r.rows[0]);
+}
+
 /** Liste aller aktiven Modell-Aliases. Nuetzlich fuer Error-Messages und MCP-Tool-Schemas. */
 export async function listAliases(): Promise<string[]> {
   const map = await loadCache();

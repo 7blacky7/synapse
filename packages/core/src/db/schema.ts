@@ -3325,6 +3325,20 @@ CREATE TABLE IF NOT EXISTS agenten_start_bestaetigungen (
 CREATE INDEX IF NOT EXISTS idx_agenten_start_offen ON agenten_start_bestaetigungen(gueltig_bis) WHERE agents IS NOT NULL;
 ALTER TABLE agent_identitaeten ADD COLUMN IF NOT EXISTS agent_startart TEXT
   CHECK (agent_startart IN ('desktop_cli','container_cli','api_agent'));
+-- P30-T26: Windows-PC-Auftragsabruf ohne lokal registriertes Projekt.
+CREATE TABLE IF NOT EXISTS desktop_konto_abrufe (
+  account_id UUID NOT NULL,
+  hostname TEXT NOT NULL,
+  token_hash TEXT NOT NULL,
+  zuletzt TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (account_id, hostname, token_hash)
+);
+ALTER TABLE specialist_jobs ADD COLUMN IF NOT EXISTS desktop_konto_id UUID;
+ALTER TABLE specialist_jobs ADD COLUMN IF NOT EXISTS desktop_claim_token TEXT;
+CREATE INDEX IF NOT EXISTS idx_specialist_desktop_konto_pending
+  ON specialist_jobs(desktop_konto_id, (args->>'target_hostname'), created_at)
+  WHERE desktop_konto_id IS NOT NULL AND status='pending';
+
 -- P30-T26: Desktop-Entscheidung je Konto, Projekt und Rechner.
 CREATE TABLE IF NOT EXISTS desktop_cli_praeferenzen (
   konto TEXT NOT NULL, projekt TEXT NOT NULL, hostname TEXT NOT NULL,

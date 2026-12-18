@@ -60,6 +60,9 @@ import { setzeZielSchalter, listeZielSchalter, istSchalterZielEbene, SCHALTER_ZI
 import { zielEinstellungAngabe, zielEinstellungSicht, fuehreZielWerteAus, ZIEL_EINSTELLUNG_BEREICHE, type ZielEinstellungAngabe } from './agent-profil-schalter-ziel.js';
 import { ADMIN_SUCHE_PARAMETER } from './admin-katalog-suche.js';
 
+import { aktiviereCodexDesktopModell } from './model-registry.js';
+import { aktuellerAccountZugang, BESTANDS_ACCOUNT_ID } from './auth-account.js';
+
 const W1B_KERN_AKTIONEN = [
   'profil_schalter_status', 'profil_schalter_setzen', 'profil_uebersicht',
   'schattenprofil_liste', 'schattenprofil_korrigieren', 'schattenprofil_bestaetigen', 'schattenprofil_ablehnen',
@@ -80,7 +83,7 @@ const W1B_KERN_AKTIONEN = [
   'identitaet_umbenennen',
 ] as const;
 /** P22-T36: hauptagent_* additiv im selben admin-Weg; eigene Rechtepruefung (User + Main selbst) in hauptagent-dienst.ts. */
-export const W1B_ADMIN_ACTIONS = ['artefakt_einstellungen', 'embedding_auftrag_einstellungen', 'agentennetzwerk', ...HEX_ADMIN_ACTIONS, ...SHELL_AUSGABE_ADMIN_ACTIONS, ...REVERSE_ADMIN_ACTIONS, ...W1B_KERN_AKTIONEN, ...HAUPTAGENT_ADMIN_ACTIONS, ...API_AGENT_ADMIN_ACTIONS, ...RUNTIME_UEBERWACHUNG_ADMIN_ACTIONS, ...AGENT_ENTFERNUNG_ADMIN_ACTIONS, ...WS_ALTBESTAND_ADMIN_ACTIONS, ...CONTAINER_ADMIN_ACTIONS, ...AGENT_ANMELDUNGEN_ADMIN_ACTIONS, ...KOORDINATOR_HEARTBEAT_ADMIN_ACTIONS, ...ZWANGS_PIN_ADMIN_ACTIONS, ...API_VERLAUF_NACHZUG_ADMIN_ACTIONS, ...BLENDER_DIENST_ADMIN_ACTIONS] as const;
+export const W1B_ADMIN_ACTIONS = ['artefakt_einstellungen', 'embedding_auftrag_einstellungen', 'agentennetzwerk', 'codex_desktop_modell_aktivieren', ...HEX_ADMIN_ACTIONS, ...SHELL_AUSGABE_ADMIN_ACTIONS, ...REVERSE_ADMIN_ACTIONS, ...W1B_KERN_AKTIONEN, ...HAUPTAGENT_ADMIN_ACTIONS, ...API_AGENT_ADMIN_ACTIONS, ...RUNTIME_UEBERWACHUNG_ADMIN_ACTIONS, ...AGENT_ENTFERNUNG_ADMIN_ACTIONS, ...WS_ALTBESTAND_ADMIN_ACTIONS, ...CONTAINER_ADMIN_ACTIONS, ...AGENT_ANMELDUNGEN_ADMIN_ACTIONS, ...KOORDINATOR_HEARTBEAT_ADMIN_ACTIONS, ...ZWANGS_PIN_ADMIN_ACTIONS, ...API_VERLAUF_NACHZUG_ADMIN_ACTIONS, ...BLENDER_DIENST_ADMIN_ACTIONS] as const;
 export type W1bAdminAction = typeof W1B_KERN_AKTIONEN[number];
 
 /** Nur NEUE Parameternamen; bestehende (project, aktiv, grund, ebene, agent_id) bleiben byte-stabil unveraendert. */
@@ -725,6 +728,21 @@ function eigenprofilOhneVerwalter(action: string, args: Args, wer: AusweisAkteur
 
 export async function fuehreW1bAdminAus(action: string, args: Args, opt: { akteur?: W1bAkteur | null } = {}): Promise<Record<string, unknown>> {
   const akteur = opt.akteur !== undefined ? opt.akteur : aktuellerW1bAkteur();
+  if (action === 'codex_desktop_modell_aktivieren') {
+    try {
+      pflichtText(args.grund,'grund_fehlt');
+      const p = akteur?.art === 'identitaet' ? akteur.principal : null;
+      const konto = aktuellerAccountZugang()?.accountId;
+      if (!p || p.rolle !== 'koordinator' || (konto && konto !== BESTANDS_ACCOUNT_ID)) throw new ProfilVerwaltungFehler('recht_fehlt');
+      const r = await getPool().query(
+        "SELECT 1 FROM agent_identitaeten WHERE id=$1 AND project=$2 AND status='aktiv' AND rolle='koordinator' AND account_id=$3",
+        [p.identity_id,p.project,BESTANDS_ACCOUNT_ID]);
+      if (!r.rows.length) throw new ProfilVerwaltungFehler('recht_fehlt');
+      const modell = await aktiviereCodexDesktopModell();
+      if (!modell) throw new ProfilVerwaltungFehler('modell_alias_belegt');
+      return {success:true,action,modell};
+    } catch (e) { return fehlerAntwort(action,e); }
+  }
   if (action === 'agentennetzwerk') return fuehreNetzwerkAdminAus(args, akteur ?? legacyKoordinatorAus(args));
   if (action === 'reverse_einstellungen') return fuehreReverseAdminAus(args, akteur ?? legacyKoordinatorAus(args));
   if (action === 'artefakt_einstellungen') return fuehreArtefaktAdminAus(args, akteur ?? legacyKoordinatorAus(args));

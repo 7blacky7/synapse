@@ -2500,3 +2500,5 @@ export async function initSynapse(
   console.error(`[Synapse] Projekt "${projectName}" bereit`);
   return true;
 }
+
+export { desktopKontoAusAufruf, listeDesktopKontoDaemons, meldeDesktopKontoAbruf } from './services/desktop-konto.js';

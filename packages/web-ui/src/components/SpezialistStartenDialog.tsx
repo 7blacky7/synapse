@@ -14,6 +14,7 @@ export function SpezialistStartenDialog({ project, optionen, onAbbruch, onGestar
   project: string; optionen: SpawnOptionen; onAbbruch: () => void; onGestartet: (antwort: unknown) => void;
 }) {
   const [e, setE] = useState<SpawnEingabe>(LEERE_EINGABE);
+  const [pc, setPc] = useState('');
   const [pruefen, setPruefen] = useState<StartVorschau | null>(null);
   const sperre = useRef(false);
   const [laeuft, setLaeuft] = useState(false);
@@ -22,7 +23,8 @@ export function SpezialistStartenDialog({ project, optionen, onAbbruch, onGestar
   useEffect(() => { aktiv.current = true; return () => { aktiv.current = false; }; }, []);
 
   const setze = (teil: Partial<SpawnEingabe>) => { setE(v => ({ ...v, ...teil })); setPruefen(null); setFehler(''); };
-  const modelle = modellOptionen(optionen, e.ort);
+  const modelle = modellOptionen(optionen, e.ort).filter(m => e.ort !== 'pc' || !pc ||
+    optionen.modelle?.some(o => o.id === m.id && o.rechner?.includes(pc)));
   const stufen = effortStufen(optionen, e.modell.trim());
   const meldung = pruefeEingabe(e, optionen);
   const angefangen = !!(e.name.trim() || e.modell || e.fachgebiet.trim() || e.aufgabe.trim());
@@ -51,7 +53,7 @@ export function SpezialistStartenDialog({ project, optionen, onAbbruch, onGestar
     if (e.ort === 'pc') {
       const rechner = optionen.modelle?.find(m => m.id === e.modell.trim())?.rechner ?? [];
       if (rechner.length === 0) return;
-      host = rechner.length === 1 ? rechner[0] : window.prompt('Rechner wählen: ' + rechner.join(', '))?.trim();
+      host = pc || (rechner.length === 1 ? rechner[0] : window.prompt('Rechner wählen: ' + rechner.join(', '))?.trim());
       if (!host) return;
       if (!rechner.includes(host)) { setFehler('Dieser Rechner ist für das Projekt nicht verfügbar.'); return; }
     }
@@ -75,7 +77,7 @@ export function SpezialistStartenDialog({ project, optionen, onAbbruch, onGestar
         {regel && <small className="rap-hinweis">Namensregel: {regel}</small>}
       </label>
       <label>Ort <span className="rap-pflicht">*</span>
-        <select value={e.ort} onChange={ev => setze({ ort: ev.target.value as SpawnOrt, modell: '', effort: '' })}>
+        <select value={e.ort} onChange={ev => { setPc(''); setze({ ort: ev.target.value as SpawnOrt, modell: '', effort: '' }); }}>
           {(['container', 'pc'] as SpawnOrt[]).filter(id => id !== 'pc' || !!optionen.rechner?.length).map(id => {
             const o = ortInfo(id);
             const frei = !o || o.verfuegbar !== false;
@@ -83,6 +85,12 @@ export function SpezialistStartenDialog({ project, optionen, onAbbruch, onGestar
           })}
         </select>
       </label>
+      {e.ort === 'pc' && !!optionen.konto_rechner?.length && <label>Rechner <span className="rap-pflicht">*</span>
+        <select value={pc} onChange={ev => { setPc(ev.target.value); setze({ modell:'', effort:'' }); }}>
+          <option value="">– auswählen –</option>
+          {(optionen.rechner ?? []).map(host => <option key={host} value={host}>{host}</option>)}
+        </select>
+      </label>}
       <label>Modell <span className="rap-pflicht">*</span>
         <select value={e.modell} disabled={!modelle.length} onChange={ev => setze({ modell: ev.target.value, effort: '' })}>
           <option value="">{modelle.length ? '– auswählen –' : 'keine Modellliste vom Server'}</option>
@@ -111,7 +119,7 @@ export function SpezialistStartenDialog({ project, optionen, onAbbruch, onGestar
       {meldung && angefangen && <small className="rap-fehler">{meldung}</small>}
       {fehler && <small className="rap-fehler" role="alert">{fehler}</small>}
       <div className="rap-aktionen">
-        <button type="button" disabled={laeuft || !!meldung} onClick={() => void vorbereiten()}>Weiter</button>
+        <button type="button" disabled={laeuft || !!meldung || (e.ort === 'pc' && !!optionen.konto_rechner?.length && !pc)} onClick={() => void vorbereiten()}>Weiter</button>
         <button type="button" onClick={onAbbruch}>Abbrechen</button>
       </div>
     </> : <div className="rap-bestaetigen">

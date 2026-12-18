@@ -35,7 +35,7 @@ try {
     SYNAPSE_W1B_GATE_TTL_MS:'0', SYNAPSE_SKIP_EMBEDDINGS:'1' });
   const C = await import('../dist/index.js');
   db = C.getPool();
-  for (const migration of ['208_agenten_start.sql','209_desktop_cli_start.sql']) {
+  for (const migration of ['208_agenten_start.sql','209_desktop_cli_start.sql','211_desktop_konto.sql']) {
     await db.query(await readFile(new URL('../src/db/schema-sql/' + migration,import.meta.url),'utf8'));
   }
   const host = 'p30-t25-host';

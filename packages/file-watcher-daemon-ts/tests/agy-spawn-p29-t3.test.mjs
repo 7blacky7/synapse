@@ -21,7 +21,7 @@ const zustand = { host, starts: 0, env: { SYNAPSE_RUNTIME_NAME: 'claude', SYNAPS
 // Alle Ersetzungen gelten ausschließlich für direkte Importe der zwei Prüflinge.
 // Eine fehlende Bindung darf weder PC-Start noch echten Login oder Tool-Aufruf auslösen.
 const workerModule = {
-  'node:process': 'export const env = z.env;',
+  'node:process': 'export const env = z.env; export const platform = "linux";',
   'node:child_process': `
     export function execFile(datei, argv, optionen, fertig) {
       z.probe = { datei, argv, optionen, eingabeZu: false };
@@ -56,6 +56,7 @@ const coreModule = {
     if (!sql.includes('agent_runtime_instances')) throw Error('unerwartete Abfrage');
     return {rows:z.auswahl ? [{}] : []};
   } });`,
+  './desktop-konto.js': 'export const desktopKontoAusAufruf = () => null, desktopProjektImKonto = async () => false, listeDesktopKontoDaemons = async () => [];',
   './agent-ausweis-dienst.js': 'export const AGENT_NAMENSREGEL = {max_laenge:256};',
   './hauptagent-modelle.js': `export const leseCliKatalog = async () => ({modelle:[]}), synapseModellId = (_, id) => id;`,
   './agent-profil-schalter.js': `

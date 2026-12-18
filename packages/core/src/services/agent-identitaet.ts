@@ -175,7 +175,7 @@ async function berechtigung(c: PoolClient, project: string, p?: AgentIdentitaetP
       if (m.rows[0]) return { wer: p.identity_id, verwaltung: true, daemon: false };
     }
     // P22-T277: Koordinator eines anderen Projekts verwaltet <project> nur mit Freigabe der Ausweis-Grenze (koordinator_verwaltung).
-    if (aktuellerAgentAufruf()?.koordinator_verwaltung === project && !istKoordinatorVerwaltungAusgenommen(project)) {
+    if (aktuellerAgentAufruf()?.koordinator_verwaltung === project && (!istKoordinatorVerwaltungAusgenommen(project) || aktuellerAgentAufruf()?.desktop_verwaltung === project)) {
       const k = await c.query("SELECT 1 FROM agent_identitaeten WHERE id=$1 AND project<>$2 AND project<>$3 AND rolle='koordinator' AND status='aktiv' FOR SHARE",
         [p.identity_id, project, HAUPTAGENT_PROJEKT]);
       if (k.rows[0]) return { wer: p.identity_id, verwaltung: true, daemon: false };

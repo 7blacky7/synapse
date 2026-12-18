@@ -15,6 +15,20 @@ export class DaemonZielhostFehler extends Error {
   }
 }
 
+/** Desktop-Ziel mit eigener Konto-Queue. Andere Daemon-Aufträge bleiben projektgebunden. */
+export async function daemonDesktopZiel(project: string, hostname: string) {
+  const { desktopKontoAusAufruf, desktopKontoAbrufFrisch, desktopProjektImKonto } = await import('./desktop-konto.js');
+  const konto = desktopKontoAusAufruf();
+  const { rows } = await getPool().query<{path:string}>(
+    "SELECT path FROM projects WHERE name=$1 AND hostname=$2 AND enabled AND path NOT LIKE '/virtual/%'", [project,hostname]);
+  if (konto && await desktopKontoAbrufFrisch(konto,hostname) && await desktopProjektImKonto(project,konto)) {
+    if (!rows[0]) return {hostname,path:null,konto, kontoTray:true};
+    const lokal = await daemonProjektZiel(project,{hostname,heartbeatPruefen:true});
+    return lokal && {...lokal,kontoTray:true};
+  }
+  return daemonProjektZiel(project,{hostname,heartbeatPruefen:true});
+}
+
 export async function daemonProjektZiel(project: string, o: {
   hostname?: unknown;
   actorIdentityId?: string | null;

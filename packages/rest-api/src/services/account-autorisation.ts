@@ -69,6 +69,7 @@ export function accountRouteErlaubt(request: FastifyRequest, row: AuthTokenRow):
 const MCP_KLASSEN = new Map<string, Berechtigungsklasse>([
   ['chat:anmelden', 'account'],
   ['chat:identitaet', 'account'],
+  ['admin:codex_desktop_modell_aktivieren', 'account'],
 ]);
 
 export async function accountMcpErlaubt(request: FastifyRequest, method: unknown, params: unknown): Promise<boolean> {

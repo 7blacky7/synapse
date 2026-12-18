@@ -432,7 +432,8 @@ export const specialistTool: ConsolidatedTool = {
       }
 
       case 'capabilities': {
-        return getAgentCapabilitiesTool();
+        const { listeDesktopKontoDaemons } = await import('@synapse/core');
+        return getAgentCapabilitiesTool(await listeDesktopKontoDaemons());
       }
 
       case 'heartbeat': {

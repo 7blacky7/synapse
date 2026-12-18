@@ -1142,11 +1142,12 @@ export async function checkInboxTool(
 // Utility: get_agent_capabilities
 // ---------------------------------------------------------------------------
 
-export function getAgentCapabilitiesTool() {
+export function getAgentCapabilitiesTool(daemons?: unknown[]) {
   const cliInfo = detectClaudeCli();
   return jsonResult({
     success: true,
     claudeCli: cliInfo,
+    ...(daemons ? {daemons} : {}),
     // Effort je Modell (claude --effort): Stufe ohne Angabe beim Spawn und ob das
     // Modell ueberhaupt eine bekommt. Aus dem Registry-Cache bzw. STATIC_FALLBACK.
     effortStufen: [...EFFORT_STUFEN],

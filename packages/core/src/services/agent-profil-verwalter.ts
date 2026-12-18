@@ -52,7 +52,7 @@ export async function mainVerwaltetProjekt(akteur: AusweisAkteur, project: strin
 export async function koordinatorVerwaltetProjekt(akteur: AusweisAkteur, project: string | null, db?: ProfilDb): Promise<{ wer: string; actor_identity_id: string } | null> {
   if (!project || akteur.art !== 'identitaet') return null;
   const p = akteur.principal;
-  if (p.rolle !== 'koordinator' || p.project === project || istKoordinatorVerwaltungAusgenommen(project)
+  if (p.rolle !== 'koordinator' || p.project === project || (istKoordinatorVerwaltungAusgenommen(project) && aktuellerAgentAufruf()?.desktop_verwaltung !== project)
     || aktuellerAgentAufruf()?.koordinator_verwaltung !== project) return null;
   const r = await (db ?? getPool()).query(
     "SELECT 1 FROM agent_identitaeten WHERE id=$1 AND project=$2 AND status='aktiv' AND rolle='koordinator'", [p.identity_id, p.project]);

@@ -45,6 +45,8 @@ export type SpecialistAction =
   | 'prozess_signal';
 
 export interface SpecialistJobRow {
+  desktop_konto_id?: string | null;
+  desktop_claim_token?: string | null;
   actor_identity_id?: string | null;
   target_identity_id?: string | null;
   id: string;
@@ -212,6 +214,56 @@ export type SpecialistZielRuntime = typeof SPECIALIST_ZIEL_RUNTIMES[number];
  * P22-T6: ohne runtime (PC-Daemon) nie Jobs mit args.target_runtime; mit runtime (Container-Daemon)
  * NUR Jobs mit args.target_runtime = runtime (target_hostname spielt dort keine Rolle).
  */
+/** Authentifizierter Konto-PC ruft nur seine neue, projektunabhängige Desktop-Queue ab. */
+export async function claimDesktopKontoJob(accountId:string, host:string, daemonId:string, tokenHash:string) {
+  const r = await getPool().query<SpecialistJobRow>(
+    `WITH next AS (
+       SELECT j.id FROM specialist_jobs j
+       JOIN daemon_restore_host_bindings b ON b.hostname=$2 AND b.token_hash=$4
+       JOIN auth_tokens t ON t.token_hash=b.token_hash AND t.account_id=$1
+       JOIN auth_accounts a ON a.id=t.account_id AND NOT a.gesperrt
+       WHERE j.desktop_konto_id=$1 AND j.args->>'target_hostname'=$2 AND j.status='pending'
+         AND (t.expires_at IS NULL OR t.expires_at>NOW())
+         AND j.created_at>NOW()-interval '30 seconds'
+       ORDER BY j.created_at LIMIT 1 FOR UPDATE OF j SKIP LOCKED
+     ) UPDATE specialist_jobs j SET status='running', claimed_by=$3, desktop_claim_token=$4, claimed_at=NOW(),updated_at=NOW()
+       FROM next WHERE j.id=next.id RETURNING j.*`, [accountId,host,daemonId,tokenHash]);
+  const j = r.rows[0];
+  if (j) await merkeStartOrtAusJobSicher(j.project,j.action,j.args,host,'specialist_jobs:claim');
+  return j ?? null;
+}
+
+/** Bestehende native Bindung dient als Zustellweg für den projektlosen Desktop-Start. */
+export async function enqueueDesktopKontoZustellung(project:string,identityId:string,sessionId:string,args:Record<string,unknown>) {
+  const r = await getPool().query<{id:string}>(
+    `INSERT INTO specialist_jobs(project,action,args,target_identity_id,desktop_konto_id)
+     SELECT i.project,'zustellen',$4::jsonb||jsonb_build_object('target_hostname',s.host),i.id,s.account_id
+     FROM cli_sitzungen s JOIN agent_identitaet_laeufe l ON l.id=s.lauf_id AND l.status='aktiv'
+     JOIN agent_identitaeten i ON i.id=l.identity_id AND i.account_id=s.account_id AND i.status='aktiv'
+     WHERE i.project=$1 AND i.id=$2 AND s.sitzungs_id=$3 AND s.gueltig_bis>NOW()
+       AND NOT EXISTS (SELECT 1 FROM projects p WHERE p.name=i.project AND p.hostname=s.host AND p.enabled AND p.path NOT LIKE '/virtual/%')
+       AND EXISTS (SELECT 1 FROM specialist_jobs j WHERE j.project=i.project AND j.target_identity_id=i.id
+         AND j.desktop_konto_id=s.account_id AND j.action='spawn' AND j.status='done'
+         AND j.args->>'target_hostname'=s.host AND j.result->>'pid'=s.pid::text AND j.result->>'success'='true')
+     RETURNING id`,[project,identityId,sessionId,JSON.stringify(args)]);
+  return r.rows[0] ?? null;
+}
+
+export async function enqueueDesktopKontoJob(e: {accountId:string;host:string;project:string;
+  action:'spawn'|'desktop_cli_pruefen'; args:Record<string,unknown>; identityId?:string}) {
+  const payload = {...e.args,project:e.project,target_hostname:e.host,desktop_ohne_projekt:true};
+  const { mitCliStartSperre } = await import('./api-agent-auswahl.js');
+  return mitCliStartSperre(e.project,e.action,payload,async () => {
+    const r = await getPool().query<{id:string}>(
+      `INSERT INTO specialist_jobs(project,action,args,target_identity_id,actor_identity_id,desktop_konto_id)
+       SELECT $1,$2,$3::jsonb,$4,$5,$6 WHERE $2<>'spawn' OR EXISTS (
+         SELECT 1 FROM agent_identitaeten i WHERE i.id=$4 AND i.project=$1 AND i.account_id=$6 AND i.status='aktiv')
+       RETURNING id`,[e.project,e.action,JSON.stringify(payload),e.identityId ?? null,aktuelleAgentIdentityId(e.project),e.accountId]);
+    if (!r.rows[0]) throw new Error('desktop_start_identitaet_nicht_im_konto');
+    return r.rows[0];
+  });
+}
+
 export async function claimPendingSpecialistJob(
   project: string,
   daemonId: string,
@@ -231,7 +283,7 @@ export async function claimPendingSpecialistJob(
          SELECT COALESCE($2::text, (SELECT hostname FROM einziger_host)) AS hostname
        )
        SELECT j.* FROM specialist_jobs j CROSS JOIN ausfuehrer a
-       WHERE j.project = $1 AND j.status = 'pending'
+       WHERE j.project = $1 AND j.status = 'pending' AND j.desktop_konto_id IS NULL
          AND (($3::text IS NULL AND j.args->>'target_runtime' IS NULL
                AND ((j.args->>'target_hostname'=a.hostname AND EXISTS (SELECT 1 FROM lokale_hosts WHERE hostname=a.hostname))
                  OR (j.args->>'target_hostname' IS NULL AND NOT $4::boolean
@@ -274,6 +326,7 @@ export async function completeSpecialistJob(
   id: string,
   completion: SpecialistJobCompletion,
   daemonId?: string,
+  desktopClaimToken?: string,
 ): Promise<boolean> {
   const pool = getPool();
   const upd = await pool.query(
@@ -285,6 +338,7 @@ export async function completeSpecialistJob(
          completed_at = NOW(),
          updated_at = NOW()
      WHERE id = $1 AND status='running' AND ($6::text IS NULL OR claimed_by=$6)
+       AND (desktop_konto_id IS NULL OR desktop_claim_token=$7)
      RETURNING project, action, args, target_identity_id`,
     [
       id,
@@ -293,6 +347,7 @@ export async function completeSpecialistJob(
       completion.error ?? null,
       completion.message ?? null,
       daemonId ?? null,
+      desktopClaimToken ?? null,
     ],
   );
   // P22-T117 (R4): Modell erst nach bestaetigtem Start an die Laufgeneration binden (spawn/spawn_batch, auch Namensstarts). Wirft nie.

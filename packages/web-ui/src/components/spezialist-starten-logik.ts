@@ -19,6 +19,7 @@ export interface SpawnOptionen {
   orte?: Array<{ id: SpawnOrt; verfuegbar?: boolean; grund?: string | null }>;
   modelle?: SpawnModell[];
   rechner?: string[];
+  konto_rechner?: string[];
   namensregel?: SpawnNamensregel | null;
 }
 
@@ -53,7 +54,7 @@ export function containerSchalterAn(opt: SpawnOptionen | null | undefined): bool
 
 /** Der Knopf 'Spezialist starten' erscheint nur bei eingeschaltetem Schalter; sonst fehlt er und die Debug-Zeile erklaert warum. */
 export function einstiegSichtbar(opt: SpawnOptionen | null | undefined): boolean {
-  return containerSchalterAn(opt);
+  return containerSchalterAn(opt) || !!opt?.konto_rechner?.length;
 }
 
 /** Debug-Zeile im Panel. 401/403 bleiben stumm (keine Rechte-Gruende an Unbefugte, ahorn L2). */

@@ -21,7 +21,7 @@
 import { getPool } from '../db/client.js';
 import { HAUPTAGENT_PROJEKT } from './virtuelle-projekte.js';
 import { HAUPTAGENT_AGENT_ID } from './hauptagent-dienst.js';
-import { enqueueSpecialistJob, waitForSpecialistJob, type SpecialistZielRuntime } from './specialist-queue.js';
+import { enqueueDesktopKontoZustellung, enqueueSpecialistJob, waitForSpecialistJob, type SpecialistZielRuntime } from './specialist-queue.js';
 import { leseMainLauf, werkzeugErgebnis } from './hauptagent-lauf.js';
 import { schreibeZustellVerlauf } from './hauptagent-verlauf.js';
 import { schliesseEinwurfAb } from './hauptagent-warteschlange.js';
@@ -528,10 +528,10 @@ async function stelleIdentitaetZu(o: IdentitaetsZustellauftrag, native?: CliSitz
       }
     }
     try {
-      const job = await enqueueSpecialistJob({ project: o.project, action: 'zustellen',
-        args: { name: o.agent_id, identity_id: o.identity_id, ...o.ziel,
-          ...(native ? { cc_send_sitzung: native } : o.cc_send_pid ? { cc_send_pid: o.cc_send_pid } : {}),
-          zustellung } });
+      const args = { name:o.agent_id,identity_id:o.identity_id,...o.ziel,
+        ...(native ? {cc_send_sitzung:native} : o.cc_send_pid ? {cc_send_pid:o.cc_send_pid} : {}),zustellung };
+      const desktopJob = native ? await enqueueDesktopKontoZustellung(o.project,o.identity_id,native.sitzungs_id,args) : null;
+      const job = desktopJob ?? await enqueueSpecialistJob({project:o.project,action:'zustellen',args});
       jobId = job.id;
       const r = await waitForSpecialistJob(job.id, opt.turn_warte_ms);
       const e = werkzeugErgebnis(r.result) ?? {};

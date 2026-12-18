@@ -36,6 +36,7 @@ try {
     CREATE TABLE agent_zustellungen (identity_id text, weg text, message_id bigint, status text, letzter_grund text, job_id text);
   `);
 
+  await db.query(await readFile(new URL('../src/db/schema-sql/211_desktop_konto.sql',import.meta.url),'utf8'));
   await db.query(`
     INSERT INTO agent_identitaeten VALUES ('a','agent-a',jsonb_build_object('cc_send',jsonb_build_object('am',now())), 'aktiv'),
       ('b','agent-a-extra','{}','aktiv'), ('c','agent.c','{}','aktiv');
@@ -105,7 +106,7 @@ try {
   assert.deepEqual([verwaist,lebend,jung,alt,ohne,ohnePid].map(id=>stati.get(id)),['failed','done','running','running','failed','running']);
 
   await db.query(`
-    ALTER TABLE agent_identitaeten ADD COLUMN account_id uuid;
+    ALTER TABLE agent_identitaeten ADD COLUMN account_id uuid, ADD COLUMN project text DEFAULT 'p';
     CREATE TABLE agent_identitaet_laeufe (id text PRIMARY KEY, identity_id text, status text);
     CREATE TABLE agent_zustell_wasserstaende (identity_id text, weg text, bis_id bigint, PRIMARY KEY(identity_id,weg));
   `);

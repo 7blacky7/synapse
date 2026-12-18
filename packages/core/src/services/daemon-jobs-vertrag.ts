@@ -33,7 +33,7 @@ import {
   type ShellJobRow,
 } from './shell-queue.js';
 import {
-  claimPendingSpecialistJob,
+  claimPendingSpecialistJob, claimDesktopKontoJob,
   completeSpecialistJob,
   type SpecialistJobCompletion,
   type SpecialistJobRow,
@@ -151,6 +151,7 @@ export interface DaemonAbrufOptionen {
   teilprojektTokenHash?: string;
   /** Auch beim Alt-Poll nur die Meldung genau dieses Tokens zurückziehen. */
   teilprojektAbmeldungHash?: string;
+  desktop?: {accountId:string;tokenHash:string};
   host: string;
   projekte: string[];
   warteMs: number;
@@ -271,12 +272,12 @@ export async function lokalerProjektpfadFuerHost(project: string, host: string):
 
 export type SpecialistDaemonJob = SpecialistJobRow & { lokaler_projektpfad: string | null };
 
-export async function gibSpecialistJobZurueck(id: string, daemonId: string): Promise<boolean> {
+export async function gibSpecialistJobZurueck(id: string, daemonId: string, desktopToken?: string): Promise<boolean> {
   const r = await getPool().query(
     `UPDATE specialist_jobs
-        SET status = 'pending', claimed_by = NULL, claimed_at = NULL, updated_at = NOW()
-      WHERE id = $1 AND claimed_by = $2 AND status = 'running'`,
-    [id, daemonId],
+        SET status = 'pending', claimed_by = NULL, claimed_at = NULL, desktop_claim_token=NULL, updated_at = NOW()
+      WHERE id = $1 AND claimed_by = $2 AND status = 'running' AND (desktop_konto_id IS NULL OR desktop_claim_token=$3)`,
+    [id, daemonId, desktopToken ?? null],
   );
   return (r.rowCount ?? 0) > 0;
 }
@@ -287,6 +288,10 @@ export async function holeSpecialistJobsFuerDaemon(o: DaemonAbrufOptionen): Prom
   const ende = Date.now() + Math.max(0, o.warteMs);
   for (;;) {
     const jobs: SpecialistJobRow[] = [];
+    if (!o.runtime && o.desktop && !o.istGeschlossen()) {
+      const job = await claimDesktopKontoJob(o.desktop.accountId,o.host,o.daemonId,o.desktop.tokenHash);
+      if (job) jobs.push(job);
+    }
     // Host-Filter wie bei Shell-Jobs: nur Projekte dieses Hosts (zusaetzlich zu target_hostname).
     // P22-T82: der Container-Daemon fragt nur nach Projekten, die er kennt; Jobs an seine Runtime in anderen Projekten (Spawn
     // eines Spezialisten im Container) kommen ueber projekteMitRuntimeAgenten dazu, je Runde frisch.
@@ -299,12 +304,16 @@ export async function holeSpecialistJobsFuerDaemon(o: DaemonAbrufOptionen): Prom
       if (job) jobs.push(job);
     }
     if (o.istGeschlossen()) {
-      for (const j of jobs) await gibSpecialistJobZurueck(j.id, o.daemonId).catch(() => false);
+      for (const j of jobs) await gibSpecialistJobZurueck(j.id, o.daemonId, o.desktop?.tokenHash).catch(() => false);
       return [];
     }
     if (jobs.length > 0) {
       const aus: SpecialistDaemonJob[] = [];
-      for (const j of jobs) aus.push({ ...j, lokaler_projektpfad: o.runtime ? runtimeProjektPfad(j.project) : await lokalerProjektpfadFuerHost(j.project, o.host) });
+      for (const j of jobs) {
+        const {desktop_claim_token: _token, ...zeile} = j;
+        aus.push({ ...zeile, lokaler_projektpfad: j.desktop_konto_id ? null :
+          o.runtime ? runtimeProjektPfad(j.project) : await lokalerProjektpfadFuerHost(j.project, o.host) });
+      }
       return aus;
     }
     const rest = ende - Date.now();
@@ -317,8 +326,9 @@ export async function schliesseSpecialistJobFuerDaemon(
   id: string,
   daemonId: string,
   abschluss: SpecialistJobCompletion,
+  desktopToken?: string,
 ): Promise<DaemonAbschlussErgebnis> {
-  if (await completeSpecialistJob(id, abschluss, daemonId)) return { ok: true, status: abschluss.status };
+  if (await completeSpecialistJob(id, abschluss, daemonId, desktopToken)) return { ok: true, status: abschluss.status };
   const { rows } = await getPool().query<{ status: string }>(
     'SELECT status FROM specialist_jobs WHERE id = $1', [id],
   );

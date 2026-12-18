@@ -4213,12 +4213,9 @@ async function handleToolCallKern(
 
       if (action === 'capabilities') {
         const pool = getPool();
-        const [hostsRes, wrappersRes, modelsRes] = await Promise.all([
-          pool.query<{ hostname: string; project_count: string; last_seen: string | null }>(
-            `SELECT hostname, COUNT(*)::text AS project_count, MAX(last_access)::text AS last_seen
-             FROM projects WHERE path NOT LIKE '/virtual/%'
-             GROUP BY hostname ORDER BY last_seen DESC NULLS LAST`,
-          ),
+        const { listeDesktopKontoDaemons } = await import('@synapse/core');
+        const [hosts, wrappersRes, modelsRes] = await Promise.all([
+          listeDesktopKontoDaemons(),
           pool.query<{ provider: string | null; model: string | null; status: string; n: string }>(
             `SELECT provider, model, status, COUNT(*)::text AS n
              FROM wrapper_status GROUP BY provider, model, status`,
@@ -4236,7 +4233,7 @@ async function handleToolCallKern(
         const activeProviders = Array.from(new Set(wrappersRes.rows.map(r => r.provider).filter(Boolean)));
         return {
           success: true,
-          daemons: hostsRes.rows.map(r => ({ hostname: r.hostname, projects: Number(r.project_count), lastSeen: r.last_seen })),
+          daemons: hosts,
           wrappers: {
             total: wrappersRes.rows.reduce((s, r) => s + Number(r.n), 0),
             active: totalActive,
@@ -4246,14 +4243,14 @@ async function handleToolCallKern(
           // Stufen fuer specialist(spawn, effort); je Modell effort_stufen/default_effort oben
           effortStufen: [...EFFORT_STUFEN],
           features: {
-            specialists: hostsRes.rows.length > 0,
+            specialists: hosts.length > 0,
             channels: true,
             inbox: true,
             providers: supportedProviders,
             activeProviders,
           },
-          message: hostsRes.rows.length > 0
-            ? `${hostsRes.rows.length} Daemon-Host(s) registriert, ${totalActive} aktive Wrapper. ${modelsRes.rows.length} Modelle supported (${supportedProviders.join(' + ')}).`
+          message: hosts.length > 0
+            ? `${hosts.length} Daemon-Host(s) registriert, ${totalActive} aktive Wrapper. ${modelsRes.rows.length} Modelle supported (${supportedProviders.join(' + ')}).`
             : 'Keine Daemons registriert.',
         };
       }

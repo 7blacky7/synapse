@@ -36,6 +36,8 @@ export interface AgentAufrufKontext {
   /** P22-T277: Projektverwaltung durch einen Koordinator eines anderen Projekts in <wert> (nur Positivliste, Schalter
    * koordinator_projektverwaltung); principal bleibt dessen Heimat-Identitaet. */
   koordinator_verwaltung?: string | null;
+  /** Nur während eines authentifizierten Startaufrufs im eigenen Konto. */
+  desktop_verwaltung?: string | null;
 }
 const aufrufe = new AsyncLocalStorage<AgentAufrufKontext>();
 export function istAgentBezugModus(v: unknown): v is AgentBezugModus {

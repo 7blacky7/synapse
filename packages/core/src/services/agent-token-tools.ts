@@ -601,19 +601,21 @@ async function bereiteAgentToolAufrufVorKern(
   const fremdKandidat = !!token && !!projektHinweis && tool !== 'reverse'
     && !(tool === 'chat' && ['anmelden', 'register', 'identitaet', 'koordinator_liste'].includes(aktionRoh ?? ''));
   const heimatDesAusweises = fremdKandidat ? await ausweisProjekt(token) : null;
+  const desktopKontoRolle = tool === 'specialist' && token && projektHinweis && heimatDesAusweises && heimatDesAusweises !== projektHinweis
+    ? await (await import('./desktop-konto.js')).desktopStartKontoRolle(token,projektHinweis,aktionRoh,eingabe) : null;
   // P22-T79: der Main (Rolle main im internen Bereich) liest jedes User-Projekt, unabhaengig von mehrprojekt (Schalter
   // main_lesezugriff, Standard EIN); Zugang dort immer nur Visum.
   const mainLesend = !!heimatDesAusweises && heimatDesAusweises === HAUPTAGENT_PROJEKT && heimatDesAusweises !== projektHinweis
-    && (await leseMainSchalter(MAIN_LESEZUGRIFF_FUNKTION)).aktiv && !!(await mainIdentitaetDesAusweises(token));
+    && (desktopKontoRolle === 'main' || ((await leseMainSchalter(MAIN_LESEZUGRIFF_FUNKTION)).aktiv && !!(await mainIdentitaetDesAusweises(token))));
   // P22-T277: ein Koordinator mit persoenlichem Ausweis verwaltet jedes Projekt B (ausser synapse/Hauptagent-Bereich) - nur die
   // Positivliste, Schalter koordinator_projektverwaltung (global, Standard AUS), unabhaengig von mehrprojekt, ohne Visum-Umweg.
   const koordVerwaltung = !mainLesend && !!heimatDesAusweises && !!projektHinweis && heimatDesAusweises !== projektHinweis
-    && koordinatorVerwaltungErlaubt(tool, aktionRoh) && !istKoordinatorVerwaltungAusgenommen(projektHinweis)
-    && await koordinatorVerwaltungAktiv() && !!(await koordinatorIdentitaetDesAusweises(token));
+    && (desktopKontoRolle === 'koordinator' || (koordinatorVerwaltungErlaubt(tool, aktionRoh) && !istKoordinatorVerwaltungAusgenommen(projektHinweis)
+    && await koordinatorVerwaltungAktiv() && !!(await koordinatorIdentitaetDesAusweises(token))));
   const fremdProjekt = heimatDesAusweises && heimatDesAusweises !== projektHinweis
     && (mainLesend || koordVerwaltung || (await leseMehrprojektSchalter(heimatDesAusweises)).aktiv) ? projektHinweis : null;
   // P22-T79 (Befund d93b8a2e): Agenten-Verwaltung des Main in B (Positivliste, Schalter main_agentenverwaltung, Standard AUS).
-  const mainVerwaltung = mainLesend && mainVerwaltungErlaubt(tool, aktionRoh) && await mainVerwaltungAktiv();
+  const mainVerwaltung = mainLesend && (desktopKontoRolle === 'main' || (mainVerwaltungErlaubt(tool, aktionRoh) && await mainVerwaltungAktiv()));
   // P22-T43 (B2): Anzeige aus der WIRKSAMEN Quelle; freigegeben unveraendert = ausweisTokenAktiv (Kern ODER Altschalter).
   // P22-T44: im fremden Projekt gilt der Stand der Heimat.
   const schalter = await wirksamerAusweisSchalter(fremdProjekt ? heimatDesAusweises : projektHinweis, token);
@@ -787,7 +789,7 @@ async function bereiteAgentToolAufrufVorKern(
     if (fremdProjekt) {
       // P22-T44: Eintrag/Zugang in B (frei | visum | arbeitsfreigabe). Danach arbeitet der Agent in B im Legacy-Namensraum von B
       // (wie Legacy heute); der Profilzuschnitt seiner Heimat-Identitaet gilt weiter (Gate unten mit p).
-      if (mainLesend || koordVerwaltung) {
+      if ((mainLesend || koordVerwaltung) && !desktopKontoRolle) {
         const projekte = await sichtbareUserProjekte();
         if (!projekte.includes(fremdProjekt)) {
           basis.antwort = mainProjektUnbekannt(fremdProjekt, projekte);
@@ -810,6 +812,7 @@ async function bereiteAgentToolAufrufVorKern(
         k.fremdprojekt = { project: fremdProjekt, heimat: p.project, zugang: fremd.zugang, identity_id: p.identitaet.id };
         k.main_verwaltung = mainVerwaltung ? fremdProjekt : null;
         k.koordinator_verwaltung = koordVerwaltung ? fremdProjekt : null;
+        k.desktop_verwaltung = desktopKontoRolle ? fremdProjekt : null;
       }
       // Pflichtregeln von B einmal je Lauf: Onboarding-Nachweis des Namens in B vergessen -> das Bestands-Onboarding liefert sie.
       // P22-T79: nicht fuer den Main (er arbeitet in B nicht).
@@ -891,7 +894,7 @@ async function bereiteAgentToolAufrufVorKern(
     // P22-T277: Pflichtangaben und Projektgrenze vor dem Handler, Herkunftsvermerk im grund, Audit-Zeile in B, Debugfeld.
     if (koordVerwaltung && fremd) {
       basis.berechtigung_weg = KOORDINATOR_PROJEKTVERWALTUNG_FUNKTION;
-      const abweisung = pruefeKoordinatorVerwaltungsArgs(tool, action, args);
+      const abweisung = desktopKontoRolle ? null : pruefeKoordinatorVerwaltungsArgs(tool, action, args);
       if (abweisung) {
         basis.antwort = abweisung;
         return basis;

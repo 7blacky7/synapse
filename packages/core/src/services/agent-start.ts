@@ -7,12 +7,12 @@ import type { W1bAkteur } from './agent-profil-vertrag.js';
 import { agentVorbereiten, AGENT_NAMENSREGEL } from './agent-ausweis-dienst.js';
 import { agyTransport, runtimeFuerModell, spawneImContainer } from './agent-container.js';
 import { apiProviderFuerModell, spawneAlsApiLauf } from './api-agent-einstieg.js';
-import { daemonProjektZiel } from './daemon-zielhost.js';
+import { daemonDesktopZiel } from './daemon-zielhost.js';
 import { AGY_MODELL_SCHLUESSEL } from './anbindung-freigaben.js';
 import { getModel } from './model-registry.js';
 import { personaBeimErstellen, pruefePersonaOption, type PersonaOption } from './persona-generator.js';
 import { normalisiereSpawnEintrag, pruefeSpawnEffort, SPAWN_BATCH_MAX, type SpawnArgs } from './specialist-spawn-args.js';
-import { enqueueSpecialistJob, waitForSpecialistJob, type SpecialistZielRuntime } from './specialist-queue.js';
+import { enqueueDesktopKontoJob, enqueueSpecialistJob, waitForSpecialistJob, type SpecialistZielRuntime } from './specialist-queue.js';
 
 export const AGENT_STARTARTEN = ['desktop_cli','container_cli','api_agent'] as const;
 type Startart = typeof AGENT_STARTARTEN[number];
@@ -87,7 +87,7 @@ async function lesePersona(r: Roh, project: string, akteur: W1bAkteur): Promise<
   return { persona };
 }
 
-async function ermittleZiel(startart: Startart, model: string, project: string, hostname?: unknown): Promise<{ ziel: string; pfad: string }> {
+async function ermittleZiel(startart: Startart, model: string, project: string, hostname?: unknown): Promise<{ ziel: string; pfad: string; konto?: string; kontoTray?: boolean }> {
   if (startart === 'api_agent') {
     const provider = await apiProviderFuerModell(model);
     if (!provider) fehler('api_modell_erforderlich');
@@ -96,9 +96,9 @@ async function ermittleZiel(startart: Startart, model: string, project: string, 
   if (await apiProviderFuerModell(model)) fehler('cli_modell_erforderlich');
   if (startart === 'desktop_cli') {
     if (typeof hostname !== 'string' || !hostname.trim()) fehler('hostname_fehlt');
-    const ziel = await daemonProjektZiel(project, { hostname, heartbeatPruefen: true });
+    const ziel = await daemonDesktopZiel(project,hostname);
     if (!ziel) fehler('kein_pc_daemon');
-    return { ziel: ziel.hostname, pfad: ziel.path };
+    return { ziel: ziel.hostname, pfad: ziel.path ?? '/virtual/desktop-konto', konto:'konto' in ziel ? ziel.konto : undefined, kontoTray:'kontoTray' in ziel };
   }
   const runtime = model === 'antigravity' || AGY_MODELL_SCHLUESSEL.test(model)
     ? await agyTransport(project) : await runtimeFuerModell(model);
@@ -115,7 +115,8 @@ async function vorbereiten(r: Roh, project: string, akteur: W1bAkteur, keepAlive
   const registriert = await getModel(model);
   const alias = registriert?.alias;
   if (!alias && !AGY_MODELL_SCHLUESSEL.test(model)) fehler('modell_unbekannt');
-  const { ziel, pfad } = await ermittleZiel(art, alias ?? model, project, r.hostname);
+  const { ziel, pfad, konto, kontoTray } = await ermittleZiel(art, alias ?? model, project, r.hostname);
+  if (konto && r.cwd !== undefined) fehler('desktop_start_cwd_ohne_projekt');
   const eintrag = normalisiereSpawnEintrag({ ...r, model: alias ?? model }, { project, projectPath: pfad, keepAliveStandard });
   if (!eintrag.ok) throw new ProfilVerwaltungFehler('invalid_spawn_args',{ grund: eintrag.fehler });
   const a = eintrag.args;
@@ -127,7 +128,7 @@ async function vorbereiten(r: Roh, project: string, akteur: W1bAkteur, keepAlive
     await pruefeSpawnEffort(a.model,a.effort);
   }
   await vorhandeneIdentitaet(project,a.name);
-  const desktop = art === 'desktop_cli' ? await desktopVorbereiten(project,ziel,registriert?.provider ?? '',a.name,r,akteur.art === 'identitaet') : undefined;
+  const desktop = art === 'desktop_cli' ? await desktopVorbereiten(project,ziel,registriert?.provider ?? '',a.name,r,akteur.art === 'identitaet' || kontoTray === true,konto) : undefined;
   return { startart: art, ziel, args: a, ...await lesePersona(r, project, akteur), ...(desktop ? { desktop } : {}) };
 }
 
@@ -135,7 +136,7 @@ function zusammenfassung(s: Start): Roh {
   return { name:s.args.name, startart:s.startart, ort:s.startart === 'api_agent' ? 'synapse-api' : s.ziel,
     ...(s.startart === 'api_agent' ? { anbieter:s.ziel } : {}), model:s.args.model, effort:s.args.effort ?? null,
     kennung:s.args.name, persona:s.persona_name ?? (s.persona ? 'generieren' : null),
-    ...(s.desktop ? { desktop_grund:desktopNichtBereit(s.desktop) } : {}) };
+    ...(s.desktop ? { desktop_grund:desktopNichtBereit(s.desktop), desktop_ohne_projekt:!!s.desktop.konto } : {}) };
 }
 
 async function vorhandeneIdentitaet(project: string, name: string): Promise<string | undefined> {
@@ -150,19 +151,19 @@ async function vorhandeneIdentitaet(project: string, name: string): Promise<stri
 
 async function starte(s: Start, akteur: W1bAkteur, grund: string): Promise<Roh> {
   const { project } = s.args;
+  const neu = await ermittleZiel(s.startart,s.args.model,project,s.startart === 'desktop_cli' ? s.ziel : undefined);
+  if (neu.ziel !== s.ziel || neu.pfad !== s.args.project_path || neu.konto !== s.desktop?.konto) fehler('startziel_geaendert');
   const desktop = s.desktop ? await desktopZurAusfuehrung(project,s.ziel,s.desktop) : null;
   const blockiert = desktop && desktopNichtBereit(desktop);
   if (blockiert) return { success:false, error:blockiert,
     status:blockiert === 'desktop_plattform_gewaehlt' ? 'abgelehnt' : 'zurueckgestellt', kontext_gesichert:false };
   if (s.startart === 'desktop_cli' && !desktop) fehler('desktop_vorschau_veraltet');
-  const neu = await ermittleZiel(s.startart,s.args.model,project,s.startart === 'desktop_cli' ? s.ziel : undefined);
-  if (neu.ziel !== s.ziel || neu.pfad !== s.args.project_path) fehler('startziel_geaendert');
   let id = await vorhandeneIdentitaet(project,s.args.name);
   if (!id && (s.startart === 'desktop_cli' || s.persona)) {
     const a = await agentVorbereiten({ project, name:s.args.name, rolle:'subagent', modell:s.args.model, startart:'spezialist', grund }, akteur);
     id = a.identity_id;
   }
-  if (desktop && id) await initialisiereDesktopKontext(project,s.ziel,s.args.name,id);
+  if (desktop && id) await initialisiereDesktopKontext(project,s.ziel,s.args.name,id,desktop.konto);
   if (s.persona && id) {
     const auftrag = s.persona.user_auftrag ?? grund;
     await pruefePersonaOption(s.persona, project, akteur, auftrag);
@@ -173,9 +174,11 @@ async function starte(s: Start, akteur: W1bAkteur, grund: string): Promise<Roh> 
     ?? { success:false, error:'api_start_nicht_verfuegbar' };
   if (s.startart === 'container_cli') return spawneImContainer(s.args,akteur,s.ziel as SpecialistZielRuntime);
   const cliModell = await getModel(s.args.model);
-  const job = await enqueueSpecialistJob({ project, action:'spawn', hostname:s.ziel,
-    args:{ ...s.args, identity_id:id, startart:s.startart,
-      desktop_launcher:'native-v1', desktop_cli:desktop?.pruefung.cli, desktop_model:cliModell?.fullId ?? s.args.model } });
+  const args = { ...s.args, identity_id:id, startart:s.startart,
+    desktop_launcher:'native-v1', desktop_cli:desktop?.pruefung.cli, desktop_model:cliModell?.fullId ?? s.args.model };
+  const job = desktop?.konto ? await enqueueDesktopKontoJob({project,action:'spawn',host:s.ziel,accountId:desktop.konto,
+    identityId:id,args:{...args,project_path:undefined,cwd:undefined}})
+    : await enqueueSpecialistJob({project,action:'spawn',hostname:s.ziel,args});
   const r = await waitForSpecialistJob(job.id,60_000);
   return r.status === 'done'
     ? { ...r.result, success:r.result?.success === true, job_id:job.id, identity_id:id, kontext_gesichert:id ? (await leseDesktopKontext(id)).aktiv : false }

@@ -198,6 +198,10 @@ export async function leseSpawnOptionen(project: string, akteur: W1bAkteur) {
     runtimeDaemonAngemeldet('claude'), runtimeDaemonAngemeldet('codex'), leseApiLaufSchalter(project),
     getPool().query<{ hostname: string }>("SELECT DISTINCT hostname FROM projects WHERE name=$1 AND enabled AND path NOT LIKE '/virtual/%' ORDER BY hostname", [project]),
   ]);
+  const { desktopKontoAusAufruf, desktopProjektImKonto, listeDesktopKontoDaemons } = await import('./desktop-konto.js');
+  const konto = desktopKontoAusAufruf();
+  const kontoRechner = konto && await desktopProjektImKonto(project,konto)
+    ? (await listeDesktopKontoDaemons()).filter(pc => pc.desktop_konto).map(pc => pc.hostname) : [];
   const { desktopCliFuerProjekt } = await import('./desktop-start-vorbereitung.js');
   const cliProvider = [...new Set<string>(registry.map((m: {provider:string}) => m.provider)
     .filter((provider: string) => ['anthropic','openai','google','antigravity'].includes(provider)))];
@@ -205,8 +209,8 @@ export async function leseSpawnOptionen(project: string, akteur: W1bAkteur) {
     const ziel = await daemonProjektZiel(project, { hostname, heartbeatPruefen:true }).catch(() => null);
     return { hostname, provider:ziel ? await desktopCliFuerProjekt(project,hostname,cliProvider) : [] };
   }));
-  const rechnerFuer = (provider: string) => pcZeilen.filter(e => e.provider.includes(provider)).map(e => e.hostname);
-  const rechner = pcZeilen.filter(e => e.provider.length > 0).map(e => e.hostname);
+  const rechnerFuer = (provider: string) => [...new Set([...pcZeilen.filter(e => e.provider.includes(provider)).map(e => e.hostname), ...kontoRechner])];
+  const rechner = [...new Set([...pcZeilen.filter(e => e.provider.length > 0).map(e => e.hostname), ...kontoRechner])];
   const pcStand = (provider: string) => rechnerFuer(provider).length ? zustand(true,null) : zustand(false,'desktop_nur_im_tray_einrichten');
   const apiGrund = istVirtuellesProjekt(project) ? 'projekt_virtuell' : api.aktiv ? null : 'api_start_nicht_verfuegbar';
   const sperre = grund ?? (belegt.length >= limit.container_agenten_max ? 'kontingent_erreicht' : null);
@@ -244,7 +248,7 @@ export async function leseSpawnOptionen(project: string, akteur: W1bAkteur) {
   const modelle = [...eintraege.values()];
   const verfuegbar = modelle.some(m => m.ort_container.bereit !== false);
   return { ...basis, orte: [{ id: 'container', verfuegbar, grund: verfuegbar ? null : sperre ?? agyGrund },
-    { id: 'pc', verfuegbar: !!rechner.length, grund: rechner.length ? null : 'kein_pc_daemon' }], modelle, rechner,
+    { id: 'pc', verfuegbar: !!rechner.length, grund: rechner.length ? null : 'kein_pc_daemon' }], modelle, rechner, konto_rechner:kontoRechner,
     api: { verfuegbar: !apiGrund, grund: apiGrund,
       modelle: registry.filter((m: { provider: string; alias: string }) => (API_PROVIDER as readonly string[]).includes(m.provider))
         .map((m: { provider: string; alias: string }) => ({ id: m.alias, name: m.alias, anbieter: m.provider })) },
