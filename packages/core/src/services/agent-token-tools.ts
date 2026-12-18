@@ -24,6 +24,7 @@ import { accountsErzwungen, ausweisPasstZumAccount } from './auth-account.js';
 import { holeAgentOnboarding } from './agent-onboarding.js';
 import { pruefeUnbekannteParameter } from './unbekannte-parameter.js';
 import { logToolCall } from './tool-call-log.js';
+import { gleichesRegistriertesModell } from './model-registry.js';
 import {
   leseW1bSchalter, leseAntwortanpassungSchalter, leseAusweisKern, ausweisTokenAktiv, ausweisAnmeldungAktiv, leseAusweisKernFuerToken, ausweisProjekt, ausweisIrgendwoAktiv,
   type AusweisKernStand,
@@ -853,10 +854,14 @@ async function bereiteAgentToolAufrufVorKern(
       : ['agent_id', 'role', ...(modellBezeugt ? ['model'] : [])];
     // P22-T331: Modell-Selbstauskunft dieses anmelden-Aufrufs sichern, bevor die Bezeugung args.model ueberschreibt.
     const anmeldeModellRoh: unknown = anmeldung ? args.model : undefined;
-    const abweichungen = Object.fromEntries(pruefFelder.flatMap(k => {
+    const abweichungen: Record<string, { vorschlag: unknown; bezeugt: string | null }> = {};
+    for (const k of pruefFelder) {
       const soll = k === 'agent_id' ? p.agent_id : k === 'role' ? p.rolle : p.modell;
-      return args[k] !== undefined && args[k] !== soll ? [[k, { vorschlag: args[k], bezeugt: soll }]] : [];
-    }));
+      const vorschlag = args[k];
+      if (vorschlag === undefined || vorschlag === soll) continue;
+      if (k === 'model' && await gleichesRegistriertesModell(vorschlag,soll)) continue;
+      abweichungen[k] = { vorschlag, bezeugt: soll };
+    }
     if (Object.keys(abweichungen).length) await logToolCall({
       project: p.project, agentId: p.agent_id, source: 'token-identitaet', tool: 'chat',
       action: 'identitaet_abweichung', argsPreview: JSON.stringify(abweichungen), ok: false,

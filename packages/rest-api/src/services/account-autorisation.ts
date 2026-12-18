@@ -59,6 +59,7 @@ const HTTP_KLASSEN = new Map<string, Berechtigungsklasse>([
   ['GET /api/daemon/desktop-cli/angebote', 'account'],
   ['POST /api/daemon/desktop-cli/entscheidung', 'account'],
   ['POST /', 'account'],
+  ['POST /mcp', 'account'],
   ['POST /mcp/messages', 'account'],
   ['GET /mcp/sse', 'account'],
 ]);

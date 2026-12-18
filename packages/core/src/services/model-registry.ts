@@ -113,6 +113,21 @@ export async function getModel(alias: string, anbieter?: Provider): Promise<Mode
       a.provider.localeCompare(b.provider) || a.alias.length - b.alias.length || a.alias.localeCompare(b.alias))[0] ?? null;
 }
 
+/** Vergleicht Selbstauskünfte anhand registrierter Alias- und Voll-IDs, einschließlich Kontextvariante. */
+export async function gleichesRegistriertesModell(links: unknown, rechts: unknown): Promise<boolean> {
+  if (links === rechts) return true;
+  if (typeof links !== 'string' || typeof rechts !== 'string') return false;
+  const katalog = await loadCache().catch(() => null);
+  const a = katalog?.get(links);
+  const b = katalog?.get(rechts);
+  if (!a && !b) return false;
+
+  const vollId = (m: ModelEntry) => m.alias.endsWith('[1m]') && !m.fullId.endsWith('[1m]')
+    ? m.fullId + '[1m]' : m.fullId;
+  if (a && b) return a.provider === b.provider && vollId(a) === vollId(b);
+  return a ? vollId(a) === rechts : !!b && links === vollId(b);
+}
+
 /** Explizite Freigabe des Codex-Abo-Modells. Vorhandene fremde Aliase bleiben unangetastet. */
 export async function aktiviereCodexDesktopModell(): Promise<ModelEntry | null> {
   const r = await getPool().query<DbRow>(

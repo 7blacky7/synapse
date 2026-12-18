@@ -109,6 +109,11 @@ export function mainProfileScope(sessionId: string): string {
 }
 
 export const CLAUDE_PRE_TOOL_PFAD = '/api/claude/pre-tool-use';
+export const MCP_STREAMABLE_HTTP_PFADE = ['/', '/mcp'] as const;
+
+function istMcpPostPfad(method: string, pathname: string): boolean {
+  return method === 'POST' && (MCP_STREAMABLE_HTTP_PFADE.some(pfad => pfad === pathname) || pathname === '/mcp/messages');
+}
 
 /** Selbst ein entfernter Profil-/Sessionheader darf den Ausweis nicht zum Legacy-Token machen. */
 export function mainScopePasst(
@@ -127,13 +132,13 @@ export function mainScopePasst(
     // P22-T8: derselbe Bearer darf den API-Transport des Hauptagenten nutzen (Ausweis Pflicht; Identitaet prueft die Route).
     if (((method === 'POST' && pathname === '/api/agent-api/messages') || (method === 'GET' && pathname === '/api/agent-api/rahmen'))
       && typeof headers['x-synapse-agent-token'] === 'string') return true;
-    return method === 'POST' && (pathname === '/' || pathname === '/mcp/messages')
+    return istMcpPostPfad(method, pathname)
       && headers[MAIN_PROFILE_HEADER] === 'main-synapse'
       && typeof headers['x-synapse-agent-token'] === 'string';
   }
   // Der native Desktop-Bearer hat ausschließlich Zugriff auf die HTTP-MCP-Endpunkte.
   if (scope?.startsWith(DESKTOP_MCP_IDENTITAET_SCOPE)) {
-    return method === 'POST' && (pathname === '/' || pathname === '/mcp/messages') &&
+    return istMcpPostPfad(method, pathname) &&
       typeof headers['x-synapse-agent-token'] === 'string';
   }
   // P22-T82: Spezialisten-Bearer im Container nur fuer den MCP-Weg mit Ausweis (Identitaet prueft agentScopeAusweisPasst).
@@ -141,10 +146,10 @@ export function mainScopePasst(
     // P22-T179: derselbe Bearer darf den API-Transport nutzen (Ausweis Pflicht; Freigabe und Identitaet prueft die Route).
     if (((method === 'POST' && pathname === '/api/agent-api/messages') || (method === 'GET' && pathname === '/api/agent-api/rahmen'))
       && typeof headers['x-synapse-agent-token'] === 'string') return true;
-    return method === 'POST' && (pathname === '/' || pathname === '/mcp/messages') && typeof headers['x-synapse-agent-token'] === 'string';
+    return istMcpPostPfad(method, pathname) && typeof headers['x-synapse-agent-token'] === 'string';
   }
   if (!scope?.startsWith(MAIN_SYNAPSE_SCOPE)) return true;
-  return method === 'POST' && (pathname === '/' || pathname === '/mcp/messages')
+  return istMcpPostPfad(method, pathname)
     && headers[MAIN_PROFILE_HEADER] === 'main-synapse'
     && headers['x-synapse-hauptagent-session'] === scope.slice(MAIN_SYNAPSE_SCOPE.length);
 }

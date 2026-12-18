@@ -21,6 +21,7 @@
 import { getPool } from '../db/client.js';
 import { leseProfilProduktSchalter } from './agent-profil-schalter.js';
 import { listWrapperStatus } from './wrapper-status.js';
+import { gleichesRegistriertesModell } from './model-registry.js';
 
 export const ANMELDE_MODELL_FUNKTION = 'anmelde_modell' as const;
 const WRAPPER_FRISCH_MS = 10 * 60_000;
@@ -73,7 +74,9 @@ export async function uebernehmeAnmeldeModell(e: {
       return { schalter, modell: null, quelle: 'keine', vorher, uebernommen: false, grund: 'kein_nachweis',
         hinweis: 'Kein Modellnachweis fuer diesen Lauf. Melde dein laufendes Modell mit chat(action:"anmelden", model:"<dein Modell>").' };
     }
-    if (wahl.modell === vorher) return { schalter, modell: wahl.modell, quelle: wahl.quelle, vorher, uebernommen: false, grund: 'unveraendert' };
+    if (await gleichesRegistriertesModell(wahl.modell,vorher)) {
+      return { schalter, modell: vorher, quelle: wahl.quelle, vorher, uebernommen: false, grund: 'unveraendert' };
+    }
     const debug = { modell: wahl.modell, quelle: wahl.quelle, vorher, lauf_id: e.lauf_id, am: new Date().toISOString() };
     const u = await pool.query(
       `UPDATE agent_identitaeten SET modell_bestaetigt = $2, modell_selbstauskunft = $2,

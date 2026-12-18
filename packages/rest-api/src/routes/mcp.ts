@@ -30,7 +30,7 @@ import { haengeAusloeserHinweiseAn, holeAusloeserHinweisMetriken, fuehreHinweisp
 import { haengeFallSkillHinweisAn, type FallSkillOptionen } from '@synapse/core';
 import { fuehreArtefaktAus, fuehreArtefaktDateiAufrufAus, begrenzeArtefaktWerkzeugAntwort } from '../services/agent-runtime/artefakt-tool.js';
 import { ARTEFAKT_DEFINITION, ANMERKUNGEN_DEFINITION, fuehreAnmerkungenAus } from '@synapse/core';
-import { mainToolAccess, mainToolListeMitProfil, mainToolAblehnung, type MainToolAccess } from '../services/agent-runtime/main-tool-profile.js';
+import { mainToolAccess, mainToolListeMitProfil, mainToolAblehnung, MCP_STREAMABLE_HTTP_PFADE, type MainToolAccess } from '../services/agent-runtime/main-tool-profile.js';
 import { leseW1bSchalter } from '@synapse/core';
 import { initialisiereW1bAnmeldungHinweise, herkunftsortAusKopf, initialisiereZwangsPinHinweise } from '@synapse/core';
 import { bearbeiterAusAufruf } from './task-bearbeiter.js';
@@ -6909,11 +6909,11 @@ export async function mcpRoutes(fastify: FastifyInstance): Promise<void> {
   });
 
   /**
-   * POST / - Root MCP JSON-RPC Endpoint
+   * Streamable HTTP MCP verwendet denselben Handler unter / und /mcp.
    */
-  fastify.post<{
+  for (const pfad of MCP_STREAMABLE_HTTP_PFADE) fastify.post<{
     Body: { jsonrpc: string; id?: string | number; method: string; params?: Record<string, unknown> };
-  }>('/', async (request, reply) => {
+  }>(pfad, async (request, reply) => {
     const { jsonrpc, id, method, params } = request.body || {};
 
     reply.header('Access-Control-Allow-Origin', '*');
@@ -7018,7 +7018,7 @@ export async function mcpRoutes(fastify: FastifyInstance): Promise<void> {
     return reply.status(204).send();
   });
 
-  fastify.options('/', async (request, reply) => {
+  for (const pfad of MCP_STREAMABLE_HTTP_PFADE) fastify.options(pfad, async (request, reply) => {
     reply.header('Access-Control-Allow-Origin', '*');
     reply.header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
     reply.header('Access-Control-Allow-Headers', '*');
