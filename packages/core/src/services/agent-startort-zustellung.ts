@@ -19,6 +19,7 @@ import { startOrtSchalterAktiv } from './agent-start-ort.js';
 import { fuehreIdentitaetsZustellungAus, leseZustellOptionen, type ZustellErgebnis } from './hauptagent-zustellung.js';
 import { SPECIALIST_ZIEL_RUNTIMES, type SpecialistZielRuntime } from './specialist-queue.js';
 import { HAUPTAGENT_PROJEKT } from './virtuelle-projekte.js';
+import { leseGebundeneCliSitzungen } from './cli-sitzungsregister.js';
 
 const laufend = new Set<string>();
 let letzterStart = 0;
@@ -63,6 +64,7 @@ export async function fuehreStartOrtZustellungenAus(jetzt = Date.now()): Promise
   if (jetzt - letzterStart < werte.takt_ms) return null;
   letzterStart = jetzt;
   try {
+    const native = new Map((await leseGebundeneCliSitzungen()).filter(s => s.aktiv).map(s => [s.identity_id, s.host]));
     const r = await getPool().query<Kandidat>(
       `SELECT i.id, i.project, i.agent_id, i.start_ort, i.start_ziel,
               CASE WHEN (i.startrezept->'cc_send'->>'am')::timestamptz > NOW() - interval '24 hours' THEN (i.startrezept->'cc_send'->>'pid')::int END AS cc_pid,
@@ -72,7 +74,8 @@ export async function fuehreStartOrtZustellungenAus(jetzt = Date.now()): Promise
           AND ((i.start_ort IN ('container','daemon') AND EXISTS (SELECT 1 FROM agent_identitaet_wrapper_status w
                  WHERE w.identity_id = i.id AND w.project = i.project AND w.status IN ('running','idle')))
             -- User 14.12.2026: interaktive Sitzung mit cc-send-PID (chat anmelden) wird per cc-send geweckt, nicht ueber die Mod.
-            OR (i.startrezept->'cc_send'->>'am')::timestamptz > NOW() - interval '24 hours')`, [HAUPTAGENT_PROJEKT]);
+            OR (i.startrezept->'cc_send'->>'am')::timestamptz > NOW() - interval '24 hours'
+            OR i.id=ANY($2::text[]))`, [HAUPTAGENT_PROJEKT, [...native.keys()]]);
     const schalter = new Map<string, Promise<boolean>>();
     const an = (p: string) => { if (!schalter.has(p)) schalter.set(p, startOrtSchalterAktiv(p)); return schalter.get(p)!; };
     const opt = { ...leseZustellOptionen(), aktiv: true };
@@ -80,9 +83,10 @@ export async function fuehreStartOrtZustellungenAus(jetzt = Date.now()): Promise
       const basis = { identity_id: z.id, agent_id: z.agent_id, project: z.project };
       if (!(await an(z.project))) return { ...basis, weg: 'schalter_aus' };
       const ccSend = z.cc_pid && z.cc_host ? { pid: z.cc_pid, host: z.cc_host } : null;
-      const ziel = ccSend ? { target_hostname: ccSend.host } : zielFuer(z.start_ort, z.start_ziel);
+      const host = native.get(z.id) ?? ccSend?.host;
+      const ziel = host ? { target_hostname: host } : zielFuer(z.start_ort, z.start_ziel);
       if (!ziel) return { ...basis, weg: 'bisheriger_weg' };
-      const weg = !ccSend && z.start_ort === 'container' ? 'container_daemon' as const : 'pc_daemon' as const;
+      const weg = 'target_runtime' in ziel ? 'container_daemon' as const : 'pc_daemon' as const;
       if (laufend.has(z.id)) return { ...basis, weg: 'laeuft_noch' };
       laufend.add(z.id);
       try {

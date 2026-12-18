@@ -155,10 +155,11 @@ try {
   ok(pa?.persona?.name === 'Mara' && pa.nur_pflichtregeln === true, 'P22-T312 J Persona bleibt Pflichtanteil des Onboardings', pa && Object.keys(pa));
   ok(HK.pflichtAnteil('onboarding', {isFirstVisit: true, project: P, rules: []}) === undefined, 'P22-T312 J ohne Persona und Pflichtregeln weiterhin nichts');
 
-  // K Gegenpruefung t245 (claude-birke): persona bleibt Ausnahme im Katalog - Standard aktiver Projekte schaltet sie nie ein (15b01fa5).
+  // K User 18.12.2026: Schalter persona gilt standardmaessig EIN in aktiven Projekten (keine Ausnahme mehr). Die Persona selbst
+  // entsteht weiterhin nur mit User-Wunsch/User-Auftrag (15b01fa5) - der Schalter macht die Funktion nur verfuegbar.
   const kp = S.schalterKatalogEintrag('persona');
-  ok(kp.standard_aktive_projekte === false && typeof kp.ausnahme_grund === 'string' && kp.ausnahme_grund.length > 0,
-    'P22-T312 K persona bleibt Ausnahme vom Standard aktiver Projekte (agent-profil-schalter.ts STANDARD_AKTIVE_PROJEKTE_AUSNAHMEN)', kp);
+  ok(kp.standard_aktive_projekte === true && !kp.ausnahme_grund,
+    'P22-T312 K persona ist Standard EIN in aktiven Projekten (nicht mehr in STANDARD_AKTIVE_PROJEKTE_AUSNAHMEN)', kp);
 
   console.log('TEST_GRUEN P22-T312 Persona-Generator checks=' + pass);
 } finally {

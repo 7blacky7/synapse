@@ -26,6 +26,7 @@ import { leseMainLauf, werkzeugErgebnis } from './hauptagent-lauf.js';
 import { schreibeZustellVerlauf } from './hauptagent-verlauf.js';
 import { schliesseEinwurfAb } from './hauptagent-warteschlange.js';
 import { inboxQuittungAktiv, quittungsId } from './inbox-quittung.js';
+import { leseGebundeneCliSitzungen, type CliSitzung } from './cli-sitzungsregister.js';
 
 export const ZUSTELL_WEGE = ['inbox', 'chat', 'channel', 'event'] as const;
 export type ZustellWeg = typeof ZUSTELL_WEGE[number];
@@ -152,19 +153,25 @@ export interface VersandZustellstatus {
 
 interface VersandZeile {
   agent_id: string; inhalt: string; status: string | null; letzter_grund: string | null;
-  cc_send: boolean; job_ergebnis: Record<string, unknown> | null; job_fehler: string | null;
+  identity_id: string | null; cc_send: boolean; job_ergebnis: Record<string, unknown> | null; job_fehler: string | null;
 }
 
 const UNBESTAETIGT = new Set(['uebergeben_wartet','daemon_neugestartet','daemon_nicht_mehr_aktiv']);
 const KURZE_GRUENDE = new Set(['socket_fehlt','cc_send_fehlgeschlagen','nicht_verbunden','beschaeftigt',
   'uebergeben_wartet','daemon_neugestartet','daemon_nicht_mehr_aktiv','daemon_nicht_erreichbar','zeitlimit',
-  'pc_daemon_ohne_wrapper','im_verlauf_belegt','sitzung_unbestaetigt','fehler']);
+  'pc_daemon_ohne_wrapper','im_verlauf_belegt','sitzung_unbestaetigt','native_sitzung_fehlt','fehler']);
 
-function versandStatus(z: VersandZeile): VersandZustellstatus {
+function versandStatus(z: VersandZeile, daemonAktiv?: boolean): VersandZustellstatus {
   const job = werkzeugErgebnis(z.job_ergebnis) ?? {};
   const code = z.letzter_grund?.split(/[ :(]/, 1)[0] || z.job_fehler || null;
+  const wartet = (z.status === null || z.status === 'pending') && job.zugestellt !== true;
+  if (wartet && (daemonAktiv === false || code === 'daemon_offline')) {
+    return { empfaenger: z.agent_id, zugestellt: false, weg: 'cc_send',
+      grund: daemonAktiv === true ? 'ausstehend' : 'daemon_offline' };
+  }
   const weg = job.weg === 'cc_send' || job.weg === 'mod' || job.weg === 'inbox' ? job.weg
-    : code === 'cc_send' || (z.cc_send && z.status !== 'zugestellt') ? 'cc_send' : 'inbox';
+    : code === 'cc_send' || code === 'sitzung_unbestaetigt' || code === 'native_sitzung_fehlt' ||
+      (z.cc_send && z.status !== 'zugestellt') || (daemonAktiv === true && wartet) ? 'cc_send' : 'inbox';
   const uebergeben = z.status === 'zugestellt' || job.zugestellt === true;
   const legacyCc = uebergeben && weg === 'cc_send' && job.zustell_beleg !== 'pty' && code !== 'im_verlauf_belegt';
   const zugestellt = uebergeben && !UNBESTAETIGT.has(code ?? '') && !legacyCc;
@@ -192,16 +199,22 @@ export async function leseVersandZustellungen(
          AND m.sender_identity_id IS DISTINCT FROM i.id AND ($3::text IS NULL OR m.sender_identity_id=$3)`;
   try {
     const r = await getPool().query<VersandZeile>(
-      `SELECT q.agent_id,q.inhalt,z.status,z.letzter_grund,j.result AS job_ergebnis,j.error AS job_fehler,
+      `SELECT q.agent_id,q.identity_id,q.inhalt,z.status,z.letzter_grund,j.result AS job_ergebnis,j.error AS job_fehler,
          COALESCE((q.startrezept->'cc_send'->>'am')::timestamptz > NOW() - interval '24 hours',false) AS cc_send
        FROM (${quelle}) q
        LEFT JOIN agent_zustellungen z ON z.identity_id=q.identity_id AND z.weg=$4 AND z.message_id=q.id
-       LEFT JOIN specialist_jobs j ON j.id=z.job_id ORDER BY q.agent_id`,
+       LEFT JOIN specialist_jobs j ON j.id=CASE
+         WHEN z.job_id ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' THEN z.job_id::uuid
+       END ORDER BY q.agent_id`,
       [project, messageId, absenderIdentityId ?? null, weg],
     );
-    return r.rows.filter((z: VersandZeile) => weg === 'chat' ||
-      new RegExp(erwaehnungsMuster(z.agent_id).replaceAll('[:alnum:]', '\\p{L}\\p{N}'), 'iu').test(z.inhalt))
-      .map(versandStatus);
+    const empfaenger: VersandZeile[] = r.rows.filter((z: VersandZeile) => weg === 'chat' ||
+      new RegExp(erwaehnungsMuster(z.agent_id).replaceAll('[:alnum:]', '\\p{L}\\p{N}'), 'iu').test(z.inhalt));
+    const offeneIdentitaeten = empfaenger.flatMap(z =>
+      z.identity_id && (z.status === null || z.status === 'pending') ? [z.identity_id] : []);
+    const native = offeneIdentitaeten.length ? await leseGebundeneCliSitzungen(offeneIdentitaeten) : [];
+    const daemonAktiv = new Map(native.map(z => [z.identity_id, z.aktiv]));
+    return empfaenger.map(z => versandStatus(z, z.identity_id ? daemonAktiv.get(z.identity_id) : undefined));
   } catch {
     // Die Arbeit ist bereits gespeichert. Eine fehlende Statusabfrage darf niemanden zum Doppelsenden verleiten.
     return [];
@@ -435,13 +448,32 @@ export async function fuehreZustellungAus(o: {
  * Quittung wie beim Main; ohne Main-Sonderwege (Web-UI-Einwurf, Main-Verlauf). Der Job 'zustellen' wird von jedem Daemon
  * ausgefuehrt (specialist-job-worker). Aufrufer: agent-startort-zustellung.ts (Schalter agent_start_ort).
  */
-export async function fuehreIdentitaetsZustellungAus(o: {
+type IdentitaetsZustellauftrag = {
   identity_id: string; project: string; agent_id: string;
   ziel: { target_runtime: SpecialistZielRuntime } | { target_hostname: string };
   optionen?: ZustellOptionen; max?: number;
-  /** User 14.12.2026: Sitzung mit cc-send-PID (chat anmelden) -> der Daemon des Rechners weckt per cc-send statt ueber die Mod. */
   cc_send_pid?: number;
-}): Promise<ZustellErgebnis> {
+};
+
+const identitaetsZustellungLaeuft = new Set<string>();
+
+export async function fuehreIdentitaetsZustellungAus(o: IdentitaetsZustellauftrag): Promise<ZustellErgebnis> {
+  const leer = { gesammelt: 0, zugestellt: 0, verschoben: 0, fehler: 0 };
+  if (identitaetsZustellungLaeuft.has(o.identity_id)) return leer;
+  identitaetsZustellungLaeuft.add(o.identity_id);
+  try {
+    const [native] = await leseGebundeneCliSitzungen(o.identity_id);
+    if (!native) return await stelleIdentitaetZu(o);
+    if (!native.aktiv) return leer;
+    const { sitzungs_id, pid, boot, prozess_start } = native;
+    return await stelleIdentitaetZu({ ...o, ziel: { target_hostname: native.host }, cc_send_pid: undefined },
+      { sitzungs_id, pid, boot, prozess_start });
+  } finally {
+    identitaetsZustellungLaeuft.delete(o.identity_id);
+  }
+}
+
+async function stelleIdentitaetZu(o: IdentitaetsZustellauftrag, native?: CliSitzung): Promise<ZustellErgebnis> {
   const opt = o.optionen ?? leseZustellOptionen();
   const erg: ZustellErgebnis = { gesammelt: 0, zugestellt: 0, verschoben: 0, fehler: 0 };
   erg.gesammelt = await sammleZustellungen(o.identity_id, opt, o.agent_id, true);
@@ -481,16 +513,21 @@ export async function fuehreIdentitaetsZustellungAus(o: {
       erg.verlauf_belegt = (erg.verlauf_belegt ?? 0) + 1;
       continue;
     }
+    if (native) {
+      const [aktuell] = await leseGebundeneCliSitzungen(o.identity_id);
+      if (!aktuell?.aktiv || aktuell.sitzungs_id !== native.sitzungs_id) break;
+    }
     try {
       const job = await enqueueSpecialistJob({ project: o.project, action: 'zustellen',
-        args: { name: o.agent_id, identity_id: o.identity_id, ...o.ziel, ...(o.cc_send_pid ? { cc_send_pid: o.cc_send_pid } : {}),
+        args: { name: o.agent_id, identity_id: o.identity_id, ...o.ziel,
+          ...(native ? { cc_send_sitzung: native } : o.cc_send_pid ? { cc_send_pid: o.cc_send_pid } : {}),
           zustellung: mitQuittung ? { ...z.zustellung, quittung: quittungsId(z.id) } : z.zustellung } });
       jobId = job.id;
       const r = await waitForSpecialistJob(job.id, opt.turn_warte_ms);
       const e = werkzeugErgebnis(r.result) ?? {};
       // Der Daemon meldet den Fehler als error 'specialist_exception' + message (Befund 45c236de); beide Felder lesen.
       jobMeldung = [r.error, r.message].filter((t): t is string => typeof t === 'string' && t !== '').join(' ') || null;
-      if (r.status === 'done' && e.zugestellt === true) {
+      if (r.status === 'done' && e.zugestellt === true && (!native || (e.weg === 'cc_send' && e.zustell_beleg === 'pty'))) {
         await getPool().query("UPDATE agent_zustellungen SET status='zugestellt', zugestellt_am=NOW(), job_id=$2, letzter_grund=$4, quittung_seit=CASE WHEN $3 THEN NOW() ELSE quittung_seit END WHERE id=$1", [z.id, jobId, mitQuittung, e.weg === 'cc_send' ? 'cc_send' : null]);
         await quittiere(o.identity_id, z.zustellung);
         erg.zugestellt++;
@@ -498,10 +535,19 @@ export async function fuehreIdentitaetsZustellungAus(o: {
       }
       grund = typeof e.grund === 'string' ? e.grund : r.status === 'done' ? 'unbekannt'
         : (r.error === 'expired' ? 'daemon_nicht_erreichbar' : r.error === 'daemon_neugestartet' || r.error === 'daemon_nicht_mehr_aktiv' ? r.error : r.status);
+      // Die Job-Queue vergibt 'expired' ausschließlich an nie geclaimte Pending-Jobs.
+      if (native && r.status === 'rejected' && r.error === 'expired') {
+        await getPool().query(
+          "UPDATE agent_zustellungen SET letzter_grund='daemon_offline', job_id=$2, naechster_versuch=NOW() WHERE id=$1",
+          [z.id, jobId]);
+        erg.verschoben++;
+        break;
+      }
+      if (native) grund = e.grund === 'native_sitzung_fehlt' ? 'native_sitzung_fehlt' : 'sitzung_unbestaetigt';
       // P22-T144 (Befund 3be49f2e, Doppelzustellung inbox:1066): Job eines abgeloesten Daemons freigegeben; ob die Mod den Turn
       // schon gestartet hatte, ist unbekannt. Mit Quittung keine zweite Vollzustellung: als zugestellt buchen (quittung_seit =
       // erstellt_am, also vor der Neuanmeldung), die Erinnerung nennt die ID. Ohne Quittung wie bisher erneut zustellen.
-      if (mitQuittung && (grund === 'daemon_neugestartet' || grund === 'daemon_nicht_mehr_aktiv')) {
+      if (!native && mitQuittung && (grund === 'daemon_neugestartet' || grund === 'daemon_nicht_mehr_aktiv')) {
         await getPool().query(`UPDATE agent_zustellungen SET status='zugestellt', zugestellt_am=NOW(), job_id=$2,
           letzter_grund=$3, quittung_seit=erstellt_am WHERE id=$1`, [z.id, jobId, grund + ': Uebergabe unklar, nur Erinnerung']);
         await quittiere(o.identity_id, z.zustellung);
@@ -520,6 +566,15 @@ export async function fuehreIdentitaetsZustellungAus(o: {
       }
     } catch (err) {
       grund = (err as Error).message ?? 'fehler';
+    }
+    // Nach Jobannahme kann das PTY geschrieben worden sein, selbst wenn Worker oder Antwort ausfallen.
+    if (native && jobId) {
+      const statusgrund = grund === 'native_sitzung_fehlt' ? grund : 'sitzung_unbestaetigt';
+      await getPool().query(
+        "UPDATE agent_zustellungen SET status='fehler', versuche=versuche+1, letzter_grund=$2, job_id=$3 WHERE id=$1",
+        [z.id, statusgrund, jobId]);
+      erg.fehler++;
+      continue;
     }
     // P22-T367 (b)/(c): siehe bewerteZustellFehler (PC-Daemon ohne Wrapper = sofort fehler; beschaeftigt zaehlt nicht gegen MAX_VERSUCHE).
     const f = bewerteZustellFehler({ grund, meldung: jobMeldung, versuche: z.versuche, erstellt_am: z.erstellt_am });

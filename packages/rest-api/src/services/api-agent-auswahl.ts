@@ -98,6 +98,21 @@ function pruefeModell(s: Awaited<ReturnType<typeof apiAuswahlStand>>, alias: str
   if (!s.anbieter?.[m.anbieter as 'anthropic-api'|'openrouter-api'|'deepseek-api'|'venice-api']?.vorhanden) fehler('api_zugang_fehlt',{anbieter:m.anbieter});
   return m;
 }
+export async function pruefeApiLaufstart(e: { identity_id?: unknown; modell?: unknown; auftrag?: unknown }, akteur: SteuerAkteur | null) {
+  const id = typeof e.identity_id === 'string' ? e.identity_id : '';
+  const modell = typeof e.modell === 'string' ? e.modell.trim() : '';
+  const auftrag = typeof e.auftrag === 'string' ? e.auftrag.trim() : '';
+  if (!auftrag || auftrag.length > 200_000) fehler('auftrag_fehlt');
+  const stand = await apiAuswahlStand(id,akteur);
+  const m = pruefeModell(stand,modell);
+  if (!stand.identity && (id !== 'main' || akteur?.art !== 'user')) fehler('identitaet_unbekannt');
+  return { auftrag:{ identity_id:stand.identity?.identity_id ?? id, modell, auftrag },
+    vorschau:{ startart:'api_agent', ort:'synapse-api', identity_id:stand.identity?.identity_id ?? id,
+      name:stand.identity?.agent_id ?? 'Hauptagent', modell, anbieter:m.anbieter,
+      hinweis:'Der bestehende Lauf wird gewechselt. API-Aufrufe können Kosten verursachen.' },
+    projekt:stand.identity?.project ?? HAUPTAGENT_PROJEKT };
+}
+
 async function keineOffenenStarts(db: import('pg').PoolClient, id: string, project: string, name: string) {
   // P22-T278 P2-2: dieselbe Pruefung nutzt spawneAlsApiLauf (core offeneCliStarts), keine zweite Kopie.
   const offen = await offeneCliStarts(db, id, project, name);

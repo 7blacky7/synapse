@@ -1,0 +1,28 @@
+import { apiFetch } from './auth';
+
+async function senden(pfad: string, body: Record<string, unknown>) {
+  const r = await apiFetch(pfad, { method:'POST', headers:{ 'Content-Type':'application/json' }, body:JSON.stringify(body) });
+  const d = await r.json().catch(() => null);
+  if (!r.ok || !d || d.success === false) {
+    throw new Error(typeof d?.error === 'string' ? d.error : d?.error?.code ?? 'HTTP ' + r.status);
+  }
+  return d;
+}
+
+export async function laufstartMitBestaetigung(pfad: string, auftrag: Record<string, unknown>, vorgegebenerGrund?: string) {
+  const antwort = await senden(pfad, auftrag);
+  if (antwort.stufe !== 'rueckfrage' || typeof antwort.bestaetigung_id !== 'string' || !antwort.vorschau) {
+    throw new Error('Bestätigungsvorschau fehlt.');
+  }
+  const v = antwort.vorschau;
+  const beschreibung = [v.name, v.startart === 'api_agent' ? 'API-Agent' : 'CLI im Container', v.ort, v.modell, v.effort]
+    .filter(Boolean).join(' · ');
+  const info = [beschreibung, v.hinweis, antwort.fall_skill ? 'Fall-Skill ' + antwort.fall_skill : ''].filter(Boolean).join('\n');
+  const grund = vorgegebenerGrund === undefined
+    ? window.prompt(info + '\n\nGrund für den Start (mindestens 10 Zeichen)')?.trim()
+    : window.confirm(info + '\n\nStart bestätigen?') ? vorgegebenerGrund.trim() : null;
+  if (grund === undefined || grund === null) return false;
+  if (grund.length < 10) throw new Error('Der Grund braucht mindestens 10 Zeichen.');
+  await senden(pfad, { action:'bestaetigen', id:antwort.bestaetigung_id, grund });
+  return true;
+}

@@ -7,7 +7,7 @@
  */
 
 import { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
-import { accountsErzwungen, DaemonZielhostFehler, MCP_MEMORY_OUTPUT_PROPERTIES } from '@synapse/core';
+import { accountsErzwungen, AGENT_START_PROPERTIES, DaemonZielhostFehler, MCP_MEMORY_OUTPUT_PROPERTIES } from '@synapse/core';
 import { accountMcpErlaubt, accountPrincipal } from '../services/account-autorisation.js';
 import { registriereClaudePreToolRoute } from './claude-pre-tool.js';
 import {mitShellAufrufPerId,mitShellAusgabe,SHELL_SICHERUNGS_PARAMETER,shellSicherungsParameter,shellSicherungsAntwortAus} from '@synapse/core';
@@ -913,11 +913,12 @@ export const MCP_TOOLS = [
       properties: {
         action: {
           type: 'string',
-          enum: ['spawn', 'spawn_batch', 'stop', 'purge', 'status', 'wake', 'update_skill', 'capabilities', 'heartbeat', 'selbst', ...RUNTIME_TOOL_AKTIONEN],
+          enum: ['spawn', 'spawn_batch', 'bestaetigen', 'stop', 'purge', 'status', 'wake', 'update_skill', 'capabilities', 'heartbeat', 'selbst', ...RUNTIME_TOOL_AKTIONEN],
           description: 'Die auszufuehrende Aktion. selbst = Selbstauskunft eines Spezialisten (agent_id Pflicht, project optional): Modell, Effort, Kontext, Tokens, Schwellen, Cutoff — nur aus DB/Registry, nichts geschaetzt.',
         },
-        hostname: { type: 'string', description: 'Optionaler gebundener PC für Spezialisten-Aufträge' },
+        hostname: { type: 'string', description: 'Pflicht bei desktop_cli, sonst nur für unterstützte Verwaltungsaktionen.' },
         ...RUNTIME_TOOL_PROPERTIES,
+        ...AGENT_START_PROPERTIES,
         name: {
           oneOf: [
             { type: 'string' },
@@ -950,7 +951,7 @@ export const MCP_TOOLS = [
         ort: {
           type: 'string',
           enum: ['pc', 'container'],
-          description: "Wo der Spezialist laeuft (spawn, spawn_batch): 'pc' (Standard, lokaler Daemon) oder 'container' (Runtime-Container auf Unraid: Claude-Modelle -> claude, Codex -> codex; Schalter spezialisten_container + Kontingent des Projekts noetig, project_path entfaellt).",
+          description: 'Veraltet. Beim Start ausschließlich startart verwenden.',
         },
         model: { type: 'string', description: 'Modell-Alias (erforderlich fuer: spawn). Gueltige Aliase stehen in der Modell-Registry (capabilities → supportedModels; unbekannter Alias → Fehler mit Liste, geprueft beim Spawn im Daemon). CLAUDE, immer neueste Version: opus/haiku = 200k, sonnet = 1M nativ (sonnet[1m] gleichwertig), opus[1m] = 1M, fable = 1M nativ. Aeltere Versionen ueber versionierte Aliase: opus-5, opus-4.8, opus-4.7, opus-4.6 (je auch [1m]), sonnet-5(/[1m]), sonnet-4.6 (nur 200k), fable-5. ANTIGRAVITY: antigravity (agy-CLI, Pro-Abo). Mehrere 1M-Modelle gleichzeitig sind im Max-Abo moeglich (getestet 29.09.2026). GOOGLE: gemini-flash-lite/gemini-flash/gemini-pro = 1M Context, ~3-75x billiger als Claude (braucht GOOGLE_API_KEY).' },
         expertise: { type: 'string', description: 'Fachgebiet des Spezialisten (erforderlich fuer: spawn)' },
@@ -3725,10 +3726,13 @@ async function handleToolCallKern(
           if (!senderId) throw new Error('Parameter "sender_id" ist erforderlich (oder SYNAPSE_AGENT_NAME setzen)');
           const content = reqStr(args, 'content');
           const recipientIds = strArray(args, 'recipient_id');
+          const sendeMitStatus = async (empfaenger?: string) => {
+            const nachricht = await sendChatMessage(sendProject, senderId, content, empfaenger);
+            const [zustellung] = empfaenger ? await leseVersandZustellungen(sendProject, 'chat', nachricht.id) : [];
+            return { ...nachricht, ...(zustellung ? { zustellung } : {}) };
+          };
           if (recipientIds && recipientIds.length > 1) {
-            const settled = await Promise.allSettled(
-              recipientIds.map(rid => sendChatMessage(sendProject, senderId, content, rid))
-            );
+            const settled = await Promise.allSettled(recipientIds.map(sendeMitStatus));
             const results: unknown[] = [];
             const errors: string[] = [];
             for (const r of settled) {
@@ -3737,7 +3741,7 @@ async function handleToolCallKern(
             }
             return { results, count: results.length, errors, action: 'send' };
           }
-          const result = await sendChatMessage(sendProject, senderId, content, str(args, 'recipient_id'));
+          const result = await sendeMitStatus(recipientIds?.[0] ?? str(args, 'recipient_id'));
           return { ...result, action: 'send' };
         }
         case 'get': {
@@ -4184,6 +4188,8 @@ async function handleToolCallKern(
     // 10. SPECIALIST — nur ueber MCP Server (stdio) verfuegbar
     // =================================================================
     case 'specialist': {
+      const { fuehreAgentenStartAus, istAgentStartAktion } = await import('@synapse/core');
+      if (istAgentStartAktion(action)) return fuehreAgentenStartAus(args);
       // P22-T116: runtime_* ueber denselben core-Handler wie stdio (Akteur aus dem Ausweis-Aufrufkontext).
       const runtimeErgebnis = await fuehreRuntimeAgentenAktion(args as Record<string, unknown>);
       if (runtimeErgebnis) return runtimeErgebnis;
@@ -4193,7 +4199,7 @@ async function handleToolCallKern(
       // Specialist-Calls werden via PG-Queue an den lokalen FileWatcher-Daemon
       // delegiert (wo Claude-CLI + Projekt-FS verfuegbar sind).
       // status + capabilities lesen direkt aus PG ohne Queue.
-      const { enqueueSpecialistJob, waitForSpecialistJob, getPool, getWrapperStatus, listWrapperStatus, postToInbox, EFFORT_STUFEN, pruefeEffort, waehleEffort, getModel, baueSpawnJobArgs, pruefeSpawnEffort, parseNamen: parseSpezNamen, waehleSpezialisten, kennzeichnung: spezKennzeichnung, ausblendHinweis, beschrifteZeile: beschrifteSpezZeile, veraltetSchwelleMs } = await import('@synapse/core');
+      const { enqueueSpecialistJob, waitForSpecialistJob, getPool, getWrapperStatus, listWrapperStatus, postToInbox, EFFORT_STUFEN, pruefeEffort, waehleEffort, getModel, parseNamen: parseSpezNamen, waehleSpezialisten, kennzeichnung: spezKennzeichnung, ausblendHinweis, beschrifteZeile: beschrifteSpezZeile, veraltetSchwelleMs } = await import('@synapse/core');
 
       // capabilities ist projekt-agnostisch — direkt aus PG ableiten.
       // projects-Tabelle = registrierte Daemons je hostname.
@@ -4440,18 +4446,10 @@ async function handleToolCallKern(
       }
 
       const actionStr = String(action ?? '');
-      const queueableActions = ['spawn', 'spawn_batch', 'stop', 'purge', 'update_skill'];
+      const queueableActions = ['stop', 'purge', 'update_skill'];
       const agentHost = args.hostname;
       if (agentHost !== undefined && typeof agentHost !== 'string') return { success: false, error: 'hostname_ungueltig' };
 
-      // P22-T82: ort 'container' -> Spawn im Runtime-Container ueber core (dieselbe Stelle wie stdio); ohne ort bzw. 'pc' unveraendert.
-      // P22-T183 B7a: API-Modell + Schalter api_agenten_lauf_intern EIN -> Lauf IM API-Prozess (core, derselbe Weg wie stdio); sonst Bestand.
-      if (actionStr === 'spawn' && agentHost === undefined) {
-        const { spawneAlsApiLauf } = await import('@synapse/core');
-        const a = args as Record<string, unknown>;
-        const apiLauf = await spawneAlsApiLauf({ ...a, project, agent_id: effectiveAgentId ?? a.agent_id } as Parameters<typeof spawneAlsApiLauf>[0]);
-        if (apiLauf) return apiLauf;
-      }
       // P22-T183 B7d: stop fuer einen Agenten mit API-Lauf -> Status gestoppt; ohne Lauf Bestand (Daemon).
       if (actionStr === 'stop' && agentHost === undefined) {
         const { stoppeAlsApiLauf } = await import('@synapse/core');
@@ -4459,76 +4457,15 @@ async function handleToolCallKern(
         const apiStop = await stoppeAlsApiLauf(project, a.name, effectiveAgentId ?? a.agent_id);
         if (apiStop) return apiStop;
       }
-      // P22-T334 K4 (Schalter spawn_ort_ableiten, Std AUS): ohne ort Ort aus dem Startort von Ziel bzw. Aufrufer ableiten; 'pc' ohne
-      // verbundenen PC-Daemon sofort abweisen statt 30 s expired; die Antwort nennt ort/ort_quelle. K6/K10: Fehlantworten mit Stand der
-      // Agentenverwaltung bzw. Beispielaufruf (eigene Schalter). AUS = Bestand.
-      let spawnOrtWahl: import('@synapse/core').SpawnOrtWahl | null = null;
-      if (actionStr === 'spawn' || actionStr === 'spawn_batch') {
-        const { leseSpawnOrt, spawneImContainer, spawneBatchImContainer, waehleSpawnOrt, pcDaemonAbweisung, mitSpawnOrt, ergaenzeFehlerHilfen } = await import('@synapse/core');
-        const roh = args as Record<string, unknown>;
-        let ort: string | null;
-        try { ort = leseSpawnOrt(roh.ort); } catch { return { success: false, error: 'ort_ungueltig', message: "ort: 'pc' (Standard) oder 'container'" }; }
-        if (ort === 'container' && agentHost !== undefined) return { success: false, error: 'zielhost_widerspruch' };
-        if (ort === null && agentHost === undefined) {
-          spawnOrtWahl = await waehleSpawnOrt({ project, action: actionStr, name: roh.name, model: roh.model, specialists: roh.specialists });
-          if (spawnOrtWahl?.ort === 'container') ort = 'container';
-          else if (spawnOrtWahl) {
-            const abweisung = await pcDaemonAbweisung(project, spawnOrtWahl, actionStr);
-            if (abweisung) return ergaenzeFehlerHilfen(abweisung, { tool: 'specialist', action: actionStr, project });
-          }
-        }
-        if (ort === 'container') {
-          const a: Record<string, unknown> = { ...roh, project, agent_id: effectiveAgentId ?? roh.agent_id };
-          const r = actionStr === 'spawn'
-            ? await spawneImContainer(a as unknown as Parameters<typeof spawneImContainer>[0])
-            : await spawneBatchImContainer(project, a.specialists, a.agent_id);
-          return ergaenzeFehlerHilfen(spawnOrtWahl ? await mitSpawnOrt(r, spawnOrtWahl) : r, { tool: 'specialist', action: actionStr, project });
-        }
-      }
-
-      // effort frueh pruefen: ein Tippfehler soll sofort mit den erlaubten Werten
-      // zurueckkommen, nicht erst nach dem Umweg ueber Queue und Daemon. Verbindlich
-      // bleibt die Pruefung im Daemon (spawnSpecialistTool).
-      // Kennt die Registry das Modell, wird die Stufe auch gegen SEINE effort_stufen geprueft.
-      // Gemeinsame Funktion (core specialist-spawn-args.ts), dieselbe wie in der Route POST /specialists/spawn.
-      const pruefeEffortFuer = (model: unknown, effort: unknown): Promise<void> => pruefeSpawnEffort(model, effort);
-      try {
-        const a = args as Record<string, unknown>;
-        if (actionStr === 'spawn') await pruefeEffortFuer(a.model, a.effort);
-        if (actionStr === 'spawn_batch') {
-          for (const s of objArray<{ model?: unknown; effort?: unknown }>(args, 'specialists') ?? []) {
-            await pruefeEffortFuer(s.model, s.effort);
-          }
-        }
-      } catch (err) {
-        return { success: false, error: 'invalid_effort', message: err instanceof Error ? err.message : String(err) };
-      }
       if (!queueableActions.includes(actionStr)) {
         return { success: false, error: `Unbekannte specialist action: "${actionStr}"` };
       }
 
-      // spawn/spawn_batch: Eingabe VOR dem Enqueue validieren und in die Form bringen, die der Daemon-Worker
-      // liest (snake_case, nie "undefined"). Wirkt ohne Daemon-Neustart. keep_alive-Standard auf dem
-      // REST/Web-KI-Weg: false (stdio: true) — heutiges Verhalten je Weg, Vereinheitlichung = User-Entscheidung.
-      let jobArgs = args as Record<string, unknown>;
-      if (actionStr === 'spawn' || actionStr === 'spawn_batch') {
-        const gebaut = baueSpawnJobArgs(actionStr, jobArgs, {
-          project,
-          projectPath: String(jobArgs.project_path ?? ''),
-          keepAliveStandard: false,
-        });
-        if (!gebaut.ok) {
-          // P22-T334 K10/K6: Beispielaufruf bzw. Stand der Agentenverwaltung (Schalter aufruf_hilfen / agentenverwaltung_stand, Std AUS).
-          const { ergaenzeFehlerHilfen } = await import('@synapse/core');
-          return ergaenzeFehlerHilfen({ success: false, error: 'invalid_spawn_args', message: gebaut.fehler }, { tool: 'specialist', action: actionStr, project });
-        }
-        jobArgs = gebaut.args;
-      }
       try {
         const { id, hostname } = await enqueueSpecialistJob({
           project,
-          action: actionStr as 'spawn' | 'spawn_batch' | 'stop' | 'purge' | 'update_skill',
-          args: jobArgs,
+          action: actionStr as 'stop' | 'purge' | 'update_skill',
+          args,
           hostname: agentHost,
         });
         const result = await waitForSpecialistJob(id, actionStr === 'stop' ? 135_000 : 60_000);
@@ -4540,9 +4477,7 @@ async function handleToolCallKern(
             error: result.error,
             message: result.message ?? 'Spezialist-Aktion fehlgeschlagen oder timeout. Pruefe ob FileWatcher-Daemon laeuft und das Projekt aktiv ist.',
           };
-        // P22-T334 K4: gewaehlter Ort (spawn_ort_ableiten) in der Antwort; ohne Wahl unveraendert.
-        const antwort = { ...fertig, ...(hostname ? { hostname } : {}) };
-        return spawnOrtWahl ? await (await import('@synapse/core')).mitSpawnOrt(antwort, spawnOrtWahl) : antwort;
+        return { ...fertig, ...(hostname ? { hostname } : {}) };
       } catch (err) {
         if (err instanceof DaemonZielhostFehler) return { success: false, error: err.code, message: err.message };
         return { success: false, error: 'queue_failure', message: String(err) };

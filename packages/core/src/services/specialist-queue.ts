@@ -27,6 +27,8 @@ import { accountsErzwungen } from './auth-account.js';
 export type SpecialistAction =
   | 'spawn'
   | 'spawn_batch'
+  | 'desktop_cli_pruefen'
+  | 'desktop_cli_installieren'
   | 'stop'
   | 'purge'
   | 'wake'
@@ -155,6 +157,11 @@ async function reiheSpecialistJobEin(args: {
   const steuerung = ['stop', 'rotate', 'wake', 'zustellen', 'update_skill', 'purge'].includes(args.action);
   const zielAgent = steuerung ? { identityId: targetIdentity,
     name: typeof jobArgs.name === 'string' ? jobArgs.name : undefined } : undefined;
+  const desktopCliAuftrag = args.action === 'desktop_cli_pruefen' || args.action === 'desktop_cli_installieren';
+  const desktopHost = args.hostname ?? jobArgs.target_hostname;
+  if (desktopCliAuftrag && (jobArgs.target_runtime !== undefined || typeof desktopHost !== 'string' || !desktopHost.trim())) {
+    throw new DaemonZielhostFehler('zielhost_widerspruch', 400);
+  }
   const ziel = jobArgs.target_runtime === undefined ? await daemonProjektZiel(args.project, {
     hostname: args.hostname === undefined ? jobArgs.target_hostname : args.hostname,
     actorIdentityId: aktuelleAgentIdentityId(args.project),
@@ -163,7 +170,7 @@ async function reiheSpecialistJobEin(args: {
   }) : null;
   if (ziel) {
     jobArgs = { ...jobArgs, project: args.project, project_path: ziel.path, target_hostname: ziel.hostname };
-  } else if (args.action === 'stop' && jobArgs.target_runtime === undefined) {
+  } else if (desktopCliAuftrag || (args.action === 'stop' && jobArgs.target_runtime === undefined)) {
     throw new DaemonZielhostFehler('projekt_nicht_auf_diesem_host', 409);
   }
   const zielAntwort = ziel ? { hostname: ziel.hostname } : {};

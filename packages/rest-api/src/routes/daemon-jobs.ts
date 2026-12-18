@@ -76,7 +76,7 @@ import {
   schliesseSpecialistJobFuerDaemon,
   wrapperReapKandidaten,
 } from '@synapse/core';
-import { ProjectRestoreService } from '@synapse/core';
+import { ProjectRestoreService, bindeCliSitzung, meldeCliSitzungen, pruefeAgentToken, type BezeugteCliSitzung } from '@synapse/core';
 import type { ShellJobCompletion, SpecialistJobCompletion } from '@synapse/core';
 // P9-T27 Welle 2
 import {
@@ -145,9 +145,9 @@ function istDaemonToken(row: AuthTokenRow): boolean {
   return row.kind === 'service' && (row.scope === 'daemon' || (typeof row.scope === 'string' && row.scope.startsWith('daemon:')));
 }
 
-type Pruefer = (request: FastifyRequest, reply: FastifyReply, host: unknown, daemonId: unknown) => Promise<{ host: string; daemonId: string; tokenHash?: string } | null>;
+type Pruefer = (request: FastifyRequest, reply: FastifyReply, host: unknown, daemonId: unknown) => Promise<DaemonPrincipal | null>;
 /** P22-T5: runtime gesetzt = Runtime-Daemon (Container); host = gebundener Container-Hostname wie beim PC. */
-type DaemonPrincipal = { host: string; daemonId: string; tokenHash?: string; runtime?: RuntimeDaemonBindung };
+type DaemonPrincipal = { host: string; daemonId: string; tokenHash?: string; accountId?: string | null; runtime?: RuntimeDaemonBindung };
 type PrueferMitRuntime = (request: FastifyRequest, reply: FastifyReply, host: unknown, daemonId: unknown) => Promise<DaemonPrincipal | null>;
 
 /**
@@ -194,7 +194,7 @@ function erstellePruefer(o: DaemonJobsRoutesOptionen, mitRuntime = false): Pruef
         reply.code(403).send({ success: false, error: 'host_verboten', message: 'host passt nicht zur Hostbindung dieses Daemon-Zugangs.' });
         return null;
       }
-      if (!istGueltigeDaemonId(daemonId, bindung.host)) {
+      if (typeof daemonId !== 'string' || !istGueltigeDaemonId(daemonId, bindung.host)) {
         reply.code(400).send({ success: false, error: 'daemon_id_ungueltig', message: 'daemon_id muss daemon-<host>-<pid> sein.' });
         return null;
       }
@@ -221,11 +221,11 @@ function erstellePruefer(o: DaemonJobsRoutesOptionen, mitRuntime = false): Pruef
       reply.code(403).send({ success: false, error: 'host_verboten', message: 'host passt nicht zur Hostbindung dieses Daemon-Zugangs.' });
       return null;
     }
-    if (!istGueltigeDaemonId(daemonId, eigen)) {
+    if (typeof daemonId !== 'string' || !istGueltigeDaemonId(daemonId, eigen)) {
       reply.code(400).send({ success: false, error: 'daemon_id_ungueltig', message: 'daemon_id muss daemon-<host>-<pid> sein.' });
       return null;
     }
-    return { host: eigen, daemonId, tokenHash: row.token_hash };
+    return { host: eigen, daemonId, tokenHash: row.token_hash, accountId: row.account_id };
   };
 }
 
@@ -255,6 +255,60 @@ export async function daemonJobsRoutes(fastify: FastifyInstance, optionen: Daemo
   const pruefeDaemonOderRuntime = erstellePruefer(optionen ?? {}, true);
   const runtimeGesperrt = (reply: FastifyReply) => reply.code(403).send({ success: false, error: 'runtime_daemon_route_gesperrt',
     message: 'Diese Daemon-Route ist fuer den Runtime-Daemon noch nicht freigegeben.' });
+
+  const cliSitzungsIdSchema = { type: 'string', pattern: '^[0-9a-f]{64}$' };
+  const cliUuidSchema = { type: 'string', pattern: '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' };
+  const cliDaemonSchema = { type: 'string', maxLength: 160 };
+
+  type CliMeldung = { Body: { daemon_id: string; sitzungen: BezeugteCliSitzung[] } };
+  type CliBindung = { Body: { daemon_id: string; sitzungs_id: string; bind_beleg: string; lauf_id: string } };
+
+  fastify.post<CliMeldung>('/api/daemon/cli-sitzungen', {
+    schema: { body: { type: 'object', additionalProperties: false, required: ['daemon_id', 'sitzungen'], properties: {
+      daemon_id: cliDaemonSchema,
+      sitzungen: { type: 'array', maxItems: 128, items: { type: 'object', additionalProperties: false,
+        required: ['sitzungs_id', 'pid', 'boot', 'prozess_start', 'bind_hash'], properties: {
+          sitzungs_id: cliSitzungsIdSchema, pid: { type: 'integer', minimum: 2, maximum: 2147483647 },
+          boot: cliUuidSchema, prozess_start: { type: 'string', pattern: '^[0-9]{1,20}$' }, bind_hash: cliSitzungsIdSchema,
+        },
+      } },
+    } } },
+  }, async (request: FastifyRequest<CliMeldung>, reply: FastifyReply) => {
+    const { daemon_id, sitzungen } = request.body;
+    const daemon = await pruefeDaemon(request, reply, undefined, daemon_id);
+    if (!daemon) return;
+    if (!daemon.accountId) return reply.code(403).send({ success: false, error: 'daemon_konto_fehlt' });
+    if (new Set(sitzungen.map((s: BezeugteCliSitzung) => s.sitzungs_id)).size !== sitzungen.length) {
+      return reply.code(400).send({ success: false, error: 'sitzungs_id_doppelt' });
+    }
+    const gemeldet = await meldeCliSitzungen({ accountId: daemon.accountId, host: daemon.host }, sitzungen);
+    return { success: true, gemeldet };
+  });
+
+  fastify.post<CliBindung>(
+    '/api/daemon/cli-sitzungen/binden', {
+      schema: { body: { type: 'object', additionalProperties: false,
+        required: ['daemon_id', 'sitzungs_id', 'bind_beleg', 'lauf_id'],
+        properties: { daemon_id: cliDaemonSchema, sitzungs_id: cliSitzungsIdSchema,
+          bind_beleg: cliSitzungsIdSchema, lauf_id: cliUuidSchema,
+        },
+      } },
+    }, async (request: FastifyRequest<CliBindung>, reply: FastifyReply) => {
+      reply.header('Cache-Control', 'no-store');
+      const { daemon_id, sitzungs_id, bind_beleg, lauf_id } = request.body;
+      const daemon = await pruefeDaemon(request, reply, undefined, daemon_id);
+      if (!daemon) return;
+      if (!daemon.accountId) return reply.code(403).send({ success: false, error: 'daemon_konto_fehlt' });
+      const ausweis = request.headers['x-synapse-agent-token'];
+      if (typeof ausweis !== 'string') return reply.code(401).send({ success: false, error: 'ausweis_fehlt' });
+      const anmeldung = await pruefeAgentToken(ausweis).catch(() => null);
+      if (!anmeldung || anmeldung.lauf_id !== lauf_id || !await lokalerProjektpfadFuerHost(anmeldung.project, daemon.host)) {
+        return reply.code(403).send({ success: false, error: 'laufbindung_verboten' });
+      }
+      const gebunden = await bindeCliSitzung({ accountId: daemon.accountId, host: daemon.host },
+        anmeldung.identitaet.id, lauf_id, sitzungs_id, bind_beleg);
+      return gebunden ? { success: true } : reply.code(409).send({ success: false, error: 'sitzung_nicht_bindbar' });
+    });
 
   // ── Shell ────────────────────────────────────────────────────────────────
   fastify.get<{ Querystring: { host?: string; daemon_id?: string; projekte?: string; frei?: string; warte?: string; teilprojekt_vertrag?: string } }>(

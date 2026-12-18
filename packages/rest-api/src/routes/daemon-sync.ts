@@ -23,7 +23,7 @@
 
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import {
-  pruefeAgentToken, importiereSitzungsEintraege, meldeModSitzung, leseModInboxVorpruefung, pruefeModInboxErledigt, MOD_INBOX_PRUEF_MAX,
+  pruefeAgentToken, importiereSitzungsEintraege, leseDesktopKontext, getPool, meldeModSitzung, leseModInboxVorpruefung, pruefeModInboxErledigt, MOD_INBOX_PRUEF_MAX,
   projekteDesHosts,
   loeseAgentZiel, leseAgentBezugModus, mitAgentAufrufKontext, type AgentZiel,
   istSyncPfad,
@@ -54,6 +54,7 @@ import {
   resetProjectParse,
   reparseProject,
 } from '@synapse/core';
+import { leseDesktopCliAngebote, entscheideDesktopCliAngebot, DESKTOP_ENTSCHEIDUNGEN } from '@synapse/core';
 import {cacheWaechterSchalter,meldeCacheWaechter,CacheWaechterFehler} from '@synapse/core';
 import type { WatcherEreignisEintrag, ExtractedDocument } from '@synapse/core';
 
@@ -63,7 +64,7 @@ export type DaemonPruefer = (
   reply: FastifyReply,
   host: unknown,
   daemonId: unknown,
-) => Promise<{ host: string; daemonId: string } | null>;
+) => Promise<{ host: string; daemonId: string; accountId?: string | null } | null>;
 
 const HOST_CACHE_MS = 10_000;
 const DOKUMENT_TYPEN = ['pdf', 'docx', 'doc', 'xlsx', 'xls'];
@@ -113,6 +114,29 @@ export async function daemonSyncRoutes(fastify: FastifyInstance, pruefeDaemon: D
     }
     return { ...d, project: body.project };
   }
+
+  fastify.get<{ Querystring:{ daemon_id?: string } }>('/api/daemon/desktop-cli/angebote', async (request, reply) => {
+    const d = await pruefeDaemon(request,reply,undefined,request.query.daemon_id);
+    if (!d) return;
+    reply.header('Cache-Control','no-store');
+    return { success:true, angebote:await leseDesktopCliAngebote(d) };
+  });
+
+  fastify.post<{ Body:Body }>('/api/daemon/desktop-cli/entscheidung', async (request, reply) => {
+    const b = request.body ?? {};
+    const d = await pruefeDaemon(request,reply,undefined,b.daemon_id);
+    if (!d) return;
+    const wahl = DESKTOP_ENTSCHEIDUNGEN.find(w => w === b.entscheidung);
+    const grund = typeof b.grund === 'string' ? b.grund.trim() : '';
+    if (typeof b.angebot_id !== 'string' || !/^[\da-f]{8}(-[\da-f]{4}){3}-[\da-f]{12}$/i.test(b.angebot_id)
+      || !wahl || grund.length < 10 || grund.length > 1000
+      || (wahl === 'lokal' && typeof b.kontext_aktiv !== 'boolean')
+      || (wahl !== 'lokal' && b.kontext_aktiv !== undefined)) {
+      return reply.code(400).send({ success:false, error:'desktop_entscheidung_ungueltig' });
+    }
+    const r = await entscheideDesktopCliAngebot(d,b.angebot_id,wahl,b.kontext_aktiv === true,grund);
+    return reply.code(r.success ? 200 : 409).send(r);
+  });
 
   function pfadOder400(reply: FastifyReply, p: unknown): p is string {
     if (istSyncPfad(p)) return true;
@@ -297,12 +321,27 @@ export async function daemonSyncRoutes(fastify: FastifyInstance, pruefeDaemon: D
     const d = await pruefeDaemon(request, reply, body.host, body.daemon_id);
     if (!d) return reply;
     const eintraege = Array.isArray(body.eintraege) ? body.eintraege : null;
-    if (!istText(body.ausweis, 200) || !eintraege || eintraege.length === 0 || eintraege.length > 500) {
+    const freigabe = body.aktion === 'freigabe';
+    if (!istText(body.ausweis, 200) || (freigabe ? body.eintraege !== undefined : (!eintraege || eintraege.length === 0 || eintraege.length > 500))) {
       return reply.code(400).send({ success: false, error: 'cli_verlauf_ungueltig' });
     }
-    let identityId: string;
-    try { identityId = (await pruefeAgentToken(body.ausweis)).identitaet.id; }
-    catch { return reply.code(403).send({ success: false, error: 'ausweis_ungueltig' }); }
+    const a = await pruefeAgentToken(body.ausweis).catch(() => null);
+    if (!a) return reply.code(403).send({ success: false, error: 'ausweis_ungueltig' });
+    const identityId = a.identitaet.id;
+    const kontext = await leseDesktopKontext(identityId);
+    if (kontext.verwaltet) {
+      const eigenesKonto = d.accountId
+        ? (await getPool().query('SELECT 1 FROM agent_identitaeten WHERE id=$1 AND account_id=$2',[identityId,d.accountId])).rows.length > 0
+        : false;
+      if (!eigenesKonto || !await liegtAufHost(a.project,d.host)) {
+        return reply.code(403).send({ success:false,error:'desktop_kontext_fremd' });
+      }
+    }
+    if (freigabe) {
+      reply.header('Cache-Control','no-store');
+      return { success:true, aktiv:kontext.aktiv, seit:kontext.seit };
+    }
+    if (!kontext.aktiv || !eintraege) return { success:true, aufgenommen:0, grund:'desktop_kontext_aus' };
     // P22-T135: herkunft cli -> Eingaben bekommen ihren Absender (User an der CLI bzw. Kopf der zugestellten Nachricht).
     const r = await importiereSitzungsEintraege(identityId, eintraege, { runtime: istText(body.runtime, 32) ? body.runtime : 'claude', herkunft: 'cli' });
     return { success: true, ...r };

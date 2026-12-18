@@ -1,6 +1,7 @@
 // P30-T13: Versandstatus und Reaper mit echten PG-Abfragen auf synapse_test:5433.
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
 import pg from 'pg';
 
 const url = new URL(process.env.DATABASE_URL || 'http://invalid');
@@ -32,7 +33,7 @@ try {
     CREATE TABLE specialist_channels (id int PRIMARY KEY, project text);
     CREATE TABLE specialist_channel_messages (id bigint PRIMARY KEY, channel_id int, content text, sender_identity_id text, created_at timestamptz);
     CREATE TABLE agent_identitaet_channel_mitglieder (channel_id int, identity_id text, joined_at timestamptz);
-    CREATE TABLE agent_zustellungen (identity_id text, weg text, message_id bigint, status text, letzter_grund text, job_id uuid);
+    CREATE TABLE agent_zustellungen (identity_id text, weg text, message_id bigint, status text, letzter_grund text, job_id text);
   `);
 
   await db.query(`
@@ -77,6 +78,11 @@ try {
   await db.query("UPDATE agent_zustellungen SET status='zugestellt',letzter_grund='daemon_nicht_mehr_aktiv: unklar' WHERE weg='chat'");
   assert.equal((await leseVersandZustellungen('test','chat',1))[0].zugestellt,false);
 
+  await db.query("UPDATE agent_zustellungen SET job_id='alter-job', status='pending', letzter_grund=NULL WHERE weg='chat'");
+  assert.deepEqual(await leseVersandZustellungen('test','chat',1,'absender'),[
+    {empfaenger:'agent-a',zugestellt:false,weg:'cc_send',grund:'ausstehend'},
+  ]);
+
   const verwaist = randomUUID(), lebend = randomUUID(), jung = randomUUID(), alt = randomUUID(), ohne = randomUUID(), ohnePid = randomUUID();
   await db.query(`INSERT INTO daemon_host_heartbeats VALUES ('anderes','cachyos-x64',22,now()),
     ('test','cachyos-x64',21,now()-interval '5 minutes'), ('anderes','alter-host',NULL,now())`);
@@ -98,7 +104,46 @@ try {
   const stati = new Map((await db.query('SELECT id,status FROM specialist_jobs')).rows.map(r=>[r.id,r.status]));
   assert.deepEqual([verwaist,lebend,jung,alt,ohne,ohnePid].map(id=>stati.get(id)),['failed','done','running','running','failed','running']);
 
-  console.log('P30-T13: Versand-Momentaufnahme, @Weckruf, Absendersicht und Reaper bestanden.');
+  await db.query(`
+    ALTER TABLE agent_identitaeten ADD COLUMN account_id uuid;
+    CREATE TABLE agent_identitaet_laeufe (id text PRIMARY KEY, identity_id text, status text);
+    CREATE TABLE agent_zustell_wasserstaende (identity_id text, weg text, bis_id bigint, PRIMARY KEY(identity_id,weg));
+  `);
+  const migration = new URL('../src/db/schema-sql/207_cli_sitzungen.sql', import.meta.url);
+  await db.query(await readFile(migration, 'utf8'));
+  const { bindeCliSitzung, leseGebundeneCliSitzungen, meldeCliSitzungen } =
+    await import('../dist/services/cli-sitzungsregister.js');
+  const accountId = randomUUID();
+  const host = {accountId, host:'test-host'};
+  const fremd = {accountId:randomUUID(), host:host.host};
+  const lauf = randomUUID(), neuerLauf = randomUUID();
+  const bindBeleg = randomBytes(32).toString('hex');
+  const sitzung = {
+    sitzungs_id: randomBytes(32).toString('hex'), pid: 4321, boot: randomUUID(), prozess_start: '12345',
+    bind_hash: createHash('sha256').update(bindBeleg).digest('hex'),
+  };
+  await db.query("UPDATE agent_identitaeten SET account_id=$1 WHERE id='a'",[accountId]);
+  await db.query("INSERT INTO agent_identitaet_laeufe VALUES ($1,'a','aktiv'),($2,'a','abgeloest')",[lauf,neuerLauf]);
+  assert.equal(await meldeCliSitzungen(host,[sitzung]),1);
+  assert.deepEqual(await leseGebundeneCliSitzungen('a'),[]);
+  assert.equal(await meldeCliSitzungen(fremd,[sitzung]),0);
+  assert.equal(await meldeCliSitzungen(host,[{...sitzung,pid:4322}]),0);
+  assert.equal(await bindeCliSitzung(fremd,'a',lauf,sitzung.sitzungs_id,bindBeleg),false);
+  assert.equal(await bindeCliSitzung({...host,host:'fremder-host'},'a',lauf,sitzung.sitzungs_id,bindBeleg),false);
+  assert.equal(await bindeCliSitzung(host,'a',lauf,sitzung.sitzungs_id,'0'.repeat(64)),false);
+  assert.equal(await bindeCliSitzung(host,'a',lauf,sitzung.sitzungs_id,bindBeleg),true);
+  assert.equal(await bindeCliSitzung(host,'a',lauf,sitzung.sitzungs_id,bindBeleg),true);
+  const [gebunden] = await leseGebundeneCliSitzungen('a');
+  const { bind_hash, ...generation } = sitzung;
+  assert.deepEqual(gebunden,{...generation,identity_id:'a',host:host.host,aktiv:true});
+  await db.query("UPDATE cli_sitzungen SET gueltig_bis=NOW()-interval '1 second'");
+  assert.equal((await leseGebundeneCliSitzungen('a'))[0].aktiv,false);
+  assert.equal(await bindeCliSitzung(host,'a',lauf,sitzung.sitzungs_id,bindBeleg),false);
+  await meldeCliSitzungen(host,[sitzung]);
+  await db.query("UPDATE agent_identitaet_laeufe SET status=CASE WHEN id=$1 THEN 'aktiv' ELSE 'abgeloest' END",[neuerLauf]);
+  assert.deepEqual(await leseGebundeneCliSitzungen('a'),[]);
+  assert.equal(await bindeCliSitzung(host,'a',neuerLauf,sitzung.sitzungs_id,bindBeleg),false);
+  console.log('P30-T13: Versandstatus, Reaper, Konto-/Hostbindung, Prozessgeneration und Register-TTL bestanden.');
 } finally {
   await db?.end();
   await admin.query('DROP SCHEMA IF EXISTS ' + schema + ' CASCADE');

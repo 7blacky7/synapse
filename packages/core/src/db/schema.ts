@@ -127,6 +127,9 @@ import { MODELL_ENDPUNKT_FREIGABEN_SCHEMA_SQL } from './modell-endpunkt-freigabe
 import { MODELL_ENDPUNKT_FREIGABEKETTE_SCHEMA_SQL } from './modell-endpunkt-freigabekette-schema.js';
 import { MODELL_ENDPUNKT_TRAY_SCHEMA_SQL } from './modell-endpunkt-tray-schema.js';
 import { ENV_GEHEIMNISSE_SCHEMA_SQL } from './env-geheimnisse-schema.js';
+import { CLI_SITZUNGEN_SCHEMA_SQL } from './cli-sitzungen-schema.js';
+import { AGENTEN_START_SCHEMA_SQL } from './agenten-start-schema.js';
+import { DESKTOP_CLI_START_SCHEMA_SQL } from './desktop-cli-start-schema.js';
 import { ASSET_INSPEKTIONS_SCHEMA_SQL } from './asset-inspektions-schema.js';
 import {ASSET_KONFLIKT_SCHEMA_SQL} from './asset-konflikt-schema.js';
 // P22-T237: Zustellung Share -> Projektordner (asset_host_checkpoints-Spalten, daemon_heartbeats.asset_sync_aktiv).
@@ -3295,7 +3298,60 @@ ${MODELL_ENDPUNKT_FREIGABEN_SCHEMA_SQL}
 -- P33-T6: Spiegel schema-sql/204 (nach 202). P33-T8: Spiegel 206. P34-T2: Spiegel 203 (nach auth_accounts).
 ${MODELL_ENDPUNKT_FREIGABEKETTE_SCHEMA_SQL}
 ${MODELL_ENDPUNKT_TRAY_SCHEMA_SQL}
+-- P30-T13: Vom kontogebundenen Host-Daemon bezeugte interaktive CLI-Sitzungen.
+CREATE TABLE IF NOT EXISTS cli_sitzungen (
+  sitzungs_id TEXT PRIMARY KEY CHECK (sitzungs_id ~ '^[0-9a-f]{64}$'),
+  account_id UUID NOT NULL,
+  host TEXT NOT NULL,
+  pid INTEGER NOT NULL CHECK (pid > 1),
+  boot UUID NOT NULL,
+  prozess_start TEXT NOT NULL,
+  bind_hash TEXT NOT NULL CHECK (bind_hash ~ '^[0-9a-f]{64}$'),
+  gueltig_bis TIMESTAMPTZ NOT NULL,
+  lauf_id TEXT UNIQUE REFERENCES agent_identitaet_laeufe(id) ON DELETE CASCADE
+);
+-- P30-T25: einmalig bestätigter Agentenstart mit Audit ohne Startprompt.
+CREATE TABLE IF NOT EXISTS agenten_start_bestaetigungen (
+  id UUID PRIMARY KEY,
+  projekt TEXT NOT NULL,
+  aufrufer TEXT NOT NULL,
+  agents JSONB,
+  gueltig_bis TIMESTAMPTZ NOT NULL,
+  bestaetigt_am TIMESTAMPTZ,
+  grund TEXT,
+  CHECK ((bestaetigt_am IS NULL) = (grund IS NULL))
+);
+CREATE INDEX IF NOT EXISTS idx_agenten_start_offen ON agenten_start_bestaetigungen(gueltig_bis) WHERE agents IS NOT NULL;
+ALTER TABLE agent_identitaeten ADD COLUMN IF NOT EXISTS agent_startart TEXT
+  CHECK (agent_startart IN ('desktop_cli','container_cli','api_agent'));
+-- P30-T26: Desktop-Entscheidung je Konto, Projekt und Rechner.
+CREATE TABLE IF NOT EXISTS desktop_cli_praeferenzen (
+  konto TEXT NOT NULL, projekt TEXT NOT NULL, hostname TEXT NOT NULL,
+  entscheidung TEXT NOT NULL CHECK (entscheidung IN ('lokal','plattform','spaeter')),
+  geaendert_am TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (konto,projekt,hostname)
+);
+
+CREATE TABLE IF NOT EXISTS desktop_cli_angebote (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  konto TEXT NOT NULL, projekt TEXT NOT NULL, hostname TEXT NOT NULL,
+  cli TEXT NOT NULL CHECK (cli IN ('claude','codex','agy','gemini')),
+  name TEXT NOT NULL, pruefung JSONB NOT NULL, erstellt_am TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  verbraucht_am TIMESTAMPTZ, entscheidung TEXT, grund TEXT, kontext_aktiv BOOLEAN NOT NULL DEFAULT FALSE
+);
+ALTER TABLE desktop_cli_angebote ADD COLUMN IF NOT EXISTS kontext_aktiv BOOLEAN NOT NULL DEFAULT FALSE;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_desktop_cli_angebote_offen
+  ON desktop_cli_angebote(konto,projekt,hostname,cli) WHERE verbraucht_am IS NULL;
+
+CREATE TABLE IF NOT EXISTS desktop_cli_kontext (
+  identity_id TEXT PRIMARY KEY REFERENCES agent_identitaeten(id) ON DELETE CASCADE,
+  aktiv BOOLEAN NOT NULL, seit TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
 ${ENV_GEHEIMNISSE_SCHEMA_SQL}
+-- t375: Spiegel schema-sql/207 (P30-T13), 208 (P30-T25), 209 (P30-T26).
+${CLI_SITZUNGEN_SCHEMA_SQL}
+${AGENTEN_START_SCHEMA_SQL}
+${DESKTOP_CLI_START_SCHEMA_SQL}
 ${TEILPROJEKT_FREIGABE_SCHEMA_SQL}
 ${AGENT_BEZUG_SCHEMA_SQL}
 ${AGENT_PROFIL_SCHEMA_SQL}

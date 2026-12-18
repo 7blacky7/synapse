@@ -2,13 +2,13 @@
  * Synapse API - Specialists & Channels Routes
  */
 
+import { createHash } from 'node:crypto';
 import { FastifyInstance, type FastifyRequest, type FastifyReply } from 'fastify';
 import {
   listWrapperStatus,
   waehleSpezialisten,
   kennzeichnung,
-  baueSpawnJobArgs, spawneImContainer, w1bFehlerStatus, leseSpawnOptionen, leseCliContainerAgy, ProfilVerwaltungFehler,
-  pruefeSpawnEffort,
+  fuehreAgentenStartAus, leseSpawnOptionen, leseCliContainerAgy, ProfilVerwaltungFehler, leseDesktopKontext, setzeDesktopKontext, aktuellerAccountZugang,
   enqueueSpecialistJob,
   DaemonZielhostFehler,
   waitForSpecialistJob,
@@ -179,118 +179,57 @@ export async function specialistRoutes(fastify: FastifyInstance): Promise<void> 
    * POST /api/projects/:name/specialists/spawn
    * Einen neuen Spezialisten spawnen
    */
-  fastify.post<{
-    Params: { name: string };
-    // snake_case wie das specialist-Tool; camelCase (allowedTools, keepAlive) als Alias
-    Body: {
-      name: string; model: string; expertise?: string; task?: string; channel?: string;
-      cwd?: string; allowed_tools?: string[]; allowedTools?: string[];
-      keep_alive?: boolean; keepAlive?: boolean; effort?: string; hostname?: string; ort?: 'pc' | 'container';
-    };
-  }>('/api/projects/:name/specialists/spawn', async (request, reply) => {
-    const project = request.params.name;
-    const body = (request.body ?? {}) as Record<string, unknown>;
-    const specName = body.name;
-    const cwd = typeof body.cwd === 'string' && body.cwd.trim() ? body.cwd.trim() : undefined;
-
-    if (!specName || !body.model) {
-      return reply.status(400).send({
-        success: false,
-        error: { message: 'name und model sind erforderlich (dazu expertise und task)' },
-      });
-    }
-
-    try {
-      // P29-T3: Der Zielort ist explizit. Fehlende Container-Freigaben führen nie zum PC.
-      if (body.ort !== undefined && body.ort !== 'pc' && body.ort !== 'container') {
-        return reply.code(400).send({success:false, error:'ort_ungueltig'});
+  fastify.post<{ Params: { name: string }; Body: Record<string, unknown> }>(
+    '/api/projects/:name/specialists/spawn', async (request, reply) => {
+      const project = request.params.name;
+      const body = request.body ?? {};
+      if (body.action !== undefined && body.action !== 'spawn' && body.action !== 'bestaetigen') {
+        return reply.code(400).send({ success:false, error:'aktion_ungueltig' });
       }
-      if (body.ort === 'container') {
-        if (body.hostname !== undefined || cwd) return reply.code(400).send({success:false, error:'zielhost_widerspruch'});
-        const wer = await profilAkteur(request, project);
-        // Keine Actor-, Runtime- oder Pfadfelder aus dem Request weiterreichen.
-        const lauf = () => spawneImContainer({
-          project, name: specName, model: body.model, expertise: body.expertise, task: body.task,
-          channel: body.channel, allowed_tools: body.allowed_tools ?? body.allowedTools,
-          keep_alive: body.keep_alive ?? body.keepAlive, effort: body.effort,
-        }, wer.akteur);
-        const ergebnis = wer.user ? await mitUserHerkunft('web-ui-chat', lauf) : await lauf();
-        if (ergebnis.success !== true) {
-          const code = typeof ergebnis.error === 'string' ? ergebnis.error : 'container_spawn_fehlgeschlagen';
-          return reply.code(w1bFehlerStatus(code)).send({success:false, error:code, message:code, ort:'container'});
-        }
-        return ergebnis;
-      }
-      // effort frueh pruefen (Tippfehler sofort mit den erlaubten Werten, nicht nach der Queue)
       try {
-        await pruefeSpawnEffort(body.model, body.effort);
-      } catch (err) {
-        return reply.status(400).send({
-          success: false,
-          error: 'invalid_effort',
-          message: err instanceof Error ? err.message : String(err),
-        });
+        const wer = await profilAkteur(request, project);
+        const authorization = request.headers.authorization;
+        const userSitzung = wer.user && authorization ? createHash('sha256').update(authorization).digest('hex') : undefined;
+        const lauf = () => fuehreAgentenStartAus({ ...body, project, action:body.action ?? 'spawn' }, { akteur:wer.akteur, userSitzung });
+        return wer.user ? await mitUserHerkunft('web-ui-chat', lauf) : await lauf();
+      } catch (error) {
+        if (error instanceof RouteFehler) return reply.code(error.status).send({ success:false, error:error.code });
+        return reply.code(500).send({ success:false, error:'agent_start_fehler' });
       }
+    },
+  );
 
-      // Projektpfad IMMER aus der DB (daemon-bekannter Host-Pfad); cwd ist nur das Arbeitsverzeichnis.
-      let projectPath: string | undefined;
-      {
-        const pgRes = await getPool().query<{ path: string }>(
-          `SELECT path FROM projects
-           WHERE name = $1 AND path NOT LIKE '/virtual/%'
-           ORDER BY last_access DESC NULLS LAST
-           LIMIT 1`,
-          [project],
-        );
-        if (pgRes.rows.length > 0) {
-          projectPath = pgRes.rows[0].path;
-        }
-      }
-
-      // Gemeinsame Funktion (core specialist-spawn-args.ts, dieselbe wie im specialist-Tool ueber REST):
-      // Worker-Form mit expertise/task/project/project_path/allowed_tools/channel/keep_alive, nie "undefined".
-      // keep_alive-Standard auf dem REST/Web-Weg: false (stdio: true) — Vereinheitlichung ist User-Entscheidung.
-      const gebaut = baueSpawnJobArgs('spawn', { ...body, cwd }, {
-        project,
-        projectPath: projectPath ?? '',
-        keepAliveStandard: false,
-      });
-      if (!gebaut.ok) {
-        return reply.status(400).send({
-          success: false,
-          error: 'invalid_spawn_args',
-          message: gebaut.fehler,
-        });
-      }
-
-      const { id, hostname } = await enqueueSpecialistJob({
-        project,
-        hostname: request.body?.hostname,
-        action: 'spawn',
-        args: gebaut.args,
-      });
-
-      const result = await waitForSpecialistJob(id, 60_000);
-      if (result.status === 'done') {
-        return { ...(result.result ?? { success: true, message: `Spezialist "${specName}" gestartet` }), ...(hostname ? { hostname } : {}) };
-      }
-
-      return reply.status(400).send({
-        success: false,
-        status: result.status,
-        error: result.error,
-        ...(hostname ? { hostname } : {}),
-        message: result.message ?? `Spawn für Spezialist "${specName}" fehlgeschlagen.`,
-      });
-    } catch (error) {
-      if (error instanceof RouteFehler) return reply.code(error.status).send({success:false, error:error.code});
-      if (error instanceof DaemonZielhostFehler) {
-        return reply.status(error.statusCode).send({ success: false, error: error.code, message: error.message });
-      }
-      return reply.status(500).send({
-        success: false,
-        error: { message: String(error) },
-      });
+  const desktopKontextPfad = '/api/projects/:name/specialists/:identityId/desktop-kontext';
+  type DesktopKontextRoute = { Params: { name:string; identityId:string }; Body: { aktiv?: unknown } };
+  const kontextAkteur = async (request: FastifyRequest<DesktopKontextRoute>) => {
+    const { name, identityId } = request.params;
+    const wer = await profilAkteur(request,name);
+    if (!wer.user) throw new RouteFehler('desktop_entscheidung_user',403);
+    const konto = aktuellerAccountZugang()?.accountId ?? null;
+    const r = await getPool().query("SELECT 1 FROM agent_identitaeten WHERE project=$1 AND id=$2 AND status='aktiv' AND ($3::uuid IS NULL OR account_id=$3)",
+      [name,identityId,konto]);
+    if (!r.rows[0]) throw new RouteFehler('identitaet_unbekannt',404);
+    return wer.akteur;
+  };
+  fastify.get<DesktopKontextRoute>(desktopKontextPfad, async (request: FastifyRequest<DesktopKontextRoute>, reply: FastifyReply) => {
+    try {
+      await kontextAkteur(request);
+      reply.header('Cache-Control','no-store');
+      return { success:true, ...await leseDesktopKontext(request.params.identityId) };
+    } catch (e) {
+      return reply.code(e instanceof RouteFehler ? e.status : 500).send({ success:false,error:e instanceof RouteFehler ? e.code : 'desktop_kontext_fehler' });
+    }
+  });
+  fastify.post<DesktopKontextRoute>(desktopKontextPfad, async (request: FastifyRequest<DesktopKontextRoute>, reply: FastifyReply) => {
+    try {
+      const akteur = await kontextAkteur(request);
+      const aktiv = request.body?.aktiv;
+      if (typeof aktiv !== 'boolean') return reply.code(400).send({ success:false,error:'desktop_kontext_ungueltig' });
+      if (aktiv) return reply.code(403).send({ success:false,error:'desktop_nur_im_tray_einrichten' });
+      await setzeDesktopKontext(request.params.name,request.params.identityId,false,akteur);
+      return { success:true, ...await leseDesktopKontext(request.params.identityId) };
+    } catch (e) {
+      return reply.code(e instanceof RouteFehler ? e.status : 500).send({ success:false,error:e instanceof RouteFehler ? e.code : 'desktop_kontext_fehler' });
     }
   });
 

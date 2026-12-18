@@ -10,6 +10,7 @@ import { countArtifacts, registerArtifactStream, unregisterArtifactStream } from
 import { agentApiRoutes, apiAuswahlAgentAkteur } from './agent-api.js';
 import { leseApiLaufWahl, leseWirksameApiLaufWahl, verwalterKoordinator, protokolliereRuntimeConfig } from '@synapse/core';
 import { beendeApiAuswahl, starteApiAuswahl } from '../services/api-agent-auswahl.js';
+import { bestaetigeLaufstart, laufstartAufrufer, LaufstartFehler, laufstartVorschau } from '../services/laufstart-bestaetigung.js';
 import { apiLaufMainTurn, type ApiMainTurnInfo } from '../services/agent-runtime/dauerhafter-main.js';
 import { userInboxRoutes } from './user-inbox.js';
 import { anbindungenRoutes } from './anbindungen.js';
@@ -1288,8 +1289,21 @@ export async function agentRuntimeRoutes(fastify: FastifyInstance): Promise<void
    * Wechsel jederzeit (User 88f80455 Punkt 3). Schalter hauptagent EIN + Identitaet: Auftrag runtime_wechsel bzw. modellwechsel
    * an die Identitaet (Ausweis bleibt, Ausfuehrung durch den Runtime-Daemon, P22-T6). Sonst Altweg: Zuweisung assigned_to_main.
    */
-  fastify.post<{ Body: { runtime?: unknown; modell?: unknown; effort?: unknown; grund?: unknown; hands_off?: unknown } }>('/api/main-agent/wechsel', async (request, reply) => {
-    const b = request.body ?? {};
+  fastify.post<{ Body: Record<string, unknown> }>('/api/main-agent/wechsel', async (request, reply) => {
+    const eingabe = request.body ?? {};
+    const bestaetigt = eingabe.action === 'bestaetigen';
+    let b = eingabe;
+    let wer: string;
+    try {
+      wer = laufstartAufrufer(request.headers.authorization,'main-cli');
+      if (bestaetigt) {
+        const d = await bestaetigeLaufstart(wer,eingabe);
+        b = { ...d.auftrag, grund:d.grund };
+      } else if (eingabe.startart !== 'container_cli') throw new LaufstartFehler('startart_erforderlich');
+    } catch (error) {
+      if (error instanceof LaufstartFehler) return reply.code(error.status).send({success:false,error:{code:error.code}});
+      return sendFachFehler(reply,error);
+    }
     let runtime = typeof b.runtime === 'string' ? b.runtime : '';
     let modell = typeof b.modell === 'string' && b.modell.trim() ? b.modell.trim() : null;
     // User 14.12.2026: Hauptagent mit Antigravity. runtime 'agy' (bzw. Modell agy/<id>) -> Transport des gemeinsamen CLI-Containers
@@ -1304,7 +1318,8 @@ export async function agentRuntimeRoutes(fastify: FastifyInstance): Promise<void
         runtime = await agyTransport(HAUPTAGENT_PROJEKT);
       } catch (error) { return sendFachFehler(reply, error); }
     }
-    if (!manager.listDrivers().some((d) => d.runtime === runtime)) {
+    if (bestaetigt && b.erwartete_runtime !== runtime) return reply.code(409).send({ success:false,error:{code:'startziel_geaendert'} });
+    if (runtimeArt(runtime) !== 'cli' || !manager.listDrivers().some((d) => d.runtime === runtime)) {
       return reply.status(400).send({ success: false, error: { code: 'runtime_unbekannt', message: 'runtime_unbekannt' } });
     }
     try {
@@ -1351,18 +1366,25 @@ export async function agentRuntimeRoutes(fastify: FastifyInstance): Promise<void
         } else if (cliEin && modell) {
           effort = (await leseEffortWahl().catch(() => ({} as Record<string, string>)))[modell] ?? null;
         }
+        if (!bestaetigt) return laufstartVorschau(wer,HAUPTAGENT_PROJEKT,
+          { runtime:b.runtime, erwartete_runtime:runtime, modell, effort:effort ?? undefined, hands_off:b.hands_off, api_beenden:b.api_beenden === true },
+          { startart:'container_cli', name:'Hauptagent', ort:runtime, modell, effort });
+        if (b.api_beenden === true) await beendeApiAuswahl(identitaet,String(b.grund),USER);
         const nurModell = !!modell && aktuell === runtime;
         const ergebnis = await legeRuntimeAuftragAn(USER, {
           art: nurModell ? 'modellwechsel' : 'runtime_wechsel',
           gewuenscht: nurModell ? { modell, ...(effort ? { effort } : {}) } : { runtime, ...(modell ? { modell } : {}), ...(effort ? { effort } : {}) },
           hands_off: b.hands_off, grund: b.grund,
         });
-        return { success: true, weg: 'auftrag', art: runtimeArt(runtime), ...ergebnis };
+        return { success: true, startart:'container_cli', weg: 'auftrag', art: runtimeArt(runtime), ...ergebnis };
       }
       if (modell) {
         return reply.status(400).send({ success: false, error: { code: 'modellwechsel_nur_identitaetsweg', message: 'Modellwechsel braucht den Schalter hauptagent und die Main-Identitaet' } });
       }
-      return { success: true, weg: 'zuweisung', art: runtimeArt(runtime), ...(await manager.assignMain(runtime as RuntimeName)) };
+      if (!bestaetigt) return laufstartVorschau(wer,HAUPTAGENT_PROJEKT,
+        { runtime:b.runtime, erwartete_runtime:runtime, modell:null },
+        { startart:'container_cli', name:'Hauptagent', ort:runtime, modell:null, effort:null });
+      return { success: true, startart:'container_cli', weg: 'zuweisung', art: runtimeArt(runtime), ...(await manager.assignMain(runtime as RuntimeName)) };
     } catch (error) { return sendFachFehler(reply, error); }
   });
   /**

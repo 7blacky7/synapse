@@ -85,7 +85,8 @@ try {
     'P22-T382 A sieben Schalter sind Ausnahme mit Grund (nur ausdruecklich)', T382_AUSNAHMEN.map(k));
   // P22-T382 Schritt 1+2: Positivliste. VORHER = wirksamer Katalogstand live t341 vom 14.12.2026 (thought f6a21ba5, 195 Eintraege, Koordinator) ohne die sieben aus Plan 39050.
   // Der Katalog 'Standard EIN in aktiven Projekten' muss GENAU diese Menge sein (keine Verhaltensaenderung); ein neuer Schalter ohne Eintrag ist AUS.
-  const T382_VORHER_EIN = ['team_ausweis_zeigen', 'agentennetzwerk', 'netzwerk_datengrundlage', 'profilverwaltung', 'typkatalog', 'task_bindung', 'agenten_ausweis', 'mehrprojekt',
+  // User 18.12.2026 (thought 8eb2554f): persona ist bewusst neu Standard EIN.
+  const T382_VORHER_EIN = ['team_ausweis_zeigen', 'agentennetzwerk', 'netzwerk_datengrundlage', 'profilverwaltung', 'typkatalog', 'task_bindung', 'agenten_ausweis', 'mehrprojekt', 'persona',
     'hex_lesen', 'hex_adressen', 'hex_formate', 'hex_entschluesseln', 'tool_beschreibungen_kurz', 'fall_skill_hinweis', 'tool_antworten_schlank', 'claude_tool_regeln',
     'fall_skill_faelle', 'shell_fremde_ergebnisse', 'verbrauch', 'runtime_ueberwachung', 'user_inbox', 'zeilen_anmerkungen', 'hauptagent_cli_modelle', 'runtime_status_stabil',
     'verlauf_token_zaehlung', 'verlauf_alle_richtungen', 'main_korridor', 'verlauf_uebergabe', 'main_warteschlange', 'agenten_entfernung', 'spezialisten_container',

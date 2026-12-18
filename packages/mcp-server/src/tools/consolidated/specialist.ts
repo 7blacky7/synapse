@@ -12,9 +12,9 @@
  */
 
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
-import { ConsolidatedTool, reqStr, str, bool, strArray, objArray } from './types.js';
+import { ConsolidatedTool, reqStr, str, bool, strArray } from './types.js';
+import { AGENT_START_PROPERTIES, fuehreAgentenStartAus, istAgentStartAktion } from '@synapse/core';
 import {
-  spawnSpecialistTool,
   stopSpecialistTool,
   purgeSpecialistTool,
   specialistStatusTool,
@@ -36,7 +36,7 @@ export const specialistTool: ConsolidatedTool = {
       properties: {
         action: {
           type: 'string',
-          enum: ['spawn', 'spawn_batch', 'stop', 'purge', 'status', 'wake', 'update_skill', 'capabilities', 'heartbeat', 'selbst', ...RUNTIME_TOOL_AKTIONEN],
+          enum: ['spawn', 'spawn_batch', 'bestaetigen', 'stop', 'purge', 'status', 'wake', 'update_skill', 'capabilities', 'heartbeat', 'selbst', ...RUNTIME_TOOL_AKTIONEN],
           description: 'Die auszuführende Aktion. selbst = Selbstauskunft eines Spezialisten (agent_id Pflicht, project optional): Modell, Effort, Kontext, Tokens, Schwellen, Cutoff — nur aus DB/Registry, nichts geschaetzt. spawn_batch = mehrere Spezialisten in einem Call starten (specialists-Array). purge = Stop + komplette Entfernung (FS-Verzeichnis, status.json, Channel-Memberships, Chat-Session). Auto-Respawn unmoeglich danach.',
         },
 
@@ -108,6 +108,7 @@ export const specialistTool: ConsolidatedTool = {
         // P22-T116 runtime_* (Schalter runtime_agenten_uebersicht lesend, runtime_agenten_steuerung aendernd; nur Main/Koordinator/User)
         hostname: { type: 'string', description: 'Optionaler gebundener PC für Spezialisten-Aufträge' },
         ...RUNTIME_TOOL_PROPERTIES,
+        ...AGENT_START_PROPERTIES,
         // status parameters
         // name, project_path: siehe oben
         alle: {
@@ -179,26 +180,17 @@ export const specialistTool: ConsolidatedTool = {
 
   handler: async (args: Record<string, unknown>) => {
     const action = reqStr(args, 'action');
+    if (istAgentStartAktion(action)) return fuehreAgentenStartAus(args, { keepAliveStandard: true });
     if (args.hostname !== undefined) {
       if (typeof args.hostname !== 'string') return { success: false, error: 'hostname_ungueltig' };
       if (args.ort === 'container') return { success: false, error: 'zielhost_widerspruch' };
-      if (action !== 'spawn' && action !== 'spawn_batch' && action !== 'stop' && action !== 'purge' && action !== 'update_skill') {
+      if (action !== 'stop' && action !== 'purge' && action !== 'update_skill') {
         return { success: false, error: 'hostname_fuer_aktion_ungueltig' };
       }
       const core = await import('@synapse/core');
       const project = reqStr(args, 'project');
       try {
-        let jobArgs = args;
-        if (action === 'spawn' || action === 'spawn_batch') {
-          const gebaut = core.baueSpawnJobArgs(action, args, {
-            project,
-            projectPath: str(args, 'project_path') ?? '',
-            keepAliveStandard: true,
-          });
-          if (!gebaut.ok) return { success: false, error: 'invalid_spawn_args', message: gebaut.fehler };
-          jobArgs = gebaut.args;
-        }
-        const { id, hostname } = await core.enqueueSpecialistJob({ project, action, args: jobArgs, hostname: args.hostname });
+        const { id, hostname } = await core.enqueueSpecialistJob({ project, action, args, hostname: args.hostname });
         const lauf = await core.waitForSpecialistJob(id, action === 'stop' ? 135_000 : 60_000);
         return lauf.status === 'done'
           ? { ...(lauf.result ?? { success: true }), hostname }
@@ -227,118 +219,13 @@ export const specialistTool: ConsolidatedTool = {
     const identityResult = await fuehreSpecialistIdentitaetsAktion(args);
     if (identityResult) return identityResult;
 
-    // P22-T183 B7a/d: API-Modell bzw. Agent mit API-Lauf + Schalter api_agenten_lauf_intern EIN -> Lauf IM API-Prozess (derselbe Weg
-    // wie REST); sonst Bestand.
-    if ((action === 'spawn' || action === 'stop') && typeof args.project === 'string' && args.project.trim()) {
-      const { spawneAlsApiLauf, stoppeAlsApiLauf } = await import('@synapse/core');
-      const r = action === 'spawn'
-        ? await spawneAlsApiLauf({ ...args, project: args.project.trim() } as Parameters<typeof spawneAlsApiLauf>[0])
-        : await stoppeAlsApiLauf(args.project.trim(), args.name, args.agent_id);
+    if (action === 'stop' && typeof args.project === 'string' && args.project.trim()) {
+      const { stoppeAlsApiLauf } = await import('@synapse/core');
+      const r = await stoppeAlsApiLauf(args.project.trim(), args.name, args.agent_id);
       if (r) return r;
     }
 
-    // P22-T82: ort 'container' -> Spawn im Runtime-Container ueber core (derselbe Weg wie REST); ohne ort bzw. 'pc' unveraendert.
-    if (action === 'spawn' || action === 'spawn_batch') {
-      const { leseSpawnOrt, spawneImContainer, spawneBatchImContainer, waehleSpawnOrt, mitSpawnOrt, ergaenzeFehlerHilfen } = await import('@synapse/core');
-      let ort: string | null;
-      try { ort = leseSpawnOrt(args.ort); } catch { return { success: false, error: 'ort_ungueltig', message: "ort: 'pc' (Standard) oder 'container'" }; }
-      // P22-T334 K4 (Schalter spawn_ort_ableiten, Std AUS): ohne ort Ort ableiten (Ziel- bzw. Aufrufer-Startort). Der stdio-Weg laeuft
-      // am PC selbst: 'pc' braucht hier keine Daemon-Pruefung und bleibt Bestand.
-      const wahl = ort === null && typeof args.project === 'string' && args.project.trim()
-        ? await waehleSpawnOrt({ project: args.project.trim(), action, name: args.name, model: args.model, specialists: args.specialists })
-        : null;
-      if (wahl?.ort === 'container') ort = 'container';
-      if (ort === 'container') {
-        const project = reqStr(args, 'project');
-        const r = action === 'spawn'
-          ? await spawneImContainer({ ...args, project } as Parameters<typeof spawneImContainer>[0])
-          : await spawneBatchImContainer(project, args.specialists, args.agent_id);
-        return ergaenzeFehlerHilfen(wahl ? await mitSpawnOrt(r, wahl) : r, { tool: 'specialist', action, project });
-      }
-    }
-
     switch (action) {
-      case 'spawn': {
-        const name = reqStr(args, 'name');
-        // model ist jetzt Alias-String (claude+gemini+future). Validierung +
-        // env-Check passiert in spawnSpecialistTool via resolveModel.
-        const model = reqStr(args, 'model') as Parameters<typeof spawnSpecialistTool>[1];
-        const expertise = reqStr(args, 'expertise');
-        const task = reqStr(args, 'task');
-        const project = reqStr(args, 'project');
-        const projectPath = reqStr(args, 'project_path');
-        const cwd = str(args, 'cwd');
-        const channel = str(args, 'channel');
-        const allowedTools = strArray(args, 'allowed_tools');
-        const keepAlive = bool(args, 'keep_alive') ?? true;
-        const effort = str(args, 'effort');
-
-        return await spawnSpecialistTool(
-          name,
-          model,
-          expertise,
-          task,
-          project,
-          projectPath,
-          cwd,
-          channel,
-          allowedTools,
-          keepAlive,
-          effort,
-        );
-      }
-
-      case 'spawn_batch': {
-        const project = reqStr(args, 'project');
-        const projectPath = reqStr(args, 'project_path');
-        const specs = objArray<{
-          name: string;
-          model: string;
-          expertise: string;
-          task: string;
-          channel?: string;
-          allowed_tools?: string[];
-          keep_alive?: boolean;
-          cwd?: string;
-          effort?: string;
-        }>(args, 'specialists');
-        if (!specs || specs.length === 0) {
-          return { success: false, count: 0, results: [], message: 'specialists (Array) ist erforderlich' };
-        }
-        if (specs.length > 10) {
-          return { success: false, count: 0, results: [], message: `Batch-Limit: Max 10 Spezialisten, ${specs.length} angegeben` };
-        }
-        // Sequenziell spawnen — canSpawn-Check, FS-Setup und Socket-Wait machen Parallel-Spawn brueckig
-        const results: Array<Record<string, unknown>> = [];
-        const errors: string[] = [];
-        for (const s of specs) {
-          try {
-            const r = await spawnSpecialistTool(
-              String(s.name),
-              String(s.model),
-              String(s.expertise),
-              String(s.task),
-              project,
-              projectPath,
-              s.cwd ? String(s.cwd) : undefined,
-              s.channel ? String(s.channel) : undefined,
-              Array.isArray(s.allowed_tools) ? s.allowed_tools.map(String) : undefined,
-              typeof s.keep_alive === 'boolean' ? s.keep_alive : true,
-              s.effort != null ? String(s.effort) : undefined,
-            );
-            results.push(r as Record<string, unknown>);
-          } catch (err) {
-            errors.push(`${s.name}: ${err}`);
-          }
-        }
-        return {
-          success: errors.length === 0,
-          count: results.length,
-          results,
-          errors: errors.length > 0 ? errors : undefined,
-          message: `${results.length}/${specs.length} Spezialisten gestartet`,
-        };
-      }
 
       case 'stop': {
         // Array-Support: Mehrere Spezialisten stoppen

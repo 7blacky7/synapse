@@ -1,13 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { apiFetch } from '../api/auth';
+import { laufstartMitBestaetigung } from '../api/laufstart';
 import { getMainAgentModelle, wechsleAgentModellUi, type MainAgentModelle, type MainAgentModellRuntime } from '../api/agent-runtime';
 import { useCliModelle } from './CliModellAuswahl';
 import { useLaufHerkunft } from './LaufHerkunftMarke';
 import { findeLaufHerkunft } from './lauf-herkunft-logik';
 import { oeffneAusweisVerwaltung } from '../ausweis-deeplink';
 import {
-  API_BASIS, API_GRUPPEN, AUTO_AUFTRAG, AUTO_GRUND, anbieterName, externerLauf, fehlerText, kurzGrund, modellwechselFehler, uebernahmeFrage, laufZeile, neuerStartSchluessel, preisEtikett, preisTitel, sperrCode, cliGesperrt, apiModelleSichtbar, apiMenueHinweis, type AnbindungKurz,
+  API_BASIS, API_GRUPPEN, AUTO_AUFTRAG, AUTO_GRUND, anbieterName, externerLauf, fehlerText, kurzGrund, modellwechselFehler, uebernahmeFrage, laufZeile, preisEtikett, preisTitel, sperrCode, cliGesperrt, apiModelleSichtbar, apiMenueHinweis, type AnbindungKurz,
   type ApiAuswahlStand, type ApiLauf, type ApiModell,
 } from './api-laufwahl-logik';
 import '../hauptagent-modell-chip.css';
@@ -112,7 +113,6 @@ export function HauptagentModellChip({ kompakt = true, status: anzeige, identity
   const wurzel = useRef<HTMLDivElement>(null);
   const menueRef = useRef<HTMLDivElement>(null);
   const generation = useRef(0);
-  const startSchluessel = useRef(neuerStartSchluessel());
   // P22-T281: CLI-Kataloge und Lauf-Herkunft nur fuer andere Identitaeten (der Hauptagent hat GET /api/main-agent/modelle).
   const claudeKatalog = useCliModelle(istMain ? null : 'claude');
   const codexKatalog = useCliModelle(istMain ? null : 'codex');
@@ -238,9 +238,9 @@ export function HauptagentModellChip({ kompakt = true, status: anzeige, identity
       // P22-T326 Fix 2: Nur der Main beendet den API-Lauf bzw. die gescheiterte Wahl hier selbst. Andere Identitaeten: der Modellwechsel-
       // Endpunkt beendet sie (api_lauf_beenden), erst nachdem Rezept, Schalter und Modell serverseitig geprueft sind.
       const apiBeenden = !!(apiAktuell || wahlFehler);
-      if (apiBeenden && istMain) await anfrage(API_BASIS + '/cli', { identity_id: identityId, grund: AUTO_GRUND });
-      if (istMain) await anfrage('/api/main-agent/wechsel', { runtime, modell, ...(effort ? { effort } : {}), grund: 'Modellwahl im Hauptagent-Chat' });
-      else {
+      if (istMain) {
+        if (!await laufstartMitBestaetigung('/api/main-agent/wechsel', { startart:'container_cli', runtime, modell, effort, api_beenden:apiBeenden })) return;
+      } else {
         // P22-T326 F4: externer Lauf -> Rueckfrage, danach mit uebernahme_bestaetigt; fachlicher Fehler (auch Rueckfall) als Meldung.
         let r = await wechsleAgentModellUi(identityId, runtime as 'claude' | 'codex' | 'agy', modell, AUTO_GRUND, false, apiBeenden);
         const ext = externerLauf(r);
@@ -263,9 +263,7 @@ export function HauptagentModellChip({ kompakt = true, status: anzeige, identity
   const starteApi = async (m: ApiModell) => {
     setBusy(true);
     try {
-      await anfrage(API_BASIS + '/starten', { identity_id: identityId, modell: m.alias, auftrag: AUTO_AUFTRAG, grund: AUTO_GRUND,
-        kosten_bestaetigt: true, wechsel_bestaetigt: true, idempotenz_schluessel: startSchluessel.current });
-      startSchluessel.current = neuerStartSchluessel();
+      if (!await laufstartMitBestaetigung(API_BASIS + '/starten', { startart:'api_agent', identity_id:identityId, modell:m.alias, auftrag:AUTO_AUFTRAG })) return;
       fertig('Wechsel zu API · ' + anbieterName(m.anbieter) + ' · ' + m.alias + ' beauftragt.');
       await laden();
     } catch (reason) {

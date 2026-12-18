@@ -119,8 +119,20 @@ try{
    await app.register(async f=>agentApiRoutes(f,async()=>USER));
    const get=await app.inject({method:'GET',url:'/api/main-agent/api/laeufe/auswahl?identity_id='+id});
    check(get.statusCode===200&&get.json().identity.identity_id===id,'GET Auswahl REST bindet Zielidentitaet');
-   const post=await app.inject({method:'POST',url:'/api/main-agent/api/laeufe/starten',payload:{...anfrage,identity_id:main.identity_id,idempotenz_schluessel:randomUUID(),kosten_bestaetigt:false}});
-   check(post.json().error.code==='kostenbestaetigung_fehlt','POST Start REST ohne Kostenauftrag verweigert');
+   await pool.query(await readFile(new URL('../../core/src/db/schema-sql/208_agenten_start.sql',import.meta.url),'utf8'));
+   const post=(payload,token='fixture-main-bearer')=>app.inject({method:'POST',url:'/api/main-agent/api/laeufe/starten',
+     headers:{authorization:'Bearer '+token},payload});
+   const vor={identity_id:main.identity_id,modell:anfrage.modell,auftrag:anfrage.auftrag};
+   const ohneArt=await post(vor);
+   check(ohneArt.json().error.code==='startart_erforderlich','REST Start ohne Startart verweigert',ohneArt.json());
+   const vorschau=await post({...vor,startart:'api_agent'});
+   const idVorschau=vorschau.json().bestaetigung_id;
+   check(vorschau.statusCode===200&&vorschau.json().gestartet===false&&!!idVorschau,'REST Start liefert nur Vorschau',vorschau.json());
+   const bestaetigung={action:'bestaetigen',id:idVorschau,grund:'P30-T25 geprüfter API-Wechsel'};
+   check((await post({...bestaetigung,modell:'fremd'})).json().error.code==='bestaetigung_enthaelt_startdaten','Bestätigung kann Ziel nicht ändern');
+   check((await post(bestaetigung,'fremder-fixture-bearer')).statusCode===409,'Fremde Bestätigung wird verweigert');
+   await pool.query("UPDATE agenten_start_bestaetigungen SET gueltig_bis=NOW()-interval '1 second' WHERE id=$1",[idVorschau]);
+   check((await post(bestaetigung)).statusCode===409,'Abgelaufene Bestätigung wird verweigert');
  }finally{await app.close();}
  // Main-Session -> echter REST-SSE-Vertrag -> existierender apiLaufMainTurn, ohne CLI-Anmeldung/Container.
  process.env.SYNAPSE_AUTH_DISABLED='1';process.env.DOCKER_SOCKET='/nicht/vorhanden/docker.sock';
@@ -145,7 +157,7 @@ try{
  // Freigabe und Budget stehen in api-laufwahl-logik.ts. Geprueft bleibt: ausdruecklicher Kostenknopf und Weg zur Einstellung.
  const komponente=f=>readFile(new URL('../../web-ui/src/components/'+f,import.meta.url),'utf8');
  const chip=await komponente('HauptagentModellChip.tsx'),logik=await komponente('api-laufwahl-logik.ts');
- check(chip.includes('kostenpflichtig starten')&&chip.includes('kosten_bestaetigt: true')&&logik.includes('Einstellungen › API-Agenten')&&logik.includes('api_freigabe_fehlt'),'UI explizite Kostenwahl und Budget-Hinweis');
+ check(chip.includes('kostenpflichtig starten')&&chip.includes("laufstartMitBestaetigung(API_BASIS + '/starten', { startart:'api_agent'")&&logik.includes('Einstellungen › API-Agenten')&&logik.includes('api_freigabe_fehlt'),'UI explizite Kostenwahl und Budget-Hinweis');
  console.log('P22-T202 '+checks+' Prüfungen grün; network='+netz);
  if(process.argv.includes('--browser')){manager.shutdown();const {pruefeLaufwahlBrowser}=await import('./api-agent-auswahl-browser-helfer.mjs');await pruefeLaufwahlBrowser({C,pool,W,K,P,fetcher:echtesFetch});}
 }finally{

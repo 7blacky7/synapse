@@ -35,7 +35,8 @@
  *   workspace", wird daraus der Fehlercode api_workspace_fehlt mit Hinweis, wo die ID hingehoert.
  */
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
-import { apiAuswahlStand, starteApiAuswahl, beendeApiAuswahl } from '../services/api-agent-auswahl.js';
+import { apiAuswahlStand, starteApiAuswahl, pruefeApiLaufstart, beendeApiAuswahl } from '../services/api-agent-auswahl.js';
+import { bestaetigeLaufstart, laufstartAufrufer, LaufstartFehler, laufstartVorschau } from '../services/laufstart-bestaetigung.js';
 import { ausweisProjekt, type SteuerAkteur } from '@synapse/core';
 /** P22-T202: authentifizierter Ausweis, Fachfunktion prueft Verwaltungsrecht. */
 export async function apiAuswahlAgentAkteur(request: FastifyRequest): Promise<SteuerAkteur | null> {
@@ -176,9 +177,23 @@ export async function agentApiRoutes(fastify: FastifyInstance, verwaltungsAkteur
     try { return { success:true,...await apiAuswahlStand(request.query?.identity_id ?? 'main',await verwaltungsAkteur(request)) }; }
     catch(error) { return sendeFehler(reply,error); }
   });
-  fastify.post<{ Body: Parameters<typeof starteApiAuswahl>[0] }>('/api/main-agent/api/laeufe/starten',async(request,reply)=>{
-    try { return { success:true,...await starteApiAuswahl(request.body ?? {},await verwaltungsAkteur(request)) }; }
-    catch(error) { return sendeFehler(reply,error); }
+  fastify.post<{ Body: Record<string, unknown> }>('/api/main-agent/api/laeufe/starten',async(request,reply)=>{
+    try {
+      const body = request.body ?? {};
+      const akteur = await verwaltungsAkteur(request);
+      const wer = laufstartAufrufer(request.headers.authorization,'api-laufwahl',akteur?.art === 'identity' ? akteur.identity_id : undefined);
+      if (body.action !== 'bestaetigen') {
+        if (body.startart !== 'api_agent') throw new LaufstartFehler('startart_erforderlich');
+        const p = await pruefeApiLaufstart(body,akteur);
+        return laufstartVorschau(wer,p.projekt,p.auftrag,p.vorschau);
+      }
+      const b = await bestaetigeLaufstart(wer,body);
+      return { success:true,startart:'api_agent',...await starteApiAuswahl({ ...b.auftrag, grund:b.grund,
+        kosten_bestaetigt:true, wechsel_bestaetigt:true, idempotenz_schluessel:b.id },akteur) };
+    } catch(error) {
+      if (error instanceof LaufstartFehler) return reply.code(error.status).send({ success:false,error:{code:error.code} });
+      return sendeFehler(reply,error);
+    }
   });
   fastify.post<{ Body: { identity_id?: string; grund?: string } }>('/api/main-agent/api/laeufe/cli',async(request,reply)=>{
     try { return { success:true,...await beendeApiAuswahl(request.body?.identity_id ?? 'main',request.body?.grund ?? '',await verwaltungsAkteur(request)) }; }

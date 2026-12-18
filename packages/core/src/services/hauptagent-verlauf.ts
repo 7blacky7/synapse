@@ -27,6 +27,7 @@
  */
 import type { QueryConfig } from 'pg';
 import { getPool } from '../db/client.js';
+import { leseDesktopKontext, zeitSeitKontextfreigabe } from './desktop-start-vorbereitung.js';
 import { leseProfilProduktSchalter, setzeProfilProduktSchalter } from './agent-profil-schalter.js';
 import { ProfilVerwaltungFehler, pflichtText } from './agent-profil-verwalter.js';
 import { hauptagentIdentitaetsId } from './hauptagent-dienst.js';
@@ -865,12 +866,15 @@ export async function importiereSitzungsEintraege(identity_id: string | null, ei
     // P22-T202: der erste API-Auftrag hat noch keinen SSE-Spiegel; normale Main-Verlauf-Freigabe reicht.
     return { aufgenommen: 0, uebersprungen: 0, grund: 'funktion_aus' };
   }
+  const desktop = o.herkunft === 'api' ? null : await leseDesktopKontext(identity_id);
+  if (desktop?.aktiv === false) return { aufgenommen: 0, uebersprungen: eintraege.length, grund: 'desktop_kontext_aus' };
   const lauf = await aktuellerMainLauf(identity_id);
   const zaehlen = (await leseTokenZaehlSchalter()).aktiv;
   let aufgenommen = 0;
   let uebersprungen = 0;
   for (const roh of eintraege) {
     const e = (roh ?? {}) as Partial<SitzungsEintragEingabe>;
+    if (desktop && !zeitSeitKontextfreigabe(e.zeit,desktop.seit)) { uebersprungen += 1; continue; }
     if (typeof e.ref !== 'string' || !e.ref || !e.art || !(e.art in SITZUNGS_ABBILD)) { uebersprungen += 1; continue; }
     // P22-T286: gemessene Werte des Anbieters (API-Lauf) gehen der eigenen Schaetzung vor.
     const abbild = SITZUNGS_ABBILD[e.art];
@@ -894,7 +898,8 @@ export async function importiereSitzungsEintraege(identity_id: string | null, ei
     const r = await getPool().query(
       `INSERT INTO hauptagent_verlauf (identity_id, rolle, richtung, weg, absender, quelle_ref, status, text, meta, tokens, zaehlt, lauf_id,
          runtime, modell, hauptagent_weg, erstellt_am)
-       VALUES ($1,$2,$3,$4,$5::jsonb,$6,'fertig',$7,$8::jsonb,$9::jsonb,$10,$11,$12,$13,$15,COALESCE($14::timestamptz, NOW()))
+       SELECT $1,$2,$3,$4,$5::jsonb,$6,'fertig',$7,$8::jsonb,$9::jsonb,$10,$11,$12,$13,$15,COALESCE($14::timestamptz, NOW())
+       ${desktop?.verwaltet ? 'WHERE EXISTS (SELECT 1 FROM desktop_cli_kontext WHERE identity_id=$1 AND aktiv AND seit<=$14::timestamptz)' : ''}
        ON CONFLICT (identity_id, quelle_ref) DO NOTHING`,
       [identity_id, abbild.rolle, abbild.richtung, abbild.weg,
         e.art === 'werkzeug_ergebnis' ? JSON.stringify({ agent_id: 'werkzeug' })

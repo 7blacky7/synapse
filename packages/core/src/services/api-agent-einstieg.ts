@@ -25,7 +25,7 @@ import { leseApiLaufSchalter, legeApiLaufAn, legeApiEingangAn, RUECKFALL_MARKE_S
 import { mitApiWahlSperre, offeneCliStarts, laufendeCliWrapper } from './api-wahl-sperre.js';
 import { leseAnbindungSchalter, leseAnbindungZeilen, bewerteAnbindung } from './anbindung-freigaben.js';
 
-const API_PROVIDER = ['anthropic-api', 'openrouter-api', 'deepseek-api'] as const;
+export const API_PROVIDER = ['anthropic-api', 'openrouter-api', 'deepseek-api'] as const;
 const TASK_MAX_ZEICHEN = 200_000;
 
 function fehler(code: string, details?: Record<string, unknown>): never { throw new ProfilVerwaltungFehler(code, details); }
@@ -84,13 +84,15 @@ export async function spawnFreigabe(identity_id: string, rolle: string, model: s
 }
 
 /** null = kein API-Lauf (Schalter AUS bzw. kein API-Modell) -> Bestand. Fachfehler als { success:false, error }. */
-export async function spawneAlsApiLauf(e: ApiSpawnEingabe): Promise<Record<string, unknown> | null> {
+export async function spawneAlsApiLauf(e: ApiSpawnEingabe, authentifiziert?: W1bAkteur,
+  erwarteterAnbieter?: string): Promise<Record<string, unknown> | null> {
   const anbieter = await apiProviderFuerModell(e.model).catch(() => null);
   if (!anbieter || typeof e.project !== 'string' || istVirtuellesProjekt(e.project)) return null;
   const schalter = await leseApiLaufSchalter(e.project);
   if (!schalter.aktiv) return null;
   try {
-    const akteur = akteurAus(e.agent_id);
+    if (erwarteterAnbieter && anbieter !== erwarteterAnbieter) fehler('startziel_geaendert');
+    const akteur = authentifiziert ?? akteurAus(e.agent_id);
     if (!akteur) fehler('recht_fehlt', { grund: 'API-Lauf starten nur der User oder ein Koordinator des Projekts' });
     await pruefeProfilVerwalter(akteur, e.project);
     if (anbieter === 'deepseek-api' && !(await leseDeepseekSchalter(e.project)).aktiv) {
@@ -113,8 +115,12 @@ export async function spawneAlsApiLauf(e: ApiSpawnEingabe): Promise<Record<strin
     }
     const expertise = typeof e.expertise === 'string' && e.expertise.trim() ? e.expertise.trim() : null;
     const channel = typeof e.channel === 'string' && e.channel.trim() ? e.channel.trim() : null;
-    const system = `Du bist ${name}${expertise ? ', Spezialist fuer ' + expertise : ''} im Projekt ${e.project}.`
+    const basis = `Du bist ${name}${expertise ? ', Spezialist fuer ' + expertise : ''} im Projekt ${e.project}.`
       + (channel ? ` Ergebnisse und Fragen kurz in den Channel ${channel}, Inhalte als thought.` : '');
+    const persona = erwarteterAnbieter ? await (await import('./persona-generator.js')).personaStartTeil(identity_id,name,e.project) : null;
+    const personaText = typeof persona?.system_prompt === 'string' ? persona.system_prompt
+      : persona?.angaben ? JSON.stringify(persona.angaben) : '';
+    const system = personaText ? basis + '\n\n' + personaText : basis;
     const task = e.task.length > TASK_MAX_ZEICHEN ? e.task.slice(0, TASK_MAX_ZEICHEN) : e.task;
     const wer = akteurName(akteur);
     const project = e.project;

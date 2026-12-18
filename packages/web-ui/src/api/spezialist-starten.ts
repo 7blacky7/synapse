@@ -3,7 +3,7 @@
  * Fehler tragen den Servercode (error) und den HTTP-Status; der Dialog zeigt Klartext und Code.
  */
 import { apiFetch } from './auth';
-import type { SpawnKoerper, SpawnOptionen } from '../components/spezialist-starten-logik';
+import type { SpawnKoerper, SpawnOptionen, StartErgebnis, StartVorschau } from '../components/spezialist-starten-logik';
 
 const API_BASE = '/api';
 
@@ -34,13 +34,20 @@ export async function getSpawnOptionen(project: string): Promise<SpawnOptionen> 
   return (await response.json()) as SpawnOptionen;
 }
 
-/** Startet einen Spezialisten (ort=container oder pc). Der Koerper enthaelt weder Zielrechner noch Arbeitsverzeichnis noch Akteursfelder (siehe SpawnKoerper). */
-export async function spawneSpezialist(project: string, koerper: SpawnKoerper): Promise<unknown> {
+async function startAnfrage<T>(project: string, body: unknown, gueltig: (d: Record<string, unknown>) => boolean): Promise<T> {
   const response = await apiFetch(API_BASE + '/projects/' + encodeURIComponent(project) + '/specialists/spawn', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(koerper),
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
   });
-  if (!response.ok) throw await fehlerAus(response);
-  return response.json();
+  const daten: Record<string, unknown> | null = await response.clone().json().catch(() => null);
+  if (!response.ok || !daten) throw await fehlerAus(response);
+  if (!gueltig(daten)) throw daten.error ? await fehlerAus(response) : new SpawnFehler('antwort_ungueltig', response.status, 'Antwort ohne Startdaten');
+  return daten as T;
+}
+
+export function pruefeAgentenStart(project: string, agents: SpawnKoerper[]): Promise<StartVorschau> {
+  return startAnfrage(project, { action: 'spawn', agents }, d => d.stufe === 'rueckfrage' && typeof d.bestaetigung_id === 'string' && Array.isArray(d.agents));
+}
+
+export function bestaetigeAgentenStart(project: string, id: string, grund: string): Promise<StartErgebnis> {
+  return startAnfrage(project, { action: 'bestaetigen', id, grund }, d => Array.isArray(d.results));
 }

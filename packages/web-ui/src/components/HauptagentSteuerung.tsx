@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { apiFetch } from '../api/auth';
+import { laufstartMitBestaetigung } from '../api/laufstart';
 import { getMainAgentModelle, type MainAgentModelle } from '../api/agent-runtime';
 import { HauptagentModellChip } from './HauptagentModellChip';
 import '../hauptagent-steuerung.css';
@@ -110,6 +111,20 @@ export function HauptagentSteuerung() {
     try { await fn(); setFehler(false); setMeldung(text); await laden(); } catch (reason) { setFehler(true); setMeldung(reason instanceof Error ? reason.message : String(reason)); } finally { setBusy(false); }
   };
   const grundOk = grund.trim().length >= 5;
+  const wechsel = async (runtime: string, modell?: string) => {
+    if (grund.trim().length < 10) return;
+    const ziel = runtimes.find(r => r.runtime === runtime);
+    await ausfuehren('', async () => {
+      if (ziel?.art === 'api') {
+        if (!ziel.modell) throw new Error('Bitte das API-Modell im Modell-Chip wählen.');
+        return laufstartMitBestaetigung('/api/main-agent/api/laeufe/starten', {
+          startart:'api_agent', identity_id:'main', modell:ziel.modell,
+          auftrag:'Laufwechsel über die Hauptagent-Steuerung. Setze deine offenen Aufgaben fort.',
+        },grund);
+      }
+      return laufstartMitBestaetigung('/api/main-agent/wechsel', { startart:'container_cli',runtime,modell },grund);
+    });
+  };
   const s = status?.schalter;
   const i = status?.identitaet ?? null;
   const hb = status?.heartbeat;
@@ -131,7 +146,7 @@ export function HauptagentSteuerung() {
           {runtimes.filter(r => r.art === art).map(r => <option key={r.runtime} value={r.runtime} disabled={!r.bereit}>{r.label}{r.bereit ? '' : ' (nicht bereit)'}</option>)}
         </optgroup>)}
       </select>
-        <button type="button" disabled={busy || !grundOk || !ziel} title="Ohne Modell: Standard der Runtime" onClick={() => void ausfuehren('Wechsel beauftragt.', () => anfrage('/api/main-agent/wechsel', json('POST', { runtime: ziel, grund })))}>Wechseln</button></span></div>
+        <button type="button" disabled={busy || !grundOk || !ziel} title="Ohne Modell: Standard der Runtime" onClick={() => void wechsel(ziel)}>Wechseln</button></span></div>
     <div><span>Modell <b>{i?.modell_gewuenscht ?? '–'}</b>{i?.modell_tatsaechlich && <>tatsächlich {i.modell_tatsaechlich}</>}
       {modelle && !modelle.schalter.aktiv && <>· Modellwahl aus den CLI-Listen AUS (Altverhalten)</>}</span>
       <span><select value={modellWahl} disabled={!modelle} onChange={(event) => setModellWahl(event.target.value)}>
@@ -145,7 +160,7 @@ export function HauptagentSteuerung() {
         <button type="button" disabled={busy || !grundOk || !modellWahl} onClick={() => {
           const [rt, ...rest] = modellWahl.split('|');
           const m = rest.join('|');
-          void ausfuehren('Wechsel zu ' + (CLI_GRUPPE[rt] ?? rt) + ' / ' + m + ' beauftragt.', () => anfrage('/api/main-agent/wechsel', json('POST', { runtime: rt, modell: m, grund })));
+          void wechsel(rt, m);
         }}>Wechseln</button></span></div>
     {modelle && <div><span>{modelle.runtimes.map(r => <span key={r.runtime} title={(r.hinweise ?? []).join(' | ')}>· {CLI_GRUPPE[r.runtime] ?? r.label}: {r.bereit
       ? 'Standard ' + (r.standard.modell ?? 'keins') + ' (' + (STANDARD_QUELLE[r.standard.quelle] ?? r.standard.quelle) + (r.standard.grund ? ', ' + r.standard.grund : '') + ')'

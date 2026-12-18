@@ -4,6 +4,7 @@
  */
 
 import { SERVER_INSTANCE_ID } from './server-instanz.js';
+import { meldeLokalenCliLauf } from './cli-sitzung.js';
 import { mitAgentToolAufruf, bereiteAgentToolAufrufVor, ergaenzeAgentTokenParameter, beworbeneAgentTools, gateToolListe } from '@synapse/core';
 // P22-T56: tools/list je Verbindung (stdio: Ausweis in SYNAPSE_AGENT_TOKEN oder gemeinsame CLI-Verbindung).
 import { entscheideToolListeVerbindung, toolListeMeta } from '@synapse/core';
@@ -530,7 +531,13 @@ export function createServer(): Server {
 
     const baseResp = await (async () => {
     try {
-      if (kontext.antwort) return withOnboarding(kontext.antwort);
+      if (kontext.antwort) {
+        if (name === 'chat' && args.action === 'anmelden' && kontext.antwort.success === true) {
+          const eingabe = request.params.arguments;
+          meldeLokalenCliLauf(kontext.principal?.lauf_id, eingabe?.agent_kennung ?? eingabe?.token);
+        }
+        return withOnboarding(kontext.antwort);
+      }
       switch (name) {
         case 'project':
           return withOnboarding(await projectTool.handler(args as Record<string, unknown>));

@@ -10,7 +10,7 @@ export type SpawnOrt = 'container' | 'pc';
 export interface SpawnLetztePruefung { stand: string; zeit: string }
 /** Lesevertrag 38963: bereit true = bereit, false = nicht bereit (mit grund), null = wird beim Start geprueft (letzte_pruefung ist nur ein historischer Beleg). */
 export interface SpawnBereitschaft { bereit: boolean | null; grund?: string | null; letzte_pruefung?: SpawnLetztePruefung | null }
-export interface SpawnModell { id: string; name?: string | null; ort_container?: SpawnBereitschaft | null; ort_pc?: SpawnBereitschaft | null; effort_stufen?: string[] | null }
+export interface SpawnModell { id: string; name?: string | null; ort_container?: SpawnBereitschaft | null; ort_pc?: SpawnBereitschaft | null; rechner?: string[]; effort_stufen?: string[] | null }
 /** AGENT_NAMENSREGEL des Servers (agent-ausweis-dienst.ts). */
 export interface SpawnNamensregel { max_laenge?: number | null; verbotene_zeichen?: string[] | null; reserviert?: string[] | null }
 export interface SpawnOptionen {
@@ -18,6 +18,7 @@ export interface SpawnOptionen {
   schalter_spezialisten_container?: { an?: boolean; quelle?: string | null; grund?: string | null };
   orte?: Array<{ id: SpawnOrt; verfuegbar?: boolean; grund?: string | null }>;
   modelle?: SpawnModell[];
+  rechner?: string[];
   namensregel?: SpawnNamensregel | null;
 }
 
@@ -27,7 +28,15 @@ export interface SpawnLadeFehler { code: string; status: number }
 export interface SpawnEingabe { name: string; ort: SpawnOrt; modell: string; fachgebiet: string; aufgabe: string; channel: string; effort: string; keepAlive: boolean }
 
 /** Koerper von POST /api/projects/:name/specialists/spawn. Nie hostname, cwd oder Akteursfelder (der Server verbietet sie bei ort=container). */
-export interface SpawnKoerper { name: string; model: string; expertise: string; task: string; ort: SpawnOrt; channel?: string; effort?: string; keep_alive?: boolean }
+export interface SpawnKoerper {
+  name: string; model: string; expertise: string; task: string; startart: 'container_cli' | 'desktop_cli';
+  hostname?: string; channel?: string; effort?: string; keep_alive?: boolean;
+}
+export interface StartVorschau {
+  stufe: 'rueckfrage'; bestaetigung_id: string; agents: Array<{ name: string; startart: string; ort: string; model: string; effort?: string | null }>;
+  hinweis?: string; hinweise?: string[]; fall_skill?: string;
+}
+export interface StartErgebnis { success: boolean; results: Array<Record<string, unknown>> }
 
 export const LEERE_EINGABE: SpawnEingabe = { name: '', ort: 'container', modell: '', fachgebiet: '', aufgabe: '', channel: '', effort: '', keepAlive: false };
 export const ORT_TEXT: Record<SpawnOrt, string> = { container: 'Container', pc: 'PC' };
@@ -134,6 +143,7 @@ export function pruefeEingabe(e: SpawnEingabe, opt: SpawnOptionen | null | undef
   if (!name) return 'Name fehlt.';
   const regelFehler = namensregelFehler(name, opt?.namensregel);
   if (regelFehler) return regelFehler;
+  if (e.ort === 'pc' && !opt?.rechner?.length) return 'Kein freigegebener Rechner für dieses Projekt.';
   const ortInfo = (opt?.orte ?? []).find(o => o.id === e.ort);
   if (ortInfo && ortInfo.verfuegbar === false) return 'Ort ' + ORT_TEXT[e.ort] + ' ist nicht verfügbar' + (text(ortInfo.grund) ? ': ' + text(ortInfo.grund) : '.');
   if (e.ort === 'container' && !containerSchalterAn(opt)) return 'Container-Spezialisten sind ausgeschaltet.';
@@ -159,23 +169,30 @@ export function aufgabeKurz(aufgabe: string, max: number = AUFGABE_KURZ_MAX): st
 }
 
 /** Zeilen des Bestaetigungsschritts. Nur, was gesendet wird; keine Geheimnisse, keine Serverpfade. */
-export function zusammenfassung(e: SpawnEingabe, opt: SpawnOptionen | null | undefined): string[] {
+export function zusammenfassung(e: SpawnEingabe, opt: SpawnOptionen | null | undefined, v?: StartVorschau): string[] {
   const m = modellOptionen(opt, e.ort).find(x => x.id === e.modell.trim());
+  const agent = v?.agents[0];
   const zeilen = [
     'Name: ' + e.name.trim(),
-    'Ort: ' + ORT_TEXT[e.ort],
-    'Modell: ' + (m ? m.label : e.modell.trim()),
+    'Ort: ' + (agent?.ort ?? ORT_TEXT[e.ort]),
+    'Modell: ' + (agent?.model ?? (m ? m.label : e.modell.trim())),
     'Fachgebiet: ' + e.fachgebiet.trim(),
     'Aufgabe: ' + aufgabeKurz(e.aufgabe),
   ];
   if (e.channel.trim()) zeilen.push('Channel: ' + e.channel.trim());
-  if (e.effort.trim()) zeilen.push('Effort: ' + e.effort.trim());
+  const effort = agent?.effort ?? e.effort.trim();
+  if (effort) zeilen.push('Effort: ' + effort);
   if (e.keepAlive) zeilen.push('Dauerhaft halten (keep_alive): ja');
+  if (v?.hinweis) zeilen.push(v.hinweis);
+  if (v?.hinweise?.length) zeilen.push(...v.hinweise);
+  if (v?.fall_skill) zeilen.push('Fall-Skill ' + v.fall_skill);
   return zeilen;
 }
 
-export function spawnKoerper(e: SpawnEingabe): SpawnKoerper {
-  const k: SpawnKoerper = { name: e.name.trim(), model: e.modell.trim(), expertise: e.fachgebiet.trim(), task: e.aufgabe.trim(), ort: e.ort };
+export function spawnKoerper(e: SpawnEingabe, hostname?: string): SpawnKoerper {
+  if (e.ort === 'pc' && !hostname) throw new Error('Zielrechner fehlt.');
+  const k: SpawnKoerper = { name: e.name.trim(), model: e.modell.trim(), expertise: e.fachgebiet.trim(), task: e.aufgabe.trim(),
+    startart: e.ort === 'pc' ? 'desktop_cli' : 'container_cli', ...(e.ort === 'pc' ? { hostname } : {}) };
   if (e.channel.trim()) k.channel = e.channel.trim();
   if (e.effort.trim()) k.effort = e.effort.trim();
   if (e.keepAlive) k.keep_alive = true;

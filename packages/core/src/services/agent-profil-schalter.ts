@@ -817,7 +817,7 @@ export const STANDARD_AKTIVE_PROJEKTE_AUSNAHMEN: Readonly<Record<string, string>
   teilprojekt_auszug: 'Projektübergreifende Testkopien auf einem anderen Gerät',
   ignore_nachlesen: 'Daemon liest nach einer Regeländerung (.gitignore, .synapseignore, Datenbankregeln) neu freigegebene Ordner nach und meldet neu ausgeblendete ab; Standard AUS',
   reverse_pipeline_halt: 'Notbremse', coedit_ohne_gate: 'Sicherung weg', api_agenten: 'Kosten', anbindungen_freigaben: 'Kosten', anbindungen_router: 'Kosten', api_agenten_lauf_intern: 'Kosten',
-  api_deepseek_direkt: 'Kosten', api_venice_direkt: 'Kosten', modell_endpunkte: 'Netz und Kosten (eigene Endpunkte)', persona: 'nur auf User-Wunsch', koordinator_projektverwaltung: 'Rechte ueber Projektgrenzen',
+  api_deepseek_direkt: 'Kosten', api_venice_direkt: 'Kosten', modell_endpunkte: 'Netz und Kosten (eigene Endpunkte)', koordinator_projektverwaltung: 'Rechte ueber Projektgrenzen',
   asset_intern_aufraeumen: 'loescht', artefakt_bewertung_melden: 'Spam', reverse_siedler3: 'Altschalter', schattenprofile: 'Altschalter',
   token_abruf: 'Altschalter',
   cli_kontingent_anzeige: 'liest Sitzungsdateien im CLI-Container, nur nach ausdruecklicher Freigabe',
@@ -867,6 +867,8 @@ export const NICHT_FREIGEGEBEN: readonly string[] = ['teilprojekt_auszug', 'igno
  */
 export const STANDARD_EIN_AKTIVE_PROJEKTE: readonly string[] = [
   'team_ausweis_zeigen', 'agentennetzwerk', 'netzwerk_datengrundlage', 'profilverwaltung', 'typkatalog', 'task_bindung', 'agenten_ausweis', 'mehrprojekt',
+  // User 18.12.2026 (thought 8eb2554f): persona Standard EIN; die Persona selbst nur mit User-Wunsch + Bestaetigung.
+  'persona',
   'hex_lesen', 'hex_adressen', 'hex_formate', 'hex_entschluesseln', 'tool_beschreibungen_kurz', 'fall_skill_hinweis', 'tool_antworten_schlank', 'claude_tool_regeln',
   'fall_skill_faelle', 'shell_fremde_ergebnisse', 'verbrauch', 'runtime_ueberwachung', 'user_inbox', 'zeilen_anmerkungen', 'hauptagent_cli_modelle', 'runtime_status_stabil',
   'verlauf_token_zaehlung', 'verlauf_alle_richtungen', 'main_korridor', 'verlauf_uebergabe', 'main_warteschlange', 'agenten_entfernung', 'spezialisten_container',
