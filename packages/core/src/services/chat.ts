@@ -461,8 +461,9 @@ export async function sendMessage(
   recipientId?: string | AgentZiel
 ): Promise<ChatMessage> {
   if (agentBezugAktiv()) {
-    const m = await sendeIdentitaetsChat(project, senderId, content, recipientId);
-    apiLaufChatZustellung(project, recipientId, content, senderId);
+    const ziel = recipientId ? await aufgeloestesSendeZiel(project, recipientId, 'chat') : null;
+    const m = await sendeIdentitaetsChat(project, senderId, content, ziel);
+    apiLaufChatZustellung(project, ziel, content, senderId);
     return m;
   }
   if (typeof recipientId === 'object' || recipientId?.startsWith('identity:')) throw new Error('agent_bezug_nicht_freigegeben');
@@ -579,9 +580,8 @@ export async function getMessages(
 }
 
 /** Eine Nachricht, zwei Rollen: fehlender Empfängername macht niemals einen ID-DM zum Broadcast. */
-async function sendeIdentitaetsChat(project: string, sender: string, content: string, recipient?: string | AgentZiel): Promise<ChatMessage> {
+async function sendeIdentitaetsChat(project: string, sender: string, content: string, z: AgentZiel | null): Promise<ChatMessage> {
   const a = kommunikationsAgent(project, sender);
-  const z = recipient ? await aufgeloestesSendeZiel(project, recipient) : null;
   const { rows } = await getPool().query(
     `INSERT INTO chat_messages(project,sender_id,recipient_id,content,timestamp,sender_identity_id,recipient_identity_id)
      VALUES($1,$2,$3,$4,NOW(),$5,$6) RETURNING *`,

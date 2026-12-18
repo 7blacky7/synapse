@@ -32,11 +32,11 @@ export async function aufgeloestesKommunikationsZiel(project:string,agent:string
   return z.art === 'identity' ? loeseAgentZiel(project,{identity_id:z.identity_id,agent_id:z.agent_id}) : z;
 }
 /**
- * P22-T31 Punkt 4 (Koordinator-Entscheidung 623b0b95): Sendeziel. Ein NAME erreicht die Identitaet, wenn es genau eine aktive
- * Identitaet mit gueltigem Ausweis dieses Namens im Projekt gibt und KEINE aktive Legacy-Sitzung dieses Namens; sonst Bestand
- * (Legacy-Namensraum). Nur bei aktivem Agentenbezug; Lesen/Eigenbezug bleiben bei aufgeloestesKommunikationsZiel.
+ * Chat-PNs nach Namen bevorzugen die eindeutige aktive Identität des Projekts, auch bei einer gleichnamigen Legacy-Sitzung.
+ * Für Inbox-Nachrichten gilt die bestehende Regel P22-T31 (623b0b95): gültiger Ausweis und keine aktive Legacy-Sitzung.
+ * Nur bei aktivem Agentenbezug. Lesen und Eigenbezug bleiben bei aufgeloestesKommunikationsZiel.
  */
-export async function aufgeloestesSendeZiel(project: string, agent: string | AgentZiel): Promise<AgentZiel> {
+export async function aufgeloestesSendeZiel(project: string, agent: string | AgentZiel, weg: 'chat' | 'inbox' = 'inbox'): Promise<AgentZiel> {
   const z = await aufgeloestesKommunikationsZiel(project, agent);
   if (typeof agent !== 'string' || z.art !== 'legacy' || !agentBezugAktiv()) return z;
   const name = agent.trim();
@@ -45,12 +45,16 @@ export async function aufgeloestesSendeZiel(project: string, agent: string | Age
     const r = await getPool().query<{ id: string; agent_id: string }>(
       `SELECT i.id, i.agent_id FROM agent_identitaeten i
         WHERE i.project=$1 AND i.agent_id=$2 AND i.status='aktiv'
-          AND EXISTS (SELECT 1 FROM agent_identitaet_tokens t WHERE t.identity_id=i.id AND t.widerrufen_am IS NULL AND t.token_offen IS NOT NULL
-                        AND (t.gueltig_bis IS NULL OR t.gueltig_bis > NOW()))
-          AND NOT EXISTS (SELECT 1 FROM agent_sessions s WHERE s.project=$1 AND s.id=$2 AND s.identity_id IS NULL AND s.status='active')`,
-      [project, name]);
+          AND ($3::boolean OR (
+            EXISTS (SELECT 1 FROM agent_identitaet_tokens t WHERE t.identity_id=i.id AND t.widerrufen_am IS NULL AND t.token_offen IS NOT NULL
+                      AND (t.gueltig_bis IS NULL OR t.gueltig_bis > NOW()))
+            AND NOT EXISTS (SELECT 1 FROM agent_sessions s WHERE s.project=$1 AND s.id=$2 AND s.identity_id IS NULL AND s.status='active')
+          ))`,
+      [project, name, weg === 'chat']);
     if (r.rows.length === 1) return { art: 'identity', project, identity_id: r.rows[0].id, agent_id: r.rows[0].agent_id };
-  } catch { /* Bestand: Legacy-Namensraum */ }
+  } catch (error) {
+    if (weg === 'chat') throw error;
+  }
   return z;
 }
 export function bezugsWert(z: AgentZiel): string {
