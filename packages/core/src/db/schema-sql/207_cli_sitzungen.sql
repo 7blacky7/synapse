@@ -10,3 +10,4 @@ CREATE TABLE IF NOT EXISTS cli_sitzungen (
   gueltig_bis TIMESTAMPTZ NOT NULL,
   lauf_id TEXT UNIQUE REFERENCES agent_identitaet_laeufe(id) ON DELETE CASCADE
 );
+ALTER TABLE cli_sitzungen ADD COLUMN IF NOT EXISTS antwort_hinweis_am TIMESTAMPTZ;

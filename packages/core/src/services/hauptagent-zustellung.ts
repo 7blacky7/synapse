@@ -513,22 +513,42 @@ async function stelleIdentitaetZu(o: IdentitaetsZustellauftrag, native?: CliSitz
       erg.verlauf_belegt = (erg.verlauf_belegt ?? 0) + 1;
       continue;
     }
+    let zustellung = mitQuittung ? { ...z.zustellung, quittung: quittungsId(z.id) } : z.zustellung;
+    let hinweisLauf: string | null = null;
     if (native) {
       const [aktuell] = await leseGebundeneCliSitzungen(o.identity_id);
       if (!aktuell?.aktiv || aktuell.sitzungs_id !== native.sitzungs_id) break;
+      if (!aktuell.antwort_hinweis_gesendet) {
+        const absender = zustellung.absender;
+        const ziel = absender?.identity_id ? 'identity:' + absender.identity_id : absender?.agent_id;
+        const hinweis = ziel ? 'Antworte in Synapse per chat(action:"send", recipient_id:' + JSON.stringify(ziel) + ').'
+          : 'Antworte in Synapse per chat(action:"send") an den Absender.';
+        zustellung = { ...zustellung, inhalt: zustellung.inhalt + '\n' + hinweis };
+        hinweisLauf = aktuell.lauf_id;
+      }
     }
     try {
       const job = await enqueueSpecialistJob({ project: o.project, action: 'zustellen',
         args: { name: o.agent_id, identity_id: o.identity_id, ...o.ziel,
           ...(native ? { cc_send_sitzung: native } : o.cc_send_pid ? { cc_send_pid: o.cc_send_pid } : {}),
-          zustellung: mitQuittung ? { ...z.zustellung, quittung: quittungsId(z.id) } : z.zustellung } });
+          zustellung } });
       jobId = job.id;
       const r = await waitForSpecialistJob(job.id, opt.turn_warte_ms);
       const e = werkzeugErgebnis(r.result) ?? {};
       // Der Daemon meldet den Fehler als error 'specialist_exception' + message (Befund 45c236de); beide Felder lesen.
       jobMeldung = [r.error, r.message].filter((t): t is string => typeof t === 'string' && t !== '').join(' ') || null;
       if (r.status === 'done' && e.zugestellt === true && (!native || (e.weg === 'cc_send' && e.zustell_beleg === 'pty'))) {
-        await getPool().query("UPDATE agent_zustellungen SET status='zugestellt', zugestellt_am=NOW(), job_id=$2, letzter_grund=$4, quittung_seit=CASE WHEN $3 THEN NOW() ELSE quittung_seit END WHERE id=$1", [z.id, jobId, mitQuittung, e.weg === 'cc_send' ? 'cc_send' : null]);
+        const updateLedger = `UPDATE agent_zustellungen SET status='zugestellt', zugestellt_am=NOW(), job_id=$2, letzter_grund=$4,
+          quittung_seit=CASE WHEN $3 THEN NOW() ELSE quittung_seit END WHERE id=$1`;
+        const werte = [z.id, jobId, mitQuittung, e.weg === 'cc_send' ? 'cc_send' : null];
+        if (native && hinweisLauf) {
+          await getPool().query(`WITH quittiert AS (${updateLedger} RETURNING id)
+            UPDATE cli_sitzungen SET antwort_hinweis_am=NOW()
+            WHERE sitzungs_id=$5 AND lauf_id=$6 AND antwort_hinweis_am IS NULL AND EXISTS (SELECT 1 FROM quittiert)`,
+          [...werte, native.sitzungs_id, hinweisLauf]);
+        } else {
+          await getPool().query(updateLedger, werte);
+        }
         await quittiere(o.identity_id, z.zustellung);
         erg.zugestellt++;
         continue;

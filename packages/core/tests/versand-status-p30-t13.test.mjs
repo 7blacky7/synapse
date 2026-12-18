@@ -141,7 +141,7 @@ try {
   assert.equal(await bindeCliSitzungBeiAnmeldung(accountId,'p','a',lauf,sitzung.sitzungs_id,bindBeleg),true);
   const [gebunden] = await leseGebundeneCliSitzungen('a');
   const { bind_hash, ...generation } = sitzung;
-  assert.deepEqual(gebunden,{...generation,identity_id:'a',host:host.host,aktiv:true});
+  assert.deepEqual(gebunden,{...generation,identity_id:'a',host:host.host,aktiv:true,lauf_id:lauf,antwort_hinweis_gesendet:false});
   await db.query("UPDATE cli_sitzungen SET gueltig_bis=NOW()-interval '1 second'");
   assert.equal((await leseGebundeneCliSitzungen('a'))[0].aktiv,false);
   assert.equal(await bindeCliSitzung(host,'a',lauf,sitzung.sitzungs_id,bindBeleg),false);

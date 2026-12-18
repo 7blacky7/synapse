@@ -96,13 +96,15 @@ interface GebundeneCliSitzung extends CliSitzung {
   identity_id: string;
   host: string;
   aktiv: boolean;
+  lauf_id: string;
+  antwort_hinweis_gesendet: boolean;
 }
 
 export async function leseGebundeneCliSitzungen(identitaeten?: string | string[]): Promise<GebundeneCliSitzung[]> {
   try {
     const r = await getPool().query<GebundeneCliSitzung>(
       `SELECT i.id AS identity_id, s.host, s.sitzungs_id, s.pid, s.boot, s.prozess_start,
-         s.gueltig_bis>NOW() AS aktiv
+         s.gueltig_bis>NOW() AS aktiv, s.lauf_id, s.antwort_hinweis_am IS NOT NULL AS antwort_hinweis_gesendet
        FROM cli_sitzungen s JOIN agent_identitaet_laeufe l ON l.id=s.lauf_id
        JOIN agent_identitaeten i ON i.id=l.identity_id AND i.account_id=s.account_id
        WHERE i.status='aktiv' AND l.status='aktiv' AND ($1::text[] IS NULL OR i.id=ANY($1))`,

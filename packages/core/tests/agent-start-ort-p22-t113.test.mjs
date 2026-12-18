@@ -4,7 +4,9 @@
  *   node packages/core/tests/agent-start-ort-p22-t113.test.mjs
  */
 import assert from 'node:assert/strict';
-import {randomUUID} from 'node:crypto';
+import {createHash, randomBytes, randomUUID} from 'node:crypto';
+import {readFile} from 'node:fs/promises';
+import {setTimeout as pause} from 'node:timers/promises';
 import {createRequire} from 'node:module';
 import {dirname,resolve,join} from 'node:path';
 import {fileURLToPath,pathToFileURL} from 'node:url';
@@ -77,11 +79,15 @@ try{
  o=await ort(B);check(o.start_ort==='daemon'&&o.start_ziel==='pc-1','R1 wake ohne Host behaelt pc-1',o);
  await C.merkeStartOrtAusJob({project:P,action:'wake',args:{identity_id:A},quelle:'t'});
  check((await ort(A)).start_ort==='container','R1 wake (PC) ueberschreibt Container-Ort nicht');
+ // P22-T378: seit P31-T2 braucht der PC-Job-Enqueue eine projects-Zeile (Host pc-1 = Startort von B) und einen frischen Daemon-Heartbeat.
+ await pool.query("INSERT INTO projects(name,hostname,path,enabled) VALUES($1,'pc-1','/tmp/p113',true)",[P]);
+ await C.upsertDaemonHeartbeat(P,'pc-1',1);
  // R1 ueber den echten Weg: enqueueSpecialistJob + claimPendingSpecialistJob (nur PG, kein Daemon).
  await C.enqueueSpecialistJob({project:P,action:'wake',args:{identity_id:B,name:'spez-pc'}}).catch(e=>console.error('enqueue wake',e?.message));
  o=await ort(B);check(o.start_ziel==='pc-1','R1 echter enqueue wake behaelt Host',o);
  const claim=await C.claimPendingSpecialistJob(P,'daemon-test','pc-2').catch(()=>null);
- if(claim){o=await ort(B);check(o.start_ziel==='pc-2'&&o.start_ort_quelle==='specialist_jobs:claim','R1 Claim traegt neuen Host nach',o);}
+ // P22-T378 (Auflage ahorn, wie 39001): der wake-Job traegt target_hostname pc-1; ein Claim durch pc-2 liefert nichts und aendert den Startort nicht (Gegenprobe statt totem Block).
+ o=await ort(B);check(claim===null&&o.start_ziel==='pc-1','R1 Claim eines fremden Hosts aendert den Startort nicht',{claim,o});
 
  // Abnahme R2: spawn_batch je Mitglied (Container-Ziel auf Job-Ebene, PC-Ziel je Mitglied).
  const D=randomUUID(),E=randomUUID();await ident(D,'batch-a','subagent');await ident(E,'batch-b','subagent');
@@ -116,13 +122,15 @@ try{
  await fuelle('agent_identitaet_wrapper_status',{identity_id:B,project:P,agent_name:'spez-pc',status:'running',heartbeat_enabled:true});
  const hb=async()=>(await pool.query('SELECT heartbeat_enabled FROM agent_identitaet_wrapper_status WHERE identity_id=$1',[B])).rows[0]?.heartbeat_enabled;
  // Zustellung mit sehr kurzer Wartezeit: kein Daemon antwortet -> Nachricht muss als pending im Ledger stehen.
- const erg=await C.fuehreIdentitaetsZustellungAus({identity_id:B,project:P,agent_id:'spez-pc',ziel:{target_hostname:'pc-2'},
+ // P22-T378: B ist an pc-1 gebunden (Startort per Claim); ein Zustelljob an einen anderen Host wird seit P31-T2 abgewiesen (zielhost_widerspruch). Also der Startort pc-1.
+ await C.upsertDaemonHeartbeat(P,'pc-1',1);
+ const erg=await C.fuehreIdentitaetsZustellungAus({identity_id:B,project:P,agent_id:'spez-pc',ziel:{target_hostname:'pc-1'},
   optionen:{aktiv:true,channel_modus:'alle',turn_warte_ms:200},max:1}).catch(e=>({fehler:e?.message}));
  check(erg.gesammelt>=1,'R4 wartende Inbox gesammelt',erg);
  const led=(await pool.query("SELECT status,zustellung FROM agent_zustellungen WHERE identity_id=$1 AND weg='inbox'",[B])).rows;
  check(led.length===1&&led[0].zustellung.inhalt==='wartet schon'&&led[0].zustellung.empfaenger.agent_id==='spez-pc','R4 Ledger enthaelt die wartende Nachricht',led);
  const job=(await pool.query("SELECT args FROM specialist_jobs WHERE project=$1 AND action='zustellen' ORDER BY created_at DESC LIMIT 1",[P])).rows[0];
- check(job?.args?.target_hostname==='pc-2'&&job.args.name==='spez-pc','Zustelljob an den PC-Daemon des Startorts',job?.args);
+ check(job?.args?.target_hostname==='pc-1'&&job.args.name==='spez-pc','Zustelljob an den PC-Daemon des Startorts',job?.args);
  check(await hb()===true,'Heartbeat nach Zustellversuch unveraendert EIN');
  await pool.query('UPDATE agent_identitaet_wrapper_status SET heartbeat_enabled=false WHERE identity_id=$1',[B]);
  await C.fuehreStartOrtZustellungenAus(Date.now()+120_000);
@@ -130,6 +138,102 @@ try{
  await C.setzeProfilProduktSchalter({ebene:'projekt',project:P,funktion:'agent_start_ort',aktiv:false,grund:'Test T113 AUS'},{system:'user'});
  await C.fuehreStartOrtZustellungenAus(Date.now()+180_000);
  check(await hb()===false,'Schalter AUS aendert den Heartbeat nicht');
+
+ // P30-T13: Ein verlorenes PTY-ACK darf keinen zweiten Job auslösen.
+ await pool.query(await readFile(new URL('../src/db/schema-sql/207_cli_sitzungen.sql', import.meta.url), 'utf8'));
+ const nativeId = randomUUID(), accountId = randomUUID(), laufId = randomUUID();
+ const nativeAgent = 'native-test';
+ await ident(nativeId,nativeAgent,'subagent');
+ await pool.query('UPDATE agent_identitaeten SET account_id=$1 WHERE id=$2',[accountId,nativeId]);
+ await pool.query("INSERT INTO agent_identitaet_laeufe(id,identity_id,context_epoch,status) VALUES($1,$2,1,'aktiv')",[laufId,nativeId]);
+ const principal = {accountId,host:'pc-1'};
+ const beleg = randomBytes(32).toString('hex');
+ const generation = {sitzungs_id:randomBytes(32).toString('hex'),pid:3221,boot:randomUUID(),prozess_start:'12345'};
+ await C.meldeCliSitzungen(principal,[{...generation,bind_hash:createHash('sha256').update(beleg).digest('hex')}]);
+ assert.equal(await C.bindeCliSitzung(principal,nativeId,laufId,generation.sitzungs_id,beleg),true);
+ await fuelle('chat_messages',{project:P,sender_id:'user',recipient_id:nativeAgent,recipient_identity_id:nativeId,content:'PTY-ACK-Test'});
+ const auftrag = {identity_id:nativeId,project:P,agent_id:nativeAgent,ziel:{target_hostname:'mod-fallback'},
+   optionen:{aktiv:true,channel_modus:'alle',turn_warte_ms:3000},max:1};
+ const laufendeZustellung = C.fuehreIdentitaetsZustellungAus(auftrag);
+ const warteAufJob=async (vorherige=[]) => {
+   for (let i=0; i<100; i++) {
+     const job=(await pool.query("SELECT id,args FROM specialist_jobs WHERE project=$1 AND args->>'identity_id'=$2 AND NOT (id=ANY($3::uuid[]))",
+       [P,nativeId,vorherige])).rows[0];
+     if (job) return job;
+     await pause(20);
+   }
+   assert.fail('Nativen Zustelljob nicht gefunden');
+ };
+ const nativeJob=await warteAufJob();
+ assert.equal(nativeJob?.args.target_hostname,'pc-1');
+ assert.deepEqual(nativeJob?.args.cc_send_sitzung,generation);
+ assert.equal(nativeJob?.args.cc_send_pid,undefined);
+ const mitHinweis = text => text + '\nAntworte in Synapse per chat(action:"send", recipient_id:"user").';
+ assert.equal(nativeJob.args.zustellung.inhalt,mitHinweis('PTY-ACK-Test'));
+ const paralleleZustellung=await C.fuehreIdentitaetsZustellungAus(auftrag);
+ assert.deepEqual(paralleleZustellung,{gesammelt:0,zugestellt:0,verschoben:0,fehler:0});
+ await pool.query("UPDATE specialist_jobs SET status='running',claimed_by='daemon-pc-1-1' WHERE id=$1",[nativeJob.id]);
+ assert.equal(await C.completeSpecialistJob(nativeJob.id,{status:'done',result:{zugestellt:false,weg:'cc_send',grund:'sitzung_unbestaetigt'}},'daemon-pc-1-1'),true);
+ check((await laufendeZustellung).fehler===1,'P30-T13 verlorenes natives ACK wird terminal');
+ const hinweisBelegt = async id => (await pool.query('SELECT antwort_hinweis_am IS NOT NULL AS gesendet FROM cli_sitzungen WHERE lauf_id=$1',[id])).rows[0].gesendet;
+ assert.equal(await hinweisBelegt(laufId),false);
+ await C.fuehreIdentitaetsZustellungAus(auftrag);
+ const nativeLed=(await pool.query("SELECT status,letzter_grund,message_id FROM agent_zustellungen WHERE identity_id=$1",[nativeId])).rows;
+ assert.deepEqual(nativeLed.map(z=>[z.status,z.letzter_grund]),[['fehler','sitzung_unbestaetigt']]);
+ assert.equal((await pool.query("SELECT count(*)::int AS n FROM specialist_jobs WHERE args->>'identity_id'=$1",[nativeId])).rows[0].n,1);
+ assert.deepEqual(await C.leseVersandZustellungen(P,'chat',Number(nativeLed[0].message_id)),
+   [{empfaenger:nativeAgent,zugestellt:false,weg:'cc_send',grund:'sitzung_unbestaetigt'}]);
+
+ // Ein Snapshot derselben Prozessgeneration stellt den bisherigen Lauf wieder her.
+ const offlineDm=(await pool.query(`INSERT INTO chat_messages(project,sender_id,recipient_id,recipient_identity_id,content,timestamp)
+   VALUES($1,'user',$2,$3,'Nachricht während des Ausfalls',NOW()) RETURNING id`,[P,nativeAgent,nativeId])).rows[0].id;
+ const daemonAusfall=C.fuehreIdentitaetsZustellungAus(auftrag);
+ const offlineJob=await warteAufJob([nativeJob.id]);
+ await pool.query("UPDATE cli_sitzungen SET gueltig_bis=NOW()-interval '1 second' WHERE sitzungs_id=$1",[generation.sitzungs_id]);
+ assert.ok(await C.expirePendingSpecialistJobs(0) >= 1);
+ check((await daemonAusfall).verschoben===1,'P30-T13 nie geclaimter Job bleibt nach Ablauf offen');
+ assert.deepEqual((await pool.query('SELECT status,letzter_grund FROM agent_zustellungen WHERE identity_id=$1 AND message_id=$2',[nativeId,offlineDm])).rows,
+   [{status:'pending',letzter_grund:'daemon_offline'}]);
+ assert.deepEqual(await C.leseVersandZustellungen(P,'chat',offlineDm),
+   [{empfaenger:nativeAgent,zugestellt:false,weg:'cc_send',grund:'daemon_offline'}]);
+ assert.equal((await C.fuehreIdentitaetsZustellungAus(auftrag)).gesammelt,0);
+ assert.equal(await C.meldeCliSitzungen(principal,[{...generation,bind_hash:createHash('sha256').update(beleg).digest('hex')}]),1);
+ assert.deepEqual(await C.leseVersandZustellungen(P,'chat',offlineDm),
+   [{empfaenger:nativeAgent,zugestellt:false,weg:'cc_send',grund:'ausstehend'}]);
+ const nachlieferung=C.fuehreIdentitaetsZustellungAus(auftrag);
+ const nachJob=await warteAufJob([nativeJob.id,offlineJob.id]);
+ assert.equal(nachJob?.args.zustellung.inhalt,mitHinweis('Nachricht während des Ausfalls'));
+ assert.deepEqual(nachJob?.args.cc_send_sitzung,generation);
+ await pool.query("UPDATE specialist_jobs SET status='running',claimed_by='daemon-pc-1-2' WHERE id=$1",[nachJob.id]);
+ assert.equal(await C.completeSpecialistJob(nachJob.id,{status:'done',result:{zugestellt:true,weg:'cc_send',zustell_beleg:'pty'}},'daemon-pc-1-2'),true);
+ check((await nachlieferung).zugestellt===1,'P30-T13 Daemon-Wiederkehr mit demselben Lauf liefert offene PN');
+ assert.deepEqual(await C.leseVersandZustellungen(P,'chat',offlineDm),
+   [{empfaenger:nativeAgent,zugestellt:true,weg:'cc_send',grund:null}]);
+
+ assert.equal(await hinweisBelegt(laufId),true);
+ assert.equal((await pool.query('SELECT zustellung->>\'inhalt\' AS inhalt FROM agent_zustellungen WHERE identity_id=$1 AND message_id=$2',
+   [nativeId,offlineDm])).rows[0].inhalt,'Nachricht während des Ausfalls');
+ const alteJobs = [nativeJob.id,offlineJob.id,nachJob.id];
+ const pnMitAck = async (text, erwartet) => {
+   await fuelle('chat_messages',{project:P,sender_id:'user',recipient_id:nativeAgent,recipient_identity_id:nativeId,content:text});
+   const offen = C.fuehreIdentitaetsZustellungAus(auftrag);
+   const job = await warteAufJob(alteJobs);
+   assert.equal(job.args.zustellung.inhalt,erwartet);
+   alteJobs.push(job.id);
+   await pool.query("UPDATE specialist_jobs SET status='running',claimed_by='daemon-pc-1-2' WHERE id=$1",[job.id]);
+   assert.equal(await C.completeSpecialistJob(job.id,{status:'done',result:{zugestellt:true,weg:'cc_send',zustell_beleg:'pty'}},'daemon-pc-1-2'),true);
+   assert.equal((await offen).zugestellt,1);
+ };
+ await pnMitAck('Zweite Nachricht','Zweite Nachricht');
+ const neuerLauf = randomUUID();
+ const neueGeneration = {...generation,sitzungs_id:randomBytes(32).toString('hex'),pid:3222};
+ await pool.query("UPDATE agent_identitaet_laeufe SET status='abgeloest' WHERE id=$1",[laufId]);
+ await pool.query("INSERT INTO agent_identitaet_laeufe(id,identity_id,context_epoch,status) VALUES($1,$2,2,'aktiv')",[neuerLauf,nativeId]);
+ await C.meldeCliSitzungen(principal,[{...neueGeneration,bind_hash:createHash('sha256').update(beleg).digest('hex')}]);
+ assert.equal(await C.bindeCliSitzung(principal,nativeId,neuerLauf,neueGeneration.sitzungs_id,beleg),true);
+ assert.equal(await hinweisBelegt(neuerLauf),false);
+ await pnMitAck('Erste PN im neuen Lauf',mitHinweis('Erste PN im neuen Lauf'));
+ assert.equal(await hinweisBelegt(neuerLauf),true);
 
  // Abnahme R6: Takt-Werte aus PG (runtime_ueberwachung-Katalog), ENV nur Rueckfall.
  const werte=await C.leseStartOrtZustellWerte(Date.now(),true);
