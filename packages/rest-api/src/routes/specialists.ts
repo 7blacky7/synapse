@@ -225,6 +225,25 @@ export async function specialistRoutes(fastify: FastifyInstance): Promise<void> 
     },
   );
 
+  fastify.post<{ Params: { name: string }; Body: Record<string, unknown> }>(
+    '/api/projects/:name/desktop-agenten/debug', async (request, reply) => {
+      reply.header('Cache-Control', 'no-store');
+      try {
+        const project = request.params.name;
+        const wer = await profilAkteur(request, project);
+        const { fuehreDesktopDebugAus } = await import('@synapse/core');
+        const result = await fuehreDesktopDebugAus({ ...request.body, project }, wer.akteur);
+        if (result.success) return result;
+        const status = result.error === 'recht_fehlt' ? 403
+          : typeof result.error === 'string' && result.error.endsWith('_ungueltig') ? 400 : 409;
+        return reply.code(status).send(result);
+      } catch (e) {
+        if (e instanceof RouteFehler) return reply.code(e.status).send({ success: false, error: e.code });
+        return reply.code(503).send({ success: false, error: 'desktop_debug_nicht_verfuegbar' });
+      }
+    },
+  );
+
   const desktopKontextPfad = '/api/projects/:name/specialists/:identityId/desktop-kontext';
   type DesktopKontextRoute = { Params: { name:string; identityId:string }; Body: { aktiv?: unknown } };
   const kontextAkteur = async (request: FastifyRequest<DesktopKontextRoute>) => {

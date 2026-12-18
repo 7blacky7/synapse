@@ -116,6 +116,9 @@ export async function logToolCall(entry: ToolCallLogEntry): Promise<void> {
   try {
     if(entry.tool==='shell')entry=await maskiereShellVorSpeichern(entry.project??undefined,entry);
     if(entry.tool==='hex')entry={...entry,argsPreview:JSON.stringify({action:entry.action}),result:'[Hex-Byteergebnis nur beim Aufrufer; keine Bytefenster im Audit]'};
+    if (entry.tool === 'specialist' && entry.action === 'desktop_debug') {
+      entry = { ...entry, argsPreview: null, result: null };
+    }
     // P10-T72 B1: fuer ALLE Tools und jedes Ergebnis (auch abgelehnt) Geheimnisse vor dem INSERT schwaerzen.
     entry = {
       ...entry,

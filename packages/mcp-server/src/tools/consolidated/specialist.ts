@@ -24,7 +24,7 @@ import {
 } from '../index.js';
 import { getWrapperStatus, listWrapperStatus, steuereHeartbeat, EFFORT_STUFEN, selbstAuskunft, waehleSpezialisten, kennzeichnung, ausblendHinweis, beschrifteZeile, veraltetSchwelleMs } from '@synapse/core';
 import type { WrapperStatusRow } from '@synapse/core';
-import { findeWrapperStatusPerName, leseRuntimeUebersicht, RUNTIME_TOOL_AKTIONEN, RUNTIME_TOOL_PROPERTIES } from '@synapse/core';
+import { findeWrapperStatusPerName, leseRuntimeUebersicht, DESKTOP_DEBUG_PROPERTIES, RUNTIME_TOOL_AKTIONEN, RUNTIME_TOOL_PROPERTIES } from '@synapse/core';
 
 export const specialistTool: ConsolidatedTool = {
   definition: {
@@ -36,7 +36,7 @@ export const specialistTool: ConsolidatedTool = {
       properties: {
         action: {
           type: 'string',
-          enum: ['spawn', 'spawn_batch', 'bestaetigen', 'stop', 'purge', 'status', 'wake', 'update_skill', 'capabilities', 'heartbeat', 'selbst', ...RUNTIME_TOOL_AKTIONEN],
+          enum: ['spawn', 'spawn_batch', 'bestaetigen', 'stop', 'purge', 'status', 'wake', 'update_skill', 'capabilities', 'heartbeat', 'selbst', 'desktop_debug', ...RUNTIME_TOOL_AKTIONEN],
           description: 'Die auszuführende Aktion. selbst = Selbstauskunft eines Spezialisten (agent_id Pflicht, project optional): Modell, Effort, Kontext, Tokens, Schwellen, Cutoff — nur aus DB/Registry, nichts geschaetzt. spawn_batch = mehrere Spezialisten in einem Call starten (specialists-Array). purge = Stop + komplette Entfernung (FS-Verzeichnis, status.json, Channel-Memberships, Chat-Session). Auto-Respawn unmoeglich danach.',
         },
 
@@ -108,6 +108,7 @@ export const specialistTool: ConsolidatedTool = {
         // P22-T116 runtime_* (Schalter runtime_agenten_uebersicht lesend, runtime_agenten_steuerung aendernd; nur Main/Koordinator/User)
         hostname: { type: 'string', description: 'Optionaler gebundener PC für Spezialisten-Aufträge' },
         ...RUNTIME_TOOL_PROPERTIES,
+        ...DESKTOP_DEBUG_PROPERTIES,
         ...AGENT_START_PROPERTIES,
         // status parameters
         // name, project_path: siehe oben

@@ -784,7 +784,8 @@ export async function daemonJobsRoutes(fastify: FastifyInstance, optionen: Daemo
           if (d.runtime?.runtime !== 'claude') runtime_mod_env.SYNAPSE_RUNTIME_SYNAPSE_MODS_STAND = '';
           // t223-Nachbesserung: Startstand cache_waechter fuer die Wrapper-Telemetrie (nur Claude-Runtime; AUS = kein Abruf).
           runtime_mod_env.SYNAPSE_CACHE_WAECHTER_START = d.runtime?.runtime === 'claude' && (await cacheWaechterSchalter(project)).aktiv ? '1' : '0';
-          const desktopMcp = desktopJob && (desktopJob.cli === 'claude' || desktopJob.cli === 'codex') && d.accountId
+          const desktopMcp = desktopJob && (desktopJob.cli === 'claude' || desktopJob.cli === 'codex' ||
+            (desktopJob.cli === 'gemini' && desktopJob.ohne_projekt)) && d.accountId
             ? await issueServiceToken(desktopMcpIdentitaetScope(i.id), 'desktop-mcp:' + auftragId, ACCESS_TTL_MS, undefined, d.accountId)
             : null;
           return { success: true, aktion, freigegeben: true, token: ausweis.token, schalter, tool_ausgabe_env, runtime_mod_env,

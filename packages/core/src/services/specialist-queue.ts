@@ -18,6 +18,7 @@
  */
 
 import { error as logReaperFehler } from 'node:console';
+import { stripVTControlCharacters } from 'node:util';
 import { getPool } from '../db/index.js';
 import { aktuelleAgentIdentityId, aktuellerAgentAufruf, leseAgentBezugModus, loeseAgentZiel } from './agent-bezug.js';
 import { WRAPPER_ZIEL_SQL, runtimeProjektPfad } from './runtime-daemon-zugang.js';
@@ -29,6 +30,7 @@ export type SpecialistAction =
   | 'spawn_batch'
   | 'desktop_cli_pruefen'
   | 'desktop_cli_installieren'
+  | 'desktop_debug'
   | 'stop'
   | 'purge'
   | 'wake'
@@ -243,11 +245,17 @@ export async function claimDesktopKontoJob(accountId:string, host:string, daemon
            AND (t.expires_at IS NULL OR t.expires_at>NOW())
            AND (j.args->>'desktop_steuerung' IS DISTINCT FROM 'true' OR EXISTS (
              SELECT 1 FROM specialist_jobs start WHERE start.id=(j.args->>'desktop_start_job_id')::uuid
-               AND start.action='spawn' AND start.status='done' AND start.project=j.project
+               AND (start.action='spawn' OR (j.action='desktop_debug' AND start.action='spawn_batch'))
+               AND start.status='done' AND start.project=j.project
                AND start.target_identity_id=j.target_identity_id AND start.args->>'target_hostname'=$2
                AND (start.desktop_konto_id IS NULL OR (start.desktop_konto_id=$1 AND start.desktop_claim_token=$4))
+               AND (j.action<>'desktop_debug' OR (
+                 start.desktop_claim_token=$4
+                 AND (start.result->'desktop_sitzung' IS NULL OR (start.result->'desktop_sitzung') @> (j.args->'desktop_sitzung'))
+               ))
            ))
            AND (j.created_at>NOW()-interval '30 seconds' OR ${dauerhaftWartendeDesktopInstallation})
+           AND (j.action<>'desktop_debug' OR j.created_at>NOW()-interval '20 seconds')
            AND ${keineAndereDesktopInstallation('$2')}
          ORDER BY j.created_at, j.id LIMIT 1 FOR UPDATE OF j SKIP LOCKED
        ) UPDATE specialist_jobs j SET status='running', claimed_by=$3, desktop_claim_token=$4, claimed_at=NOW(),updated_at=NOW()
@@ -360,6 +368,39 @@ export async function claimPendingSpecialistJob(
 /**
  * Schreibt Ergebnis und feuert pg_notify('specialist_job_done_<id>').
  */
+async function maskiereDesktopDebugAbschluss(
+  job: { project: string; args: Record<string, unknown> },
+  abschluss: SpecialistJobCompletion,
+): Promise<SpecialistJobCompletion> {
+  const fehler = (error: string) => ({ status: 'done' as const, result: { success: false, error } });
+  if (abschluss.status !== 'done') return { status: abschluss.status, error: 'desktop_debug_daemon_fehler' };
+  if (abschluss.result?.success !== true) {
+    const code = abschluss.result?.error;
+    const bekannt = ['desktop_sitzung_unbestaetigt', 'desktop_debug_nicht_verfuegbar',
+      'submit_nicht_freigegeben', 'submit_taste_unbekannt', 'pty_unbestaetigt'];
+    return fehler(typeof code === 'string' && bekannt.includes(code) ? code : 'desktop_debug_daemon_fehler');
+  }
+  if (job.args.desktop_debug_aktion === 'taste') return { status: 'done', result: { success: true } };
+  const text = abschluss.result.text;
+  const zeilen = job.args.desktop_zeilen;
+  if (job.args.desktop_debug_aktion !== 'snapshot' || typeof text !== 'string' ||
+      typeof zeilen !== 'number' || !Number.isInteger(zeilen) || zeilen < 1 || zeilen > 200 ||
+      Buffer.byteLength(text, 'utf8') > 64 * 1024) return fehler('desktop_snapshot_ungueltig');
+  try {
+    const { ladeShellWerte, maskiereShellText } = await import('./shell-maske.js');
+    const werte = await ladeShellWerte(job.project, { projektFs: false });
+    const bereinigt = stripVTControlCharacters(text).replace(/\r\n?/g, '\n').replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, '');
+    const maskiert = maskiereShellText(bereinigt, werte).text
+      .replace(/\bsai_[a-z0-9_-]+/gi, '[WERT]')
+      .replace(/\bBearer[ \t]+[^\s"',;]+/gi, 'Bearer [WERT]')
+      .replace(/\b[a-f0-9]{32,}\b/gi, '[WERT]')
+      .split('\n').slice(-zeilen).join('\n');
+    return { status: 'done', result: { success: true, text: maskiert } };
+  } catch {
+    return fehler('desktop_snapshot_maskierung_fehlgeschlagen');
+  }
+}
+
 export async function completeSpecialistJob(
   id: string,
   completion: SpecialistJobCompletion,
@@ -367,11 +408,23 @@ export async function completeSpecialistJob(
   desktopClaimToken?: string,
 ): Promise<boolean> {
   const pool = getPool();
+  if (desktopClaimToken) {
+    const { rows } = await pool.query<{ project: string; args: Record<string, unknown> }>(
+      `SELECT project,args FROM specialist_jobs WHERE id=$1 AND action='desktop_debug'
+        AND status='running' AND claimed_by=$2 AND desktop_claim_token=$3`,
+      [id, daemonId ?? null, desktopClaimToken],
+    );
+    if (rows[0]) completion = await maskiereDesktopDebugAbschluss(rows[0], completion);
+  }
   const upd = await pool.query(
     `WITH job AS (
-       UPDATE specialist_jobs SET status=$2, result=$3::jsonb, error=$4, message=$5, completed_at=NOW(), updated_at=NOW()
+       UPDATE specialist_jobs SET status=$2,
+         result=CASE WHEN action='desktop_debug' AND created_at<=NOW()-interval '20 seconds'
+                     THEN $3::jsonb-'text' ELSE $3::jsonb END,
+         error=$4, message=$5, completed_at=NOW(), updated_at=NOW()
        WHERE id=$1 AND status='running' AND ($6::text IS NULL OR claimed_by=$6)
          AND ((desktop_konto_id IS NULL AND desktop_claim_token IS NULL) OR desktop_claim_token=$7)
+         AND (action<>'desktop_debug' OR $6::text IS NOT NULL)
        RETURNING project,action,args,target_identity_id,created_at
      ), wahl AS (
        UPDATE desktop_cli_angebote a SET verbraucht_am=NOW(), entscheidung='lokal'

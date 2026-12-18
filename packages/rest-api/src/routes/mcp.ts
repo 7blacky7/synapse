@@ -17,7 +17,7 @@ import { schlankeShellRueckfrageWennAktiv, fremderLaufFeld } from '@synapse/core
 import { HAUPTAGENT_AGENT_ID as API_LAUF_MAIN_AGENT_ID } from '@synapse/core';
 import {refVergleich,REF_VERGLEICH_PARAMETER} from '@synapse/core';
 // P22-T116: specialist runtime_* - gemeinsamer Vertrag mit stdio (Schema + Handler aus core).
-import { fuehreRuntimeAgentenAktion, RUNTIME_TOOL_AKTIONEN, RUNTIME_TOOL_PROPERTIES, findeWrapperStatusPerName, leseRuntimeUebersicht } from '@synapse/core';
+import { fuehreRuntimeAgentenAktion, DESKTOP_DEBUG_PROPERTIES, RUNTIME_TOOL_AKTIONEN, RUNTIME_TOOL_PROPERTIES, findeWrapperStatusPerName, leseRuntimeUebersicht } from '@synapse/core';
 // P22-T157: search(action:'verlauf') - Sitzungsverlauf je Ausweis semantisch (verlauf-einbetten.ts).
 import { sucheVerlaufTool, VERLAUF_SUCHE_PROPERTIES } from '@synapse/core';
 // P22-T310: Seitengroesse fuer MCP-Antworten aller Agenten aus dem Modellfenster (gleicher Ueberlauf wie P22-T287 Paket 0).
@@ -913,11 +913,12 @@ export const MCP_TOOLS = [
       properties: {
         action: {
           type: 'string',
-          enum: ['spawn', 'spawn_batch', 'bestaetigen', 'stop', 'purge', 'status', 'wake', 'update_skill', 'capabilities', 'heartbeat', 'selbst', ...RUNTIME_TOOL_AKTIONEN],
+          enum: ['spawn', 'spawn_batch', 'bestaetigen', 'stop', 'purge', 'status', 'wake', 'update_skill', 'capabilities', 'heartbeat', 'selbst', 'desktop_debug', ...RUNTIME_TOOL_AKTIONEN],
           description: 'Die auszufuehrende Aktion. selbst = Selbstauskunft eines Spezialisten (agent_id Pflicht, project optional): Modell, Effort, Kontext, Tokens, Schwellen, Cutoff — nur aus DB/Registry, nichts geschaetzt.',
         },
         hostname: { type: 'string', description: 'Pflicht bei desktop_cli, sonst nur für unterstützte Verwaltungsaktionen.' },
         ...RUNTIME_TOOL_PROPERTIES,
+        ...DESKTOP_DEBUG_PROPERTIES,
         ...AGENT_START_PROPERTIES,
         name: {
           oneOf: [
@@ -6700,12 +6701,14 @@ async function fuehreToolsCallAus(
     // zuerst mit seinem Budget und T310 saehe nur noch eine Seite ohne seiten_bytes.
     const p310Aktion = typeof toolArgs.action === 'string' ? toolArgs.action : undefined;
     const p310Projekt = kontext.principal?.project ?? (typeof toolArgs.project === 'string' && toolArgs.project ? toolArgs.project : null);
-    const p310 = kontext.principal && p310Projekt
+    const privateDesktopAntwort = toolName === 'specialist' && p310Aktion === 'desktop_debug';
+    const p310 = !privateDesktopAntwort && kontext.principal && p310Projekt
       ? await begrenzeAntwortFuerAgent(agentErgebnis, { identity_id: kontext.principal.identitaet.id, agent_id: kontext.principal.agent_id ?? null,
         project: p310Projekt, main: access.profile === 'main-synapse' }, toolName, p310Aktion ?? null)
       : null;
     const p310Greift = !!p310?.debug && p310.debug.art !== 'nicht_moeglich';
-    const p310Antwort = p310Greift && p310 ? p310.ergebnis : await begrenzeArtefaktWerkzeugAntwort(agentErgebnis, toolArgs, toolName, p310Aktion);
+    const p310Antwort = privateDesktopAntwort ? agentErgebnis
+      : p310Greift && p310 ? p310.ergebnis : await begrenzeArtefaktWerkzeugAntwort(agentErgebnis, toolArgs, toolName, p310Aktion);
     result = haengeMcpBilderAn(baueToolErgebnis(p310Antwort, { tool: toolName, strukturiert: true }), bilder);
   } catch (toolErr) {
     // Tool-Fehler (z.B. fehlender Pflicht-Parameter wie file_path) als

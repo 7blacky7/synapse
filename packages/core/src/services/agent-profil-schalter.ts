@@ -98,6 +98,7 @@ export const PROFIL_PRODUKT_FUNKTIONEN = [
   'mehrprojekt',
   // P21-T3/T13: Bytewerkzeug, Standard AUS, nur ausdruecklich freigeben.
   'hex_lesen', 'hex_adressen', 'hex_formate', 'hex_entschluesseln',
+  'desktop_debug', // P30-T31: native Desktop-Sitzungen, freigegeben je Projekt oder global.
   // P23-T5: Fall-Skills (fall-skills.ts) - kurze Tool-Beschreibungen in tools/list und Fall-Skill-Hinweis bei Fehlbedienung.
   // Standard AUS bis User-Freigabe; wie mehrprojekt NICHT ueber 'alle' schaltbar (nur ausdruecklich).
   'tool_beschreibungen_kurz', 'fall_skill_hinweis',
@@ -507,7 +508,7 @@ export const PROFIL_PRODUKT_FUNKTIONEN = [
   'auth_scope_beobachtung',
 ] as const;
 /** Funktionen, die 'alle' bewusst NICHT einschliesst (nur ausdruecklich schaltbar). */
-export const NUR_AUSDRUECKLICH: readonly string[] = ['teilprojekt_auszug', 'modell_endpunkte', 'ignore_nachlesen', 'auth_scope_beobachtung', 'projekt_init_hostbindung', 'shell_abschlussmeldung', 'shell_build_sperre', 'claude_tool_regeln', 'cli_katalog', 'cli_container_gemeinsam', 'cli_kontingent_anzeige', 'wechsel_uebergabe_agent', 'anbindungen_budget', 'api_venice_direkt', 'anbindungen_waechter', 'anbindungen_router', 'anbindungen_abgleich', 'anbindungen_modellimport', 'anbindungen_freigaben', 'anbindungen_seite', 'anbindungen_container_ansicht', 'blender_bruecke', 'pruefknoten', 'pruefcontainer_server_aus', 'runtime_server_aus', 'runtime_knoten', 'tray_endpunkt_auftrag', 'workspace_server_aus', 'reverse_server_aus', 'work_jobs_beenden', 'pruefknoten_quellen_cache', 'antwort_zusatz_frist', 'embedding_knoten_direkt', 'embedding_knoten_auftrag', 'fs_hashes_ausblenden', 'anmelde_modell', 'inbox_empfaenger_pruefen', 'spawn_ort_ableiten', 'agentenverwaltung_stand', 'aufruf_hilfen', 'kontingent_unbegrenzt', 'api_runtime_koordinatoren', 'visum_nachrichten', 'api_laufwahl_robust', 'sse_gemeinsamer_listen', 'zustellung_verlauf_beleg', 'modellwechsel_ablehnung_audit', 'lauf_ende_bei_wrapper_ende', 'modellwechsel_rezept_erzeugen', 'schalter_identitaet', 'api_tool_ausgabe', 'tool_ausgabe_seiten', 'schalter_standard_aktive_projekte', 'schalter_setzen_ohne_ausweis', 'profil_antwortanpassung', 'kontextprofil_bruecke', 'web_ui_agentfenster', 'web_ui_agentfenster_alle', 'zwangs_pin', 'koordinator_projektverwaltung', 'web_ui_agententeam_suche', 'editor_modul', 'editor_plan_strom', 'editor_plan_leinwand', 'editor_syntax', 'web_ui_live_artefakte', 'asset_tombstone_zustellung', 'web_ui_netzwerk_details', 'web_ui_channel_suche', 'web_ui_arbeitsbereich', 'team_ausweis_zeigen', 'shell_ausgabe_voll', 'warteschlangen_stau', 'warteschlangen_altbestand', 'asset_intern_aufraeumen', 'asset_publish_recovery', 'asset_pc_zustellung', 'asset_transfer_generisch', 'index_live_vorrang', 'log_strom', 'uebersicht_netzwerk', 'netzwerk_visum_sonnen', 'api_agenten_auswahl', 'api_deepseek_direkt', 'coedit_ohne_gate', 'anker_umrechnung', 'web_ui_neue_oberflaeche', 'seitenleiste_projekt_tasks', 'cache_waechter', 'runtime_synapse_mods', 'artefakt_dateien', 'tool_antwort_ueberlauf', 'runtime_tool_ausgabe', 'user_inbox', 'zeilen_anmerkungen', 'koordinator_mehrfenster', 'reverse_pipeline_halt', 'agentennetzwerk', 'netzwerk_datengrundlage', 'db_lesen', 'hex_adressen', 'hex_entschluesseln', 'hex_formate', 'hex_lesen', 'mehrprojekt', 'tool_beschreibungen_kurz', 'fall_skill_hinweis', 'tool_liste_je_verbindung', 'tool_antworten_schlank', 'fall_skill_faelle', 'shell_fremde_ergebnisse', 'verbrauch', 'runtime_ueberwachung', 'hauptagent_cli_modelle', 'hauptagent_verlauf', 'runtime_status_stabil', 'verlauf_token_zaehlung', 'verlauf_alle_richtungen', 'main_korridor', 'verlauf_uebergabe', 'main_warteschlange', 'agenten_entfernung', 'startkontext', 'main_lesezugriff', 'agent_verlauf_alle', 'spezialisten_container', 'chat_get_eigene', 'agent_anmeldungen', 'reverse_s3', 'reverse_siedler3', 'reverse_pe_ressourcen', 'reverse_verknuepfungen', 'reverse_erkenntnisse', 'reverse_fortschritt_live', 'reverse_blockuebernahme', 'reverse_asset_registrierung', 'reverse_parser_adapter', 'reverse_leser', 'reverse_leser_nachzug', 'reverse_leser_hinweise', 'reverse_leser_runtime_verwaltung', 'reverse_entstoerer_auto', 'reverse_wav_pregap', 'reverse_global_sichtbar', 'reverse_intel_abruf', 'reverse_fehlerlog', 'ausweis_channels', 'kontingent_delegiert', 'plattform_agent_chat', 'main_agentenverwaltung', 'koordinator_heartbeat', 'agent_start_ort', 'runtime_agenten_uebersicht', 'runtime_agenten_steuerung', 'plattform_agent_modellwechsel', 'main_turn_wake_frist', 'ausweis_zielmodell', 'modell_lauf_bindung', 'wake_echter_absender', 'wake_antwort_identitaet', 'runtime_agenten_panel_neu', 'verlauf_tool_karten', 'agent_kennung_werbung', 'wrapper_status_ursache', 'agent_chat_einheitlich', 'mod_inbox', 'mod_inbox_vorpruefung', 'task_bindung_loesen_bei_done', 'artefakt_bewertung', 'artefakt_bewertung_melden', 'inbox_quittung', 'datei_vertrag', 'artefakt_vorlagen', 'artefakt_vorlagen_live', 'artefakt_ausweis_zeigen', 'artefakt_verweise', 'artefakt_skripte', 'verlauf_einbetten', 'verlauf_suche', 'chat_zitate', 'agent_aktuelle_task', 'agent_lauf_herkunft', 'agent_umbenennung', 'api_agenten', 'wiederkehr_plaene', 'speicher_aehnlichkeit', 'speicher_aehnlichkeit_pruefen', 'task_pins', 'api_agenten_lauf_intern', 'api_verlauf_hauptverlauf'];
+export const NUR_AUSDRUECKLICH: readonly string[] = ['desktop_debug', 'teilprojekt_auszug', 'modell_endpunkte', 'ignore_nachlesen', 'auth_scope_beobachtung', 'projekt_init_hostbindung', 'shell_abschlussmeldung', 'shell_build_sperre', 'claude_tool_regeln', 'cli_katalog', 'cli_container_gemeinsam', 'cli_kontingent_anzeige', 'wechsel_uebergabe_agent', 'anbindungen_budget', 'api_venice_direkt', 'anbindungen_waechter', 'anbindungen_router', 'anbindungen_abgleich', 'anbindungen_modellimport', 'anbindungen_freigaben', 'anbindungen_seite', 'anbindungen_container_ansicht', 'blender_bruecke', 'pruefknoten', 'pruefcontainer_server_aus', 'runtime_server_aus', 'runtime_knoten', 'tray_endpunkt_auftrag', 'workspace_server_aus', 'reverse_server_aus', 'work_jobs_beenden', 'pruefknoten_quellen_cache', 'antwort_zusatz_frist', 'embedding_knoten_direkt', 'embedding_knoten_auftrag', 'fs_hashes_ausblenden', 'anmelde_modell', 'inbox_empfaenger_pruefen', 'spawn_ort_ableiten', 'agentenverwaltung_stand', 'aufruf_hilfen', 'kontingent_unbegrenzt', 'api_runtime_koordinatoren', 'visum_nachrichten', 'api_laufwahl_robust', 'sse_gemeinsamer_listen', 'zustellung_verlauf_beleg', 'modellwechsel_ablehnung_audit', 'lauf_ende_bei_wrapper_ende', 'modellwechsel_rezept_erzeugen', 'schalter_identitaet', 'api_tool_ausgabe', 'tool_ausgabe_seiten', 'schalter_standard_aktive_projekte', 'schalter_setzen_ohne_ausweis', 'profil_antwortanpassung', 'kontextprofil_bruecke', 'web_ui_agentfenster', 'web_ui_agentfenster_alle', 'zwangs_pin', 'koordinator_projektverwaltung', 'web_ui_agententeam_suche', 'editor_modul', 'editor_plan_strom', 'editor_plan_leinwand', 'editor_syntax', 'web_ui_live_artefakte', 'asset_tombstone_zustellung', 'web_ui_netzwerk_details', 'web_ui_channel_suche', 'web_ui_arbeitsbereich', 'team_ausweis_zeigen', 'shell_ausgabe_voll', 'warteschlangen_stau', 'warteschlangen_altbestand', 'asset_intern_aufraeumen', 'asset_publish_recovery', 'asset_pc_zustellung', 'asset_transfer_generisch', 'index_live_vorrang', 'log_strom', 'uebersicht_netzwerk', 'netzwerk_visum_sonnen', 'api_agenten_auswahl', 'api_deepseek_direkt', 'coedit_ohne_gate', 'anker_umrechnung', 'web_ui_neue_oberflaeche', 'seitenleiste_projekt_tasks', 'cache_waechter', 'runtime_synapse_mods', 'artefakt_dateien', 'tool_antwort_ueberlauf', 'runtime_tool_ausgabe', 'user_inbox', 'zeilen_anmerkungen', 'koordinator_mehrfenster', 'reverse_pipeline_halt', 'agentennetzwerk', 'netzwerk_datengrundlage', 'db_lesen', 'hex_adressen', 'hex_entschluesseln', 'hex_formate', 'hex_lesen', 'mehrprojekt', 'tool_beschreibungen_kurz', 'fall_skill_hinweis', 'tool_liste_je_verbindung', 'tool_antworten_schlank', 'fall_skill_faelle', 'shell_fremde_ergebnisse', 'verbrauch', 'runtime_ueberwachung', 'hauptagent_cli_modelle', 'hauptagent_verlauf', 'runtime_status_stabil', 'verlauf_token_zaehlung', 'verlauf_alle_richtungen', 'main_korridor', 'verlauf_uebergabe', 'main_warteschlange', 'agenten_entfernung', 'startkontext', 'main_lesezugriff', 'agent_verlauf_alle', 'spezialisten_container', 'chat_get_eigene', 'agent_anmeldungen', 'reverse_s3', 'reverse_siedler3', 'reverse_pe_ressourcen', 'reverse_verknuepfungen', 'reverse_erkenntnisse', 'reverse_fortschritt_live', 'reverse_blockuebernahme', 'reverse_asset_registrierung', 'reverse_parser_adapter', 'reverse_leser', 'reverse_leser_nachzug', 'reverse_leser_hinweise', 'reverse_leser_runtime_verwaltung', 'reverse_entstoerer_auto', 'reverse_wav_pregap', 'reverse_global_sichtbar', 'reverse_intel_abruf', 'reverse_fehlerlog', 'ausweis_channels', 'kontingent_delegiert', 'plattform_agent_chat', 'main_agentenverwaltung', 'koordinator_heartbeat', 'agent_start_ort', 'runtime_agenten_uebersicht', 'runtime_agenten_steuerung', 'plattform_agent_modellwechsel', 'main_turn_wake_frist', 'ausweis_zielmodell', 'modell_lauf_bindung', 'wake_echter_absender', 'wake_antwort_identitaet', 'runtime_agenten_panel_neu', 'verlauf_tool_karten', 'agent_kennung_werbung', 'wrapper_status_ursache', 'agent_chat_einheitlich', 'mod_inbox', 'mod_inbox_vorpruefung', 'task_bindung_loesen_bei_done', 'artefakt_bewertung', 'artefakt_bewertung_melden', 'inbox_quittung', 'datei_vertrag', 'artefakt_vorlagen', 'artefakt_vorlagen_live', 'artefakt_ausweis_zeigen', 'artefakt_verweise', 'artefakt_skripte', 'verlauf_einbetten', 'verlauf_suche', 'chat_zitate', 'agent_aktuelle_task', 'agent_lauf_herkunft', 'agent_umbenennung', 'api_agenten', 'wiederkehr_plaene', 'speicher_aehnlichkeit', 'speicher_aehnlichkeit_pruefen', 'task_pins', 'api_agenten_lauf_intern', 'api_verlauf_hauptverlauf'];
 /**
  * P22-T63: Funktionen mit Standard EIN (keine Zeile = EIN, Lesefehler = EIN mit letzter_fehler). Bisher nur hauptagent_verlauf:
  * reine Speicherung/Anzeige des eigenen Chats; AUS stellt das Altverhalten (Verlauf nur im Browser-Tab) her.
@@ -838,6 +839,7 @@ export const STANDARD_AKTIVE_PROJEKTE_AUSNAHMEN: Readonly<Record<string, string>
   asset_transfer_generisch: 'Transferlast aller Projekt-Assets ohne Inspector', anker_umrechnung: 'rechnet Plan-Zeilenangaben still um',
   // P32-T16 Live-Abnahme: blender_bruecke stand in NUR_AUSDRUECKLICH, galt aber ueber den Katalog-Standard in jedem aktiven Projekt als EIN ('vorher true').
   blender_bruecke: 'startet Blender-Container (CPU/Speicher) je Auftrag, nur ausdruecklich je Projekt/global',
+  desktop_debug: 'native Desktop-Sitzungen nur nach ausdrücklicher Freigabe je Projekt oder global',
   // P22-T382 Schritt 0 (Koordinator 14.12.2026): nach der Mechanik (08.11.) neu, nie bewusst entschieden, galten ueber den Katalog-Standard still als EIN.
   // synapse behaelt antwort_zusatz_frist (Zeile 508) und wechsel_uebergabe_agent (Zeile 522) ueber die ausdrueckliche Projektzeile EIN.
   embedding_knoten_direkt: 'Last auf Embedding-Knoten, nur ausdruecklich je Projekt/global',
@@ -1024,10 +1026,11 @@ export function meldeSchalterGeschrieben(): void {
   for (const hook of schalterGeschriebenHooks) { try { hook(); } catch { /* Puffer-Invalidierung darf das Schreiben nie scheitern lassen */ } }
 }
 
-export async function setzeProfilProduktSchalter(
+export async function schreibeProfilProduktSchalter(
   e: { ebene: 'global' | 'projekt'; project?: string | null; funktion: ProfilProduktFunktion | 'alle'; aktiv: boolean; grund: string },
   akteur: ProfilSchalterAkteur,
-): Promise<ProfilProduktSchalterStand> {
+  db: Pick<ReturnType<typeof getPool>, 'query'> = getPool(),
+): Promise<string | null> {
   if (e.funktion !== 'alle' && !istFunktion(e.funktion)) throw new ProfilSchalterFehler('funktion_unbekannt');
   if (e.ebene !== 'global' && e.ebene !== 'projekt') throw new ProfilSchalterFehler('ebene_ungueltig');
   if((e.funktion==='reverse_pe_ressourcen'||e.funktion==='reverse_siedler3'||e.funktion==='reverse_fortschritt_live'||e.funktion==='reverse_blockuebernahme'||e.funktion==='reverse_asset_registrierung'||e.funktion==='reverse_parser_adapter'||e.funktion==='reverse_leser'||e.funktion==='reverse_leser_nachzug'||e.funktion==='reverse_leser_hinweise'||e.funktion==='reverse_leser_runtime_verwaltung'||e.funktion==='reverse_global_sichtbar'||e.funktion==='reverse_intel_abruf'||e.funktion==='reverse_fehlerlog')&&e.ebene!=='global')throw new ProfilSchalterFehler('nur_global');
@@ -1059,7 +1062,7 @@ export async function setzeProfilProduktSchalter(
     const fremdVerwaltung = e.ebene === 'projekt' && !!rechtProjekt
       && (await import('./agent-bezug.js')).aktuellerAgentAufruf()?.koordinator_verwaltung === rechtProjekt
       && !(await import('./koordinator-projektverwaltung.js')).istKoordinatorVerwaltungAusgenommen(rechtProjekt);
-    const r = await getPool().query(
+    const r = await db.query(
       "SELECT 1 FROM agent_identitaeten WHERE id=$1 AND ($2::text IS NULL OR project=$2 OR $3::boolean) AND status='aktiv' AND rolle='koordinator'",
       [akteur.identity_id, rechtProjekt, fremdVerwaltung]);
     if (!r.rows.length) throw new ProfilSchalterFehler('recht_fehlt');
@@ -1071,7 +1074,7 @@ export async function setzeProfilProduktSchalter(
     const agent = akteur.legacy_koordinator.trim();
     const { rolleFuerAgent } = await import('./agent-rollen.js');
     if (!agent || rolleFuerAgent(agent).rolle !== 'koordinator') throw new ProfilSchalterFehler('recht_fehlt');
-    const eigene = await getPool().query('SELECT 1 FROM agent_identitaeten WHERE project=$1 AND agent_id=$2 LIMIT 1', [rechtProjekt, agent]);
+    const eigene = await db.query('SELECT 1 FROM agent_identitaeten WHERE project=$1 AND agent_id=$2 LIMIT 1', [rechtProjekt, agent]);
     if (eigene.rows.length) throw new ProfilSchalterFehler('recht_fehlt');
     wer = 'legacy:' + agent;
     herkunft = 'legacy_koordinator';
@@ -1086,7 +1089,7 @@ export async function setzeProfilProduktSchalter(
     if (!mech.aktiv || !darf.aktiv) throw new ProfilSchalterFehler('ohne_ausweis_aus');
     // Nachzug (Koordinator 08.11.2026): ein frueherer Name (Alias, agent_namens_aliase P22-T173) einer aktiven Ausweis-Identitaet
     // zaehlt wie ihr Name. Lesefehler (Tabelle fehlt) -> Abbruch des Setzens, nie stillschweigend durchlassen.
-    const ausweis = await getPool().query(
+    const ausweis = await db.query(
       `SELECT 1 FROM agent_identitaeten WHERE agent_id=$1 AND status='aktiv'
        UNION ALL SELECT 1 FROM agent_namens_aliase a JOIN agent_identitaeten i ON i.id::text = a.identity_id
         WHERE a.alter_name=$1 AND i.status='aktiv' LIMIT 1`, [agent]);
@@ -1097,23 +1100,30 @@ export async function setzeProfilProduktSchalter(
   } else {
     throw new ProfilSchalterFehler('recht_fehlt');
   }
-  const altWert = e.funktion === 'reverse_pipeline_halt' ? null : (await getPool().query<{ aktiv: boolean }>(
+  const altWert = e.funktion === 'reverse_pipeline_halt' ? null : (await db.query<{ aktiv: boolean }>(
     "SELECT aktiv FROM agent_profil_schalter WHERE ebene=$1 AND COALESCE(project,'')=COALESCE($2,'') AND funktion=$3",
     [e.ebene, project, e.funktion]).catch(() => ({ rows: [] as Array<{ aktiv: boolean }> }))).rows[0]?.aktiv ?? null;
   if(e.funktion==='reverse_siedler3')throw new ProfilSchalterFehler('funktion_stillgelegt');
   if(e.funktion==='reverse_pipeline_halt')await setzeReversePipelineHalt(getPool(),e.aktiv,e.grund.trim(),wer,setter);
-  else await getPool().query(
+  else await db.query(
     `INSERT INTO agent_profil_schalter (ebene, project, funktion, aktiv, grund, gesetzt_von, setter_identity_id, gesetzt_am)
      VALUES ($1,$2,$3,$4,$5,$6,$7,NOW())
      ON CONFLICT (ebene, (COALESCE(project, '')), funktion) DO UPDATE SET aktiv=EXCLUDED.aktiv, grund=EXCLUDED.grund,
        gesetzt_von=EXCLUDED.gesetzt_von, setter_identity_id=EXCLUDED.setter_identity_id, gesetzt_am=EXCLUDED.gesetzt_am`,
     [e.ebene, project, e.funktion, e.aktiv, e.grund.trim(), wer, setter]);
   // P22-T311: jede Aenderung projekt/global in den vorhandenen Schalter-Verlauf (Schema 182, ziel '-'); Fehler bricht das Setzen nie ab.
-  await getPool().query(
+  await db.query(
     `INSERT INTO agent_profil_schalter_ziel_verlauf (ebene, project, ziel, funktion, alt, neu, grund, gesetzt_von, setter_identity_id, herkunft, setter_agent_id)
      VALUES ($1, COALESCE($2,''), '-', $3, $4, $5, $6, $7, $8, $9, $10)`,
     [e.ebene, project, e.funktion, altWert, e.aktiv, e.grund.trim(), wer, setter, herkunft, setterAgent]).catch(() => undefined);
-  for (const hook of schalterGeschriebenHooks) { try { hook(); } catch { /* Puffer-Invalidierung darf das Schreiben nie scheitern lassen */ } }
+  return project;
+}
+export async function setzeProfilProduktSchalter(
+  e: Parameters<typeof schreibeProfilProduktSchalter>[0],
+  akteur: ProfilSchalterAkteur,
+): Promise<ProfilProduktSchalterStand> {
+  const project = await schreibeProfilProduktSchalter(e, akteur);
+  meldeSchalterGeschrieben();
   return leseProfilProduktSchalter(e.funktion === 'alle' ? 'profilverwaltung' : e.funktion, project);
 }
 // Eigener Prozess: Kern-Puffer nach jedem Schreiben verwerfen (nach der Hook-Menge definiert, daher am Dateiende).
