@@ -32,6 +32,7 @@ const BOOTSTRAP = new Set([
   'GET /.well-known/oauth-authorization-server', 'GET /.well-known/oauth-protected-resource',
   'GET /authorize', 'POST /authorize', 'POST /token',
   'GET /api/auth/status', 'POST /api/auth/totp/setup', 'POST /api/auth/totp/confirm',
+  'POST /api/auth/lan-beleg',
   'POST /api/auth/verify', 'POST /api/auth/service-token', 'POST /api/auth/logout',
 ]);
 
@@ -49,6 +50,7 @@ export function istAccountBootstrap(request: FastifyRequest, pathname: string): 
 // an die Werkzeuge und Routen, bevor P31 weitere Funktionen für Konten öffnet.
 const HTTP_KLASSEN = new Map<string, Berechtigungsklasse>([
   ['GET /api/auth/sessions', 'account'],
+  ['GET /api/auth/lan-adressen', 'account'],
   ['DELETE /api/auth/sessions/:id', 'account'],
   ['GET /api/embedding-nodes/reference', 'gemeinsam'],
   ['POST /api/daemon/cli-sitzungen', 'account'],

@@ -23,6 +23,7 @@
 
 import { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { validateToken, type AuthTokenRow } from '../services/auth.js';
+import { merkeTrayLanAnfrage } from '../services/tray-lan-routes.js';
 import { accountPrincipal, accountRouteErlaubt, accountZugang, istAccountBootstrap, speichereAccountPrincipal } from '../services/account-autorisation.js';
 import { DAEMON_HOSTBINDUNG_PFAD, daemonHostFuerToken, istPcDaemonScope } from '../services/daemon-host-auth.js';
 import { merkeAuthScope, registriereAuthScopeBeobachtung } from './auth-scope-beobachtung.js';
@@ -322,6 +323,9 @@ export function registerAuthHook(fastify: FastifyInstance): void {
       return send401(reply, request, pathname, 'Token-Typ nicht fuer API/MCP zugelassen');
     }
     if (!(await bindeAccount(request, row))) return accountAblehnung(reply);
+    if (row.kind === 'service' && istPcDaemonScope(row.scope) && !hostbindungsBootstrap) {
+      merkeTrayLanAnfrage(request);
+    }
   });
   fastify.addHook('onRequest', (request: FastifyRequest, _reply: FastifyReply, done: () => void) => {
     const zugang = accountZugang(accountPrincipal(request));
