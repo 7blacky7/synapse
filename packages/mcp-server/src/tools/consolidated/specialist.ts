@@ -181,6 +181,9 @@ export const specialistTool: ConsolidatedTool = {
   handler: async (args: Record<string, unknown>) => {
     const action = reqStr(args, 'action');
     if (istAgentStartAktion(action)) return fuehreAgentenStartAus(args, { keepAliveStandard: true });
+    const { fuehreDesktopSpecialistAktion } = await import('@synapse/core');
+    const desktopResult = await fuehreDesktopSpecialistAktion(args, teil => specialistTool.handler(teil));
+    if (desktopResult) return desktopResult;
     if (args.hostname !== undefined) {
       if (typeof args.hostname !== 'string') return { success: false, error: 'hostname_ungueltig' };
       if (args.ort === 'container') return { success: false, error: 'zielhost_widerspruch' };

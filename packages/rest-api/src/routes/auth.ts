@@ -25,6 +25,7 @@
 import { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { getPool, istGueltigerHost, BESTANDS_ACCOUNT_ID, accountsErzwungen } from '@synapse/core';
 import { validateNodeId } from '../services/embedding-nodes.js';
+import { registriereTrayLanRouten } from '../services/tray-lan-routes.js';
 import {
   isTotpConfirmed,
   buildOtpauthUri,
@@ -148,6 +149,7 @@ async function requireUserSession(request: FastifyRequest, reply: FastifyReply) 
 }
 
 export async function authRoutes(fastify: FastifyInstance): Promise<void> {
+  registriereTrayLanRouten(fastify, extractBearer);
   /**
    * GET /api/auth/status
    * Liefert ob TOTP konfiguriert (confirmed) ist und ob der aktuelle Request

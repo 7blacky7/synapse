@@ -4193,7 +4193,9 @@ async function handleToolCallKern(
       // P22-T116: runtime_* ueber denselben core-Handler wie stdio (Akteur aus dem Ausweis-Aufrufkontext).
       const runtimeErgebnis = await fuehreRuntimeAgentenAktion(args as Record<string, unknown>);
       if (runtimeErgebnis) return runtimeErgebnis;
-      const { fuehreSpecialistIdentitaetsAktion } = await import('@synapse/core');
+      const { fuehreDesktopSpecialistAktion, fuehreSpecialistIdentitaetsAktion } = await import('@synapse/core');
+      const desktopResult = await fuehreDesktopSpecialistAktion(args, teil => handleToolCallKern(name,teil,effectiveAgentId));
+      if (desktopResult) return desktopResult;
       const identityResult = await fuehreSpecialistIdentitaetsAktion(args);
       if (identityResult) return identityResult;
       // Specialist-Calls werden via PG-Queue an den lokalen FileWatcher-Daemon

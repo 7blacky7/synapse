@@ -117,6 +117,7 @@ export type {ReverseFortschrittStand} from './services/reverse-fortschritt.js';
  */
 
 export { fuehreSpecialistIdentitaetsAktion } from './services/specialist-identitaet.js';
+export { fuehreDesktopSpecialistAktion } from './services/desktop-specialist-steuerung.js';
 export { AGENT_BEZUG_SCHEMA_SQL } from './db/agent-bezug-schema.js';
 export { beginneIdentitaetsSitzung, holeIdentitaetsSitzung, listeIdentitaetsSitzungen, beruehreIdentitaetsSitzung, beendeIdentitaetsSitzung } from './services/agent-identitaet-sitzungen.js';
 export type { AgentIdentitaetSitzung } from './services/agent-identitaet-sitzungen.js';

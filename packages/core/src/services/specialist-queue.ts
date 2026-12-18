@@ -241,6 +241,12 @@ export async function claimDesktopKontoJob(accountId:string, host:string, daemon
          JOIN auth_accounts a ON a.id=t.account_id AND NOT a.gesperrt
          WHERE j.desktop_konto_id=$1 AND j.args->>'target_hostname'=$2 AND j.status='pending'
            AND (t.expires_at IS NULL OR t.expires_at>NOW())
+           AND (j.args->>'desktop_steuerung' IS DISTINCT FROM 'true' OR EXISTS (
+             SELECT 1 FROM specialist_jobs start WHERE start.id=(j.args->>'desktop_start_job_id')::uuid
+               AND start.action='spawn' AND start.status='done' AND start.project=j.project
+               AND start.target_identity_id=j.target_identity_id AND start.args->>'target_hostname'=$2
+               AND (start.desktop_konto_id IS NULL OR (start.desktop_konto_id=$1 AND start.desktop_claim_token=$4))
+           ))
            AND (j.created_at>NOW()-interval '30 seconds' OR ${dauerhaftWartendeDesktopInstallation})
            AND ${keineAndereDesktopInstallation('$2')}
          ORDER BY j.created_at, j.id LIMIT 1 FOR UPDATE OF j SKIP LOCKED
