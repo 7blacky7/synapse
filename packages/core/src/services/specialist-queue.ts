@@ -300,6 +300,7 @@ export async function claimPendingSpecialistJob(
   daemonId: string,
   hostname?: string,
   runtime?: SpecialistZielRuntime,
+  desktopToken?: string,
 ): Promise<SpecialistJobRow | null> {
   const pool = getPool();
   const client = await pool.connect();
@@ -337,10 +338,12 @@ export async function claimPendingSpecialistJob(
     const job = res.rows[0];
     const upd = await client.query<SpecialistJobRow>(
       `UPDATE specialist_jobs
-       SET status = 'running', claimed_by = $1, claimed_at = NOW(), updated_at = NOW()
+       SET status = 'running', claimed_by = $1, claimed_at = NOW(), updated_at = NOW(),
+           desktop_claim_token = CASE WHEN action='spawn' AND args->>'startart'='desktop_cli'
+             AND args->>'desktop_launcher'='native-v1' THEN $3::text ELSE desktop_claim_token END
        WHERE id = $2
        RETURNING *`,
-      [daemonId, job.id],
+      [daemonId, job.id, desktopToken ?? null],
     );
     await client.query('COMMIT');
     // P22-T113: PC-Daemon claimt -> Hostname als Startziel (Container-Jobs tragen ihre Runtime schon seit dem Auftrag).
@@ -368,7 +371,7 @@ export async function completeSpecialistJob(
     `WITH job AS (
        UPDATE specialist_jobs SET status=$2, result=$3::jsonb, error=$4, message=$5, completed_at=NOW(), updated_at=NOW()
        WHERE id=$1 AND status='running' AND ($6::text IS NULL OR claimed_by=$6)
-         AND (desktop_konto_id IS NULL OR desktop_claim_token=$7)
+         AND ((desktop_konto_id IS NULL AND desktop_claim_token IS NULL) OR desktop_claim_token=$7)
        RETURNING project,action,args,target_identity_id,created_at
      ), wahl AS (
        UPDATE desktop_cli_angebote a SET verbraucht_am=NOW(), entscheidung='lokal'

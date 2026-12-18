@@ -276,7 +276,8 @@ export async function gibSpecialistJobZurueck(id: string, daemonId: string, desk
   const r = await getPool().query(
     `UPDATE specialist_jobs
         SET status = 'pending', claimed_by = NULL, claimed_at = NULL, desktop_claim_token=NULL, updated_at = NOW()
-      WHERE id = $1 AND claimed_by = $2 AND status = 'running' AND (desktop_konto_id IS NULL OR desktop_claim_token=$3)`,
+      WHERE id = $1 AND claimed_by = $2 AND status = 'running'
+        AND ((desktop_konto_id IS NULL AND desktop_claim_token IS NULL) OR desktop_claim_token=$3)`,
     [id, daemonId, desktopToken ?? null],
   );
   return (r.rowCount ?? 0) > 0;
@@ -300,7 +301,7 @@ export async function holeSpecialistJobsFuerDaemon(o: DaemonAbrufOptionen): Prom
       : await projekteDesHosts(o.projekte, o.host);
     for (const projekt of projekte) {
       if (jobs.length >= DAEMON_JOB_MAX_JE_ABRUF || o.istGeschlossen()) break;
-      const job = await claimPendingSpecialistJob(projekt, o.daemonId, o.runtime ? undefined : o.host, o.runtime);
+      const job = await claimPendingSpecialistJob(projekt, o.daemonId, o.runtime ? undefined : o.host, o.runtime, o.desktop?.tokenHash);
       if (job) jobs.push(job);
     }
     if (o.istGeschlossen()) {

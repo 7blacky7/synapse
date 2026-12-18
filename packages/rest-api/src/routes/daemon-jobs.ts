@@ -123,8 +123,8 @@ import {
   type AuftragMeldung,
 } from '@synapse/core';
 import type { ShellSicherungEingabe } from '@synapse/core';
-import { validateToken, issueServiceToken, type AuthTokenRow } from '../services/auth.js';
-import { hauptagentIdentitaetScope, agentIdentitaetScope } from '../services/agent-runtime/main-tool-profile.js';
+import { validateToken, issueServiceToken, ACCESS_TTL_MS, type AuthTokenRow } from '../services/auth.js';
+import { hauptagentIdentitaetScope, agentIdentitaetScope, desktopMcpIdentitaetScope } from '../services/agent-runtime/main-tool-profile.js';
 // P9-T27 letzter Schritt: Datei-Sync, Projekt-Schalter, project-init, Tray (gleiche Vorpruefung)
 import { daemonSyncRoutes } from './daemon-sync.js';
 
@@ -708,16 +708,20 @@ export async function daemonJobsRoutes(fastify: FastifyInstance, optionen: Daemo
     const pcStart = aktion === 'agent_start' && !d.runtime;
     if (aktion === 'agent_start') reply.header('Cache-Control', 'no-store');
     const auftragId = body.auftrag_id;
-    const desktopStart = pcStart && d.accountId && d.tokenHash && body.identity_id && typeof auftragId === 'string'
-      && new RegExp(cliUuidSchema.pattern,'i').test(auftragId) && (await getPool().query(
-        `SELECT 1 FROM specialist_jobs j JOIN agent_identitaeten i ON i.id=j.target_identity_id
+    const desktopJob = pcStart && d.accountId && d.tokenHash && body.identity_id && typeof auftragId === 'string'
+      && new RegExp(cliUuidSchema.pattern,'i').test(auftragId)
+      ? (await getPool().query<{ cli: string; ohne_projekt: boolean }>(
+        `SELECT j.args->>'desktop_cli' AS cli, j.desktop_konto_id IS NOT NULL AS ohne_projekt
+          FROM specialist_jobs j JOIN agent_identitaeten i ON i.id=j.target_identity_id
           WHERE j.id=$1 AND j.project=$2 AND j.target_identity_id=$3 AND j.claimed_by=$4 AND j.status='running'
-            AND j.desktop_konto_id=$5 AND j.desktop_claim_token=$6 AND j.args->>'target_hostname'=$7
-            AND j.action='spawn' AND j.args->>'desktop_ohne_projekt'='true' AND j.args->>'startart'='desktop_cli'
+            AND j.desktop_claim_token=$6 AND j.args->>'target_hostname'=$7
+            AND j.action='spawn' AND j.args->>'startart'='desktop_cli'
             AND j.args->>'desktop_launcher'='native-v1' AND j.args->>'name'=$8
+            AND ((j.desktop_konto_id=$5 AND j.args->>'desktop_ohne_projekt'='true')
+              OR (j.desktop_konto_id IS NULL AND j.args->>'desktop_ohne_projekt' IS DISTINCT FROM 'true'))
             AND i.project=j.project AND i.account_id=$5 AND i.status='aktiv' AND i.agent_id=$8`,
-        [auftragId,project,body.identity_id,d.daemonId,d.accountId,d.tokenHash,d.host,agent])).rows.length > 0;
-    if (!desktopStart && !(await projektDesDaemons())) {
+        [auftragId,project,body.identity_id,d.daemonId,d.accountId,d.tokenHash,d.host,agent])).rows[0] : undefined;
+    if (!desktopJob?.ohne_projekt && !(await projektDesDaemons())) {
       if (pcStart && (body.auftrag_id !== undefined || body.identity_id !== undefined)) {
         return reply.code(403).send({ success: false, error: 'daemon_identity_auftrag_falsch' });
       }
@@ -755,7 +759,7 @@ export async function daemonJobsRoutes(fastify: FastifyInstance, optionen: Daemo
         const kern = await leseAusweisKern(project);
         const schalter = { freigegeben: await ausweisTokenAktiv(project), quelle: kern.quelle, bis: null as string | null, letzter_fehler: kern.letzter_fehler };
         if (!schalter.freigegeben) {
-          if (desktopStart) return reply.code(409).send({ success:false, error:'desktop_start_ausweisfreigabe_fehlt', schalter });
+          if (desktopJob) return reply.code(409).send({ success:false, error:'desktop_start_ausweisfreigabe_fehlt', schalter });
           return { success:true, aktion, freigegeben:false, schalter };
         }
         try {
@@ -765,13 +769,13 @@ export async function daemonJobsRoutes(fastify: FastifyInstance, optionen: Daemo
             [project, agent, ziel.art === 'identity' ? ziel.identity_id : null]);
           const i = r.rows[0];
           if (!i) {
-            if (desktopStart) return reply.code(403).send({ success:false, error:'daemon_identity_ziel_ungueltig' });
+            if (desktopJob) return reply.code(403).send({ success:false, error:'daemon_identity_ziel_ungueltig' });
             return { success:true, aktion, freigegeben:true, legacy_start:true, schalter };
           }
           if (i.status !== 'aktiv') return reply.code(403).send({ success: false, error: 'identitaet_nicht_aktiv' });
           // W12 (P22-T24, V2): bestehende Identitaet -> deren Ausweis, keine Start-Rotation; ohne gueltigen neu mit Erstnutzungsfrist.
           const ausweis = await W12_DIENSTE.ausweis.ausweisFuerStart(project, i.id, { art: 'daemon' });
-          if (desktopStart && !ausweis.token) return reply.code(409).send({ success:false, error:'desktop_start_ausweis_fehlt' });
+          if (desktopJob && !ausweis.token) return reply.code(409).send({ success:false, error:'desktop_start_ausweis_fehlt' });
           // Klartext nur in dieser TLS-/LAN-Antwort an den geprüften Daemon,
           // nie im Queue-Job, Completion, Wrapperstatus oder Projektordner.
           const { leseRuntimeToolAusgabe, toolAusgabeUmgebung, leseRuntimeSynapseMods, runtimeModsUmgebung, cacheWaechterSchalter } = await import('@synapse/core');
@@ -780,7 +784,11 @@ export async function daemonJobsRoutes(fastify: FastifyInstance, optionen: Daemo
           if (d.runtime?.runtime !== 'claude') runtime_mod_env.SYNAPSE_RUNTIME_SYNAPSE_MODS_STAND = '';
           // t223-Nachbesserung: Startstand cache_waechter fuer die Wrapper-Telemetrie (nur Claude-Runtime; AUS = kein Abruf).
           runtime_mod_env.SYNAPSE_CACHE_WAECHTER_START = d.runtime?.runtime === 'claude' && (await cacheWaechterSchalter(project)).aktiv ? '1' : '0';
+          const desktopMcp = desktopJob && (desktopJob.cli === 'claude' || desktopJob.cli === 'codex') && d.accountId
+            ? await issueServiceToken(desktopMcpIdentitaetScope(i.id), 'desktop-mcp:' + auftragId, ACCESS_TTL_MS, undefined, d.accountId)
+            : null;
           return { success: true, aktion, freigegeben: true, token: ausweis.token, schalter, tool_ausgabe_env, runtime_mod_env,
+            ...(desktopMcp ? { desktop_mcp_bearer:desktopMcp.token } : {}),
             ...(bezug.modus !== 'alt' ? { identity_id: i.id, agent_bezug_modus: bezug.modus } : {}) };
         } catch (err) {
           return reply.code(409).send({ success: false,

@@ -75,7 +75,10 @@ async function fuehreCliBindungAus(konto: string | null, host: string | null, pr
                WHERE j.project=$7 AND i.project=$7 AND j.target_identity_id=i.id AND j.desktop_konto_id=s.account_id
                  AND j.args->>'target_hostname'=s.host AND j.result->>'pid'=s.pid::text
                  AND j.action='spawn' AND j.status='done' AND j.result->>'success'='true'
-                 AND j.completed_at>NOW()-interval '2 minutes'))
+                 AND ((j.result->'desktop_sitzung'->>'sitzungs_id'=s.sitzungs_id
+                    AND j.result->'desktop_sitzung'->>'boot'=s.boot::text
+                    AND j.result->'desktop_sitzung'->>'prozess_start'=s.prozess_start)
+                   OR (j.result->'desktop_sitzung' IS NULL AND j.completed_at>NOW()-interval '2 minutes'))))
            AND s.gueltig_bis>NOW() AND (s.lauf_id IS NULL OR s.lauf_id=l.id)
            AND i.id=$5 AND i.account_id=s.account_id AND i.status='aktiv'
            AND l.id=$6 AND l.status='aktiv'
