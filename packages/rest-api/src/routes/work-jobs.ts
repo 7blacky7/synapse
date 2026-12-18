@@ -8,6 +8,7 @@ import {
 } from '@synapse/core';
 import { validateToken, type AuthTokenRow } from '../services/auth.js';
 import { holeRuntimeGeheimnis, terminalAusgabe, terminalEingabe } from '../services/runtime-knoten-vermittler.js';
+import { istTrayEndpunktNutzlast, trayEndpunktLease, trayEndpunktStart, trayEndpunktAusgabe } from '../services/tray-endpunkt-vermittler.js';
 
 export interface WorkJobRouteDependencies {
   validateToken?: (token: string) => Promise<AuthTokenRow | null>;
@@ -42,7 +43,7 @@ export async function registerWorkJobRoutes(
     const negotiated = apiCapabilitiesForClient(request.headers[API_CONTRACT_HEADER]);
     // Mit Schalter pruefknoten reicht der Schalter allein (Koordinator 26.11.2026); sonst wie bisher Env + Vertrags-Feature.
     // P24-T23: ebenso mit Schalter runtime_knoten (Agenten-Runtimes auf Tray-Knoten).
-    const schalter = await knotenAuftragSchalter('pruefknoten') || await knotenAuftragSchalter('runtime_knoten');
+    const schalter = await knotenAuftragSchalter('pruefknoten') || await knotenAuftragSchalter('runtime_knoten') || await knotenAuftragSchalter('tray_endpunkt_auftrag');
     const an = schalter || (process.env.SYNAPSE_WORK_JOBS_ENABLED === '1' && !!negotiated?.features.includes('compute_resources'));
     if (!an) {
       reply.code(503).send({success:false,error:'work_jobs_disabled'});
@@ -120,6 +121,11 @@ export async function registerWorkJobRoutes(
       if (!UUID.test(token) || !UUID.test(request.params.jobId)) return reply.code(400).send({success:false,error:'invalid_work_lease'});
       const lease=await nutzlastLeaseGueltig({jobId:request.params.jobId,nodeId:who.nodeId,bootGeneration:who.bootGeneration,authHash:who.authHash,claimToken:token});
       if (!lease) return reply.code(409).send({success:false,error:'lease_ungueltig'});
+      if (istTrayEndpunktNutzlast(lease.input_ref)) {
+        const a = await trayEndpunktLease(who, request.params.jobId, token);
+        if (!a) return reply.code(409).send({success:false,error:'endpunkt_lease_ungueltig'});
+        return reply.send({success:true,inputRef:lease.input_ref,daten:a.eingabe});
+      }
       try { return reply.send({success:true,inputRef:lease.input_ref,daten:await leseNutzlast(lease.input_ref)}); }
       catch (e: unknown) { if (e instanceof NutzlastFehler) { const f = e as NutzlastFehler; return reply.code(404).send({success:false,error:f.code}); } throw e; }
     });
@@ -131,9 +137,31 @@ export async function registerWorkJobRoutes(
       if (!UUID.test(token) || !UUID.test(request.params.jobId)) return reply.code(400).send({success:false,error:'invalid_work_lease'});
       const lease=await nutzlastLeaseGueltig({jobId:request.params.jobId,nodeId:who.nodeId,bootGeneration:who.bootGeneration,authHash:who.authHash,claimToken:token});
       if (!lease) return reply.code(409).send({success:false,error:'lease_ungueltig'});
+      if (istTrayEndpunktNutzlast(lease.input_ref)) {
+        const a = await trayEndpunktLease(who, request.params.jobId, token);
+        if (!a) return reply.code(409).send({success:false,error:'endpunkt_lease_ungueltig'});
+        const outputRef = trayEndpunktAusgabe(a, request.body?.daten);
+        return outputRef ? reply.send({success:true,outputRef}) : reply.code(400).send({success:false,error:'endpunkt_ausgabe_ungueltig'});
+      }
       try { return reply.send({success:true,outputRef:await speichereNutzlast(request.body?.daten,{richtung:'ausgabe',jobId:request.params.jobId})}); }
       catch (e: unknown) { if (e instanceof NutzlastFehler) { const f = e as NutzlastFehler; return reply.code(413).send({success:false,error:f.code,message:f.message}); } throw e; }
     });
+  for (const phase of ['start', 'aktiv'] as const) {
+    fastify.post<{Params:{nodeId:string;jobId:string};Body:LeaseBody}>(
+      '/api/embedding-nodes/:nodeId/work/jobs/:jobId/endpunkt-' + phase, async (request: FastifyRequest<{Params:{nodeId:string;jobId:string};Body:LeaseBody}>, reply: FastifyReply) => {
+        const who = await identity(request, reply);
+        if (!who) return;
+        const token = request.body?.claimToken ?? '';
+        if (!UUID.test(token) || !UUID.test(request.params.jobId)) return reply.code(400).send({success:false,error:'invalid_work_lease'});
+        const a = await trayEndpunktLease(who, request.params.jobId, token);
+        if (!a) return reply.code(409).send({success:false,error:'endpunkt_lease_ungueltig'});
+        if (phase === 'aktiv') return a.gestartet ? reply.send({success:true})
+          : reply.code(409).send({success:false,error:'endpunkt_nicht_gestartet'});
+        const start = trayEndpunktStart(a);
+        if (!start) return reply.code(409).send({success:false,error:'endpunkt_start_nicht_verfuegbar'});
+        return reply.header('Cache-Control', 'no-store').send({success:true,...start});
+      });
+  }
   // P24-T23: stdin-Inhalt (Daemon-Zugang, CA-Bundle) eines runtime_auftrag einmalig an den Besitzer des Leases (nur Prozessspeicher, nie PG).
   fastify.post<{Params:{nodeId:string;jobId:string};Body:LeaseBody}>(
     '/api/embedding-nodes/:nodeId/work/jobs/:jobId/geheimnis',async(request,reply)=>{

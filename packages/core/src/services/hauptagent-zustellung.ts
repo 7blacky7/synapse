@@ -143,6 +143,71 @@ function erwaehnungsMuster(agentId: string): string {
   return `(^|[^[:alnum:]_.@-])@${name}(?![[:alnum:]_@-]|\\.[[:alnum:]_@-])`;
 }
 
+export interface VersandZustellstatus {
+  empfaenger: string;
+  zugestellt: boolean;
+  weg: 'cc_send' | 'mod' | 'inbox';
+  grund: string | null;
+}
+
+interface VersandZeile {
+  agent_id: string; inhalt: string; status: string | null; letzter_grund: string | null;
+  cc_send: boolean; job_ergebnis: Record<string, unknown> | null; job_fehler: string | null;
+}
+
+const UNBESTAETIGT = new Set(['uebergeben_wartet','daemon_neugestartet','daemon_nicht_mehr_aktiv']);
+const KURZE_GRUENDE = new Set(['socket_fehlt','cc_send_fehlgeschlagen','nicht_verbunden','beschaeftigt',
+  'uebergeben_wartet','daemon_neugestartet','daemon_nicht_mehr_aktiv','daemon_nicht_erreichbar','zeitlimit',
+  'pc_daemon_ohne_wrapper','im_verlauf_belegt','sitzung_unbestaetigt','fehler']);
+
+function versandStatus(z: VersandZeile): VersandZustellstatus {
+  const job = werkzeugErgebnis(z.job_ergebnis) ?? {};
+  const code = z.letzter_grund?.split(/[ :(]/, 1)[0] || z.job_fehler || null;
+  const weg = job.weg === 'cc_send' || job.weg === 'mod' || job.weg === 'inbox' ? job.weg
+    : code === 'cc_send' || (z.cc_send && z.status !== 'zugestellt') ? 'cc_send' : 'inbox';
+  const uebergeben = z.status === 'zugestellt' || job.zugestellt === true;
+  const legacyCc = uebergeben && weg === 'cc_send' && job.zustell_beleg !== 'pty' && code !== 'im_verlauf_belegt';
+  const zugestellt = uebergeben && !UNBESTAETIGT.has(code ?? '') && !legacyCc;
+  const detail = typeof job.grund === 'string' && KURZE_GRUENDE.has(job.grund) ? job.grund : code;
+  const grund = legacyCc ? 'sitzung_unbestaetigt' : detail && KURZE_GRUENDE.has(detail) ? detail
+    : zugestellt ? null : z.status === 'fehler' ? 'fehler' : 'ausstehend';
+  return { empfaenger: z.agent_id, zugestellt, weg, grund };
+}
+
+/** Momentaufnahme für die gerade gesendete Nachricht; keine zweite Zustellung. */
+export async function leseVersandZustellungen(
+  project: string, weg: 'chat' | 'channel', messageId: number, absenderIdentityId?: string,
+): Promise<VersandZustellstatus[]> {
+  const quelle = weg === 'chat'
+    ? `SELECT m.id,m.content AS inhalt,
+         COALESCE(i.agent_id,m.recipient_id) AS agent_id,i.id AS identity_id,i.startrezept
+       FROM chat_messages m LEFT JOIN agent_identitaeten i ON i.id=m.recipient_identity_id
+       WHERE m.project=$1 AND m.id=$2 AND (m.recipient_id IS NOT NULL OR m.recipient_identity_id IS NOT NULL)
+         AND ($3::text IS NULL OR m.sender_identity_id=$3)`
+    : `SELECT m.id,m.content AS inhalt,i.agent_id,i.id AS identity_id,i.startrezept
+       FROM specialist_channel_messages m JOIN specialist_channels c ON c.id=m.channel_id
+       JOIN agent_identitaet_channel_mitglieder k ON k.channel_id=m.channel_id
+       JOIN agent_identitaeten i ON i.id=k.identity_id
+       WHERE c.project=$1 AND m.id=$2 AND m.created_at>=k.joined_at AND i.status='aktiv'
+         AND m.sender_identity_id IS DISTINCT FROM i.id AND ($3::text IS NULL OR m.sender_identity_id=$3)`;
+  try {
+    const r = await getPool().query<VersandZeile>(
+      `SELECT q.agent_id,q.inhalt,z.status,z.letzter_grund,j.result AS job_ergebnis,j.error AS job_fehler,
+         COALESCE((q.startrezept->'cc_send'->>'am')::timestamptz > NOW() - interval '24 hours',false) AS cc_send
+       FROM (${quelle}) q
+       LEFT JOIN agent_zustellungen z ON z.identity_id=q.identity_id AND z.weg=$4 AND z.message_id=q.id
+       LEFT JOIN specialist_jobs j ON j.id=z.job_id ORDER BY q.agent_id`,
+      [project, messageId, absenderIdentityId ?? null, weg],
+    );
+    return r.rows.filter((z: VersandZeile) => weg === 'chat' ||
+      new RegExp(erwaehnungsMuster(z.agent_id).replaceAll('[:alnum:]', '\\p{L}\\p{N}'), 'iu').test(z.inhalt))
+      .map(versandStatus);
+  } catch {
+    // Die Arbeit ist bereits gespeichert. Eine fehlende Statusabfrage darf niemanden zum Doppelsenden verleiten.
+    return [];
+  }
+}
+
 // Meldungen an die Identität, die in der externen Claude-Sitzung einen Turn auslösen dürfen.
 const MOD_INBOX_EVENT_TYPEN = ['SHELL_JOB_DONE', 'WORK_STOP', 'CRITICAL_REVIEW', 'PLAN_READY', 'PLAN_WAITING'] as const;
 
@@ -432,13 +497,13 @@ export async function fuehreIdentitaetsZustellungAus(o: {
         continue;
       }
       grund = typeof e.grund === 'string' ? e.grund : r.status === 'done' ? 'unbekannt'
-        : (r.error === 'expired' ? 'daemon_nicht_erreichbar' : r.error === 'daemon_neugestartet' ? 'daemon_neugestartet' : r.status);
+        : (r.error === 'expired' ? 'daemon_nicht_erreichbar' : r.error === 'daemon_neugestartet' || r.error === 'daemon_nicht_mehr_aktiv' ? r.error : r.status);
       // P22-T144 (Befund 3be49f2e, Doppelzustellung inbox:1066): Job eines abgeloesten Daemons freigegeben; ob die Mod den Turn
       // schon gestartet hatte, ist unbekannt. Mit Quittung keine zweite Vollzustellung: als zugestellt buchen (quittung_seit =
       // erstellt_am, also vor der Neuanmeldung), die Erinnerung nennt die ID. Ohne Quittung wie bisher erneut zustellen.
-      if (mitQuittung && grund === 'daemon_neugestartet') {
+      if (mitQuittung && (grund === 'daemon_neugestartet' || grund === 'daemon_nicht_mehr_aktiv')) {
         await getPool().query(`UPDATE agent_zustellungen SET status='zugestellt', zugestellt_am=NOW(), job_id=$2,
-          letzter_grund='daemon_neugestartet: Uebergabe unklar, nur Erinnerung', quittung_seit=erstellt_am WHERE id=$1`, [z.id, jobId]);
+          letzter_grund=$3, quittung_seit=erstellt_am WHERE id=$1`, [z.id, jobId, grund + ': Uebergabe unklar, nur Erinnerung']);
         await quittiere(o.identity_id, z.zustellung);
         erg.unklar = (erg.unklar ?? 0) + 1;
         continue;

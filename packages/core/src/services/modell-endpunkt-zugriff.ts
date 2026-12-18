@@ -9,13 +9,13 @@
  *   - Variablen statt Adresse/Schluessel: SYNAPSE_EP_<NAME>_URL (Synapse-Durchleitung) und SYNAPSE_EP_<NAME>_KEY
  *     (kurzlebiges Synapse-Token 'sep_…', nur der Hash liegt in der DB). Echte Adresse und Schluessel sieht kein Agent.
  *   - Belegung (Regeln je Modell: wie oft gleichzeitig, sperrt) mit Lease; Last als Tagesaggregat.
- * DATEN: Schema 202 (modell_endpunkt_freigaben, _nutzung, _belegung, _token; modell_endpunkte.account_id).
+ * DATEN: Schema 202 und 204. Konto-Freigaben und davon abgeleitete Projektfreigaben werden getrennt gespeichert.
  * SCHALTER: modell_endpunkte (wie modell-endpunkte.ts); AUS = nichts sichtbar, keine Durchleitung.
  */
 import { createHash, randomBytes } from 'node:crypto';
 import { getPool } from '../db/client.js';
 import { entschluesseleAgentToken } from './agent-token-tresor.js';
-import { EndpunktFehler, leseEndpunkteSchalter, modellStartErlaubt, wirksameParameter, type ModellRegel, type ParamQuelle } from './modell-endpunkte.js';
+import { EndpunktFehler, leseEndpunkteSchalter, modellStartErlaubt, wirksameParameter, TRAY_ENDPUNKT_DATENHINWEIS, type ModellRegel, type ParamQuelle } from './modell-endpunkte.js';
 
 export const BESTANDS_KONTO = '00000000-0000-4000-8000-000000000001';
 const fehler = (code: string, details?: Record<string, unknown>): never => { throw new EndpunktFehler(code, details); };
@@ -64,21 +64,23 @@ async function kontoEndpunktIds(account_id: string): Promise<Set<string>> {
   return new Set(r.rows.map((x) => x.id));
 }
 /** Endpunkte, die fuer ein Projekt freigegeben sind (aktiv, Endpunkt aktiv). */
-async function projektEndpunktIds(project: string): Promise<Set<string>> {
+async function projektEndpunktIds(project: string, konto: string | null): Promise<Set<string>> {
   const r = await getPool().query<{ id: string }>(
-    `SELECT f.endpunkt_id::text AS id FROM modell_endpunkt_freigaben f JOIN modell_endpunkte e ON e.id = f.endpunkt_id
-     WHERE f.art = 'projekt' AND f.project = $1 AND f.entzogen_am IS NULL AND e.aktiv`, [project]);
+    `SELECT f.endpunkt_id::text AS id FROM modell_endpunkt_projektfreigaben_aktiv f
+     JOIN modell_endpunkte e ON e.id = f.endpunkt_id
+     WHERE f.project = $1 AND e.aktiv
+       AND (f.konto_freigabe_id IS NULL OR f.freigebendes_konto_id = $2)`, [project, konto]);
   return new Set(r.rows.map((x) => x.id));
 }
 
 // ---------------------------------------------------------------------------------------------
 // Sichten
 // ---------------------------------------------------------------------------------------------
-interface EpZeile { id: string; name: string; anzeige_name: string | null; typ: string; art: 'lan' | 'extern'; aktiv: boolean; account_id: string | null; parameter: Record<string, unknown>; letzter_test: Record<string, unknown> | null }
+interface EpZeile { id: string; name: string; anzeige_name: string | null; typ: string; art: 'lan' | 'extern'; herkunft: string; aktiv: boolean; account_id: string | null; parameter: Record<string, unknown>; letzter_test: Record<string, unknown> | null }
 async function endpunkte(ids: Set<string>): Promise<EpZeile[]> {
   if (!ids.size) return [];
   const r = await getPool().query<EpZeile>(
-    'SELECT id::text, name, anzeige_name, typ, art, aktiv, account_id::text, parameter, letzter_test FROM modell_endpunkte WHERE id = ANY($1::uuid[]) ORDER BY name', [[...ids]]);
+    'SELECT id::text, name, anzeige_name, typ, art, herkunft, aktiv, account_id::text, parameter, letzter_test FROM modell_endpunkte WHERE id = ANY($1::uuid[]) ORDER BY name', [[...ids]]);
   return r.rows;
 }
 async function modelleVon(ids: string[]): Promise<Map<string, string[]>> {
@@ -92,15 +94,15 @@ async function modelleVon(ids: string[]): Promise<Map<string, string[]>> {
 
 export interface AgentenSichtEintrag { name: string; anzeige_name: string | null; typ: string; modelle: string[]; variablen: ReturnType<typeof endpunktVariablen> }
 /** Sicht jeder Kennung im Projekt: nur, DASS es Endpunkte gibt (Name, Typ, Modelle, Variablennamen). */
-export async function agentenSicht(project: string): Promise<AgentenSichtEintrag[]> {
+export async function agentenSicht(project: string, konto: string | null = null): Promise<AgentenSichtEintrag[]> {
   await schalterPflicht();
-  const eps = await endpunkte(await projektEndpunktIds(project));
+  const eps = await endpunkte(await projektEndpunktIds(project, konto));
   const mod = await modelleVon(eps.map((e) => e.id));
   return eps.map((e) => ({ name: e.name, anzeige_name: e.anzeige_name, typ: e.typ, modelle: mod.get(e.id) ?? [], variablen: endpunktVariablen(e.name) }));
 }
 
 export interface KoordinatorSichtEintrag extends AgentenSichtEintrag {
-  id: string; art: 'lan' | 'extern'; aktiv: boolean; eigen: boolean; regeln: Record<string, ModellRegel>;
+  id: string; art: 'lan' | 'extern'; aktiv: boolean; eigen: boolean; datenhinweis?: string; regeln: Record<string, ModellRegel>;
   parameter: Record<string, { wert: unknown; quelle: ParamQuelle }>;
   projekte: Array<{ project: string; freigegeben_am: string; gesetzt_von: string }>; im_projekt: boolean;
   last: NutzungZeile[]; letzte_nutzung: string | null; laeuft_gerade: number;
@@ -119,8 +121,12 @@ export async function koordinatorSicht(akteur: EndpunktAkteur, tage = 30): Promi
   const ids = eps.map((e) => e.id);
   const mod = await modelleVon(ids);
   const fr = ids.length ? (await getPool().query<{ endpunkt_id: string; project: string; am: Date; gesetzt_von: string }>(
-    "SELECT endpunkt_id::text, project, am, gesetzt_von FROM modell_endpunkt_freigaben WHERE art = 'projekt' AND entzogen_am IS NULL AND endpunkt_id = ANY($1::uuid[]) ORDER BY project",
-    [ids])).rows : [];
+    `SELECT DISTINCT ON (endpunkt_id, project) endpunkt_id::text, project, am, gesetzt_von
+     FROM modell_endpunkt_projektfreigaben_aktiv
+     WHERE endpunkt_id = ANY($1::uuid[]) AND
+       (konto_freigabe_id IS NULL OR freigebendes_konto_id = $2 OR
+        EXISTS (SELECT 1 FROM modell_endpunkte e WHERE e.id = endpunkt_id AND e.account_id = $2))
+     ORDER BY endpunkt_id, project, konto_freigabe_id NULLS FIRST, am`, [ids, konto])).rows : [];
   const nu = ids.length ? (await getPool().query<{ endpunkt_id: string } & NutzungZeile>(
     `SELECT endpunkt_id::text, project, SUM(aufrufe)::int AS aufrufe, SUM(fehler)::int AS fehler, SUM(tokens_ein)::bigint::float8 AS tokens_ein,
        SUM(tokens_aus)::bigint::float8 AS tokens_aus, SUM(dauer_ms)::bigint::float8 AS dauer_ms, MAX(letzte_am)::text AS letzte_am
@@ -134,6 +140,7 @@ export async function koordinatorSicht(akteur: EndpunktAkteur, tage = 30): Promi
     const projekte = fr.filter((x) => x.endpunkt_id === e.id).map((x) => ({ project: x.project, freigegeben_am: x.am.toISOString(), gesetzt_von: x.gesetzt_von }));
     return {
       id: e.id, name: e.name, anzeige_name: e.anzeige_name, typ: e.typ, art: e.art, aktiv: e.aktiv, eigen: e.account_id === konto,
+      ...(e.herkunft === 'tray' ? { datenhinweis: TRAY_ENDPUNKT_DATENHINWEIS } : {}),
       modelle: mod.get(e.id) ?? [], variablen: endpunktVariablen(e.name), regeln: (p.modell_regeln?.wert ?? {}) as Record<string, ModellRegel>, parameter: p,
       projekte, im_projekt: project !== null && projekte.some((x) => x.project === project),
       last, letzte_nutzung: last.reduce<string | null>((m, x) => (x.letzte_am && (!m || x.letzte_am > m) ? x.letzte_am : m), null),
@@ -145,12 +152,12 @@ export async function koordinatorSicht(akteur: EndpunktAkteur, tage = 30): Promi
 // ---------------------------------------------------------------------------------------------
 // Freigaben
 // ---------------------------------------------------------------------------------------------
-async function sichtbarerEndpunkt(akteur: EndpunktAkteur, name: string): Promise<{ id: string; name: string; besitzer: string | null; konto: string }> {
+async function sichtbarerEndpunkt(akteur: EndpunktAkteur, name: string): Promise<{ id: string; name: string; besitzer: string | null; konto: string; herkunft: string }> {
   const konto = await kontoVon(akteur);
-  const r = await getPool().query<{ id: string; name: string; account_id: string | null }>('SELECT id::text, name, account_id::text FROM modell_endpunkte WHERE name = $1', [String(name ?? '').trim().toLowerCase()]);
+  const r = await getPool().query<{ id: string; name: string; account_id: string | null; herkunft: string }>('SELECT id::text, name, account_id::text, herkunft FROM modell_endpunkte WHERE name = $1', [String(name ?? '').trim().toLowerCase()]);
   const e = r.rows[0];
   if (!e || !(await kontoEndpunktIds(konto)).has(e.id)) return fehler('endpunkt_unbekannt', { name });
-  return { id: e.id, name: e.name, besitzer: e.account_id, konto };
+  return { id: e.id, name: e.name, besitzer: e.account_id, konto, herkunft: e.herkunft };
 }
 
 /**
@@ -158,7 +165,7 @@ async function sichtbarerEndpunkt(akteur: EndpunktAkteur, name: string): Promise
  * die im Audit (user_zustimmung) landet. Wiederholung ist ein No-op.
  */
 export async function gibProjektFrei(akteur: EndpunktAkteur, e: { name: string; project?: string; user_zustimmung?: unknown; grund?: unknown }):
-  Promise<{ freigegeben: boolean; schon_frei: boolean; project: string; endpunkt: string }> {
+  Promise<{ freigegeben: boolean; schon_frei: boolean; project: string; endpunkt: string; datenhinweis?: string }> {
   await schalterPflicht();
   let project = typeof e.project === 'string' ? e.project.trim() : '';
   let von = 'user';
@@ -176,9 +183,19 @@ export async function gibProjektFrei(akteur: EndpunktAkteur, e: { name: string; 
   if (!project || project.length > 100) fehler('projekt_fehlt');
   const ep = await sichtbarerEndpunkt(akteur, e.name);
   const r = await getPool().query(
-    `INSERT INTO modell_endpunkt_freigaben (endpunkt_id, art, project, gesetzt_von, user_zustimmung, grund) VALUES ($1, 'projekt', $2, $3, $4, $5)
-     ON CONFLICT DO NOTHING`, [ep.id, project, von, zustimmung, typeof e.grund === 'string' ? e.grund.slice(0, 500) : null]);
-  return { freigegeben: (r.rowCount ?? 0) > 0, schon_frei: (r.rowCount ?? 0) === 0, project, endpunkt: ep.name };
+    `INSERT INTO modell_endpunkt_projektfreigaben
+       (endpunkt_id, project, freigebendes_konto_id, konto_freigabe_id, gesetzt_von, user_zustimmung, grund)
+     SELECT e.id, $2, $6, k.id, $3, $4, $5
+     FROM modell_endpunkte e
+     JOIN auth_accounts b ON b.id = e.account_id AND NOT b.gesperrt
+     JOIN auth_accounts a ON a.id = $6 AND NOT a.gesperrt
+     LEFT JOIN modell_endpunkt_freigaben k ON k.endpunkt_id = e.id AND k.art = 'konto'
+       AND k.account_id = a.id AND k.entzogen_am IS NULL
+     WHERE e.id = $1 AND (e.account_id = a.id OR k.id IS NOT NULL)
+     ON CONFLICT DO NOTHING`,
+    [ep.id, project, von, zustimmung, typeof e.grund === 'string' ? e.grund.slice(0, 500) : null, ep.konto]);
+  return { freigegeben: (r.rowCount ?? 0) > 0, schon_frei: (r.rowCount ?? 0) === 0, project, endpunkt: ep.name,
+    ...(ep.herkunft === 'tray' ? { datenhinweis: TRAY_ENDPUNKT_DATENHINWEIS } : {}) };
 }
 
 /** Projektfreigabe entziehen (User; Koordinator nur im eigenen Projekt). Laufende Tokens des Projekts werden sofort ungueltig. */
@@ -193,9 +210,10 @@ export async function entzieheProjekt(akteur: EndpunktAkteur, e: { name: string;
   }
   const ep = await sichtbarerEndpunkt(akteur, e.name);
   const r = await getPool().query(
-    "UPDATE modell_endpunkt_freigaben SET entzogen_am = NOW(), entzogen_von = $3 WHERE endpunkt_id = $1 AND art = 'projekt' AND project = $2 AND entzogen_am IS NULL",
-    [ep.id, project, von]);
-  await getPool().query('DELETE FROM modell_endpunkt_token WHERE endpunkt_id = $1 AND project = $2', [ep.id, project]);
+    `UPDATE modell_endpunkt_projektfreigaben
+     SET entzogen_am = NOW(), entzogen_von = $3
+     WHERE endpunkt_id = $1 AND project = $2 AND entzogen_am IS NULL AND freigebendes_konto_id = $4`,
+    [ep.id, project, von, ep.konto]);
   return { entzogen: r.rowCount ?? 0 };
 }
 
@@ -230,15 +248,25 @@ export async function teileMitKonto(akteur: EndpunktAkteur, e: { name: string; a
 export async function variablenWerte(identity_id: string, basis_url: string, ttl_s = 43_200): Promise<Record<string, string>> {
   await schalterPflicht();
   const k = await kennung(identity_id);
-  const eps = await endpunkte(await projektEndpunktIds(k.project));
+  const eps = await endpunkte(await projektEndpunktIds(k.project, k.account_id));
   const mod = await modelleVon(eps.map((e) => e.id));
   await getPool().query('DELETE FROM modell_endpunkt_token WHERE ablauf < NOW()');
   const aus: Record<string, string> = {};
   const ttl = Math.max(60, Math.min(86_400, Math.trunc(ttl_s)));
   for (const e of eps) {
     const token = 'sep_' + randomBytes(32).toString('hex');
-    await getPool().query("INSERT INTO modell_endpunkt_token (hash, endpunkt_id, project, identity_id, ablauf) VALUES ($1, $2, $3, $4, NOW() + make_interval(secs => $5))",
+    const r = await getPool().query(
+      `INSERT INTO modell_endpunkt_token (hash, endpunkt_id, project, identity_id, ablauf, projektfreigabe_id)
+       SELECT $1, e.id, f.project, a.id::uuid, NOW() + make_interval(secs => $5), f.id
+       FROM modell_endpunkt_projektfreigaben_aktiv f
+       JOIN modell_endpunkte e ON e.id = f.endpunkt_id AND e.aktiv
+       JOIN agent_identitaeten a ON a.id = $4 AND a.project = f.project AND a.status = 'aktiv'
+       JOIN auth_accounts k ON k.id = a.account_id AND NOT k.gesperrt
+       WHERE f.endpunkt_id = $2 AND f.project = $3
+         AND (f.konto_freigabe_id IS NULL OR f.freigebendes_konto_id = k.id)
+       ORDER BY f.konto_freigabe_id NULLS FIRST, f.am, f.id LIMIT 1`,
       [tokenHash(token), e.id, k.project, k.id, ttl]);
+    if (!r.rowCount) continue;
     const v = endpunktVariablen(e.name);
     aus[v.url] = basis_url.replace(/\/+$/, '') + durchleitungPfad(e.name);
     aus[v.key] = token;
@@ -252,9 +280,14 @@ export async function pruefeDurchleitung(name: string, token: string): Promise<{
   await schalterPflicht();
   if (!/^sep_[0-9a-f]{64}$/.test(token)) fehler('token_ungueltig');
   const r = await getPool().query<{ endpunkt_id: string; name: string; project: string; identity_id: string | null }>(
-    `SELECT t.endpunkt_id::text, e.name, t.project, t.identity_id::text FROM modell_endpunkt_token t JOIN modell_endpunkte e ON e.id = t.endpunkt_id
+    `SELECT t.endpunkt_id::text, e.name, t.project, t.identity_id::text
+     FROM modell_endpunkt_token t JOIN modell_endpunkte e ON e.id = t.endpunkt_id
+     JOIN modell_endpunkt_projektfreigaben_aktiv f ON f.id = t.projektfreigabe_id
+       AND f.endpunkt_id = t.endpunkt_id AND f.project = t.project
+     JOIN agent_identitaeten a ON a.id = t.identity_id::text AND a.project = t.project AND a.status = 'aktiv'
+     JOIN auth_accounts k ON k.id = a.account_id AND NOT k.gesperrt
      WHERE t.hash = $1 AND t.ablauf > NOW() AND e.aktiv AND e.name = $2
-       AND EXISTS (SELECT 1 FROM modell_endpunkt_freigaben f WHERE f.endpunkt_id = t.endpunkt_id AND f.art = 'projekt' AND f.project = t.project AND f.entzogen_am IS NULL)`,
+       AND (f.konto_freigabe_id IS NULL OR f.freigebendes_konto_id = k.id)`,
     [tokenHash(token), name]);
   return r.rows[0] ?? fehler('token_ungueltig');
 }
@@ -306,7 +339,7 @@ export async function pruefeEndpunktKonto(endpunkt_id: string, konto: string | n
 /** NUR fuer die Durchleitung: echte Basis-URL und Schluessel eines Endpunkts. Nie in eine Antwort geben. */
 export async function endpunktZiel(endpunkt_id: string): Promise<{ basis: string; key: string | null; zeitlimit_ms: number }> {
   const r = await getPool().query<{ id: string; basis_url: string; chiffre: string | null; schluessel_id: string | null; parameter: Record<string, unknown>; art: 'lan' | 'extern' }>(
-    'SELECT id::text, basis_url, chiffre, schluessel_id, parameter, art FROM modell_endpunkte WHERE id = $1 AND aktiv', [endpunkt_id]);
+    'SELECT id::text, basis_url, chiffre, schluessel_id, parameter, art FROM modell_endpunkte WHERE id = $1 AND aktiv AND herkunft <> \'tray\'', [endpunkt_id]);
   const z = r.rows[0] ?? fehler('endpunkt_aus');
   let key: string | null = null;
   if (z.chiffre) { try { key = entschluesseleAgentToken(z.chiffre, 'modell-endpunkt:' + z.id, z.schluessel_id); } catch { fehler('schluessel_nicht_lesbar'); } }

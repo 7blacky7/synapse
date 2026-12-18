@@ -213,6 +213,7 @@ import {
   leaveChannel,
   leaveChannels,
   postChannelMessage,
+  leseVersandZustellungen, aktuelleAgentIdentityId, type VersandZustellstatus,
   getChannelMessages,
   listChannels,
   recordChannelRead,
@@ -3745,7 +3746,10 @@ async function handleToolCallKern(
           const messageId = num(args, 'message_id');
           if (messageId !== undefined) {
             const message = await getProjectRecordById('chat_message', getProject, messageId, getAgentId);
-            return { success: !!message, messages: message ? [message] : [], count: message ? 1 : 0, action: 'get' };
+            const absender = aktuelleAgentIdentityId(getProject);
+            const [zustellung] = message && absender ? await leseVersandZustellungen(getProject, 'chat', messageId, absender) : [];
+            return { success: !!message, messages: message ? [message] : [], count: message ? 1 : 0, action: 'get',
+              ...(zustellung ? { zustellung } : {}) };
           }
           const messages = await getChatMessages(getProject, {
             agentId: getAgentId,
@@ -3843,7 +3847,7 @@ async function handleToolCallKern(
           type PostItem = { content?: string };
           const messages = objArray<PostItem>(args, 'messages');
           if (messages && messages.length > 0) {
-            const results: Array<{ index: number; ok: boolean; messageId?: number; error?: string }> = [];
+            const results: Array<{ index: number; ok: boolean; messageId?: number; error?: string; weckrufe?: VersandZustellstatus[] }> = [];
             let applied = 0;
             let failed = 0;
             for (let i = 0; i < messages.length; i++) {
@@ -3855,7 +3859,8 @@ async function handleToolCallKern(
                   results.push({ index: i, ok: false, error: `Channel "${chName2}" nicht gefunden` });
                   failed++;
                 } else {
-                  results.push({ index: i, ok: true, messageId: r.id });
+                  const weckrufe = await leseVersandZustellungen(project, 'channel', r.id);
+                  results.push({ index: i, ok: true, messageId: r.id, weckrufe });
                   applied++;
                 }
               } catch (err) {
@@ -3873,14 +3878,17 @@ async function handleToolCallKern(
           const postContent = reqStr(args, 'content');
           const postResult = await postChannelMessage(project, chName2, sender, postContent);
           if (!postResult) return { success: false, error: `Channel "${chName2}" nicht gefunden` };
-          return { success: true, messageId: postResult.id, createdAt: postResult.createdAt, action: 'post' };
+          return { success: true, messageId: postResult.id, createdAt: postResult.createdAt, action: 'post',
+            weckrufe: await leseVersandZustellungen(project, 'channel', postResult.id) };
         }
         case 'get': {
           const messageId = num(args, 'message_id');
           if (messageId === undefined) throw new Error('Parameter "message_id" ist erforderlich fuer channel(get)');
           const message = await getProjectRecordById('channel_message', project, messageId);
+          const absender = aktuelleAgentIdentityId(project);
+          const weckrufe = message && absender ? await leseVersandZustellungen(project, 'channel', messageId, absender) : [];
           return message
-            ? { success: true, message, action: 'get' }
+            ? { success: true, message, action: 'get', ...(weckrufe.length ? { weckrufe } : {}) }
             : { success: false, message: 'Channel-Nachricht nicht gefunden', action: 'get' };
         }
         case 'feed': {

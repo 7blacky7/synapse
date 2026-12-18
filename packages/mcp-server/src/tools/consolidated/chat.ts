@@ -26,7 +26,7 @@ import {
   postToInboxTool,
   checkInboxTool,
 } from '../index.js';
-import { resolveAgentId, getProjectRecordById } from '@synapse/core';
+import { resolveAgentId, getProjectRecordById, aktuelleAgentIdentityId, leseVersandZustellungen } from '@synapse/core';
 
 export const chatTool: ConsolidatedTool = {
   definition: {
@@ -186,7 +186,10 @@ export const chatTool: ConsolidatedTool = {
           const messageId = num(args, 'message_id');
           if (messageId !== undefined) {
             const message = await getProjectRecordById('chat_message', getProject, messageId, getAgentId);
-            return { success: !!message, messages: message ? [message] : [], count: message ? 1 : 0, action: 'get' };
+            const absender = aktuelleAgentIdentityId(getProject);
+            const [zustellung] = message && absender ? await leseVersandZustellungen(getProject, 'chat', messageId, absender) : [];
+            return { success: !!message, messages: message ? [message] : [], count: message ? 1 : 0, action: 'get',
+              ...(zustellung ? { zustellung } : {}) };
           }
 
           const result = await getChatMessages(getProject, {

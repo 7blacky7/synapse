@@ -141,6 +141,7 @@ export const SCHALTER_WIRKUNG: Readonly<Record<string, string>> = {
   work_jobs_beenden: 'Freigabe je Kennung (nur ziel_ebene identitaet): diese Kennung darf intern work_jobs_beenden ausfuehren (haengende Auftraege -> expired, nie loeschen, Audit). Befristet ab gesetzt_am auf SYNAPSE_WORK_JOBS_FREIGABE_STUNDEN (24 h). User und Koordinator duerfen immer (intern-work-jobs.ts).',
   runtime_server_aus: 'Agenten-Runtimes (claude/codex) auf dem Synapse-Server nicht anlegen und nicht starten (setup/start/Ueberwachungs-Neustart enden mit klarer Meldung runtime_server_aus). Laufende Container werden NICHT gestoppt; Helfer auf anderen Systemen (Pruefknoten, ausgelagerte Runtimes) bleiben unberuehrt (runtime-container-spez.ts).',
   runtime_knoten: 'P24-T23: Agenten-Runtimes (claude/codex) auf einem Tray-Knoten mit Haken Agenten-Runtime betreiben, gesteuert ueber die bestehende Knoten-API-Verbindung (work_jobs, kein Docker-Socket uebers Netz). Start nur auf ausdruecklichen Auftrag, nie automatisch. AUS = Runtimes nur auf dem lokalen Docker der API (container-zugriff.ts, Debug intern status Quelle runtime_knoten).',
+  tray_endpunkt_auftrag: 'Bestehende Embedding-Endpunkte ueber den gebundenen Tray-Knoten verwenden (P33-T8). Standard AUS. Kein Ausweichen auf andere Rechner.',
   // --- Dateien, Plaene, Code ---
   coedit_ohne_gate: 'Co-Edit ohne Ready-Gate (coedit-methode.ts); AUS = Ready-Gate.',
   anker_umrechnung: 'Veraltete replace_lines/delete_lines im Plan per Anker umrechnen (anker-umrechnung.ts).',

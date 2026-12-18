@@ -318,14 +318,12 @@ export async function schliesseSpecialistJobFuerDaemon(
   daemonId: string,
   abschluss: SpecialistJobCompletion,
 ): Promise<DaemonAbschlussErgebnis> {
-  const { rows } = await getPool().query<{ claimed_by: string | null; status: string }>(
-    'SELECT claimed_by, status FROM specialist_jobs WHERE id = $1',
-    [id],
+  if (await completeSpecialistJob(id, abschluss, daemonId)) return { ok: true, status: abschluss.status };
+  const { rows } = await getPool().query<{ status: string }>(
+    'SELECT status FROM specialist_jobs WHERE id = $1', [id],
   );
-  if (rows.length === 0) return { ok: false, error: 'job_unbekannt' };
-  if (rows[0].claimed_by !== daemonId) return { ok: false, error: 'nicht_eigener_job', status: rows[0].status };
-  await completeSpecialistJob(id, abschluss);
-  return { ok: true, status: abschluss.status };
+  return rows[0] ? { ok: false, error: 'nicht_eigener_job', status: rows[0].status }
+    : { ok: false, error: 'job_unbekannt' };
 }
 
 // ── Wrapper-Reaper (Datenteil von reapLokaleWrapper) ────────────────────────

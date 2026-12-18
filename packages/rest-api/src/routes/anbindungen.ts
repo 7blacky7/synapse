@@ -27,6 +27,7 @@ import {
   aktuellerAccountZugang, pruefeEndpunktKonto, koordinatorSicht, gibProjektFrei, entzieheProjekt, sichtbareUserProjekte,
   EndpunktFehler, leseEndpunkteSchalter, listeEndpunkte, speichereEndpunkt, loescheEndpunkt, testeEndpunkt, importiereModelle, ENDPUNKT_PARAMETER, ENDPUNKT_TYPEN,
 } from '@synapse/core';
+import { trayEndpunktAuftrag, trayEndpunktKnoten } from '../services/tray-endpunkt-vermittler.js';
 import { testeVeniceKey } from '../services/venice-key-test.js';
 import { routerDienste } from '../services/anbindung-router-wechsel.js';
 import { abgleichQuellen } from '../services/anbindung-abgleich-quellen.js';
@@ -495,7 +496,9 @@ export async function anbindungenRoutes(fastify: FastifyInstance, deps: Anbindun
       const schalter = await leseEndpunkteSchalter();
       if (!schalter.aktiv) return { success: true, schalter, endpunkte: [], parameter_katalog: ENDPUNKT_PARAMETER, typen: ENDPUNKT_TYPEN, hinweis: 'Schalter modell_endpunkte ist AUS (Standard).' };
       // P33 (16.12.): nur eigene + dem Konto geteilte Endpunkte (ohne Kontobetrieb: Bestand-Konto, alle).
-      return { success: true, schalter, endpunkte: await listeEndpunkte(aktuellerAccountZugang()?.accountId ?? null), parameter_katalog: ENDPUNKT_PARAMETER, typen: ENDPUNKT_TYPEN };
+      const konto = aktuellerAccountZugang()?.accountId ?? null;
+      const [endpunkte, tray_knoten] = await Promise.all([listeEndpunkte(konto), trayEndpunktKnoten(konto)]);
+      return { success: true, schalter, endpunkte, tray_knoten, parameter_katalog: ENDPUNKT_PARAMETER, typen: ENDPUNKT_TYPEN };
     } catch (error) { return endpunktFehler(reply, error); }
   });
 
@@ -533,8 +536,11 @@ export async function anbindungenRoutes(fastify: FastifyInstance, deps: Anbindun
     try {
       await endpunktUser(request);
       // Ergebnis des Tests (auch fehlgeschlagen) steht im Koerper, success=true damit die Web-UI es zeigen kann.
-      await pruefeEndpunktKonto(request.params.id, aktuellerAccountZugang()?.accountId ?? null, false);
-      return { success: true, test: await testeEndpunkt(request.params.id), schalter: await leseEndpunkteSchalter() };
+      const konto = aktuellerAccountZugang()?.accountId ?? null;
+      await pruefeEndpunktKonto(request.params.id, konto, false);
+      const id = request.params.id;
+      const trayModelle = konto ? () => trayEndpunktAuftrag(id, 'endpunkt-test', {konto}, 'GET', 'models') : undefined;
+      return { success: true, test: await testeEndpunkt(id, undefined, trayModelle), schalter: await leseEndpunkteSchalter() };
     } catch (error) { return endpunktFehler(reply, error); }
   });
 

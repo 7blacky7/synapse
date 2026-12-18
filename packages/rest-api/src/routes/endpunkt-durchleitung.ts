@@ -8,12 +8,18 @@
  * Antwort: gepuffert (kein Durchreichen von Streams); Kopfzeilen des Ziels nur Content-Type. Fehlertexte maskieren den echten Schluessel.
  */
 import type { FastifyInstance, FastifyReply } from 'fastify';
-import { EndpunktFehler, belegeModell, endpunktZiel, gibModellFrei, pruefeDurchleitung, zaehleNutzung } from '@synapse/core';
+import { EndpunktFehler, belegeModell, endpunktZiel, gibModellFrei, leseEndpunktTransport, pruefeDurchleitung, zaehleNutzung } from '@synapse/core';
+
+import { trayEndpunktAuftrag } from '../services/tray-endpunkt-vermittler.js';
 
 export const DURCHLEITUNG_PREFIX = '/api/endpunkte/';
 const STATUS: Record<string, number> = {
   token_ungueltig: 401, funktion_aus: 503, endpunkt_aus: 503, schluessel_nicht_lesbar: 500,
   modell_nie: 409, modell_voll: 409, modell_gesperrt: 409,
+  tray_endpunkt_aus: 503, tray_endpunkt_nicht_verfuegbar: 503, tray_endpunkt_belegt: 409,
+  tray_endpunkt_zeitlimit: 504, tray_endpunkt_eingabe_zu_gross: 413, tray_endpunkt_operation_ungueltig: 405,
+  tray_endpunkt_redirect: 502, tray_endpunkt_antwort_zu_gross: 502, tray_endpunkt_ungueltige_antwort: 502,
+  tray_endpunkt_ziel_nicht_erreichbar: 502, tray_endpunkt_abgebrochen: 503,
 };
 
 function fehlerAntwort(reply: FastifyReply, err: unknown): FastifyReply {
@@ -52,16 +58,20 @@ export async function endpunktDurchleitungRoutes(fastify: FastifyInstance): Prom
         if (rest === null) return reply.code(400).send({ error: { code: 'pfad_ungueltig', message: 'pfad_ungueltig' } });
         z = await pruefeDurchleitung(request.params.name, token);
         if (modell) belegung = await belegeModell(z.endpunkt_id, modell, z.project, z.identity_id);
-        ziel = await endpunktZiel(z.endpunkt_id);
+        const tray = await leseEndpunktTransport(z.endpunkt_id) === 'tray';
+        if (!tray) ziel = await endpunktZiel(z.endpunkt_id);
         const q = request.url.includes('?') ? request.url.slice(request.url.indexOf('?')) : '';
         const kopf: Record<string, string> = { Accept: String(request.headers.accept ?? 'application/json') };
-        if (ziel.key) kopf.Authorization = 'Bearer ' + ziel.key;
+        if (ziel?.key) kopf.Authorization = 'Bearer ' + ziel.key;
         let senden: string | Buffer | undefined;
         if (request.method !== 'GET' && body !== undefined && body !== null) {
           senden = Buffer.isBuffer(body) ? body : JSON.stringify(body);
           kopf['Content-Type'] = Buffer.isBuffer(body) ? String(request.headers['content-type'] ?? 'application/octet-stream') : 'application/json';
         }
-        const antwort = await fetch(ziel.basis + '/' + rest + q, { method: request.method, headers: kopf, body: senden, signal: AbortSignal.timeout(ziel.zeitlimit_ms) });
+        const antwort = ziel
+          ? await fetch(ziel.basis + '/' + rest + q, { method: request.method, headers: kopf, body: senden, signal: AbortSignal.timeout(ziel.zeitlimit_ms) })
+          : await trayEndpunktAuftrag(z.endpunkt_id, z.project, {token}, request.method, rest + q, body,
+              () => reply.raw.destroyed && !reply.raw.writableEnded);
         const daten = Buffer.from(await antwort.arrayBuffer());
         // Vor dem Senden freigeben: sonst sieht ein direkt folgender Aufruf das Modell noch belegt („nur einmal“).
         if (belegung) { await gibModellFrei(belegung).catch(() => {}); belegung = null; }
@@ -74,7 +84,7 @@ export async function endpunktDurchleitungRoutes(fastify: FastifyInstance): Prom
           } catch { /* keine Zaehlung */ }
         }
         await zaehleNutzung(z.endpunkt_id, modell, z.project, { ok: antwort.ok, dauer_ms: Date.now() - start, tokens_ein: tokens.ein, tokens_aus: tokens.aus }).catch(() => {});
-        return reply.code(antwort.status).header('content-type', typ).send(ziel.key ? Buffer.from(daten.toString('latin1').split(ziel.key).join('***'), 'latin1') : daten);
+        return reply.code(antwort.status).header('content-type', typ).send(ziel?.key ? Buffer.from(daten.toString('latin1').split(ziel.key).join('***'), 'latin1') : daten);
       } catch (err) {
         if (belegung) { await gibModellFrei(belegung).catch(() => {}); belegung = null; }
         if (z) await zaehleNutzung(z.endpunkt_id, modell, z.project, { ok: false, dauer_ms: Date.now() - start }).catch(() => {});

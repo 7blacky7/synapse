@@ -36,7 +36,7 @@ export async function endpunktWerkzeug(action: string, args: Record<string, unkn
           const s = await koordinatorSicht(a.akteur, typeof args.tage === 'number' ? args.tage : 30);
           return { success: true, sicht: 'koordinator', ...s, hinweis: 'Freigeben nur nach User-Zustimmung: project(action:"endpunkt_freigeben", name, user_zustimmung:"<Wortlaut des Users>").' };
         }
-        return { success: true, sicht: 'agent', project: a.project, endpunkte: await agentenSicht(a.project),
+        return { success: true, sicht: 'agent', project: a.project, endpunkte: await agentenSicht(a.project, a.konto),
           hinweis: 'Nutzung im shell-Befehl nur ueber die Variablen ($SYNAPSE_EP_<NAME>_URL, $SYNAPSE_EP_<NAME>_KEY); Synapse setzt sie ein. Details/Freigaben: Koordinator.' };
       }
       case 'endpunkt_freigeben':

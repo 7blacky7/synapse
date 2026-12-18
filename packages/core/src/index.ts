@@ -1179,7 +1179,8 @@ export { PLATTFORM_MODELLWECHSEL_FUNKTION, ABO_RUNTIMES, PLATTFORM_LAUF_HEADER, 
 export type { AusweisModell, ModellwechselEingabe } from './services/plattform-agent-modellwechsel.js';
 export { fuehreStartOrtZustellungenAus, letzterStartOrtZustellStand, leseStartOrtZustellWerte } from './services/agent-startort-zustellung.js';
 export type { StartOrtZustellStand, StartOrtZustellAgent } from './services/agent-startort-zustellung.js';
-export { fuehreIdentitaetsZustellungAus } from './services/hauptagent-zustellung.js';
+export { fuehreIdentitaetsZustellungAus, leseVersandZustellungen } from './services/hauptagent-zustellung.js';
+export type { VersandZustellstatus } from './services/hauptagent-zustellung.js';
 // P22-T134: Mod-Inbox (interaktive Sitzungen ohne Wrapper ueber eine Claude-Code-Mod am lokalen Daemon).
 export { MOD_INBOX_VORPRUEFUNG_FUNKTION, MOD_INBOX_PRUEF_MAX, leseModInboxVorpruefung, pruefeModInboxErledigt, type ModInboxVorpruefung } from './services/mod-inbox.js';
 export { MOD_INBOX_FUNKTION, MOD_TURN_WARTE_MS, modInboxSchalterAktiv, meldeModSitzung, fuehreModInboxZustellungenAus, modInboxStand, vergesseModInboxStand } from './services/mod-inbox.js';
@@ -1189,7 +1190,7 @@ export {
   leseZustellungPerQuittung, quittungsAntwort, offeneQuittungen, baueErinnerungsText, stelleErinnerungZu,
 } from './services/inbox-quittung.js';
 export type { QuittierErgebnis, OffeneQuittung, OffeneQuittungen, ErinnerungErgebnis } from './services/inbox-quittung.js';
-export { gibVerwaisteZustellJobsFrei } from './services/specialist-queue.js';
+export { gibVerwaisteZustellJobsFrei, findeVerwaisteSpezialistenJobs, pruefeVerwaisteSpezialistenJobs } from './services/specialist-queue.js';
 export type { ModInboxAgent, ModInboxTakt } from './services/mod-inbox.js';
 // P22-T79: Sonderstellung des Main (Lesezugriff auf alle User-Projekte, Lenkhinweise, Schalter Standard EIN).
 export {

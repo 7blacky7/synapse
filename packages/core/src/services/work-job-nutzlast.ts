@@ -114,7 +114,7 @@ export async function serverAusSchalter(funktion: 'workspace_server_aus' | 'reve
 }
 
 /** Produkt-Schalter der Knoten-Auftraege (PG, global). Lesefehler -> false. */
-export async function knotenAuftragSchalter(funktion: 'pruefknoten' | 'pruefcontainer_server_aus' | 'embedding_knoten_auftrag' | 'runtime_server_aus' | 'runtime_knoten'): Promise<boolean> {
+export async function knotenAuftragSchalter(funktion: 'pruefknoten' | 'pruefcontainer_server_aus' | 'embedding_knoten_auftrag' | 'runtime_server_aus' | 'runtime_knoten' | 'tray_endpunkt_auftrag'): Promise<boolean> {
   try {
     const { leseProfilProduktSchalterGepuffert } = await import('./agent-profil-schalter.js');
     return (await leseProfilProduktSchalterGepuffert(funktion, null)).aktiv === true;

@@ -19,7 +19,7 @@ import {
   markChannelRead,
   resolveAgentId,
   getProjectRecordById,
-  leaveChannels,
+  leaveChannels, leseVersandZustellungen, aktuelleAgentIdentityId, type VersandZustellstatus,
 } from '@synapse/core';
 import {
   createChannel,
@@ -114,7 +114,7 @@ async function handlePost(args: Record<string, unknown>) {
   type PostItem = { content?: string };
   const messages = objArray<PostItem>(args, 'messages');
   if (messages && messages.length > 0) {
-    const results: Array<{ index: number; ok: boolean; messageId?: number; error?: string }> = [];
+    const results: Array<{ index: number; ok: boolean; messageId?: number; error?: string; weckrufe?: VersandZustellstatus[] }> = [];
     let applied = 0;
     let failed = 0;
     for (let i = 0; i < messages.length; i++) {
@@ -126,7 +126,8 @@ async function handlePost(args: Record<string, unknown>) {
           results.push({ index: i, ok: false, error: `Channel "${channelName}" nicht gefunden` });
           failed++;
         } else {
-          results.push({ index: i, ok: true, messageId: r.id });
+          const weckrufe = await leseVersandZustellungen(project, 'channel', r.id);
+          results.push({ index: i, ok: true, messageId: r.id, weckrufe });
           applied++;
         }
       } catch (err) {
@@ -155,6 +156,7 @@ async function handlePost(args: Record<string, unknown>) {
       message: `Nachricht in "${channelName}" gepostet.`,
       messageId: result.id,
       createdAt: result.createdAt.toISOString(),
+      weckrufe: await leseVersandZustellungen(project, 'channel', result.id),
     });
   } catch (err) {
     return jsonResult({ success: false, message: `Fehler: ${err}` });
@@ -428,9 +430,12 @@ export const channelTool: ConsolidatedTool = {
       case 'feed':
         return await handleFeed(args);
       case 'get': {
-        const message = await getProjectRecordById('channel_message', reqStr(args, 'project'), num(args, 'message_id') as number);
+        const projekt = reqStr(args, 'project'), id = num(args, 'message_id') as number;
+        const message = await getProjectRecordById('channel_message', projekt, id);
+        const absender = aktuelleAgentIdentityId(projekt);
+        const weckrufe = message && absender ? await leseVersandZustellungen(projekt, 'channel', id, absender) : [];
         return jsonResult(message
-          ? { success: true, message, action: 'get' }
+          ? { success: true, message, action: 'get', ...(weckrufe.length ? { weckrufe } : {}) }
           : { success: false, message: 'Channel-Nachricht nicht gefunden', action: 'get' });
       }
       case 'mark_read':

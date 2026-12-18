@@ -54,8 +54,12 @@ try {
   const c = await admin.connect();
   try {
     await c.query('SET search_path=' + schema + ',public');
-    for (const f of ['201_modell_endpunkte.sql', '202_modell_endpunkt_freigaben.sql']) {
+    for (const f of ['201_modell_endpunkte.sql', '202_modell_endpunkt_freigaben.sql', '204_modell_endpunkt_freigabekette.sql']) {
       const ddl = readFileSync(join(repo, 'packages/core/src/db/schema-sql', f), 'utf8');
+      if (f.startsWith('204_')) {
+        const spiegel = readFileSync(join(repo, 'packages/core/src/db/modell-endpunkt-freigabekette-schema.ts'), 'utf8');
+        assert.equal(spiegel.split(String.fromCharCode(96))[1].trim(), ddl.trim(), '204 entspricht dem TS-Spiegel');
+      }
       await c.query(ddl); await c.query(ddl);
     }
     await c.query("INSERT INTO auth_accounts (id, name, rolle) VALUES ($1,'Bestand','instanz_admin'), ($2,'Freund','account_nutzer')", [BESTAND, FREMD]);
@@ -97,7 +101,7 @@ try {
   const fr = await core.gibProjektFrei({art: 'identity', identity_id: id.koordP}, {name: 'emb-lan', user_zustimmung: 'ja, okay'});
   assert.deepEqual([fr.freigegeben, fr.project], [true, P], 'Z16 freigegeben');
   assert.equal((await core.gibProjektFrei({art: 'identity', identity_id: id.koordP}, {name: 'emb-lan', user_zustimmung: 'ja'})).schon_frei, true, 'Z17 Wiederholung No-op');
-  assert.equal((await pool.query("SELECT user_zustimmung FROM modell_endpunkt_freigaben WHERE project=$1", [P])).rows[0].user_zustimmung, 'ja, okay', 'Z18 Wortlaut im Audit');
+  assert.equal((await pool.query("SELECT user_zustimmung FROM modell_endpunkt_projektfreigaben WHERE project=$1", [P])).rows[0].user_zustimmung, 'ja, okay', 'Z18 Wortlaut im Audit');
   const as = await core.agentenSicht(P);
   assert.deepEqual(as.map((x) => [x.name, x.typ, x.modelle.length]), [['emb-lan', 'embedding', 2]], 'Z19 Projekt sieht Endpunkt');
   assert.equal(JSON.stringify(as).includes('127.0.0.1') || 'regeln' in as[0] || 'last' in as[0], false, 'Z20 Agenten-Sicht ohne Adresse/Details');
@@ -211,8 +215,32 @@ try {
   assert.equal(await fc(core.pruefeEndpunktKonto(e.id, FREMD, true)), 'recht_fehlt', 'Z53 Freund aendert nicht');
   assert.equal(await fc(core.pruefeEndpunktKonto(e.id, FREMD, false)), null, 'Z54 Freund darf testen');
   assert.equal(await fc(core.pruefeEndpunktKonto(e.id, randomUUID(), false)), 'endpunkt_unbekannt', 'Z55 Unbeteiligte sehen ihn nicht');
-  assert.equal((await core.teileMitKonto({art: 'user', account_id: BESTAND}, {name: 'emb-lan', account_id: FREMD, entziehen: true})).geaendert, true, 'Z56 Teilen entzogen');
+  const fremdProjekt = 'fremd-projekt';
+  const empfaenger = {art: 'identity', identity_id: id.koordFremd};
+  const besitzer = {art: 'user', account_id: BESTAND};
+  const ziel = {name: 'emb-lan', account_id: FREMD};
+  assert.equal((await core.gibProjektFrei(empfaenger, {name: 'emb-lan', user_zustimmung: 'ja'})).freigegeben, true);
+  const grant = (await pool.query('SELECT konto_freigabe_id FROM modell_endpunkt_projektfreigaben WHERE project=$1', [fremdProjekt])).rows[0];
+  assert.ok(grant.konto_freigabe_id);
+  assert.deepEqual(await core.agentenSicht(fremdProjekt, BESTAND), []);
+  const delegiert = (await core.variablenWerte(id.koordFremd, 'https://synapse.test')).SYNAPSE_EP_EMB_LAN_KEY;
+  assert.equal((await ruf(delegiert)).statusCode, 200);
+  assert.equal((await core.teileMitKonto(besitzer, {...ziel, entziehen: true})).geaendert, true);
+  assert.equal((await ruf(delegiert)).statusCode, 401);
+  assert.deepEqual(await core.variablenWerte(id.koordFremd, 'https://synapse.test'), {});
   assert.deepEqual(await core.listeEndpunkte(FREMD), [], 'Z57 Freund sieht nichts mehr');
+
+  await core.teileMitKonto(besitzer, ziel);
+  assert.deepEqual(await core.variablenWerte(id.koordFremd, 'https://synapse.test'), {}, 'Neues Teilen belebt keine alte Projektfreigabe wieder');
+  await core.gibProjektFrei(empfaenger, {name: 'emb-lan', user_zustimmung: 'ja'});
+  const delegiertNeu = (await core.variablenWerte(id.koordFremd, 'https://synapse.test')).SYNAPSE_EP_EMB_LAN_KEY;
+  assert.equal((await ruf(delegiertNeu)).statusCode, 200);
+  assert.equal((await core.gibProjektFrei(besitzer, {name: 'emb-lan', project: fremdProjekt})).freigegeben, true);
+  const direkt = (await core.variablenWerte(id.koordFremd, 'https://synapse.test')).SYNAPSE_EP_EMB_LAN_KEY;
+  await core.teileMitKonto(besitzer, {...ziel, entziehen: true});
+  assert.equal((await ruf(delegiertNeu)).statusCode, 401);
+  assert.equal((await ruf(direkt)).statusCode, 200, 'Unabhängige direkte Freigabe bleibt gültig');
+  assert.equal((await ruf(delegiert)).statusCode, 401);
   console.log('OK modell-endpunkt-zugriff-p33');
 } finally {
   await app?.close().catch(() => {});

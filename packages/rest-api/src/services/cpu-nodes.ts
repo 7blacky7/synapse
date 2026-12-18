@@ -27,9 +27,16 @@ function metadata(input:unknown,nodeId:string,version:unknown,registration:boole
   let ext:NormalizedComputeNodeExtension|undefined;
   try {ext=parseComputeNodeExtension(input,nodeId);}
   catch{throw new CpuNodeError('invalid_cpu_resources');}
-  if(!ext||!ext.features?.includes('compute_cpu_only')||ext.resources?.gpus.length||
-    (registration&&(!ext.capabilities?.length||ext.capabilities.some(c=>c.id==='embedding'))))
+  if(!ext||!ext.features?.includes('compute_cpu_only')||ext.resources?.gpus.length)
     throw new CpuNodeError('invalid_cpu_capabilities');
+  if (input.nodeMode === 'neutral') {
+    const caps = ext.capabilities;
+    if (!caps || ext.resources || caps.length > 1 || (caps.length === 1 && caps[0].id !== 'endpunkt')) {
+      throw new CpuNodeError('invalid_neutral_node_metadata');
+    }
+  } else if (registration && (!ext.capabilities?.length || ext.capabilities.some(c => c.id === 'embedding'))) {
+    throw new CpuNodeError('invalid_cpu_capabilities');
+  }
   return ext;
 }
 function common(input:Raw):void {

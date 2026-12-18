@@ -7,7 +7,7 @@
  * API:
  *   - enqueueSpecialistJob(args)          → { id }
  *   - claimPendingSpecialistJob(...)      → SpecialistJobRow | null
- *   - completeSpecialistJob(id, res)      → void (inkl. NOTIFY)
+ *   - completeSpecialistJob(id, res, daemonId?) → boolean (inkl. NOTIFY)
  *   - waitForSpecialistJob(id, ms)        → SpecialistJobResult
  *   - expirePendingSpecialistJobs(maxSec) → number
  *   - gibVerwaisteZustellJobsFrei(identity, host, daemonId) → string[] (P22-T144)
@@ -17,6 +17,7 @@
  *   - PG NOTIFY: 'specialist_job_created' (Trigger) + 'specialist_job_done_<id>'
  */
 
+import { error as logReaperFehler } from 'node:console';
 import { getPool } from '../db/index.js';
 import { aktuelleAgentIdentityId, aktuellerAgentAufruf, leseAgentBezugModus, loeseAgentZiel } from './agent-bezug.js';
 import { WRAPPER_ZIEL_SQL, runtimeProjektPfad } from './runtime-daemon-zugang.js';
@@ -265,7 +266,8 @@ export async function claimPendingSpecialistJob(
 export async function completeSpecialistJob(
   id: string,
   completion: SpecialistJobCompletion,
-): Promise<void> {
+  daemonId?: string,
+): Promise<boolean> {
   const pool = getPool();
   const upd = await pool.query(
     `UPDATE specialist_jobs
@@ -275,7 +277,7 @@ export async function completeSpecialistJob(
          message = $5,
          completed_at = NOW(),
          updated_at = NOW()
-     WHERE id = $1
+     WHERE id = $1 AND status='running' AND ($6::text IS NULL OR claimed_by=$6)
      RETURNING project, action, args, target_identity_id`,
     [
       id,
@@ -283,6 +285,7 @@ export async function completeSpecialistJob(
       completion.result ? JSON.stringify(completion.result) : null,
       completion.error ?? null,
       completion.message ?? null,
+      daemonId ?? null,
     ],
   );
   // P22-T117 (R4): Modell erst nach bestaetigtem Start an die Laufgeneration binden (spawn/spawn_batch, auch Namensstarts). Wirft nie.
@@ -293,7 +296,9 @@ export async function completeSpecialistJob(
         args: row.args ?? {}, target_identity_id: row.target_identity_id ?? null, result: completion.result ?? null });
     } catch { /* Zusatzinformation, nie ein Abschlussfehler */ }
   }
+  if (!row) return false;
   await pool.query(`SELECT pg_notify($1, $2)`, [doneChannelForJob(id), completion.status]);
+  return true;
 }
 
 /**
@@ -377,6 +382,43 @@ export async function expirePendingSpecialistJobs(maxAgeSec: number = 30): Promi
     await pool.query(`SELECT pg_notify($1, $2)`, [doneChannelForJob(row.id), 'rejected']);
   }
   return res.rows.length;
+}
+
+/** P30-T13: geclaimte Jobs toter Daemons bezogen auf die tatsächliche Claim-ID abschließen. */
+export async function findeVerwaisteSpezialistenJobs(): Promise<number> {
+  const r = await getPool().query(
+    `WITH lebend AS (
+       SELECT hostname, daemon_pid
+       FROM daemon_host_heartbeats WHERE last_seen > NOW() - interval '30 seconds'
+       UNION SELECT hostname, daemon_pid
+       FROM daemon_heartbeats WHERE last_seen > NOW() - interval '30 seconds'
+     ), verwaist AS (
+       SELECT j.id FROM specialist_jobs j
+       WHERE j.status='running' AND COALESCE(j.claimed_at,j.updated_at) < NOW() - interval '2 minutes'
+         AND (j.claimed_by IS NULL OR j.claimed_by ~ '^daemon-.+-[0-9]+$')
+         AND NOT EXISTS (SELECT 1 FROM lebend l
+           WHERE 'daemon-' || l.hostname = regexp_replace(j.claimed_by,'-[0-9]+$','')
+             AND (l.daemon_pid IS NULL OR 'daemon-' || l.hostname || '-' || l.daemon_pid = j.claimed_by))
+       ORDER BY j.claimed_at NULLS FIRST, j.id
+       LIMIT 100 FOR UPDATE OF j SKIP LOCKED
+     ), fehlgeschlagen AS (
+       UPDATE specialist_jobs j SET status='failed', error='daemon_nicht_mehr_aktiv',
+         message='Der claimende Daemon meldet sich nicht mehr; die letzte Ausführung ist unbestätigt.',
+         completed_at=NOW(), updated_at=NOW()
+       FROM verwaist v WHERE j.id=v.id AND j.status='running' RETURNING j.id
+     )
+     SELECT pg_notify('specialist_job_done_' || replace(id::text,'-','_'),'failed') FROM fehlgeschlagen`,
+  );
+  return r.rowCount ?? 0;
+}
+
+let letzterSpezialistenReap = 0;
+export async function pruefeVerwaisteSpezialistenJobs(): Promise<void> {
+  const jetzt = Date.now();
+  if (jetzt - letzterSpezialistenReap < 30_000) return;
+  letzterSpezialistenReap = jetzt;
+  try { await findeVerwaisteSpezialistenJobs(); }
+  catch (err) { logReaperFehler('[specialist-queue] Reaper:', (err as Error).message); }
 }
 
 /**

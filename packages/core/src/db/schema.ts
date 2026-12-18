@@ -124,6 +124,9 @@ import { ASSET_MANIFEST_SCHEMA_SQL } from './asset-manifest-schema.js';
 import { BLENDER_SCHEMA_SQL } from './blender-schema.js';
 import { MODELL_ENDPUNKTE_SCHEMA_SQL } from './modell-endpunkte-schema.js';
 import { MODELL_ENDPUNKT_FREIGABEN_SCHEMA_SQL } from './modell-endpunkt-freigaben-schema.js';
+import { MODELL_ENDPUNKT_FREIGABEKETTE_SCHEMA_SQL } from './modell-endpunkt-freigabekette-schema.js';
+import { MODELL_ENDPUNKT_TRAY_SCHEMA_SQL } from './modell-endpunkt-tray-schema.js';
+import { ENV_GEHEIMNISSE_SCHEMA_SQL } from './env-geheimnisse-schema.js';
 import { ASSET_INSPEKTIONS_SCHEMA_SQL } from './asset-inspektions-schema.js';
 import {ASSET_KONFLIKT_SCHEMA_SQL} from './asset-konflikt-schema.js';
 // P22-T237: Zustellung Share -> Projektordner (asset_host_checkpoints-Spalten, daemon_heartbeats.asset_sync_aktiv).
@@ -3289,6 +3292,10 @@ ${AUTH_ACCOUNT_SCHEMA_SQL}
 ${AUTH_ACCOUNT_TOTP_SCHEMA_SQL}
 -- P33: Spiegel schema-sql/202_modell_endpunkt_freigaben.sql (braucht auth_accounts und modell_endpunkte).
 ${MODELL_ENDPUNKT_FREIGABEN_SCHEMA_SQL}
+-- P33-T6: Spiegel schema-sql/204 (nach 202). P33-T8: Spiegel 206. P34-T2: Spiegel 203 (nach auth_accounts).
+${MODELL_ENDPUNKT_FREIGABEKETTE_SCHEMA_SQL}
+${MODELL_ENDPUNKT_TRAY_SCHEMA_SQL}
+${ENV_GEHEIMNISSE_SCHEMA_SQL}
 ${TEILPROJEKT_FREIGABE_SCHEMA_SQL}
 ${AGENT_BEZUG_SCHEMA_SQL}
 ${AGENT_PROFIL_SCHEMA_SQL}

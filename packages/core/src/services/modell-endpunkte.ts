@@ -11,11 +11,14 @@
  *   noch angesprochen; Bestand unveraendert.
  * PARAMETER: gesetzt (parameter-Spalte) vor ausgelesen (letzter_test.ausgelesen) vor Standard; jeder wirksame Wert traegt seine Quelle.
  */
+import { randomUUID } from 'node:crypto';
 import { getPool } from '../db/client.js';
 import { leseProfilProduktSchalter } from './agent-profil-schalter.js';
 import { verschluesseleAgentToken, entschluesseleAgentToken, TokenTresorFehler } from './agent-token-tresor.js';
 
 export const MODELL_ENDPUNKTE_FUNKTION = 'modell_endpunkte' as const;
+export const TRAY_ENDPUNKT_FUNKTION = 'tray_endpunkt_auftrag' as const;
+export const TRAY_ENDPUNKT_DATENHINWEIS = 'Modellanfragen und Eingabedaten werden auf dem Rechner des Anbieters verarbeitet.';
 export const ENDPUNKT_ANBIETER = 'endpunkt-api' as const;
 const ZEITLIMIT_MS = 10_000;
 
@@ -223,20 +226,25 @@ export function wirksameParameter(gesetzt: Record<string, unknown>, ausgelesen: 
 interface Zeile {
   id: string; name: string; anzeige_name: string | null; basis_url: string; art: 'lan' | 'extern'; typ: string; herkunft: string; rechner: string | null;
   chiffre: string | null; schluessel_id: string | null; parameter: Record<string, unknown>; aktiv: boolean; letzter_test: Record<string, unknown> | null;
-  erstellt_am: Date; geaendert_am: Date;
+  erstellt_am: Date; geaendert_am: Date; account_id?: string | null;
+  tray_node_id?: string | null; tray_basis_url?: string | null;
 }
 const tresorId = (id: string) => 'modell-endpunkt:' + id;
 const basisNorm = (u: string) => u.trim().replace(/\/+$/, '');
 
 export interface EndpunktSicht {
   id: string; name: string; anzeige_name: string | null; basis_url: string; art: 'lan' | 'extern'; typ: string; herkunft: string; rechner: string | null;
+  tray_node_id?: string | null; datenhinweis?: string;
   hat_schluessel: boolean; aktiv: boolean; parameter: Record<string, { wert: unknown; quelle: ParamQuelle }>; letzter_test: Record<string, unknown> | null;
   modelle: Array<{ alias: string; modell: string; kontext: number | null; aktiv: boolean }>; erstellt_am: string; geaendert_am: string;
 }
 
-function sicht(z: Zeile, modelle: EndpunktSicht['modelle']): EndpunktSicht {
+function sicht(z: Zeile, modelle: EndpunktSicht['modelle'], konto?: string | null): EndpunktSicht {
   const ausgelesen = (z.letzter_test?.ausgelesen ?? null) as Record<string, unknown> | null;
-  return { id: z.id, name: z.name, anzeige_name: z.anzeige_name, basis_url: z.basis_url, art: z.art, typ: z.typ, herkunft: z.herkunft, rechner: z.rechner,
+  return { id: z.id, name: z.name, anzeige_name: z.anzeige_name, basis_url: z.herkunft === 'tray' ? (z.account_id === konto ? z.tray_basis_url ?? '' : '') : z.basis_url,
+    art: z.art, typ: z.typ, herkunft: z.herkunft, rechner: z.herkunft === 'tray' && z.account_id !== konto ? null : z.rechner,
+    ...(z.herkunft === 'tray' ? { datenhinweis: TRAY_ENDPUNKT_DATENHINWEIS,
+      ...(z.account_id === konto ? { tray_node_id: z.tray_node_id ?? null } : {}) } : {}),
     hat_schluessel: !!z.chiffre, aktiv: z.aktiv, parameter: wirksameParameter(z.parameter ?? {}, ausgelesen, z.art), letzter_test: z.letzter_test,
     modelle, erstellt_am: z.erstellt_am.toISOString(), geaendert_am: z.geaendert_am.toISOString() };
 }
@@ -251,7 +259,7 @@ export async function listeEndpunkte(konto?: string | null): Promise<EndpunktSic
     : await getPool().query<Zeile>('SELECT * FROM modell_endpunkte ORDER BY name');
   const m = await getPool().query<{ endpunkt_id: string; alias: string; full_id: string; context_window: number | null; enabled: boolean }>(
     `SELECT endpunkt_id::text, alias, full_id, context_window, enabled FROM model_registry WHERE endpunkt_id IS NOT NULL ORDER BY alias`);
-  return r.rows.map((z) => sicht(z, m.rows.filter((x) => x.endpunkt_id === z.id).map((x) => ({ alias: x.alias, modell: x.full_id, kontext: x.context_window, aktiv: x.enabled }))));
+  return r.rows.map((z) => sicht(z, m.rows.filter((x) => x.endpunkt_id === z.id).map((x) => ({ alias: x.alias, modell: x.full_id, kontext: x.context_window, aktiv: x.enabled })), konto));
 }
 
 async function zeile(id: string): Promise<Zeile> {
@@ -262,6 +270,7 @@ async function zeile(id: string): Promise<Zeile> {
 
 export interface EndpunktEingabe {
   id?: string; name?: unknown; anzeige_name?: unknown; basis_url?: unknown; art?: unknown; typ?: unknown; rechner?: unknown;
+  herkunft?: unknown; tray_node_id?: unknown;
   /** string = setzen/ersetzen, null = entfernen, undefined = unveraendert */
   schluessel?: unknown; parameter?: unknown; aktiv?: unknown;
 }
@@ -273,7 +282,12 @@ export async function speichereEndpunkt(e: EndpunktEingabe, von = 'user', konto?
   const alt = e.id ? await zeile(e.id) : null;
   const name = e.name === undefined && alt ? alt.name : typeof e.name === 'string' ? e.name.trim().toLowerCase() : '';
   if (!/^[a-z0-9][a-z0-9-]{0,39}$/.test(name)) fehler('name_ungueltig', { erlaubt: 'a-z, 0-9, Bindestrich, bis 40 Zeichen' });
-  const basis = e.basis_url === undefined && alt ? alt.basis_url : typeof e.basis_url === 'string' ? basisNorm(e.basis_url) : '';
+  const herkunft = e.herkunft ?? alt?.herkunft ?? 'manuell';
+  if (herkunft !== 'manuell' && herkunft !== 'tray') fehler('herkunft_ungueltig');
+  if (alt && herkunft !== alt.herkunft) fehler('endpunkt_transport_fest');
+  const tray = herkunft === 'tray';
+  const basis = e.basis_url === undefined && alt ? (tray ? alt.tray_basis_url ?? '' : alt.basis_url)
+    : typeof e.basis_url === 'string' ? basisNorm(e.basis_url) : '';
   let url: URL | null = null;
   try { url = new URL(basis); } catch { /* unten */ }
   if (!url || !/^https?:$/.test(url.protocol)) fehler('url_ungueltig', { beispiel: 'http://192.168.50.20:8094/v1' });
@@ -286,14 +300,58 @@ export async function speichereEndpunkt(e: EndpunktEingabe, von = 'user', konto?
   const anzeige = e.anzeige_name === undefined ? (alt?.anzeige_name ?? null) : typeof e.anzeige_name === 'string' && e.anzeige_name.trim() ? e.anzeige_name.trim().slice(0, 80) : null;
   const rechner = e.rechner === undefined ? (alt?.rechner ?? null) : typeof e.rechner === 'string' && e.rechner.trim() ? e.rechner.trim().slice(0, 80) : null;
   const pool = getPool();
+  // Für Tray-Ziele bindet die Web-Sitzung den Rechner über sein aktuelles,
+  // accountgebundenes Node-Token. Eine Node-ID allein ist kein Besitznachweis.
+  const besitzer = alt?.account_id ?? konto ?? null;
+  let nodeId: string | null = null;
+  if (tray) {
+    if (von !== 'user' || !besitzer || art !== 'lan' || typ !== 'embedding' ||
+        !url || url.username || url.password || url.search || url.hash || !url.pathname.endsWith('/v1')) {
+      fehler('tray_endpunkt_ungueltig');
+    }
+    nodeId = typeof e.tray_node_id === 'string' ? e.tray_node_id.trim() : alt?.tray_node_id ?? null;
+    if (!nodeId || !/^[a-zA-Z0-9._:-]{1,128}$/.test(nodeId)) fehler('tray_knoten_ungueltig');
+  }
+  const trayId = tray ? alt?.id ?? randomUUID() : null;
   try {
-    const r = alt
+    let traySchluessel: ReturnType<typeof verschluesseleAgentToken> | null = null;
+    if (trayId && e.schluessel != null && e.schluessel !== '') {
+      if (typeof e.schluessel !== 'string' || e.schluessel.length > 4096) fehler('schluessel_ungueltig');
+      traySchluessel = verschluesseleAgentToken((e.schluessel as string).trim(), tresorId(trayId));
+    }
+    const trayBindung = `WITH tray_besitz AS (
+          INSERT INTO modell_endpunkt_tray_knoten(node_id,account_id)
+          SELECT n.node_id,t.account_id FROM embedding_knoten n JOIN auth_tokens t ON t.token_hash=n.service_token_hash
+          JOIN auth_accounts a ON a.id=t.account_id AND NOT a.gesperrt
+          WHERE n.node_id=$8 AND t.account_id=$9 AND t.kind='service' AND t.scope='compute-node:' || n.node_id
+            AND (t.expires_at IS NULL OR t.expires_at > NOW())
+          ON CONFLICT (node_id) DO UPDATE SET account_id=EXCLUDED.account_id
+            WHERE modell_endpunkt_tray_knoten.account_id=EXCLUDED.account_id
+          RETURNING node_id
+        )`;
+    const r = tray
+      ? await pool.query<Zeile>(alt
+        ? `${trayBindung} UPDATE modell_endpunkte e SET name=$2, anzeige_name=$3, tray_basis_url=$4,
+             rechner=$5, parameter=$6::jsonb, aktiv=$7, tray_node_id=$8, geaendert_am=NOW(),
+             chiffre=CASE WHEN $12 THEN $10::text ELSE e.chiffre END,
+             schluessel_id=CASE WHEN $12 THEN $11::text ELSE e.schluessel_id END
+           WHERE id=$1 AND account_id=$9 AND EXISTS (SELECT 1 FROM tray_besitz)
+           RETURNING e.*`
+        : `${trayBindung} INSERT INTO modell_endpunkte
+             (id,name,anzeige_name,basis_url,art,typ,herkunft,tray_basis_url,rechner,parameter,aktiv,tray_node_id,account_id,chiffre,schluessel_id)
+           SELECT $1::uuid,$2,$3,'https://tray.invalid/' || ($1::uuid)::text,'lan','embedding','tray',$4,$5,$6::jsonb,$7,$8,$9,
+            CASE WHEN $12 THEN $10::text END, CASE WHEN $12 THEN $11::text END
+           WHERE EXISTS (SELECT 1 FROM tray_besitz)
+           RETURNING *`,
+        [trayId, name, anzeige, basis, rechner, JSON.stringify(parameter), aktiv, nodeId, besitzer,
+          traySchluessel?.chiffre ?? null, traySchluessel?.schluessel_id ?? null, e.schluessel !== undefined])
+      : alt
       ? await pool.query<Zeile>(`UPDATE modell_endpunkte SET name=$2, anzeige_name=$3, basis_url=$4, art=$5, typ=$6, rechner=$7, parameter=$8::jsonb, aktiv=$9,
           geaendert_am=NOW() WHERE id=$1 RETURNING *`, [alt.id, name, anzeige, basis, art, typ, rechner, JSON.stringify(parameter), aktiv])
       : await pool.query<Zeile>(`INSERT INTO modell_endpunkte (name, anzeige_name, basis_url, art, typ, rechner, parameter, aktiv, erstellt_von, account_id)
           VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10) RETURNING *`, [name, anzeige, basis, art, typ, rechner, JSON.stringify(parameter), aktiv, von, konto ?? '00000000-0000-4000-8000-000000000001']);
-    let z = r.rows[0];
-    if (e.schluessel !== undefined) {
+    let z = r.rows[0] ?? fehler('tray_knoten_nicht_im_konto');
+    if (!tray && e.schluessel !== undefined) {
       if (e.schluessel === null || e.schluessel === '') {
         z = (await pool.query<Zeile>('UPDATE modell_endpunkte SET chiffre=NULL, schluessel_id=NULL, geaendert_am=NOW() WHERE id=$1 RETURNING *', [z.id])).rows[0];
       } else {
@@ -304,7 +362,7 @@ export async function speichereEndpunkt(e: EndpunktEingabe, von = 'user', konto?
     }
     // Registry der importierten Modelle mitziehen (Kontext/Korridor/Preise/aktiv aus den wirksamen Parametern).
     await zieheRegistryNach(z);
-    return (await listeEndpunkte()).find((x) => x.id === z.id)!;
+    return (await listeEndpunkte(tray ? besitzer : undefined)).find((x) => x.id === z.id)!;
   } catch (err) {
     if (err instanceof EndpunktFehler || err instanceof TokenTresorFehler) throw err;
     const code = (err as { code?: string }).code;
@@ -331,6 +389,7 @@ export async function endpunktZugang(alias: string): Promise<{
     'SELECT e.*, m.full_id AS modell_full_id FROM model_registry m JOIN modell_endpunkte e ON e.id = m.endpunkt_id WHERE m.alias = $1', [alias]);
   const z = r.rows[0] ?? fehler('endpunkt_unbekannt', { alias });
   if (!z.aktiv) fehler('endpunkt_aus', { name: z.name });
+  if (z.herkunft === 'tray') fehler('endpunkt_tray_api_lauf_nicht_unterstuetzt');
   let key: string | null = null;
   if (z.chiffre) {
     try { key = entschluesseleAgentToken(z.chiffre, tresorId(z.id), z.schluessel_id); } catch (err) { fehler('schluessel_nicht_lesbar', { code: (err as { code?: string }).code ?? 'tresor' }); }
@@ -363,17 +422,28 @@ export function modelleAusAntwort(d: unknown): Array<{ id: string; kontext: numb
   }).filter((m) => m.id && m.id.length <= 200);
 }
 
-export async function testeEndpunkt(id: string, holen: typeof fetch = fetch): Promise<Record<string, unknown>> {
+export async function leseEndpunktTransport(id: string): Promise<'tray' | 'direkt'> {
+  const z = await zeile(id);
+  return z.herkunft === 'tray' ? 'tray' : 'direkt';
+}
+
+export async function testeEndpunkt(
+  id: string, holen: typeof fetch = fetch, trayModelle?: () => Promise<{ status: number; ok: boolean; json(): Promise<unknown> }>,
+): Promise<Record<string, unknown>> {
   await schalterPflicht();
   const z = await zeile(id);
   const basis = basisNorm(z.basis_url);
   let key: string | null = null;
-  if (z.chiffre) { try { key = entschluesseleAgentToken(z.chiffre, tresorId(z.id), z.schluessel_id); } catch { /* unten im Ergebnis */ } }
+  const tray = z.herkunft === 'tray';
+  if (tray && !trayModelle) fehler('endpunkt_tray_test_weg_fehlt');
+  if (!tray && z.chiffre) { try { key = entschluesseleAgentToken(z.chiffre, tresorId(z.id), z.schluessel_id); } catch { /* unten im Ergebnis */ } }
   const kopf: Record<string, string> = { Accept: 'application/json', ...(key ? { Authorization: 'Bearer ' + key } : {}) };
-  const ergebnis: Record<string, unknown> = { am: new Date().toISOString(), basis };
+  const ergebnis: Record<string, unknown> = { am: new Date().toISOString(), ...(tray ? { transport: 'tray' } : { basis }) };
   const start = Date.now();
   try {
-    const r = await holen(basis + '/models', { headers: kopf, signal: AbortSignal.timeout(ZEITLIMIT_MS) });
+    const r = tray
+      ? await trayModelle!()
+      : await holen(basis + '/models', { headers: kopf, signal: AbortSignal.timeout(ZEITLIMIT_MS) });
     ergebnis.models_http = r.status;
     if (!r.ok) throw new Error('HTTP ' + r.status);
     const modelle = modelleAusAntwort(await r.json());
