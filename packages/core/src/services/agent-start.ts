@@ -172,8 +172,10 @@ async function starte(s: Start, akteur: W1bAkteur, grund: string): Promise<Roh> 
   if (s.startart === 'api_agent') return await spawneAlsApiLauf(s.args,akteur,s.ziel)
     ?? { success:false, error:'api_start_nicht_verfuegbar' };
   if (s.startart === 'container_cli') return spawneImContainer(s.args,akteur,s.ziel as SpecialistZielRuntime);
+  const cliModell = await getModel(s.args.model);
   const job = await enqueueSpecialistJob({ project, action:'spawn', hostname:s.ziel,
-    args:{ ...s.args, identity_id:id, startart:s.startart } });
+    args:{ ...s.args, identity_id:id, startart:s.startart,
+      desktop_launcher:'native-v1', desktop_cli:desktop?.pruefung.cli, desktop_model:cliModell?.fullId ?? s.args.model } });
   const r = await waitForSpecialistJob(job.id,60_000);
   return r.status === 'done'
     ? { ...r.result, success:r.result?.success === true, job_id:job.id, identity_id:id, kontext_gesichert:id ? (await leseDesktopKontext(id)).aktiv : false }

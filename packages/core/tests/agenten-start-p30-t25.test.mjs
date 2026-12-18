@@ -143,6 +143,10 @@ try {
   assert.equal(antworten.filter(r => r.error==='bestaetigung_unbekannt_oder_abgelaufen').length,1);
   assert.deepEqual(gesehen.map(a => [a.startart,a.target_hostname,a.target_runtime]),
     [['desktop_cli',host,undefined],['container_cli',undefined,'claude']]);
+  assert.equal(gesehen[0].desktop_launcher,'native-v1');
+  assert.equal(gesehen[0].desktop_cli,'claude');
+  assert.equal(gesehen[0].desktop_model,'claude-t25');
+  assert.equal(gesehen[1].desktop_launcher,undefined);
   assert.equal(await jobzahl(),2);
   assert.equal((await db.query('SELECT count(*)::int AS n FROM api_agent_laeufe WHERE project=$1',[project])).rows[0].n,1);
   const zugewiesen=(await db.query(`SELECT i.agent_id FROM agent_persona_zuweisungen z
