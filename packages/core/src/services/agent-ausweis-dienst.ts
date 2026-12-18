@@ -107,7 +107,11 @@ async function ausgabe(
   const erstnutzungBis = a.gueltig_bis ?? null;
   // P22-T131: Startkonfiguration nennt agent_kennung nur bei Schalter agent_kennung_werbung EIN.
   const kennung = await leseAgentKennungWerbung(project);
+  const namenswarnung = neuAngelegt
+    ? await (await import('./kommunikation-agent.js')).warnungAktiverChatName(project, a.identitaet.id).catch(() => null)
+    : null;
   return {
+    ...(namenswarnung ? { namenswarnung } : {}),
     identity_id: a.identitaet.id, agent_id: a.identitaet.agent_id, project, rolle: a.identitaet.rolle,
     profil_revision: rev.rows[0]?.profil_revision ?? 0, neu_angelegt: neuAngelegt, legacy_uebernahme: legacyUebernahme,
     token: a.token, token_id: a.token_id, token_praefix: a.token_praefix,

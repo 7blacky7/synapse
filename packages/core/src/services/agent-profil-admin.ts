@@ -115,7 +115,7 @@ export const W1B_ADMIN_PARAMETER: Record<string, Record<string, unknown>> = {
   persona_kostentraeger_id: { type: 'string', description: 'persona_generieren/agent_vorbereiten: Identitaet mit API-Freigabe, die den Generator-Aufruf traegt (User-Aufruf; Standard ziel_identity_id)' },
   user_auftrag: { type: 'string', description: 'Persona/Profil: dokumentierter User-Auftrag (Wortlaut) fuer Koordinator-Aufrufe' },
   user_zustimmung: { type: 'string', description: 'Schattenprofil: Nachweis der User-Zustimmung bzw. Freigabe zum Alleinbestaetigen' },
-  anlass: { type: 'string', description: 'token_abrufen: Anlass des Abrufs (Audit, ohne Tokenwert)' },
+  anlass: { type: 'string', description: 'token_abrufen: Anlass zum Abruf der Kennung (Audit)' },
   agent_name: { type: 'string', description: 'agent_vorbereiten: Name der neuen Identitaet (oder laufende Legacy-Sitzung -> Uebernahme); alternativ ziel_identity_id fuer Respawn' },
   rolle: { type: 'string', description: 'agent_vorbereiten: Rolle der neuen Identitaet (Standard subagent; koordinator durch User oder Koordinator)' },
   startart: { type: 'string', enum: ['subagent', 'spezialist', 'codex', 'hauptagent', 'sonstiges'], description: 'agent_vorbereiten: Startart fuer die Startkonfiguration' },

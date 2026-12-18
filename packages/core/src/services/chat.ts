@@ -461,12 +461,12 @@ export async function sendMessage(
   recipientId?: string | AgentZiel
 ): Promise<ChatMessage> {
   if (agentBezugAktiv()) {
-    const ziel = recipientId ? await aufgeloestesSendeZiel(project, recipientId, 'chat') : null;
+    const ziel = recipientId ? await aufgeloestesSendeZiel(project, recipientId, 'chat', senderId) : null;
     const m = await sendeIdentitaetsChat(project, senderId, content, ziel);
     apiLaufChatZustellung(project, ziel, content, senderId);
     return m;
   }
-  if (typeof recipientId === 'object' || recipientId?.startsWith('identity:')) throw new Error('agent_bezug_nicht_freigegeben');
+  if (typeof recipientId === 'object' || recipientId?.startsWith('identity:') || recipientId?.trim().startsWith('sai_')) throw new Error('agent_bezug_nicht_freigegeben');
   const pool = getPool();
   const result = await pool.query(
     `INSERT INTO chat_messages (project, sender_id, recipient_id, content, timestamp)

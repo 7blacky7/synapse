@@ -21,7 +21,8 @@
  *   Der Tokenwert erscheint weder in Audit noch in Fehlern; der laufende Agent erhaelt ihn per Hinweis (W12-B).
  */
 import { randomUUID } from 'node:crypto';
-import { AUSWEIS_IM_TEXT, ausweisPraefix, erzeugeAusweis, neuesAusweisImTextMuster } from './agent-ausweis-format.js';
+import { AUSWEIS_IM_TEXT, ausweisPraefix, erzeugeAusweis } from './agent-ausweis-format.js';
+import { schwaerzeToolDaten, schwaerzeToolText } from './tool-args-schwaerzen.js';
 import type { PoolClient } from 'pg';
 import { getPool } from '../db/client.js';
 import { accountsErzwungen, aktuellerAccountZugang, BESTANDS_ACCOUNT_ID } from './auth-account.js';
@@ -49,7 +50,6 @@ export interface Verwalter { wer: string; actor: string | null; user: boolean }
 const MAX_TEXT = 4000;
 // P22-T35: Erkennung fuer jede Ausweislaenge (sai_ + 1..64 Zeichen, eigenstaendiges Wort).
 const AUSWEIS_TEST = AUSWEIS_IM_TEXT;
-const AUSWEIS_ERSETZEN = neuesAusweisImTextMuster();
 const GEHEIM_SCHLUESSEL = /^(token|password|passwort|secret|authorization|bearer|api[_-]?key|credential|cookie)/i;
 const URSPRUNG_ARTEN = ['legacy_register', 'koordinator_voranlage', 'koordinator_start'] as const;
 
@@ -126,7 +126,7 @@ async function pruefeVerwalter(c: PoolClient, akteur: AusweisAkteur, project: st
 // Bereinigung und Validierung (keine Zugangswerte in Profildaten)
 // ---------------------------------------------------------------------------------------------
 function bereinige(wert: unknown, tiefe = 0): unknown {
-  if (typeof wert === 'string') return wert.replace(AUSWEIS_ERSETZEN, '[ausweis]').slice(0, MAX_TEXT);
+  if (typeof wert === 'string') return schwaerzeToolText(wert).slice(0, MAX_TEXT);
   if (wert === null || typeof wert === 'number' || typeof wert === 'boolean') return wert;
   if (tiefe >= 6) return undefined;
   if (Array.isArray(wert)) return wert.slice(0, 200).map(x => bereinige(x, tiefe + 1)).filter(x => x !== undefined);
@@ -278,13 +278,6 @@ function pruefeAusweisImKontext(neu: Record<string, unknown>, v: Verwalter, i: Z
     throw new ProfilDienstFehler('inhalt_enthaelt_ausweis', { felder: ['kontext'] });
   }
 }
-/** Ausweiswerte fuer Audit/Logs und Antworten an Dritte maskieren; das Profil selbst bleibt offen gespeichert. */
-export function maskiereAusweise<T>(wert: T): T {
-  if (wert === undefined || wert === null) return wert;
-  const text = JSON.stringify(wert);
-  return AUSWEIS_TEST.test(text) ? JSON.parse(text.replace(neuesAusweisImTextMuster(), '[maskiert]')) as T : wert;
-}
-
 // ---------------------------------------------------------------------------------------------
 // Zeilen <-> Vertragstypen
 // ---------------------------------------------------------------------------------------------
@@ -678,14 +671,14 @@ function internFestlegung(z: unknown): string {
   return JSON.stringify(iu ?? null);
 }
 
-async function aendereProfil(a: ProfilAenderung, akteur: W1bAkteur): Promise<{ profil_revision: number }> {
+export async function aendereProfil(a: ProfilAenderung, akteur: W1bAkteur, db?: PoolClient): Promise<{ profil_revision: number }> {
   const grund = pflichtText(a?.grund, 'grund_fehlt');
   if (!Number.isInteger(a.erwartete_revision) || a.erwartete_revision < 0) throw new ProfilDienstFehler('revision_ungueltig');
   const project = await projektVonIdentitaet(a.identity_id);
   await schalterEin('profilverwaltung', project);
   // P22-T53: Struktur hier; ob Ausweise unter kontext stehen duerfen, entscheidet pruefeAusweisImKontext (Ziel/Akteur aus PG).
   pruefeProfilInhalt(a.patch ?? {}, { ausweisImKontext: true });
-  return transaktion(async (c) => {
+  const anwenden = async (c: PoolClient) => {
     const i = await sperreIdentitaet(c, a.identity_id);
     const v = await pruefeProfilRecht(c, akteur, i);
     if (i.profil_revision !== a.erwartete_revision) throw new ProfilRevisionKonflikt(i.profil_revision);
@@ -712,9 +705,10 @@ async function aendereProfil(a: ProfilAenderung, akteur: W1bAkteur): Promise<{ p
     await c.query(`UPDATE agent_identitaeten SET profil=$2::jsonb, rolle=$3, modell_bestaetigt=$4, startrezept=$5::jsonb, profil_revision=$6, typ_id=$7, typ_revision=$8 WHERE id=$1`,
       [i.id, JSON.stringify(profil), rolle, modell, JSON.stringify(startrezept), revision, typId, typRev]);
     await schreibeProfilRevision(c, i.id, revision, neu, typId, typRev, v, a.user_auftrag?.trim() || null, grund);
-    await identitaetAudit(c, i.id, v, 'profil_geaendert', { profil_revision: i.profil_revision, inhalt: maskiereAusweise(alt) }, { profil_revision: revision, inhalt: maskiereAusweise(neu) }, grund);
+    await identitaetAudit(c, i.id, v, 'profil_geaendert', { profil_revision: i.profil_revision, inhalt: schwaerzeToolDaten(alt) }, { profil_revision: revision, inhalt: schwaerzeToolDaten(neu) }, grund);
     return { profil_revision: revision };
-  });
+  };
+  return db ? anwenden(db) : transaktion(anwenden);
 }
 
 async function profilHistorie(identity_id: string, akteur: W1bAkteur): Promise<ProfilRevision[]> {
@@ -730,9 +724,7 @@ async function profilHistorie(identity_id: string, akteur: W1bAkteur): Promise<P
     } else await pruefeVerwalter(c, akteur, project);
     const r = await c.query<Zeile>(`SELECT identity_id, revision, snapshot, typ_id, typ_revision, persona_vorlage_id, persona_version, wer, user_auftrag, grund, wann
       FROM agent_profil_revisionen WHERE identity_id=$1 ORDER BY revision`, [identity_id]);
-    // P22-T53: Ausweise unter kontext sehen offen nur der Profilinhaber selbst und der User; Dritte bekommen sie maskiert.
-    const offen = selbst || akteur?.art === 'user';
-    return r.rows.map((z): ProfilRevision => ({ identity_id: z.identity_id, revision: z.revision, snapshot: offen ? z.snapshot : maskiereAusweise(z.snapshot), typ_id: z.typ_id ?? null,
+    return r.rows.map((z): ProfilRevision => ({ identity_id: z.identity_id, revision: z.revision, snapshot: schwaerzeToolDaten(z.snapshot), typ_id: z.typ_id ?? null,
       typ_revision: z.typ_revision ?? null, persona_vorlage_id: z.persona_vorlage_id ?? null, persona_version: z.persona_version ?? null,
       wer: z.wer, user_auftrag: z.user_auftrag ?? null, grund: z.grund, wann: iso(z.wann) as string }));
   });
@@ -770,7 +762,7 @@ async function rollbackProfil(identity_id: string, ziel_revision: number, erwart
     await c.query(`UPDATE agent_identitaeten SET profil=$2::jsonb, rolle=$3, modell_bestaetigt=$4, startrezept=$5::jsonb, profil_revision=$6, typ_id=$7, typ_revision=$8 WHERE id=$1`,
       [i.id, JSON.stringify(profil), rolle, modell, JSON.stringify(startrezept), revision, typId, typRev]);
     await schreibeProfilRevision(c, i.id, revision, ziel, typId, typRev, v, null, `Rollback auf Revision ${ziel_revision}: ${g}`);
-    await identitaetAudit(c, i.id, v, 'profil_rollback', { profil_revision: i.profil_revision, inhalt: maskiereAusweise(alt) }, { profil_revision: revision, ziel_revision, inhalt: maskiereAusweise(ziel) }, g);
+    await identitaetAudit(c, i.id, v, 'profil_rollback', { profil_revision: i.profil_revision, inhalt: schwaerzeToolDaten(alt) }, { profil_revision: revision, ziel_revision, inhalt: schwaerzeToolDaten(ziel) }, g);
     return { profil_revision: revision };
   });
 }

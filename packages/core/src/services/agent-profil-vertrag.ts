@@ -997,6 +997,7 @@ export interface Startkonfiguration {
 }
 
 export interface AgentVorbereitenAusgabe {
+  namenswarnung?: import('./kommunikation-agent.js').ChatNamenswarnung;
   identity_id: string;
   agent_id: string;
   project: string;
@@ -1017,7 +1018,7 @@ export interface AgentVorbereitenAusgabe {
 import { textMitAgentKennung } from './agent-kennung-texte.js';
 export const STARTSATZ_VORLAGE = 'Deine Synapse-Agenten-Kennung (kein Geheimnis, nur ein Erkennungszeichen): {TOKEN}. Erste Aktion: chat(action:"anmelden", token:"{TOKEN}"). '
   + 'Danach bei JEDEM Synapse-Aufruf token:"{TOKEN}" mitgeben (ersetzt agent_id, project und role). '
-  + 'Neuer Kontext/Neustart: wieder chat(anmelden, token), nie chat(register). Kennung nicht in Channel, Thought oder Log schreiben.';
+  + 'Neuer Kontext/Neustart: wieder chat(anmelden, token), nie chat(register).';
 
 export function startsatzText(token: string, erstnutzung_bis: string | null): string {
   const satz = STARTSATZ_VORLAGE.split('{TOKEN}').join(token);

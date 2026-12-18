@@ -43,8 +43,8 @@ import { dbZugriffGesperrt, getPool } from '../db/client.js';
 import { aktuellerAgentAufruf, aktuellerAgentPrincipal } from './agent-bezug.js';
 import { leseProfilProduktSchalter } from './agent-profil-schalter.js';
 import { istToolLogGeheimSchluessel, schwaerzeToolDaten, schwaerzeToolText, TOOL_LOG_PLATZHALTER } from './tool-args-schwaerzen.js';
-import { neuesAusweisImTextMuster } from './agent-ausweis-format.js';
 import { logToolCall } from './tool-call-log.js';
+import { istOeffentlichesKennungsfeld } from './agent-ausweis-format.js';
 
 export const DB_LESEN_ACTIONS = ['db_lesen', 'db_schema'] as const;
 export type DbLesenAction = (typeof DB_LESEN_ACTIONS)[number];
@@ -237,14 +237,13 @@ export function istGeheimeSpalte(name: string): boolean {
 }
 
 const HEX_HASH_GANZ = /^(?:\\x)?[0-9a-fA-F]{32,}$/;
-const HEX_HASH_TEIL = /(?<![0-9A-Za-z])[0-9a-fA-F]{40,}(?![0-9A-Za-z])/g;
+const HEX_HASH_TEIL = /(?<![0-9A-Za-z])(?<!sai_)[0-9a-fA-F]{40,}(?![0-9A-Za-z])/g;
 
 interface MaskZaehler { werte: number }
 
 function maskiereText(s: string, z: MaskZaehler): string {
   if (HEX_HASH_GANZ.test(s.trim())) { z.werte++; return TOOL_LOG_PLATZHALTER; }
-  let neu = s.replace(neuesAusweisImTextMuster(), () => { z.werte++; return TOOL_LOG_PLATZHALTER; });
-  neu = neu.replace(HEX_HASH_TEIL, () => { z.werte++; return TOOL_LOG_PLATZHALTER; });
+  const neu = s.replace(HEX_HASH_TEIL, () => { z.werte++; return TOOL_LOG_PLATZHALTER; });
   const geschwaerzt = schwaerzeToolText(neu);
   if (geschwaerzt !== neu) z.werte++;
   return geschwaerzt;
@@ -272,7 +271,7 @@ function maskiereWert(v: unknown, z: MaskZaehler, tiefe = 0): unknown {
   if (typeof v === 'object') {
     const aus: Record<string, unknown> = {};
     for (const [k, w] of Object.entries(v as Record<string, unknown>)) {
-      if (istGeheimeSpalte(k) && w !== null) { z.werte++; aus[k] = TOOL_LOG_PLATZHALTER; } else aus[k] = maskiereWert(w, z, tiefe + 1);
+      if (istGeheimeSpalte(k) && w !== null && !istOeffentlichesKennungsfeld(k, w)) { z.werte++; aus[k] = TOOL_LOG_PLATZHALTER; } else aus[k] = maskiereWert(w, z, tiefe + 1);
     }
     // Strukturregeln von tool_calls (zugang_container, Muster unter Hinweis-Namen) zusaetzlich.
     return schwaerzeToolDaten(aus);
@@ -500,7 +499,11 @@ async function fuehreLeseAuftrag(project: string, schalter: DbLesenSchalter, auf
         if (k.gekappt) gekappteZellen++;
         return k.wert;
       }
-      if (geheim[i]) { if (w === null) return null; z.werte++; return TOOL_LOG_PLATZHALTER; }
+      if (geheim[i] && !istOeffentlichesKennungsfeld(felder[i].name, w)) {
+        if (w === null) return null;
+        z.werte++;
+        return TOOL_LOG_PLATZHALTER;
+      }
       const k = kappeZelle(maskiereWert(w, z));
       if (k.gekappt) gekappteZellen++;
       return k.wert;

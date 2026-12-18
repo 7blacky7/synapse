@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * MODUL: API-Agent-Worker (P22-T8, W2-API) - Node-Runtime im Wrapper wie agents-gemini (process.ts node-Zweig).
- * ZWECK: Persistenter Agent mit Identitaet (Ausweis), Persona/Regeln (chat anmelden + System-Prompt des Wrappers),
+ * ZWECK: Persistenter Agent mit Identitaet (Agentenkennung), Persona/Regeln (chat anmelden + System-Prompt des Wrappers),
  *        Verlauf und Nachrichteneingang (stdin, Stream-JSON wie die Claude-CLI). Modell per API-Key - der Key bleibt
  *        serverseitig, jeder Aufruf geht ueber den Provider-Transport der Synapse-API (Budget, Kosten).
  * START: der Wrapper bzw. im Container der Runtime-Daemon (T6) spawnt ihn fuer einen Modell-Alias mit runtime_binary 'node'
@@ -74,14 +74,14 @@ async function main(): Promise<void> {
 
   aus({ type: 'system', subtype: 'init', session_id: sessionId, cwd: projectPath, model: modell?.fullId ?? alias, runtime: 'api-worker' })
 
-  // Persona/Regeln: System-Prompt des Wrappers + Anmeldung mit dem eigenen Ausweis (Regeln, Profil, Skills).
+  // Persona/Regeln: System-Prompt des Wrappers + Anmeldung mit der eigenen Kennung (Regeln, Profil, Skills).
   let system = process.env.SYNAPSE_SYSTEM_PROMPT_FILE ? await readFile(process.env.SYNAPSE_SYSTEM_PROMPT_FILE, 'utf-8') : ''
   if (process.env.SYNAPSE_AGENT_TOKEN) {
     try {
-      const anm = await mcp.rufe(WERKZEUG_PRAEFIX + 'chat', { action: 'anmelden', token: process.env.SYNAPSE_AGENT_TOKEN })
+      const anm = await mcp.rufe(WERKZEUG_PRAEFIX + 'chat', { action: 'anmelden', agent_kennung: process.env.SYNAPSE_AGENT_TOKEN })
       const text = anm.inhalt.filter(b => b.typ === 'text').map(b => (b as { text: string }).text).join('\n')
       if (!anm.fehler && text) {
-        system += `\n\n# Synapse-Anmeldung (Ausweis bereits angemeldet; den Ausweis bei jedem Synapse-Aufruf als token mitgeben)\n${text.slice(0, ANMELDUNG_MAX_ZEICHEN)}`
+        system += `\n\n# Synapse-Anmeldung\nDie Anmeldung ist erfolgt. Gib bei jedem Synapse-Aufruf deine Kennung als agent_kennung mit.\n${text.slice(0, ANMELDUNG_MAX_ZEICHEN)}`
       }
     } catch (err) {
       console.error(`[api-worker] Anmeldung fehlgeschlagen: ${err instanceof Error ? err.message : String(err)}`)

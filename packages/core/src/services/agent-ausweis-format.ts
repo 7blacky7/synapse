@@ -34,6 +34,15 @@ export function istAusweisFormat(wert: unknown): wert is string {
   return typeof wert === 'string' && AUSWEIS_FORMAT.test(wert);
 }
 
+/** Nur deklarierte Kennungsfelder dürfen einen sai_-Wert aus der Geheimnismaske ausnehmen. */
+export function istOeffentlichesKennungsfeld(name: string, wert: unknown): boolean {
+  if (typeof wert !== 'string') return false;
+  const feld = name.toLowerCase().replace(/-/g, '_');
+  if (!['agent_kennung', 'kennung', 'ausweis', 'token', 'token_offen', 'synapse_agent_token', 'x_synapse_agent_token',
+    'start_koordinator_kennung', 'synapse_start_koordinator_kennung'].includes(feld)) return false;
+  return istAusweisFormat(wert.trim().replace(/^(["'\x60])([\s\S]*)\1$/, '$2'));
+}
+
 /**
  * Bijektive Zaehlung zur Basis 31: 1 -> '2', 31 -> 'z', 32 -> '22', 992 -> 'zz', 993 -> '222' usw.
  * Kuerzest moeglich, eindeutig, ohne fuehrende 'Nullen'.

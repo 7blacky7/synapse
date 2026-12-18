@@ -196,7 +196,7 @@ export async function fuehreNetzwerkAdminAus(args: Record<string, unknown>, akte
  } catch (e) { return { success: false, error: e instanceof ProfilVerwaltungFehler ? e.code : 'netzwerk_einstellungen_fehler' }; }
 }
 export function netzwerkText(value: unknown): string {
- return typeof value === 'string' ? value.replace(/sai_[a-z0-9]+/gi, '[Ausweis]').replace(/[\u0000-\u001f]/g, '').slice(0, 80) : '';
+ return typeof value === 'string' ? value.replace(/[\u0000-\u001f]/g, '').slice(0, 80) : '';
 }
 /** Nur komplette TOP-LEVEL-Felder, auch bei am Ende abgeschnittener Audit-Vorschau.
  * Kein Regex auf Freitext: ein "recipient_id" im Nachrichteninhalt ist kein Empfaenger.

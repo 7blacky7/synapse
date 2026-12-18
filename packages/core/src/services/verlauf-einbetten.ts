@@ -15,7 +15,6 @@ import { betteStapelEin, type NachzugPunkt, type NachzugQuelle } from './embed-n
 import { leseProfilProduktSchalter } from './agent-profil-schalter.js';
 import { schalterHaeltAn } from './intern-schalter.js';
 import { schwaerzeToolLogTextMitRegeln } from './tool-args-schwaerzen.js';
-import { maskiereAusweise } from './agent-profil-dienst-a.js';
 import { schwaerzeGeheimnisse } from './masken-katalog.js';
 import { aktuellerAgentPrincipal } from './agent-bezug.js';
 
@@ -159,13 +158,11 @@ export function teileVerlaufText(text: string): string[] {
   return stuecke;
 }
 
-/** Schwaerzung vor jedem Speichern: wie logToolCall (schwaerzeToolLogText), Ausweise, Erklaerungs-Maske. Rein. */
+/** Geheimnismaskierung vor dem Speichern des durchsuchbaren Verlaufs. */
 export function schwaerzeVerlaufText(text: string): { text: string; treffer: number } {
   const b = schwaerzeToolLogTextMitRegeln(text);
-  let t = typeof b.text === 'string' ? b.text : text;
-  let treffer = Object.values(b.treffer).reduce<number>((s, n) => s + (n ?? 0), 0);
-  const ohneAusweis = maskiereAusweise(t);
-  if (ohneAusweis !== t) { treffer += (t.match(/sai_[A-Za-z0-9_-]{8,}/g) ?? []).length || 1; t = ohneAusweis; }
+  const t = typeof b.text === 'string' ? b.text : text;
+  const treffer = Object.values(b.treffer).reduce<number>((s, n) => s + (n ?? 0), 0);
   const g = schwaerzeGeheimnisse(t);
   return { text: g.text, treffer: treffer + g.treffer };
 }

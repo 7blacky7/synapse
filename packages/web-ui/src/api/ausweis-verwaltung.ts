@@ -20,9 +20,9 @@ const FEHLERTEXT: Record<string, string> = {
   profil_revision_veraltet: 'Das Profil wurde zwischenzeitlich geaendert. Bitte neu laden und die Aenderung erneut eintragen.',
   grund_fehlt: 'Ein Grund ist Pflicht.',
   identitaet_unbekannt: 'Die Identitaet gibt es in diesem Projekt nicht.',
-  ausweis_fehlt: 'Es gibt keinen Ausweis zum Abrufen oder Loeschen.',
+  ausweis_fehlt: 'Es gibt keine Kennung zum Abrufen oder Löschen.',
   identitaet_nicht_aktiv: 'Die Identitaet ist deaktiviert. Erst reaktivieren.',
-  ausweis_kern_aus: 'Der Ausweis-Kern ist ausgeschaltet.',
+  ausweis_kern_aus: 'Die Agenten-Kennung ist ausgeschaltet.',
   // P22-T173: Umbenennen
   name_belegt: 'Der Name ist schon vergeben (Agent, Sitzung, Archiv oder frueherer Name eines anderen Agenten).',
   name_ungueltig: 'Ungueltiger Name: 2 bis 64 Zeichen aus Buchstaben, Ziffern, Punkt, Minus, Unterstrich; nicht archiv-..., user, koordinator, main.',

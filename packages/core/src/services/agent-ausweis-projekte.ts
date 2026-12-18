@@ -248,7 +248,7 @@ export async function sichereFremdprojektZugang(e: { identity_id: string; heimat
       [e.identity_id, e.project, zugang, e.lauf_id])).rows[0];
     if (ins.rowCount) {
       await audit(c, e.identity_id, e.identity_id, 'projekt_eingetragen', null, { project: e.project, heimat: e.heimat, zugang },
-        'P22-T44: erster Aufruf mit Ausweis in einem anderen Projekt');
+        'P22-T44: erster Aufruf mit Kennung in einem anderen Projekt');
     }
     return {
       project: e.project, heimat: e.heimat, identity_id: e.identity_id, zugang, koordinator_vorhanden: koord,

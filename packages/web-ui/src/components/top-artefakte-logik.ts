@@ -11,7 +11,7 @@ export const WEG_TEXT: Record<TopArtefakt['weg'], string> = {
 export const WEG_TITEL: Record<TopArtefakt['weg'], string> = {
   vorlage: 'Vorlagen-Artefakt mit Projektquellen (rendert für das gewählte Projekt)',
   main: 'Artefakt aus dem Main-Chat',
-  ausweis: 'Artefakt eines Agenten per Ausweis (z. B. Koordinator-Fenster)',
+  ausweis: 'Artefakt eines Agenten per Kennung (z. B. Koordinator-Fenster)',
   inbox: 'HTML-Antwort eines Agenten per Inbox',
   verlauf: 'HTML aus dem Verlauf einer Agenten-Identität',
 };

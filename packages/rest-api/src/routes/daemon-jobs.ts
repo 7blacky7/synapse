@@ -788,7 +788,11 @@ export async function daemonJobsRoutes(fastify: FastifyInstance, optionen: Daemo
             (desktopJob.cli === 'gemini' && desktopJob.ohne_projekt)) && d.accountId
             ? await issueServiceToken(desktopMcpIdentitaetScope(i.id), 'desktop-mcp:' + auftragId, ACCESS_TTL_MS, undefined, d.accountId)
             : null;
+          const startKoordinator = desktopJob && typeof auftragId === 'string'
+            ? await (await import('@synapse/core')).lesbarerStartKoordinator(project, i.id, auftragId)
+            : null;
           return { success: true, aktion, freigegeben: true, token: ausweis.token, schalter, tool_ausgabe_env, runtime_mod_env,
+            ...(startKoordinator?.kennung ? { start_koordinator_kennung: startKoordinator.kennung } : {}),
             ...(desktopMcp ? { desktop_mcp_bearer:desktopMcp.token } : {}),
             ...(bezug.modus !== 'alt' ? { identity_id: i.id, agent_bezug_modus: bezug.modus } : {}) };
         } catch (err) {

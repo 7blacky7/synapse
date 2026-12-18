@@ -24,6 +24,7 @@
 
 import {SHELL_KV_ZEILE as KV,SHELL_BEARER_WERT,maskiereShellText,sammleShellMaskenTreffer,shellIstLeerWert,type ShellMaskenTreffer} from './masken-katalog.js';
 import { getPool } from '../db/client.js';
+import { istOeffentlichesKennungsfeld } from './agent-ausweis-format.js';
 import { getFileContentFromPg } from './code-write.js';
 import { entmaskiereMcpJson, istMcpJsonDatei, maskiereMcpJson, maskiereMcpJsonDiffText, maskiereMcpJsonFragment, mcpJsonHinweise, mcpJsonSicht, mcpJsonWerte, MCP_JSON_PFAD_REGEX_SQL, maskiereUrl, istShellGeheimnisName, istShellJsonGeheimnisName, SHELL_LITERAL_MIN_LAENGE, shellUrlPasswoerter } from './mcp-json-maske.js';
 export { entmaskiereMcpJson, istMcpJsonDatei, maskiereMcpJson, maskiereMcpJsonDiffText, mcpJsonHinweise, mcpJsonSicht } from './mcp-json-maske.js';
@@ -103,7 +104,7 @@ export function maskiereEnv(text: string): string {
   for (const s of zerlegeEnv(text)) {
     if (s.art === 'text') { aus.push(s.zeilen[0]); continue; }
     if (s.art === 'sonst') { aus.push(ENV_PLATZHALTER + ohneCr(s.zeilen[0]).cr); continue; }
-    if (s.leer) { aus.push(s.zeilen[0]); continue; }
+    if (s.leer || istOeffentlichesKennungsfeld(s.name, s.wert)) { aus.push(s.zeilen[0]); continue; }
     s.zeilen.forEach((z, k) => {
       aus.push((k === 0 ? `${s.praefix}${s.name}${s.trenner}${ENV_PLATZHALTER}` : ENV_PLATZHALTER) + ohneCr(z).cr);
     });
@@ -309,7 +310,7 @@ const WERT_MIN_LAENGE = 6;
 function envWerteAus(text: string): string[] {
   const aus = new Set<string>();
   for (const s of zerlegeEnv(text ?? '')) {
-    if (s.art !== 'kv' || s.leer) continue;
+    if (s.art !== 'kv' || s.leer || istOeffentlichesKennungsfeld(s.name, s.wert)) continue;
     const roh = s.wert.trim();
     const kandidaten = [roh, roh.replace(/^(["'`])([\s\S]*)\1$/, '$2'), ...roh.split('\n').map((z) => z.trim().replace(/^["'`]|["'`]$/g, ''))];
     for (const k of kandidaten) {
@@ -384,7 +385,7 @@ export function shellGeheimWerte(envText: string, jsonText = ''): string[] {
     }
   };
   for(const w of mcpJsonWerte(jsonText,SHELL_LITERAL_MIN_LAENGE,true))sammle(w,true);
-  for(const teil of zerlegeEnv(envText))if(teil.art==='kv' && !teil.leer)sammle(teil.wert,istShellGeheimnisName(teil.name));
+  for(const teil of zerlegeEnv(envText))if(teil.art==='kv' && !teil.leer && !istOeffentlichesKennungsfeld(teil.name,teil.wert))sammle(teil.wert,istShellGeheimnisName(teil.name));
   return [...aus];
 }
 export { maskiereShellText } from './masken-katalog.js';

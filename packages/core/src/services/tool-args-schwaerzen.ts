@@ -63,11 +63,7 @@
  * Nur Audit-Daten: die Antwort an den Aufrufer bleibt unveraendert.
  */
 import { maskiereAnsichtLinks, maskiereUrl, URL_ZUGANGSDATEN } from './masken-katalog.js';
-import { AUSWEIS_FORMAT } from './agent-ausweis-format.js';
-/** P22-T55 (User 19.10.): der Agenten-Ausweis (sai_...) ist KEIN Geheimnis mehr - nie schwaerzen, auch unter 'token'. */
-function istAusweisWert(wert: unknown): boolean {
-  return typeof wert === 'string' && AUSWEIS_FORMAT.test(wert.trim().replace(/^(["'`])([\s\S]*)\1$/, '$2'));
-}
+import { istOeffentlichesKennungsfeld } from './agent-ausweis-format.js';
 
 export const TOOL_LOG_PLATZHALTER = '[WERT]';
 
@@ -231,7 +227,7 @@ const BASIS_AUSNAHME = /^(?:wait_token|batch_token|stream_id)$/;
 /** N3: Schluessel ist geheim ODER deutet auf ein Geheimnis hin und der Wert hat ein Geheimnis-Muster. */
 function geheimFuerWert(name: string, wert: unknown): boolean {
   if (normiere(name).replace(/_/g,'')==='schluesselinline') return true;
-  if (istAusweisWert(wert)) return false;
+  if (istOeffentlichesKennungsfeld(name, wert)) return false;
   if (istToolLogGeheimSchluessel(name)) return true;
   const norm = normiere(name);
   return !BASIS_AUSNAHME.test(norm) && GEHEIM_HINWEIS_NAME.test(norm.replace(/_/g, '')) && istGeheimMusterWert(wert);
@@ -251,7 +247,7 @@ export function istHarmloserToolLogWert(name: string, wert: unknown, zeile = '')
   const kompakt = segs.join('');
   const w = typeof wert === 'string' ? wert.trim().replace(/^(["'`])([\s\S]*)\1$/, '$2') : String(wert);
   if (w === '') return true;
-  if (istAusweisWert(w)) return true; // P22-T55: Ausweis wird nicht maskiert
+  if (istOeffentlichesKennungsfeld(name, w)) return true;
   if (istGeheimMusterWert(w)) return false; // N3: Geheimnis-Muster ist nie harmlos
   if (PLATZHALTER_WERT.test(w)) return true;
   const stark = istStarkerGeheimSchluessel(name);

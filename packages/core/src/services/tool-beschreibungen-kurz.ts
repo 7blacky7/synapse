@@ -215,7 +215,7 @@ export const KURZ_BESCHREIBUNGEN: Record<string, KurzBeschreibung> = {
       agents: 'register_batch: Agenten.',
       sender_id: 'Absender.',
       content: 'Nachricht.',
-      recipient_id: 'Empfaenger (Array = Multicast).',
+      recipient_id: 'PN-Empfänger per Kennung, eindeutigem Namen oder koordinator (Array für mehrere).',
       since: 'Ab Zeitpunkt (ISO).',
       sender_id_filter: 'Nur von diesem Absender.',
       message_id: 'get: einzelne Nachricht.',
@@ -366,7 +366,7 @@ export const KURZ_BESCHREIBUNGEN: Record<string, KurzBeschreibung> = {
     },
   },
   admin: {
-    b: 'Verwaltung: Onboarding/Statistik, Jev-Steuerung, Profile/Ausweis, Kontextprofile, Wartung.' + FALL_SKILL_ZUSATZ('admin'),
+    b: 'Verwaltung: Onboarding/Statistik, Jev-Steuerung, Profile und Kennungen, Kontextprofile, Wartung.' + FALL_SKILL_ZUSATZ('admin'),
     p: {
       action: 'Admin-Aktion, freier Name (fall-admin); unbekannt -> aehnliche Treffer.',
       collections: 'migrate: Collections.',

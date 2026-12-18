@@ -22,7 +22,7 @@ import { registriereHinweisQuelle, type AusloeserHinweis, type HinweisKontext, t
 import { leseAusweisKern, leereAusweisKernCache, ausweisAnmeldungAktiv, ausweisSchattenAktiv } from './agent-profil-schalter.js';
 import { tokenBereitEntprellungMs, tokenBereitText, TEXT_NEUINSTANZ } from './agent-profil-vertrag.js';
 import { kennungsText } from './agent-kennung-texte.js';
-import { neuesAusweisImTextMuster } from './agent-ausweis-format.js';
+import { schwaerzeToolText } from './tool-args-schwaerzen.js';
 import { offeneVisa } from './agent-ausweis-projekte.js';
 import {
   W1B_DIENSTE,
@@ -71,7 +71,7 @@ export async function schattenprofileAktiv(project: string): Promise<boolean> {
 // ---------------------------------------------------------------------------------------------
 function bereinigeOrt(s: string): string {
   // eslint-disable-next-line no-control-regex
-  return s.replace(neuesAusweisImTextMuster(), '[maskiert]').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80);
+  return schwaerzeToolText(s).replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80);
 }
 
 /** Grobe Anzeige aus Transportkoepfen (z. B. chatgpt.com, claude.ai, CLI). Nie als Berechtigung verwenden. */

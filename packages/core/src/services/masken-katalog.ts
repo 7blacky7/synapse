@@ -6,6 +6,8 @@
  * unbedingte Textersetzungen ausgeführt werden. Die alten Module exportieren
  * dieselben Funktionen weiter. Keine DB, Dateizugriffe oder Logs in diesem Modul.
  */
+import { istOeffentlichesKennungsfeld } from './agent-ausweis-format.js';
+
 export type MaskenBereich = 'erklaerung' | 'shell' | 'reverse';
 export type MaskenErsetzer = (treffer: string, ...gruppen: string[]) => string;
 export interface MaskenEintrag {
@@ -112,6 +114,7 @@ function maskiereWert(wert: unknown, sensibel = false, schluessel = '', shell = 
     return Object.fromEntries(Object.entries(wert as Record<string, unknown>).map(([k, v]) => [k, maskiereWert(v, hierSensibel, k, shell)]));
   }
   if (hierSensibel) {
+    if (istOeffentlichesKennungsfeld(schluessel, wert)) return wert;
     if(shell && typeof wert==='string' && /^[A-Za-z_][A-Za-z0-9_.-]*=/.test(wert))return wert.slice(0,wert.indexOf('=')+1)+PLATZHALTER;
     return PLATZHALTER;
   }
@@ -210,6 +213,7 @@ function geheimeFelder(text: string, shell = false): GeheimeFelder {
       return;
     }
     const value = typeof wert === 'string' ? wert : JSON.stringify(wert);
+    if (istOeffentlichesKennungsfeld(schluessel, wert)) return;
     if (hierSensibel || (!shell && typeof wert === 'string' && maskiereUrl(wert) !== wert)) {
       aus.set(pfad, { name: schluessel || pfad || 'Wert', wert: value ?? '' });
     } else if(shell && typeof wert==='string'){
@@ -266,7 +270,7 @@ export function maskiereMcpJsonDiffText(text: string, shell = false): string {
     const sensibel = bloecke.length > 0 || (shell ? istShellJsonGeheimnisName(key) : maskierbarerSchluessel(false, key));
     const container = shell ? istShellJsonGeheimnisName(key) : SENSIBLE_BEREICHE.has(key.toLowerCase()) || SENSIBLER_SCHLUESSEL.test(key);
     let safe = value;
-    if (sensibel && value !== '{' && value !== '[' && !value.startsWith('{') && !value.startsWith('[')) {
+    if (sensibel && !istOeffentlichesKennungsfeld(key, value) && value !== '{' && value !== '[' && !value.startsWith('{') && !value.startsWith('[')) {
       safe = JSON.stringify(PLATZHALTER);
     } else if (!sensibel && value.startsWith('"')) {
       try { const v = JSON.parse(value) as unknown; if (typeof v === 'string') { const masked = maskiereUrl(v); if (masked !== v) safe = JSON.stringify(masked); } } catch { /* partial line */ }
@@ -285,7 +289,7 @@ export function maskiereMcpJsonFragment(text: string, shell = false): string {
       let key='';try{key=JSON.parse(m[1]);}catch{/* unvollstaendiger Feldname */}
       if(!(shell ? istShellJsonGeheimnisName(key) : SENSIBLER_SCHLUESSEL.test(key)))continue;
       const von=m.index!+m[0].length, value=MCP_JSON_FELD_WERT.exec(line.slice(von));
-      if(value)edits.push({von,bis:von+value[0].length,text:JSON.stringify(PLATZHALTER)});
+      if (value && !istOeffentlichesKennungsfeld(key, value[0])) edits.push({von,bis:von+value[0].length,text:JSON.stringify(PLATZHALTER)});
     }
     const disjunkt=edits.filter((e,i)=>!edits.slice(0,i).some(v=>e.von<v.bis));
     let safe=line;for(const e of disjunkt.reverse())safe=safe.slice(0,e.von)+e.text+safe.slice(e.bis);
@@ -445,7 +449,7 @@ export function maskiereShellText(text: string, bekannteWerte: readonly string[]
   aus=ersetzeKatalogRegel(aus,'shell.sshpass');
   aus=aus.split('\n').map(zeile=>{
     const kv=SHELL_KV_ZEILE.exec(zeile.endsWith('\r')?zeile.slice(0,-1):zeile);
-    if(kv && istShellGeheimnisName(kv[2])) return shellIstLeerWert(kv[4]) ? zeile : kv[1]+kv[2]+kv[3]+ENV_PLATZHALTER+(zeile.endsWith('\r')?'\r':'');
+    if(kv && istShellGeheimnisName(kv[2])) return shellIstLeerWert(kv[4]) || istOeffentlichesKennungsfeld(kv[2], kv[4]) ? zeile : kv[1]+kv[2]+kv[3]+ENV_PLATZHALTER+(zeile.endsWith('\r')?'\r':'');
     return ersetzeKatalogRegel(zeile,'shell.json_frei');
   }).join('\n');
   aus=ersetzeKatalogRegel(aus,'shell.kv_frei');
@@ -470,7 +474,7 @@ export const MASKEN_KATALOG: readonly MaskenEintrag[] = [
   {kennung: 'erklaerung.jwt', muster: /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}/g, ersatz: () => GEHEIM, anwendungsbereich: ['erklaerung', 'reverse'], art: 'text'},
   {kennung: 'erklaerung.bearer_lang', muster: /\b(Bearer\s+)[A-Za-z0-9._~+/-]{16,}=*/gi, ersatz: (_t, vor) => vor + GEHEIM, anwendungsbereich: ['erklaerung', 'reverse'], art: 'text'},
   {kennung: 'erklaerung.url_passwort', muster: /([a-z][a-z0-9+.-]*:\/\/[^\s:/@]+:)[^\s@/]+@/gi, ersatz: (_t, vor) => vor + GEHEIM + '@', anwendungsbereich: ['erklaerung', 'reverse'], art: 'text'},
-  {kennung: 'erklaerung.zuweisung', muster: /\b((?:api[_-]?key|secret|token|passwor[dt]|passwd|pwd|access[_-]?key)["']?\s*[:=]\s*["'])[^"'\s]{8,}/gi, ersatz: (_t, vor) => vor + GEHEIM, anwendungsbereich: ['erklaerung', 'reverse'], art: 'text'},
+  {kennung: 'erklaerung.zuweisung', muster: /\b((api[_-]?key|secret|token|passwor[dt]|passwd|pwd|access[_-]?key)["']?\s*[:=]\s*["'])([^"'\s]{8,})/gi, ersatz: (t, vor, feld, wert) => istOeffentlichesKennungsfeld(feld, wert) ? t : vor + GEHEIM, anwendungsbereich: ['erklaerung', 'reverse'], art: 'text'},
   {kennung:'ansicht.link',muster:ANSICHT_LINK_TOKEN,ersatz:(_t,vor)=>vor+ENV_PLATZHALTER,anwendungsbereich:['shell','mcp-json','reverse'],art:'text'},
   {kennung:'shell.url',muster:URL_ZUGANGSDATEN,ersatz:(_t,vor)=>vor+ENV_PLATZHALTER+'@',anwendungsbereich:['shell','mcp-json','reverse'],art:'text'},
   {kennung:'shell.bearer',muster:SHELL_BEARER,ersatz:(_t,vor)=>vor+ENV_PLATZHALTER,anwendungsbereich:['shell','reverse'],art:'text'},
@@ -478,9 +482,9 @@ export const MASKEN_KATALOG: readonly MaskenEintrag[] = [
     const q=wert[0]==='"'||wert[0]==="'"?wert[0]:'';
     return (q?wert.slice(1,-1):wert)===ENV_PLATZHALTER?t:vor+q+ENV_PLATZHALTER+q;
   },anwendungsbereich:['shell','reverse'],art:'text'},
-  {kennung:'shell.kv_zeile',muster:SHELL_KV_ZEILE,ersatz:(t,vor,name,trenner,wert)=>istShellGeheimnisName(name)&&!shellIstLeerWert(wert)?vor+name+trenner+ENV_PLATZHALTER:t,anwendungsbereich:['shell','reverse'],art:'struktur'},
-  {kennung:'shell.kv_frei',muster:SHELL_KV_FREI,ersatz:(t,vor,name,trenner)=>istShellGeheimnisName(name)?vor+name+trenner+ENV_PLATZHALTER:t,anwendungsbereich:['shell','reverse'],art:'struktur'},
-  {kennung:'shell.json_frei',muster:SHELL_JSON_FREI,ersatz:(t,vor,q,name,trenner,wert)=>istShellJsonGeheimnisName(name)?vor+q+name+q+trenner+wert[0]+ENV_PLATZHALTER+wert[0]:t,anwendungsbereich:['shell','reverse'],art:'struktur'},
+  {kennung:'shell.kv_zeile',muster:SHELL_KV_ZEILE,ersatz:(t,vor,name,trenner,wert)=>istShellGeheimnisName(name)&&!shellIstLeerWert(wert)&&!istOeffentlichesKennungsfeld(name,wert)?vor+name+trenner+ENV_PLATZHALTER:t,anwendungsbereich:['shell','reverse'],art:'struktur'},
+  {kennung:'shell.kv_frei',muster:SHELL_KV_FREI,ersatz:(t,vor,name,trenner)=>istShellGeheimnisName(name)&&!istOeffentlichesKennungsfeld(name,t.slice(vor.length+name.length+trenner.length))?vor+name+trenner+ENV_PLATZHALTER:t,anwendungsbereich:['shell','reverse'],art:'struktur'},
+  {kennung:'shell.json_frei',muster:SHELL_JSON_FREI,ersatz:(t,vor,q,name,trenner,wert)=>istShellJsonGeheimnisName(name)&&!istOeffentlichesKennungsfeld(name,wert)?vor+q+name+q+trenner+wert[0]+ENV_PLATZHALTER+wert[0]:t,anwendungsbereich:['shell','reverse'],art:'struktur'},
   {kennung:'shell.geheimname',muster:SHELL_NAME_GEHEIM,ersatz:()=>ENV_PLATZHALTER,anwendungsbereich:['shell','reverse'],art:'name'},
   {kennung:'shell.verfahrensname',muster:SHELL_NAME_AUSNAHME,ersatz:t=>t,anwendungsbereich:['shell','reverse'],art:'name'},
   {kennung:'shell.massname',muster:SHELL_NAME_MASS,ersatz:t=>t,anwendungsbereich:['shell','reverse'],art:'name'},
@@ -490,6 +494,13 @@ export const MASKEN_KATALOG: readonly MaskenEintrag[] = [
   {kennung:'mcp.feld_prefix',muster:MCP_JSON_FELD_PREFIX,ersatz:t=>t,anwendungsbereich:['shell','mcp-json','reverse'],art:'struktur'},
   {kennung:'mcp.feld_wert',muster:MCP_JSON_FELD_WERT,ersatz:()=>JSON.stringify(PLATZHALTER),anwendungsbereich:['shell','mcp-json','reverse'],art:'struktur'},
 ];
+
+/** Frischer Matcher für reine Verbraucher, ohne lastIndex mit den Masken zu teilen. */
+export function holeMaskenMuster(kennung: string): RegExp {
+  const regel = katalogNachKennung.get(kennung);
+  if (!regel) throw new RangeError('Unbekannte Maskenregel');
+  return kopie(regel.muster);
+}
 
 /** Bytegleiche Alt-Erklärungsmaske; Reihenfolge und Ersetzungszähler bleiben erhalten. */
 export function schwaerzeGeheimnisse(text: string): {text: string; treffer: number} {
@@ -511,8 +522,9 @@ function maskiereTextregeln(text: string, bereich: 'erklaerung' | 'reverse'): {t
     if (eintrag.art !== 'text' || !eintrag.anwendungsbereich.includes(bereich)
       || eintrag.anwendungsbereich.includes('shell') || eintrag.anwendungsbereich.includes('mcp-json')) continue;
     aus = aus.replace(new RegExp(eintrag.muster.source,eintrag.muster.flags), (t: string, ...rest: unknown[]) => {
-      treffer++;
-      return eintrag.ersatz(t, ...rest.filter((x): x is string => typeof x === 'string'));
+      const ersetzt = eintrag.ersatz(t, ...rest.filter((x): x is string => typeof x === 'string'));
+      if (ersetzt !== t) treffer++;
+      return ersetzt;
     });
   }
   return {text: aus, treffer};

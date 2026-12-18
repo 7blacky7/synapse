@@ -35,7 +35,7 @@ import { leseW1bSchalter } from '@synapse/core';
 import { initialisiereW1bAnmeldungHinweise, herkunftsortAusKopf, initialisiereZwangsPinHinweise } from '@synapse/core';
 import { bearbeiterAusAufruf } from './task-bearbeiter.js';
 // P22-T13 Paket C: gemeinsame Agentenprojektion (K16.4 Schritt 6) nach dem vollstaendigen Audit.
-import { projiziereToolAntwort } from '@synapse/core';
+import { ChatEmpfaengerFehler, projiziereToolAntwort } from '@synapse/core';
 import {
   // Code-Suche
   searchCode,
@@ -411,7 +411,7 @@ export const MCP_TOOLS = [
         action: {
           type: 'string',
           enum: ['code', 'path', 'code_with_path', 'memory', 'thoughts', 'proposals', 'tech_docs', 'media', 'tasks', 'plans', 'verlauf'],
-          description: 'Such-Aktion: code|path|code_with_path|memory|thoughts|proposals|tech_docs|media|tasks|plans|verlauf (eigener Sitzungsverlauf, nur mit Ausweis)',
+          description: 'Such-Aktion: code|path|code_with_path|memory|thoughts|proposals|tech_docs|media|tasks|plans|verlauf (eigener Sitzungsverlauf, nur mit Kennung)',
         },
         query: { type: 'string', description: 'Suchanfrage (erforderlich fuer die meisten Actions)' },
         project: { type: 'string', description: 'Projekt-Name' },
@@ -736,7 +736,7 @@ export const MCP_TOOLS = [
             { type: 'string' },
             { type: 'array', items: { type: 'string' }, minItems: 1 },
           ],
-          description: 'Empfaenger Agent-ID (optional, fuer DM). Array erlaubt fuer: send (Multicast)',
+          description: 'PN-Empfänger: Kennung (sai_…), eindeutiger Name oder koordinator für den startenden Koordinator. Array für mehrere Empfänger. Ohne Wert Broadcast.',
         },
         agent_id: { type: 'string', description: 'Eigene Agent-ID' },
         since: { type: 'string', description: 'ISO-Timestamp fuer Polling' },
@@ -3728,9 +3728,14 @@ async function handleToolCallKern(
           const content = reqStr(args, 'content');
           const recipientIds = strArray(args, 'recipient_id');
           const sendeMitStatus = async (empfaenger?: string) => {
-            const nachricht = await sendChatMessage(sendProject, senderId, content, empfaenger);
-            const [zustellung] = empfaenger ? await leseVersandZustellungen(sendProject, 'chat', nachricht.id) : [];
-            return { ...nachricht, ...(zustellung ? { zustellung } : {}) };
+            try {
+              const nachricht = await sendChatMessage(sendProject, senderId, content, empfaenger);
+              const [zustellung] = empfaenger ? await leseVersandZustellungen(sendProject, 'chat', nachricht.id) : [];
+              return { ...nachricht, ...(zustellung ? { zustellung } : {}) };
+            } catch (error) {
+              if (error instanceof ChatEmpfaengerFehler) return { ...error.antwort(), recipient_id: empfaenger };
+              throw error;
+            }
           };
           if (recipientIds && recipientIds.length > 1) {
             const settled = await Promise.allSettled(recipientIds.map(sendeMitStatus));
@@ -3740,7 +3745,7 @@ async function handleToolCallKern(
               if (r.status === 'fulfilled') results.push(r.value);
               else errors.push(String(r.reason));
             }
-            return { results, count: results.length, errors, action: 'send' };
+            return { results, count: results.filter(r => !(r && typeof r === 'object' && 'success' in r && r.success === false)).length, errors, action: 'send' };
           }
           const result = await sendeMitStatus(recipientIds?.[0] ?? str(args, 'recipient_id'));
           return { ...result, action: 'send' };

@@ -77,7 +77,7 @@ export const chatTool: ConsolidatedTool = {
             { type: 'string' },
             { type: 'array', items: { type: 'string' }, minItems: 1 },
           ],
-          description: 'Empfaenger Agent-ID (optional, fuer DM). Array erlaubt fuer: send (Multicast)',
+          description: 'PN-Empfänger: Kennung (sai_…), eindeutiger Name oder koordinator für den startenden Koordinator. Array für mehrere Empfänger. Ohne Wert Broadcast.',
         },
 
         // ===== get =====
@@ -167,11 +167,11 @@ export const chatTool: ConsolidatedTool = {
               if (r.status === 'fulfilled') results.push(r.value as Record<string, unknown>);
               else errors.push(String(r.reason));
             }
-            return { results, count: results.length, errors, action: 'send' };
+            return { results, count: results.filter(r => r.success !== false).length, errors, action: 'send' };
           }
 
           // Bestehend: Einzelner Empfaenger (oder Broadcast wenn kein recipient_id)
-          const sendRecipientId = str(args, 'recipient_id');
+          const sendRecipientId = recipientIds?.[0] ?? str(args, 'recipient_id');
           const result = await sendChatMessage(sendProject, sendSenderId, sendContent, sendRecipientId);
           return { ...result, action: 'send' };
         }

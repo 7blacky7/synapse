@@ -102,7 +102,7 @@ function formatResult(row: SpecialistJobRow): SpecialistJobResult {
  * automatisch via Trigger.
  */
 // P22-T202: serialisiert gegen die explizite API-Wahl; Stop/Zustellung bleiben unveraendert.
-export async function enqueueSpecialistJob(args: { project: string; action: SpecialistAction; args: Record<string, unknown>; hostname?: unknown }): Promise<{ id: string; hostname?: string }> {
+export async function enqueueSpecialistJob(args: { project: string; action: SpecialistAction; args: Record<string, unknown>; hostname?: unknown; startActorIdentityId?: string | null }): Promise<{ id: string; hostname?: string }> {
   const { mitCliStartSperre } = await import('./api-agent-auswahl.js');
   return mitCliStartSperre(args.project, args.action, args.args, () => reiheSpecialistJobEin(args));
 }
@@ -112,6 +112,7 @@ async function reiheSpecialistJobEin(args: {
   action: SpecialistAction;
   args: Record<string, unknown>;
   hostname?: unknown;
+  startActorIdentityId?: string | null;
 }): Promise<{ id: string; hostname?: string }> {
   const pool = getPool();
   let jobArgs = args.args;
@@ -181,7 +182,7 @@ async function reiheSpecialistJobEin(args: {
   if (bezug.modus !== 'alt') {
     const res = await pool.query<{ id: string }>(
       'INSERT INTO specialist_jobs(project,action,args,actor_identity_id,target_identity_id) VALUES($1,$2,$3::jsonb,$4,$5) RETURNING id',
-      [args.project,args.action,JSON.stringify(jobArgs),aktuelleAgentIdentityId(args.project),targetIdentity]);
+      [args.project,args.action,JSON.stringify(jobArgs),args.startActorIdentityId === undefined ? aktuelleAgentIdentityId(args.project) : args.startActorIdentityId,targetIdentity]);
     await merkeStartOrtAusJobSicher(args.project, args.action, jobArgs, null, 'specialist_jobs:auftrag');
     return { id: res.rows[0].id, ...zielAntwort };
   }
@@ -289,7 +290,7 @@ export async function enqueueDesktopKontoZustellung(project:string,identityId:st
 }
 
 export async function enqueueDesktopKontoJob(e: {accountId:string;host:string;project:string;
-  action:'spawn'|'desktop_cli_pruefen'; args:Record<string,unknown>; identityId?:string}) {
+  action:'spawn'|'desktop_cli_pruefen'; args:Record<string,unknown>; identityId?:string; startActorIdentityId?:string|null}) {
   const payload = {...e.args,project:e.project,target_hostname:e.host,desktop_ohne_projekt:true};
   const { mitCliStartSperre } = await import('./api-agent-auswahl.js');
   return mitCliStartSperre(e.project,e.action,payload,async () => {
@@ -297,7 +298,7 @@ export async function enqueueDesktopKontoJob(e: {accountId:string;host:string;pr
       `INSERT INTO specialist_jobs(project,action,args,target_identity_id,actor_identity_id,desktop_konto_id)
        SELECT $1,$2,$3::jsonb,$4,$5,$6 WHERE $2<>'spawn' OR EXISTS (
          SELECT 1 FROM agent_identitaeten i WHERE i.id=$4 AND i.project=$1 AND i.account_id=$6 AND i.status='aktiv')
-       RETURNING id`,[e.project,e.action,JSON.stringify(payload),e.identityId ?? null,aktuelleAgentIdentityId(e.project),e.accountId]);
+       RETURNING id`,[e.project,e.action,JSON.stringify(payload),e.identityId ?? null,e.startActorIdentityId === undefined ? aktuelleAgentIdentityId(e.project) : e.startActorIdentityId,e.accountId]);
     if (!r.rows[0]) throw new Error('desktop_start_identitaet_nicht_im_konto');
     return r.rows[0];
   });
@@ -391,7 +392,6 @@ async function maskiereDesktopDebugAbschluss(
     const werte = await ladeShellWerte(job.project, { projektFs: false });
     const bereinigt = stripVTControlCharacters(text).replace(/\r\n?/g, '\n').replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, '');
     const maskiert = maskiereShellText(bereinigt, werte).text
-      .replace(/\bsai_[a-z0-9_-]+/gi, '[WERT]')
       .replace(/\bBearer[ \t]+[^\s"',;]+/gi, 'Bearer [WERT]')
       .replace(/\b[a-f0-9]{32,}\b/gi, '[WERT]')
       .split('\n').slice(-zeilen).join('\n');

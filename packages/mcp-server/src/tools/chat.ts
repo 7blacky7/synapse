@@ -10,7 +10,7 @@ import {
   listActiveAgents as coreListActiveAgents,
   sendChatMessage as coreSendMessage,
   getChatMessages as coreGetMessages,
-  leseVersandZustellungen, type VersandZustellstatus,
+  ChatEmpfaengerFehler, leseVersandZustellungen, type VersandZustellstatus,
 } from '@synapse/core';
 
 /**
@@ -117,6 +117,7 @@ export async function sendChatMessage(
   message: { id: number; timestamp: string } | null;
   zustellung?: VersandZustellstatus;
   error?: string;
+  kandidaten?: ReturnType<ChatEmpfaengerFehler['antwort']>['kandidaten'];
 }> {
   try {
     const msg = await coreSendMessage(project, senderId, content, recipientId);
@@ -127,6 +128,7 @@ export async function sendChatMessage(
       ...(zustellung ? { zustellung } : {}),
     };
   } catch (error) {
+    if (error instanceof ChatEmpfaengerFehler) return { ...error.antwort(), message: null };
     return { success: false, message: null, error: `${error}` };
   }
 }

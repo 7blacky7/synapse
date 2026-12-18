@@ -209,7 +209,7 @@ async function skillsFuer(identityId: string, project: string): Promise<{ namen:
  * und per Kurz-ID auf Tasks (profil.kontext.tasks) - gesetzt am eigenen Profil (Koordinator/Main) oder durch Koordinator/User.
  * Die Anmeldung nennt sie in EINER Zeile: Art + Name/ID + kurzer Titel + Abrufweg, nie Volltext. Keine neuen Tags, keine
  * Regel-Kategorie; Regelverzeichnis anderer unveraendert. Keine Eintraege oder Schalter profilverwaltung AUS -> null (Zeile
- * entfaellt). Titel tragen nie einen Ausweis (maskiert).
+ * entfaellt). Geheimnisse in Titeln werden maskiert.
  */
 export async function kontextVerweiseFuer(identityId: string, project: string): Promise<string | null> {
   const { leseProfilProduktSchalter } = await import('./agent-profil-schalter.js');
@@ -222,10 +222,10 @@ export async function kontextVerweiseFuer(identityId: string, project: string): 
   const memNamen = liste((k as Record<string, unknown>).memories);
   const taskIds = liste((k as Record<string, unknown>).tasks);
   if (!memNamen.length && !taskIds.length) return null;
-  const { neuesAusweisImTextMuster } = await import('./agent-ausweis-format.js');
+  const { schwaerzeToolText } = await import('./tool-args-schwaerzen.js');
   const titel = (t: string | null | undefined): string => {
     const zeile = (t ?? '').split('\n').map((z) => z.replace(/^[#>*\s-]+/, '').trim()).find((z) => z) ?? '';
-    const sauber = zeile.replace(neuesAusweisImTextMuster(), '[maskiert]').replace(/"/g, "'");
+    const sauber = schwaerzeToolText(zeile).replace(/"/g, "'");
     return sauber.length > 60 ? sauber.slice(0, 59) + '…' : sauber;
   };
   const teile: string[] = [];

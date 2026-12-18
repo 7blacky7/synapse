@@ -91,16 +91,19 @@ async function steuereDesktopStart(project: string, action: 'stop' | 'status', a
 
 const DEBUG_TASTEN = ['enter', 'hoch', 'runter', 'tab', 'esc', 'strg_c', 'clear',
   '0', '1', '2', '3', '4', '5', '6', '7', '8', '9'];
+const DEBUG_ZEILEN_MIN = 1;
 const DEBUG_ZEILEN_MAX = 200;
+const DEBUG_ZEILEN_STANDARD = 40;
 
 export const DESKTOP_DEBUG_PROPERTIES = {
   desktop_debug_aktion: { type: 'string', enum: ['snapshot', 'taste'], description: 'Native Desktop-Sitzung: sichtbare Zeilen lesen oder eine erlaubte Taste senden. Nur User und Koordinator.' },
   desktop_taste: { type: 'string', enum: DEBUG_TASTEN, description: 'Einzeltaste für desktop_debug/taste. clear sendet den CLI-Befehl /clear.' },
-  desktop_zeilen: { type: 'integer', minimum: 1, maximum: DEBUG_ZEILEN_MAX, description: 'Zeilen für desktop_debug/snapshot, Standard 40.' },
+  desktop_zeilen: { type: 'integer', minimum: DEBUG_ZEILEN_MIN, maximum: DEBUG_ZEILEN_MAX,
+    description: `Nur für desktop_debug/snapshot. Ganze Zahl von ${DEBUG_ZEILEN_MIN} bis ${DEBUG_ZEILEN_MAX}, Standard ${DEBUG_ZEILEN_STANDARD}.` },
 };
 
 export async function fuehreDesktopDebugAus(args: Eingabe, akteur: W1bAkteur | null = aktuellerW1bAkteur()) {
-  const { project, name, desktop_debug_aktion: aktion, desktop_taste: taste, desktop_zeilen: zeilen = 40 } = args;
+  const { project, name, desktop_debug_aktion: aktion, desktop_taste: taste, desktop_zeilen: rohZeilen } = args;
   const konto = desktopKontoAusAufruf();
   if (!konto || !akteur || (akteur.art !== 'user' && !(akteur.art === 'identitaet' && akteur.principal.rolle === 'koordinator'))) {
     return { success: false, error: 'recht_fehlt' };
@@ -115,12 +118,34 @@ export async function fuehreDesktopDebugAus(args: Eingabe, akteur: W1bAkteur | n
   if (!audit) return { success: false, error: 'recht_fehlt' };
   if (!(await leseProfilProduktSchalter('desktop_debug', project)).aktiv) return { success: false, error: 'funktion_aus' };
   if (aktion !== 'snapshot' && aktion !== 'taste') return { success: false, error: 'desktop_debug_aktion_ungueltig' };
-  if (aktion === 'taste' && (typeof taste !== 'string' || !DEBUG_TASTEN.includes(taste) || args.desktop_zeilen !== undefined)) {
-    return { success: false, error: 'desktop_debug_taste_ungueltig' };
+  if (aktion === 'taste' && (typeof taste !== 'string' || !DEBUG_TASTEN.includes(taste))) {
+    return { success: false, error: 'desktop_debug_taste_ungueltig', feld: 'desktop_taste',
+      erlaubt: DEBUG_TASTEN,
+      message: `desktop_taste erlaubt ${DEBUG_TASTEN.join(', ')}.` };
   }
-  if (aktion === 'snapshot' && (typeof zeilen !== 'number' || !Number.isInteger(zeilen) ||
-      zeilen < 1 || zeilen > DEBUG_ZEILEN_MAX || taste !== undefined)) {
-    return { success: false, error: 'desktop_debug_zeilen_ungueltig' };
+  if (aktion === 'snapshot' && taste !== undefined) {
+    return { success: false, error: 'desktop_debug_taste_ungueltig', feld: 'desktop_taste',
+      grund: 'nur_taste', message: 'desktop_taste ist nur für taste erlaubt.' };
+  }
+
+  let zeilen = DEBUG_ZEILEN_STANDARD;
+  if (rohZeilen !== undefined) {
+    // MCP-Connectoren serialisieren numerische Felder teilweise als Strings.
+    const wert = typeof rohZeilen === 'string' && /^[+-]?\d+(?:\.\d+)?$/.test(rohZeilen.trim())
+      ? Number(rohZeilen) : rohZeilen;
+    let grund: string | undefined;
+    if (aktion === 'taste') grund = 'nur_snapshot';
+    else if (typeof wert !== 'number') grund = typeof rohZeilen === 'string' ? 'zahlenformat' : 'typ';
+    else if (!Number.isInteger(wert)) grund = 'keine_ganzzahl';
+    else if (wert < DEBUG_ZEILEN_MIN || wert > DEBUG_ZEILEN_MAX) grund = 'bereich';
+    if (grund) {
+      const erhalten_typ = rohZeilen === null ? 'null' : Array.isArray(rohZeilen) ? 'array' : typeof rohZeilen;
+      return { success: false, error: 'desktop_debug_zeilen_ungueltig', feld: 'desktop_zeilen', grund, erhalten_typ,
+        minimum: DEBUG_ZEILEN_MIN, maximum: DEBUG_ZEILEN_MAX,
+        message: grund === 'nur_snapshot' ? 'desktop_zeilen ist nur für snapshot erlaubt.'
+          : `desktop_zeilen erwartet eine Ganzzahl von ${DEBUG_ZEILEN_MIN} bis ${DEBUG_ZEILEN_MAX}. Erhaltener Typ ist ${erhalten_typ}.` };
+    }
+    zeilen = Number(wert);
   }
   const ziel = await desktopStartZuName(project, name.trim(), konto);
   if (!ziel?.hostname || !ziel.sitzung || ziel.status !== 'done') {

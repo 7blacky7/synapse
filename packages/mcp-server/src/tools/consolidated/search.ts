@@ -73,7 +73,7 @@ export const searchTool: ConsolidatedTool = {
             'media', 'tasks', 'plans', 'verlauf',
           ],
           description:
-            'Such-Aktion: code|path|code_with_path|memory|thoughts|proposals|tech_docs|media|tasks|plans|verlauf (eigener Sitzungsverlauf, nur mit Ausweis)',
+            'Such-Aktion: code|path|code_with_path|memory|thoughts|proposals|tech_docs|media|tasks|plans|verlauf (eigener Sitzungsverlauf, nur mit Kennung)',
         },
 
         ...PLAN_SEARCH_PROPERTIES,

@@ -1,7 +1,7 @@
 /**
  * P22-T53 (User 58c38995, ersetzt F2 aus a0f710e0 Punkt 4; ausweis-fix 27989-27997):
  *  (1) Koordinator und Main-Agent aendern ihr EIGENES Profil (Historie, CAS); andere Rollen eigenprofil_nicht_aenderbar.
- *  (2) Subagenten-Ausweise unter kontext des eigenen Koordinator-Profils: offen gespeichert, Audit und Antworten an Dritte maskiert.
+ *  (2) Subagenten-Ausweise unter kontext des eigenen Koordinator-Profils: offen gespeichert, Kennung auch im Audit und für berechtigte Leser sichtbar.
  *  (3) profil.kontext.memories/tasks: Verweise per Name, Anmeldung nur eine Zeile (Art + Name + Titel + Abrufweg, kein Volltext).
  * Nur synapse_test:5433, eigenes privates Schema.   node packages/core/tests/eigenprofil-p22-t53.test.mjs
  */
@@ -108,9 +108,9 @@ try{
   check(JSON.stringify((await one('SELECT profil FROM agent_identitaeten WHERE id=$1',['k1'])).profil.kontext).includes(AUS1),'offen gespeichert (wie der Ausweis selbst)');
   const eigen=JSON.stringify(await A.profilHistorie('k1',K1)),fremd=JSON.stringify(await A.profilHistorie('k1',K2)),vomUser=JSON.stringify(await A.profilHistorie('k1',user));
   check(eigen.includes(AUS1)&&vomUser.includes(AUS1),'Inhaber und User sehen den Ausweis');
-  check(!MASKE.test(fremd)&&fremd.includes('[maskiert]'),'anderer Koordinator sieht ihn maskiert');
+  check(fremd.includes(AUS1),'anderer berechtigter Koordinator sieht die Kennung');
   const fa=await adm('profil_historie',{project:P,ziel_identity_id:'k1'},K2);
-  check(fa.success&&!MASKE.test(JSON.stringify(fa)),'Tool-Antwort an Dritte (admin profil_historie) maskiert');
+  check(fa.success&&JSON.stringify(fa).includes(AUS1),'admin profil_historie liefert die Kennung');
   r=await rev('k1');
   check(await code(()=>ch('k1',r,{kontext:{subagenten:[{ausweis:AUS2}]}},K2))==='inhalt_enthaelt_ausweis','anderer Koordinator schreibt keinen Ausweis in fremden kontext');
   check((await ch('k1',r,{briefing:'von k2'},K2)).profil_revision===r+1,'anderer Koordinator aendert uebrige Felder weiter');
@@ -126,9 +126,8 @@ try{
   check(await code(()=>A.rollbackProfil('k1',mitAus2,mitAus2+1,K2,'Rollback mit Ausweis'))==='inhalt_enthaelt_ausweis','anderer Koordinator holt Ausweise nicht per Rollback zurueck');
   check((await A.rollbackProfil('k1',mitAus2,mitAus2+1,K1,'eigener Rollback')).profil_revision===mitAus2+2,'Inhaber holt eigenen Stand per Rollback zurueck');
   check(await code(()=>DA.pruefeProfilInhalt({kontext:{a:AUS1}}))==='inhalt_enthaelt_ausweis'&&await code(()=>DA.pruefeProfilInhalt({kontext:{a:AUS1}},{ausweisImKontext:true}))===null,'Strukturpruefung: Ausweis im kontext nur mit Freigabe');
-  check(DA.maskiereAusweise({a:['x '+AUS1]}).a[0]==='x [maskiert]'&&DA.maskiereAusweise(null)===null,'maskiereAusweise');
   const audit=JSON.stringify(await rows('SELECT alt,neu,grund FROM agent_identitaet_audit'));
-  check(audit.length>10&&!MASKE.test(audit),'Audit (Log) ohne Ausweiswerte');
+  check(audit.includes(AUS1),'Kennung im Profil-Audit sichtbar');
  });
 
  await section('(3) Verweise per Name im Profil, Anmeldung eine Zeile ohne Volltext',async()=>{

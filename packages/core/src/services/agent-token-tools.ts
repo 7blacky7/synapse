@@ -544,7 +544,7 @@ export async function bereiteAgentToolAufrufVor(
         (Object.hasOwn(eingabe, 'token') && eingabe.token !== ausweis) ||
         !(await ausweisPasstZumAccount(ausweis))) {
       return { aktiv: true, args: {}, antwort: { success: false, error: 'ausweis_account_verboten',
-        message: 'Ein Ausweis des angemeldeten Accounts ist erforderlich.' } };
+        message: 'Eine Kennung des angemeldeten Kontos ist erforderlich.' } };
     }
   }
   // P22-T334 K10 (Schalter aufruf_hilfen, Std AUS): Projektname ohne Gross-/Kleinschreibung aufloesen, BEVOR Heimat/Visum/Main-Sicht
@@ -632,10 +632,10 @@ async function bereiteAgentToolAufrufVorKern(
       const eigenesProjekt = token ? await ausweisProjekt(token) : null;
       basis.antwort = eigenesProjekt && projektHinweis && eigenesProjekt !== projektHinweis
         ? { success: false, error: 'agent_token_fremdes_projekt',
-          message: `Der Agentenausweis gilt nur fuer sein eigenes Projekt, nicht fuer "${projektHinweis}". Nichts wurde ausgefuehrt.` }
+          message: `Die Agenten-Kennung gilt nur für ihr eigenes Projekt, nicht fuer "${projektHinweis}". Nichts wurde ausgefuehrt.` }
         : { success: false, error: 'token_identitaet_aus', schalter,
-          message: `Der Agentenausweis ist ${schalter.project ? `in Projekt "${schalter.project}"` : 'ohne Projektangabe'} nicht wirksam`
-            + ` (Ausweis-Kern aus, Quelle ${schalter.quelle}${schalter.letzter_fehler ? ', ' + schalter.letzter_fehler : ''}). Nichts wurde ausgefuehrt.` };
+          message: `Die Agenten-Kennung ist ${schalter.project ? `in Projekt "${schalter.project}"` : 'ohne Projektangabe'} nicht wirksam`
+            + ` (Agenten-Kennung ausgeschaltet, Quelle ${schalter.quelle}${schalter.letzter_fehler ? ', ' + schalter.letzter_fehler : ''}). Nichts wurde ausgefuehrt.` };
     }
     return basis;
   }
@@ -952,7 +952,11 @@ async function bereiteAgentToolAufrufVorKern(
         // P22-T331: tatsaechlich laufendes Modell uebernehmen (Schalter anmelde_modell; AUS -> null = Bestand). Debug: modell_lauf.
         const anmeldeModell = await (await import('./anmelde-modell.js')).uebernehmeAnmeldeModell({ identity_id: p.identitaet.id, project: p.project,
           rolle: p.rolle, lauf_id: p.lauf_id ?? null, selbstauskunft: anmeldeModellRoh, plattform_lauf: !!ausweisModell });
-        basis.antwort = { success: true, action: 'anmelden', principal: zeigePrincipal(p, token), ...(abloesung ? { abloesung } : {}), ...(ausweisModell ?? {}),
+        const namenswarnung = bezug.modus !== 'alt'
+          ? await (await import('./kommunikation-agent.js')).warnungAktiverChatName(p.project, p.identitaet.id).catch(() => null)
+          : null;
+        basis.antwort = { success: true, action: 'anmelden', principal: zeigePrincipal(p, token),
+          ...(namenswarnung ? { namenswarnung } : {}), ...(abloesung ? { abloesung } : {}), ...(ausweisModell ?? {}),
           ...(anmeldeModell ? { modell_lauf: anmeldeModell } : {}),
           ...(eigenePlaene ? { offene_plaene: eigenePlaene } : {}), agentOnboarding };
       }

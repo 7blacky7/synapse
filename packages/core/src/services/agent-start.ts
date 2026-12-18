@@ -179,11 +179,12 @@ async function starte(s: Start, akteur: W1bAkteur, grund: string): Promise<Roh> 
     ?? { success:false, error:'api_start_nicht_verfuegbar' };
   if (s.startart === 'container_cli') return spawneImContainer(s.args,akteur,s.ziel as SpecialistZielRuntime);
   const cliModell = await getModel(s.args.model);
-  const args = { ...s.args, identity_id:id, startart:s.startart,
+  const startActorIdentityId = akteur.art === 'identitaet' ? akteur.principal.identity_id : null;
+  const args = { ...s.args, identity_id:id, startart:s.startart, start_akteur_belegt:true,
     desktop_launcher:'native-v1', desktop_cli:desktop?.pruefung.cli, desktop_model:cliModell?.fullId ?? s.args.model };
   const job = desktop?.konto ? await enqueueDesktopKontoJob({project,action:'spawn',host:s.ziel,accountId:desktop.konto,
-    identityId:id,args:{...args,project_path:undefined,cwd:undefined}})
-    : await enqueueSpecialistJob({project,action:'spawn',hostname:s.ziel,args});
+    identityId:id,startActorIdentityId,args:{...args,project_path:undefined,cwd:undefined}})
+    : await enqueueSpecialistJob({project,action:'spawn',hostname:s.ziel,args,startActorIdentityId});
   const r = await waitForSpecialistJob(job.id,60_000);
   return r.status === 'done'
     ? { ...r.result, success:r.result?.success === true, job_id:job.id, identity_id:id, kontext_gesichert:id ? (await leseDesktopKontext(id)).aktiv : false }
