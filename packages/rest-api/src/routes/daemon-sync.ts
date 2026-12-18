@@ -129,12 +129,12 @@ export async function daemonSyncRoutes(fastify: FastifyInstance, pruefeDaemon: D
     const wahl = DESKTOP_ANGEBOT_ENTSCHEIDUNGEN.find(w => w === b.entscheidung);
     const grund = typeof b.grund === 'string' ? b.grund.trim() : '';
     if (typeof b.angebot_id !== 'string' || !/^[\da-f]{8}(-[\da-f]{4}){3}-[\da-f]{12}$/i.test(b.angebot_id)
-      || !wahl || grund.length < 10 || grund.length > 1000
+      || !wahl || (b.grund !== undefined && typeof b.grund !== 'string') || grund.length > 1000
       || (wahl === 'lokal' && typeof b.kontext_aktiv !== 'boolean')
       || (wahl !== 'lokal' && b.kontext_aktiv !== undefined)) {
       return reply.code(400).send({ success:false, error:'desktop_entscheidung_ungueltig' });
     }
-    const r = await entscheideDesktopCliAngebot(d,b.angebot_id,wahl,b.kontext_aktiv === true,grund);
+    const r = await entscheideDesktopCliAngebot(d,b.angebot_id,wahl,b.kontext_aktiv === true,grund || 'User-Klick im Tray');
     return reply.code(r.success ? 200 : 409).send(r);
   });
 

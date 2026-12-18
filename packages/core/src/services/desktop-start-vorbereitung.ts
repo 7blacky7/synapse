@@ -2,7 +2,7 @@ import { getPool } from '../db/client.js';
 import { aktuellerAccountZugang } from './auth-account.js';
 import type { W1bAkteur } from './agent-profil-vertrag.js';
 import { ProfilVerwaltungFehler, pruefeProfilVerwalter } from './agent-profil-verwalter.js';
-import { desktopKontoAbrufFrisch, desktopKontoAusAufruf, desktopProjektImKonto, listeDesktopKontoDaemons } from './desktop-konto.js';
+import { desktopKontoAusAufruf, desktopProjektImKonto, listeDesktopKontoDaemons } from './desktop-konto.js';
 import { daemonProjektZiel } from './daemon-zielhost.js';
 import { listModels } from './model-registry.js';
 import { istVirtuellesProjekt } from './virtuelle-projekte.js';
@@ -25,6 +25,7 @@ export interface DesktopPruefung {
 export interface DesktopVorbereitung {
   pruefung: DesktopPruefung;
   entscheidung: Entscheidung | null;
+  angebotId?: string;
   konto?: string;
 }
 
@@ -63,6 +64,11 @@ async function lesePraeferenz(project: string, hostname: string, konto?: string)
   return r.rows[0];
 }
 
+function desktopAngebotMoeglich(p: DesktopPruefung, entscheidung: Entscheidung | null): boolean {
+  return p.desktop_aktion_erlaubt && entscheidung !== 'plattform'
+    && ((mussEinrichten(p) && p.installation_anbietbar) || (!cliFehler(p) && entscheidung === null));
+}
+
 export async function desktopVorbereiten(project: string, hostname: string, provider: string, name: string, r: Roh, trayAngebot: boolean, konto?: string): Promise<DesktopVorbereitung> {
   const cli = PROVIDER[provider];
   if (!cli) throw new ProfilVerwaltungFehler('desktop_cli_unbekannt');
@@ -70,30 +76,44 @@ export async function desktopVorbereiten(project: string, hostname: string, prov
     throw new ProfilVerwaltungFehler('desktop_nur_im_tray_einrichten');
   const [pruefung, praef] = await Promise.all([desktopCliPruefen(project,hostname,cli,konto),lesePraeferenz(project,hostname,konto)]);
   const entscheidung = praef?.entscheidung ?? null;
-  const einrichtung = mussEinrichten(pruefung) && pruefung.installation_anbietbar;
-  const nurFreigabe = !cliFehler(pruefung) && entscheidung === null;
-  if ((trayAngebot || !!konto) && pruefung.desktop_aktion_erlaubt && entscheidung !== 'plattform' && (einrichtung || nurFreigabe)) {
-    await getPool().query(
+  let angebotId: string | undefined;
+  if ((trayAngebot || !!konto) && desktopAngebotMoeglich(pruefung,entscheidung)) {
+    const ergebnis = await getPool().query<{id:string}>(
       `INSERT INTO desktop_cli_angebote(konto,projekt,hostname,cli,name,pruefung)
        VALUES($1,$2,$3,$4,$5,$6::jsonb)
        ON CONFLICT(konto,projekt,hostname,cli) WHERE verbraucht_am IS NULL
-       DO UPDATE SET pruefung=EXCLUDED.pruefung`,
+       DO UPDATE SET pruefung=EXCLUDED.pruefung RETURNING id`,
       [konto ?? praefKonto(),project,hostname,cli,name,JSON.stringify(pruefung)]);
+    angebotId = ergebnis.rows[0]?.id;
   }
-  return { pruefung, entscheidung, ...(konto ? {konto} : {}) };
+  return { pruefung, entscheidung, angebotId, ...(konto ? {konto} : {}) };
 }
 
 export function desktopNichtBereit(d: DesktopVorbereitung): string | null {
   if (d.entscheidung === 'plattform') return 'desktop_plattform_gewaehlt';
-  if (d.entscheidung === 'spaeter') return 'desktop_zurueckgestellt';
+  const cliGrund = cliFehler(d.pruefung);
+  if (d.pruefung.vorhanden === null) return cliGrund ?? 'cli_pruefung_nicht_verfuegbar';
   if (!d.pruefung.desktop_aktion_erlaubt) return d.pruefung.desktop_grund ?? 'desktop_zustand_unbekannt';
-  if (d.entscheidung === null || cliFehler(d.pruefung)) return 'desktop_nur_im_tray_einrichten';
+  if (d.angebotId) return 'desktop_nur_im_tray_einrichten';
+  if (d.entscheidung === 'spaeter') return 'desktop_spaeter_gewaehlt';
+  if (cliGrund && !mussEinrichten(d.pruefung)) return cliGrund;
+  if (cliGrund && !d.pruefung.installation_anbietbar) return 'desktop_cli_einrichtung_unverfuegbar';
+  if (cliGrund || d.entscheidung === null) return 'desktop_angebot_fehlt';
   return null;
 }
 
 export async function desktopZurAusfuehrung(project: string, hostname: string, d: DesktopVorbereitung): Promise<DesktopVorbereitung> {
   const [pruefung,praef] = await Promise.all([desktopCliPruefen(project,hostname,d.pruefung.cli,d.konto),lesePraeferenz(project,hostname,d.konto)]);
-  return { pruefung, entscheidung:praef?.entscheidung ?? null, konto:d.konto };
+  const entscheidung = praef?.entscheidung ?? null;
+  let angebotId: string | undefined;
+  if (desktopAngebotMoeglich(pruefung,entscheidung)) {
+    const r = await getPool().query<{id:string}>(
+      `SELECT id FROM desktop_cli_angebote WHERE konto=$1 AND projekt=$2 AND hostname=$3 AND cli=$4
+        AND verbraucht_am IS NULL AND ($5::uuid IS NULL OR id=$5)`,
+      [d.konto ?? praefKonto(),project,hostname,pruefung.cli,d.angebotId ?? null]);
+    angebotId = r.rows[0]?.id;
+  }
+  return { pruefung, entscheidung, angebotId, konto:d.konto };
 }
 
 export async function desktopCliFuerProjekt(project: string, hostname: string, providers: readonly string[]): Promise<string[]> {
@@ -144,67 +164,96 @@ export async function leseDesktopStartOptionen(project: string, akteur: W1bAkteu
   };
 }
 
-type TrayAngebot = { angebot_id:string; project:string; name:string; pruefung:DesktopPruefung };
+type TrayAngebot = { angebot_id:string; project:string; name:string; pruefung:DesktopPruefung; installations_job_id?:string | null };
 type TrayHost = { accountId?:string | null; host:string; daemonId:string };
 
 export async function leseDesktopCliAngebote(d: TrayHost) {
   const r = await getPool().query<TrayAngebot>(
-    `SELECT a.id AS angebot_id,a.projekt AS project,a.name,a.pruefung FROM desktop_cli_angebote a
+    `SELECT a.id AS angebot_id,a.projekt AS project,a.name,a.pruefung, (
+       SELECT j.id FROM specialist_jobs j
+       WHERE j.action='desktop_cli_installieren' AND j.args->>'angebot_id'=a.id::text
+         AND j.args->>'desktop_angebot_bis_abschluss'='true' AND j.status IN ('pending','running')
+       ORDER BY j.created_at DESC LIMIT 1
+     ) AS installations_job_id FROM desktop_cli_angebote a
      WHERE a.konto=$1 AND a.hostname=$2 AND a.verbraucht_am IS NULL
        AND ((a.pruefung->>'desktop_ohne_projekt' = 'true' AND $3) OR EXISTS (SELECT 1 FROM projects p WHERE p.name=a.projekt AND p.hostname=a.hostname AND p.enabled AND p.path NOT LIKE '/virtual/%'))
      ORDER BY a.erstellt_am, a.id`, [d.accountId ?? 'legacy',d.host,!!d.accountId]);
-  return r.rows.map(({pruefung,...a}) => ({
-    ...a, desktop_ohne_projekt:pruefung.desktop_ohne_projekt === true, cli:pruefung.cli, version:pruefung.version, pfad:pruefung.pfad, shim:pruefung.shim,
+  return r.rows.map(({pruefung,installations_job_id,...a}: TrayAngebot) => ({
+    ...a, installation_ausstehend:!!installations_job_id, ...(installations_job_id ? {installations_job_id} : {}),
+    desktop_ohne_projekt:pruefung.desktop_ohne_projekt === true, cli:pruefung.cli, version:pruefung.version, pfad:pruefung.pfad, shim:pruefung.shim,
     grund:pruefung.grund ?? 'projekt_freigabe_fehlt', methode:pruefung.methode,
   }));
 }
 
-/** Entscheidung, Audit und gegebenenfalls Installation werden atomar gespeichert. */
+/** Sperrt das Angebot, damit wiederholte Tray-POSTs denselben Installationsauftrag finden. */
 export async function entscheideDesktopCliAngebot(d: TrayHost, id: string, entscheidung: AngebotEntscheidung, kontext: boolean, grund: string) {
   const konto = d.accountId ?? 'legacy';
-  const pool = getPool();
-  const r = await pool.query<TrayAngebot>(
-    `SELECT id AS angebot_id,projekt AS project,name,pruefung FROM desktop_cli_angebote
-     WHERE id=$1 AND konto=$2 AND hostname=$3 AND verbraucht_am IS NULL`,[id,konto,d.host]);
-  const angebot = r.rows[0];
-  if (!angebot) return { success:false, error:'desktop_angebot_unbekannt' };
-  const installieren = entscheidung === 'lokal' && mussEinrichten(angebot.pruefung) && angebot.pruefung.installation_anbietbar;
-  const zuordnung = await pool.query<{path:string}>(
-    "SELECT path FROM projects WHERE name=$1 AND hostname=$2 AND enabled AND path NOT LIKE '/virtual/%' LIMIT 1",[angebot.project,d.host]);
-  const pfad = zuordnung.rows[0]?.path;
-  const ohneProjekt = angebot.pruefung.desktop_ohne_projekt === true && !!d.accountId;
-  if (!pfad && !ohneProjekt) return { success:false, error:'projekt_nicht_auf_diesem_host' };
-  if (installieren && ohneProjekt && d.accountId && !await desktopKontoAbrufFrisch(d.accountId,d.host)) {
-    return { success:false, error:'kein_pc_daemon' };
+  const client = await getPool().connect();
+  try {
+    await client.query('BEGIN');
+    const ergebnis = await (async () => {
+      const r = await client.query<TrayAngebot>(
+        `SELECT id AS angebot_id,projekt AS project,name,pruefung FROM desktop_cli_angebote
+         WHERE id=$1 AND konto=$2 AND hostname=$3 AND verbraucht_am IS NULL FOR UPDATE`, [id,konto,d.host]);
+      const angebot = r.rows[0];
+      if (!angebot) return { success:false, error:'desktop_angebot_unbekannt' };
+      const auftraege = await client.query<{id:string}>(
+        `SELECT id FROM specialist_jobs WHERE action='desktop_cli_installieren'
+         AND args->>'angebot_id'=$1 AND args->>'desktop_angebot_bis_abschluss'='true'
+         AND status IN ('pending','running') ORDER BY created_at DESC LIMIT 1`, [id]);
+      const offenerAuftrag = auftraege.rows[0];
+      if (offenerAuftrag) return entscheidung === 'lokal'
+        ? { success:true, entscheidung, job_id:offenerAuftrag.id, installation_ausstehend:true }
+        : { success:false, error:'desktop_einrichtung_ausstehend' };
+
+      const ohneProjekt = angebot.pruefung.desktop_ohne_projekt === true && !!d.accountId;
+      const pfad = ohneProjekt ? null : (await client.query<{path:string}>(
+        "SELECT path FROM projects WHERE name=$1 AND hostname=$2 AND enabled AND path NOT LIKE '/virtual/%' LIMIT 1",
+        [angebot.project,d.host])).rows[0]?.path;
+      if (!pfad && !ohneProjekt) return { success:false, error:'projekt_nicht_auf_diesem_host' };
+
+      const installieren = entscheidung === 'lokal' && mussEinrichten(angebot.pruefung);
+      if (installieren) {
+        if (!angebot.pruefung.installation_anbietbar) return { success:false, error:'desktop_cli_einrichtung_unverfuegbar' };
+        const { rows } = await client.query<{id:string}>(
+          `WITH einwilligung AS (
+             UPDATE desktop_cli_angebote SET grund=$2, kontext_aktiv=$3 WHERE id=$1 RETURNING projekt
+           )
+           INSERT INTO specialist_jobs(project,action,args,desktop_konto_id)
+            SELECT projekt,'desktop_cli_installieren',$4::jsonb,$5 FROM einwilligung RETURNING id`,
+          [id,grund,kontext,JSON.stringify({
+            angebot_id:id, desktop_angebot_bis_abschluss:true, project:angebot.project, cli:angebot.pruefung.cli, target_hostname:d.host,
+            ...(ohneProjekt ? {desktop_ohne_projekt:true} : {project_path:pfad}),
+          }),ohneProjekt ? d.accountId : null]);
+        return { success:true, entscheidung, kontext_aktiv:kontext, job_id:rows[0].id, installation_ausstehend:true };
+      }
+
+      await client.query(
+        `WITH wahl AS (
+           UPDATE desktop_cli_angebote SET verbraucht_am=NOW(), entscheidung=$2, grund=$3, kontext_aktiv=$4
+            WHERE id=$1 RETURNING projekt,konto,hostname,name
+         ), praef AS (
+           INSERT INTO desktop_cli_praeferenzen(konto,projekt,hostname,entscheidung)
+            SELECT konto,projekt,hostname,$2 FROM wahl WHERE $2<>'verwerfen'
+           ON CONFLICT(konto,projekt,hostname) DO UPDATE SET entscheidung=EXCLUDED.entscheidung,geaendert_am=NOW()
+         )
+         INSERT INTO desktop_cli_kontext(identity_id,aktiv)
+          SELECT i.id,$4 FROM wahl w JOIN agent_identitaeten i ON i.project=w.projekt AND i.agent_id=w.name
+           AND COALESCE(i.account_id::text,'legacy')=w.konto
+           WHERE i.start_ort='daemon' AND i.start_ziel=w.hostname AND i.status='aktiv' AND $2='lokal'
+         ON CONFLICT(identity_id) DO UPDATE SET aktiv=EXCLUDED.aktiv,
+           seit=CASE WHEN desktop_cli_kontext.aktiv=EXCLUDED.aktiv THEN desktop_cli_kontext.seit ELSE NOW() END`,
+        [id,entscheidung,grund,kontext]);
+      return { success:true, entscheidung, kontext_aktiv:kontext };
+    })();
+    await client.query('COMMIT');
+    return ergebnis;
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    throw error;
+  } finally {
+    client.release();
   }
-  const ergebnis = await pool.query<{ job_id:string | null }>(
-    `WITH wahl AS (
-       UPDATE desktop_cli_angebote SET verbraucht_am=NOW(), entscheidung=$4, grund=$5, kontext_aktiv=$6
-        WHERE id=$1 AND konto=$2 AND hostname=$3 AND verbraucht_am IS NULL AND pruefung=$8::jsonb
-       RETURNING projekt,konto,hostname,name
-     ), praef AS (
-       INSERT INTO desktop_cli_praeferenzen(konto,projekt,hostname,entscheidung)
-        SELECT konto,projekt,hostname,$4 FROM wahl WHERE $4<>'verwerfen'
-       ON CONFLICT(konto,projekt,hostname) DO UPDATE SET entscheidung=EXCLUDED.entscheidung,geaendert_am=NOW()
-     ), kontext AS (
-       INSERT INTO desktop_cli_kontext(identity_id,aktiv)
-        SELECT i.id,$6 FROM wahl w JOIN agent_identitaeten i ON i.project=w.projekt AND i.agent_id=w.name
-         AND COALESCE(i.account_id::text,'legacy')=w.konto
-         WHERE i.start_ort='daemon' AND i.start_ziel=w.hostname AND i.status='aktiv' AND $4='lokal'
-       ON CONFLICT(identity_id) DO UPDATE SET aktiv=EXCLUDED.aktiv,
-         seit=CASE WHEN desktop_cli_kontext.aktiv=EXCLUDED.aktiv THEN desktop_cli_kontext.seit ELSE NOW() END
-     ), job AS (
-       INSERT INTO specialist_jobs(project,action,args,desktop_konto_id)
-        SELECT projekt,'desktop_cli_installieren',$7::jsonb,$9 FROM wahl WHERE $7::jsonb IS NOT NULL
-       RETURNING id
-     ) SELECT (SELECT id FROM job) AS job_id FROM wahl`,
-    [id,konto,d.host,entscheidung,grund,kontext,installieren ? JSON.stringify({
-      angebot_id:id, project:angebot.project, cli:angebot.pruefung.cli, target_hostname:d.host,
-      ...(ohneProjekt ? {desktop_ohne_projekt:true} : {project_path:pfad}),
-    }) : null,JSON.stringify(angebot.pruefung),ohneProjekt ? d.accountId : null]);
-  if (!ergebnis.rows[0]) return { success:false, error:'desktop_angebot_unbekannt' };
-  const {job_id} = ergebnis.rows[0];
-  return {success:true,entscheidung,kontext_aktiv:kontext,...(job_id ? {job_id} : {})};
 }
 
 export async function initialisiereDesktopKontext(project: string, hostname: string, name: string, identityId: string, konto?: string): Promise<void> {

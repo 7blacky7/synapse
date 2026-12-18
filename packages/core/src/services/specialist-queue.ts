@@ -214,23 +214,48 @@ export type SpecialistZielRuntime = typeof SPECIALIST_ZIEL_RUNTIMES[number];
  * P22-T6: ohne runtime (PC-Daemon) nie Jobs mit args.target_runtime; mit runtime (Container-Daemon)
  * NUR Jobs mit args.target_runtime = runtime (target_hostname spielt dort keine Rolle).
  */
+// Bestätigte Installationen warten auch über das kurze Zeitfenster normaler Daemon-Aufträge hinaus.
+const dauerhaftWartendeDesktopInstallation = `(action='desktop_cli_installieren'
+  AND args->>'desktop_angebot_bis_abschluss' IS NOT DISTINCT FROM 'true')`;
+
+function keineAndereDesktopInstallation(hostSql: string) {
+  return `(j.action<>'desktop_cli_installieren' OR NOT EXISTS (
+    SELECT 1 FROM specialist_jobs in_arbeit WHERE in_arbeit.action='desktop_cli_installieren'
+      AND in_arbeit.status='running' AND in_arbeit.args->>'target_hostname'=${hostSql}
+  ))`;
+}
+
 /** Authentifizierter Konto-PC ruft nur seine neue, projektunabhängige Desktop-Queue ab. */
 export async function claimDesktopKontoJob(accountId:string, host:string, daemonId:string, tokenHash:string) {
-  const r = await getPool().query<SpecialistJobRow>(
-    `WITH next AS (
-       SELECT j.id FROM specialist_jobs j
-       JOIN daemon_restore_host_bindings b ON b.hostname=$2 AND b.token_hash=$4
-       JOIN auth_tokens t ON t.token_hash=b.token_hash AND t.account_id=$1
-       JOIN auth_accounts a ON a.id=t.account_id AND NOT a.gesperrt
-       WHERE j.desktop_konto_id=$1 AND j.args->>'target_hostname'=$2 AND j.status='pending'
-         AND (t.expires_at IS NULL OR t.expires_at>NOW())
-         AND j.created_at>NOW()-interval '30 seconds'
-       ORDER BY j.created_at LIMIT 1 FOR UPDATE OF j SKIP LOCKED
-     ) UPDATE specialist_jobs j SET status='running', claimed_by=$3, desktop_claim_token=$4, claimed_at=NOW(),updated_at=NOW()
-       FROM next WHERE j.id=next.id RETURNING j.*`, [accountId,host,daemonId,tokenHash]);
-  const j = r.rows[0];
-  if (j) await merkeStartOrtAusJobSicher(j.project,j.action,j.args,host,'specialist_jobs:claim');
-  return j ?? null;
+  const client = await getPool().connect();
+  let job: SpecialistJobRow | undefined;
+  try {
+    await client.query('BEGIN');
+    // Separater Schritt, damit der Claim den neuesten Snapshot nach Freigabe der Sperre liest.
+    await client.query("SELECT pg_advisory_xact_lock(hashtext('desktop_cli_installieren'),hashtext($1))", [host]);
+    const r = await client.query<SpecialistJobRow>(
+      `WITH next AS (
+         SELECT j.id FROM specialist_jobs j
+         JOIN daemon_restore_host_bindings b ON b.hostname=$2 AND b.token_hash=$4
+         JOIN auth_tokens t ON t.token_hash=b.token_hash AND t.account_id=$1
+         JOIN auth_accounts a ON a.id=t.account_id AND NOT a.gesperrt
+         WHERE j.desktop_konto_id=$1 AND j.args->>'target_hostname'=$2 AND j.status='pending'
+           AND (t.expires_at IS NULL OR t.expires_at>NOW())
+           AND (j.created_at>NOW()-interval '30 seconds' OR ${dauerhaftWartendeDesktopInstallation})
+           AND ${keineAndereDesktopInstallation('$2')}
+         ORDER BY j.created_at, j.id LIMIT 1 FOR UPDATE OF j SKIP LOCKED
+       ) UPDATE specialist_jobs j SET status='running', claimed_by=$3, desktop_claim_token=$4, claimed_at=NOW(),updated_at=NOW()
+         FROM next WHERE j.id=next.id RETURNING j.*`, [accountId,host,daemonId,tokenHash]);
+    job = r.rows[0];
+    await client.query('COMMIT');
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    throw error;
+  } finally {
+    client.release();
+  }
+  if (job) await merkeStartOrtAusJobSicher(job.project,job.action,job.args,host,'specialist_jobs:claim');
+  return job ?? null;
 }
 
 /** Bestehende native Bindung dient als Zustellweg für den projektlosen Desktop-Start. */
@@ -274,6 +299,9 @@ export async function claimPendingSpecialistJob(
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+    if (hostname && !runtime) {
+      await client.query("SELECT pg_advisory_xact_lock(hashtext('desktop_cli_installieren'),hashtext($1))", [hostname]);
+    }
     const res = await client.query<SpecialistJobRow>(
       `WITH lokale_hosts AS (
          SELECT hostname FROM projects WHERE name=$1 AND enabled AND path NOT LIKE '/virtual/%'
@@ -289,8 +317,9 @@ export async function claimPendingSpecialistJob(
                  OR (j.args->>'target_hostname' IS NULL AND NOT $4::boolean
                    AND (($2::text IS NULL AND NOT EXISTS (SELECT 1 FROM lokale_hosts)) OR a.hostname=(SELECT hostname FROM einziger_host)))))
            OR ($3::text IS NOT NULL AND j.args->>'target_runtime'=$3::text))
-         AND j.created_at > NOW() - interval '30 seconds'
-       ORDER BY j.created_at ASC
+         AND (j.created_at>NOW()-interval '30 seconds' OR ${dauerhaftWartendeDesktopInstallation})
+         AND ${keineAndereDesktopInstallation('a.hostname')}
+       ORDER BY j.created_at ASC, j.id
        LIMIT 1
        FOR UPDATE OF j SKIP LOCKED`,
       [project, hostname ?? null, runtime ?? null, accountsErzwungen()],
@@ -330,16 +359,35 @@ export async function completeSpecialistJob(
 ): Promise<boolean> {
   const pool = getPool();
   const upd = await pool.query(
-    `UPDATE specialist_jobs
-     SET status = $2,
-         result = $3::jsonb,
-         error = $4,
-         message = $5,
-         completed_at = NOW(),
-         updated_at = NOW()
-     WHERE id = $1 AND status='running' AND ($6::text IS NULL OR claimed_by=$6)
-       AND (desktop_konto_id IS NULL OR desktop_claim_token=$7)
-     RETURNING project, action, args, target_identity_id`,
+    `WITH job AS (
+       UPDATE specialist_jobs SET status=$2, result=$3::jsonb, error=$4, message=$5, completed_at=NOW(), updated_at=NOW()
+       WHERE id=$1 AND status='running' AND ($6::text IS NULL OR claimed_by=$6)
+         AND (desktop_konto_id IS NULL OR desktop_claim_token=$7)
+       RETURNING project,action,args,target_identity_id,created_at
+     ), wahl AS (
+       UPDATE desktop_cli_angebote a SET verbraucht_am=NOW(), entscheidung='lokal'
+       FROM job
+       WHERE job.action='desktop_cli_installieren' AND job.args->>'desktop_angebot_bis_abschluss'='true'
+         AND $2='done' AND $3::jsonb @> '{"success":true}'::jsonb
+         AND a.id::text=job.args->>'angebot_id' AND a.projekt=job.project AND a.hostname=job.args->>'target_hostname'
+         AND a.cli=job.args->>'cli' AND a.verbraucht_am IS NULL
+       RETURNING a.projekt,a.konto,a.hostname,a.name,a.kontext_aktiv,job.created_at
+     ), praef AS (
+       INSERT INTO desktop_cli_praeferenzen(konto,projekt,hostname,entscheidung,geaendert_am)
+        SELECT konto,projekt,hostname,'lokal',created_at FROM wahl
+       ON CONFLICT(konto,projekt,hostname) DO UPDATE SET entscheidung=EXCLUDED.entscheidung,geaendert_am=EXCLUDED.geaendert_am
+        WHERE desktop_cli_praeferenzen.geaendert_am <= EXCLUDED.geaendert_am
+       RETURNING konto,projekt,hostname
+     ), kontext AS (
+       INSERT INTO desktop_cli_kontext(identity_id,aktiv)
+        SELECT i.id,w.kontext_aktiv FROM wahl w
+         JOIN praef p USING (konto,projekt,hostname)
+         JOIN agent_identitaeten i ON i.project=w.projekt AND i.agent_id=w.name AND COALESCE(i.account_id::text,'legacy')=w.konto
+         WHERE i.start_ort='daemon' AND i.start_ziel=w.hostname AND i.status='aktiv'
+       ON CONFLICT(identity_id) DO UPDATE SET aktiv=EXCLUDED.aktiv,
+         seit=CASE WHEN desktop_cli_kontext.aktiv=EXCLUDED.aktiv THEN desktop_cli_kontext.seit ELSE NOW() END
+     )
+     SELECT project,action,args,target_identity_id FROM job`,
     [
       id,
       completion.status,
@@ -435,7 +483,7 @@ export async function expirePendingSpecialistJobs(maxAgeSec: number = 30): Promi
          message = 'Job verworfen — Projekt war laenger als ' || $1::text || 's nicht aktiv. Aktiviere im Tray und sende erneut.',
          completed_at = NOW(),
          updated_at = NOW()
-     WHERE status = 'pending'
+     WHERE status = 'pending' AND NOT ${dauerhaftWartendeDesktopInstallation}
        AND created_at < NOW() - ($1::integer * interval '1 second')
      RETURNING id`,
     [maxAgeSec],
@@ -456,7 +504,8 @@ export async function findeVerwaisteSpezialistenJobs(): Promise<number> {
        FROM daemon_heartbeats WHERE last_seen > NOW() - interval '30 seconds'
      ), verwaist AS (
        SELECT j.id FROM specialist_jobs j
-       WHERE j.status='running' AND COALESCE(j.claimed_at,j.updated_at) < NOW() - interval '2 minutes'
+       WHERE j.status='running' AND COALESCE(j.claimed_at,j.updated_at) <
+         NOW() - (CASE WHEN ${dauerhaftWartendeDesktopInstallation} THEN interval '4 minutes' ELSE interval '2 minutes' END)
          AND (j.claimed_by IS NULL OR j.claimed_by ~ '^daemon-.+-[0-9]+$')
          AND NOT EXISTS (SELECT 1 FROM lebend l
            WHERE 'daemon-' || l.hostname = regexp_replace(j.claimed_by,'-[0-9]+$','')

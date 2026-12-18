@@ -703,18 +703,26 @@ export async function daemonJobsRoutes(fastify: FastifyInstance, optionen: Daemo
       if (d.runtime) return { success: true, aktion, pfad: (await projektDesDaemons()) ? runtimeProjektPfad(project) : null };
       return { success: true, aktion, pfad: await lokalerProjektpfadFuerHost(project, d.host) };
     }
-    const desktopStart = aktion === 'agent_start' && !d.runtime && d.accountId && d.tokenHash && body.auftrag_id &&
-      body.identity_id && (await getPool().query(
+    const agent = aktion === 'wrapper_status' ? body.zeile?.agentName : aktion === 'inbox_post' ? body.to : body.agent;
+    if (!istAgentName(agent)) return reply.code(400).send({ success: false, error: 'agent_ungueltig' });
+    const pcStart = aktion === 'agent_start' && !d.runtime;
+    if (aktion === 'agent_start') reply.header('Cache-Control', 'no-store');
+    const auftragId = body.auftrag_id;
+    const desktopStart = pcStart && d.accountId && d.tokenHash && body.identity_id && typeof auftragId === 'string'
+      && new RegExp(cliUuidSchema.pattern,'i').test(auftragId) && (await getPool().query(
         `SELECT 1 FROM specialist_jobs j JOIN agent_identitaeten i ON i.id=j.target_identity_id
           WHERE j.id=$1 AND j.project=$2 AND j.target_identity_id=$3 AND j.claimed_by=$4 AND j.status='running'
             AND j.desktop_konto_id=$5 AND j.desktop_claim_token=$6 AND j.args->>'target_hostname'=$7
-            AND j.action='spawn' AND i.project=j.project AND i.account_id=$5 AND i.status='aktiv'`,
-        [body.auftrag_id,project,body.identity_id,d.daemonId,d.accountId,d.tokenHash,d.host])).rows.length > 0;
+            AND j.action='spawn' AND j.args->>'desktop_ohne_projekt'='true' AND j.args->>'startart'='desktop_cli'
+            AND j.args->>'desktop_launcher'='native-v1' AND j.args->>'name'=$8
+            AND i.project=j.project AND i.account_id=$5 AND i.status='aktiv' AND i.agent_id=$8`,
+        [auftragId,project,body.identity_id,d.daemonId,d.accountId,d.tokenHash,d.host,agent])).rows.length > 0;
     if (!desktopStart && !(await projektDesDaemons())) {
+      if (pcStart && (body.auftrag_id !== undefined || body.identity_id !== undefined)) {
+        return reply.code(403).send({ success: false, error: 'daemon_identity_auftrag_falsch' });
+      }
       return reply.code(409).send({ success: false, error: 'projekt_nicht_auf_diesem_host' });
     }
-    const agent = aktion === 'wrapper_status' ? body.zeile?.agentName : aktion === 'inbox_post' ? body.to : body.agent;
-    if (!istAgentName(agent)) return reply.code(400).send({ success: false, error: 'agent_ungueltig' });
     const bezug = await leseAgentBezugModus();
     return mitAgentAufrufKontext({ principal:null, bezug }, async () => {
     let ziel: AgentZiel = { art: 'legacy', project, agent_id: agent };
@@ -742,22 +750,28 @@ export async function daemonJobsRoutes(fastify: FastifyInstance, optionen: Daemo
     }
     switch (aktion) {
       case 'agent_start': {
-        // Der authentifizierte Daemon darf nur eine vorhandene Identität seines
-        // Host-Projekts übernehmen, niemals eine neue Identität anlegen.
-        reply.header('cache-control', 'no-store');
+        // Der authentifizierte Daemon übernimmt nur die vorbereitete Konto-Identität
+        // seines geprüften Desktop-Jobs oder die bestehende Identität seines Host-Projekts.
         const kern = await leseAusweisKern(project);
         const schalter = { freigegeben: await ausweisTokenAktiv(project), quelle: kern.quelle, bis: null as string | null, letzter_fehler: kern.letzter_fehler };
-        if (!schalter.freigegeben) return { success: true, aktion, freigegeben: false, schalter };
+        if (!schalter.freigegeben) {
+          if (desktopStart) return reply.code(409).send({ success:false, error:'desktop_start_ausweisfreigabe_fehlt', schalter });
+          return { success:true, aktion, freigegeben:false, schalter };
+        }
         try {
           if (bezug.modus !== 'alt' && ziel.art === 'legacy') return { success: true, aktion, freigegeben: true, legacy_start: true, schalter };
           const r = await getPool().query<{ id: string; name: string; status: string }>(
             'SELECT id, name, status FROM agent_identitaeten WHERE project=$1 AND agent_id=$2 AND ($3::text IS NULL OR id=$3)',
             [project, agent, ziel.art === 'identity' ? ziel.identity_id : null]);
           const i = r.rows[0];
-          if (!i) return { success: true, aktion, freigegeben: true, legacy_start: true, schalter };
+          if (!i) {
+            if (desktopStart) return reply.code(403).send({ success:false, error:'daemon_identity_ziel_ungueltig' });
+            return { success:true, aktion, freigegeben:true, legacy_start:true, schalter };
+          }
           if (i.status !== 'aktiv') return reply.code(403).send({ success: false, error: 'identitaet_nicht_aktiv' });
           // W12 (P22-T24, V2): bestehende Identitaet -> deren Ausweis, keine Start-Rotation; ohne gueltigen neu mit Erstnutzungsfrist.
           const ausweis = await W12_DIENSTE.ausweis.ausweisFuerStart(project, i.id, { art: 'daemon' });
+          if (desktopStart && !ausweis.token) return reply.code(409).send({ success:false, error:'desktop_start_ausweis_fehlt' });
           // Klartext nur in dieser TLS-/LAN-Antwort an den geprüften Daemon,
           // nie im Queue-Job, Completion, Wrapperstatus oder Projektordner.
           const { leseRuntimeToolAusgabe, toolAusgabeUmgebung, leseRuntimeSynapseMods, runtimeModsUmgebung, cacheWaechterSchalter } = await import('@synapse/core');

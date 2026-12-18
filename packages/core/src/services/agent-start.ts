@@ -136,7 +136,9 @@ function zusammenfassung(s: Start): Roh {
   return { name:s.args.name, startart:s.startart, ort:s.startart === 'api_agent' ? 'synapse-api' : s.ziel,
     ...(s.startart === 'api_agent' ? { anbieter:s.ziel } : {}), model:s.args.model, effort:s.args.effort ?? null,
     kennung:s.args.name, persona:s.persona_name ?? (s.persona ? 'generieren' : null),
-    ...(s.desktop ? { desktop_grund:desktopNichtBereit(s.desktop), desktop_ohne_projekt:!!s.desktop.konto } : {}) };
+    ...(s.desktop ? { desktop_grund:desktopNichtBereit(s.desktop), desktop_ohne_projekt:!!s.desktop.konto,
+      desktop_angebot_id:s.desktop.angebotId ?? null, desktop_cli:s.desktop.pruefung.cli,
+      desktop_cli_grund:s.desktop.pruefung.grund, desktop_installation_anbietbar:s.desktop.pruefung.installation_anbietbar } : {}) };
 }
 
 async function vorhandeneIdentitaet(project: string, name: string): Promise<string | undefined> {
@@ -154,9 +156,12 @@ async function starte(s: Start, akteur: W1bAkteur, grund: string): Promise<Roh> 
   const neu = await ermittleZiel(s.startart,s.args.model,project,s.startart === 'desktop_cli' ? s.ziel : undefined);
   if (neu.ziel !== s.ziel || neu.pfad !== s.args.project_path || neu.konto !== s.desktop?.konto) fehler('startziel_geaendert');
   const desktop = s.desktop ? await desktopZurAusfuehrung(project,s.ziel,s.desktop) : null;
+  if (desktop) s.desktop = desktop;
   const blockiert = desktop && desktopNichtBereit(desktop);
   if (blockiert) return { success:false, error:blockiert,
-    status:blockiert === 'desktop_plattform_gewaehlt' ? 'abgelehnt' : 'zurueckgestellt', kontext_gesichert:false };
+    status:blockiert === 'desktop_nur_im_tray_einrichten' ? 'zurueckgestellt'
+      : ['desktop_plattform_gewaehlt','desktop_spaeter_gewaehlt'].includes(blockiert) ? 'abgelehnt' : 'fehlgeschlagen',
+    kontext_gesichert:false };
   if (s.startart === 'desktop_cli' && !desktop) fehler('desktop_vorschau_veraltet');
   let id = await vorhandeneIdentitaet(project,s.args.name);
   if (!id && (s.startart === 'desktop_cli' || s.persona)) {
@@ -264,9 +269,9 @@ export async function fuehreAgentenStartAus(e: Roh, kontext: Kontext = {}): Prom
        VALUES($1,$2,$3,$4::jsonb,NOW()+interval '10 minutes') RETURNING gueltig_bis`, [id,project,wer,JSON.stringify(starts)]);
     return { success:true, gestartet:false, stufe:'rueckfrage', bestaetigung_id:id, gueltig_bis:r.rows[0].gueltig_bis,
       agents:starts.map(zusammenfassung), fall_skill:FALL_SKILL, hinweis:HINWEIS,
-      hinweise:[...new Set(starts.map(s => s.startart==='desktop_cli'
-        ? 'Bei fehlender lokaler Freigabe am Zielrechner im Tray einrichten. Alternativ Container-CLI oder API-Agent im Projekt verwenden.'
-        : 'Wenn der User ausdrücklich seinen Rechner meinte, kläre Desktop-CLI samt Host.')),
+      hinweise:[...new Set(starts.flatMap(s => s.desktop?.angebotId
+        ? ['Das offene Angebot am Zielrechner im Tray prüfen.']
+        : s.startart === 'desktop_cli' ? [] : ['Wenn der User ausdrücklich seinen Rechner meinte, kläre Desktop-CLI samt Host.'])),
         ...(starts.some(s => s.persona?.beschreibung) ? ['Persona wird erst nach Bestätigung generiert. Dafür kann ein Modellaufruf berechnet werden.'] : [])],
       bestaetigen:{ action:'bestaetigen',id,grund:'<mindestens 10 Zeichen>' } };
   } catch (error) {
