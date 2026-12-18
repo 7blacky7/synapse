@@ -7,7 +7,7 @@
  */
 
 import { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
-import { accountsErzwungen, AGENT_START_PROPERTIES, DaemonZielhostFehler, MCP_MEMORY_OUTPUT_PROPERTIES } from '@synapse/core';
+import { accountsErzwungen, bindeCliSitzungBeiAnmeldung, AGENT_START_PROPERTIES, DaemonZielhostFehler, MCP_MEMORY_OUTPUT_PROPERTIES } from '@synapse/core';
 import { accountMcpErlaubt, accountPrincipal } from '../services/account-autorisation.js';
 import { registriereClaudePreToolRoute } from './claude-pre-tool.js';
 import {mitShellAufrufPerId,mitShellAusgabe,SHELL_SICHERUNGS_PARAMETER,shellSicherungsParameter,shellSicherungsAntwortAus} from '@synapse/core';
@@ -6542,6 +6542,15 @@ async function protokolliereFruehAbweisung(toolName: string, args: Record<string
  * success ergaenzt) baut baueToolErgebnis aus core - derselbe Helfer wie auf stdio.
  * Das Activity-Log speichert weiter das unveraenderte Ergebnis.
  */
+function cliBindungAusHeader(request: FastifyRequest, name: unknown, args: Record<string, unknown> | undefined) {
+  if (name !== 'chat' || args?.action !== 'anmelden') return;
+  const sitzungsId = request.headers['x-synapse-cli-session-id'];
+  const beleg = request.headers['x-synapse-cli-bind-beleg'];
+  const hex = /^[0-9a-f]{64}$/;
+  if (typeof sitzungsId !== 'string' || typeof beleg !== 'string' || !hex.test(sitzungsId) || !hex.test(beleg)) return;
+  return { sitzungsId, beleg, konto:accountPrincipal(request)?.account_id ?? null };
+}
+
 async function fuehreToolsCallAus(
   toolName: string,
   toolArgs: Record<string, unknown>,
@@ -6551,6 +6560,7 @@ async function fuehreToolsCallAus(
   agentTransportToken?: string,
   herkunft?: string,
   plattformLauf?: string,
+  cliBindung?: ReturnType<typeof cliBindungAusHeader>,
 ): Promise<unknown> {
   // P22-T13 K16.1: Originalargumente VOR jeder serverseitigen Vorbelegung sichern.
   const explizitArgs: Record<string, unknown> = { ...toolArgs };
@@ -6639,6 +6649,13 @@ async function fuehreToolsCallAus(
     return t.daten;
   };
   try {
+    let antwort = kontext.antwort;
+    if (cliBindung && toolName === 'chat' && toolArgs.action === 'anmelden' && antwort?.success === true && kontext.principal?.lauf_id) {
+      const { identitaet, project, lauf_id } = kontext.principal;
+      const gebunden = await bindeCliSitzungBeiAnmeldung(cliBindung.konto,project,identitaet.id,lauf_id,cliBindung.sitzungsId,cliBindung.beleg)
+        .catch(() => false);
+      antwort = { ...antwort, cli_sitzung_gebunden:gebunden };
+    }
     const toolResult = await attachShellJobHints(
       await attachRestPendingEventHints(
         await attachWerkzeugRegeln(
@@ -6646,7 +6663,7 @@ async function fuehreToolsCallAus(
             await attachSkillHinweisgeber(
               await attachRestOnboarding(
                 await attachDirectWriteReservationHint(
-                  ohneBilder(kontext.antwort ?? await handleAuthentifiziertenToolCall(toolName, toolArgs, effectiveAgentId)),
+                  ohneBilder(antwort ?? await handleAuthentifiziertenToolCall(toolName, toolArgs, effectiveAgentId)),
                   toolName,
                   toolArgs,
                 ),
@@ -6862,6 +6879,7 @@ export async function mcpRoutes(fastify: FastifyInstance): Promise<void> {
             herkunftsortAusKopf(request.headers as Record<string, unknown>),
             // P22-T117: Lauf-Nachweis des Plattform-Laufs (nur Modellanzeige bei chat(anmelden)).
             typeof request.headers['x-synapse-plattform-lauf'] === 'string' ? request.headers['x-synapse-plattform-lauf'] : undefined,
+            cliBindungAusHeader(request, params?.name, params?.arguments as Record<string, unknown> | undefined),
           );
           break;
         }
@@ -6960,6 +6978,7 @@ export async function mcpRoutes(fastify: FastifyInstance): Promise<void> {
             herkunftsortAusKopf(request.headers as Record<string, unknown>),
             // P22-T117: Lauf-Nachweis des Plattform-Laufs (nur Modellanzeige bei chat(anmelden)).
             typeof request.headers['x-synapse-plattform-lauf'] === 'string' ? request.headers['x-synapse-plattform-lauf'] : undefined,
+            cliBindungAusHeader(request, params?.name, params?.arguments as Record<string, unknown> | undefined),
           );
           break;
         }

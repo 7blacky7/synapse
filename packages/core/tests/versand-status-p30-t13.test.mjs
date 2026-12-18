@@ -111,7 +111,7 @@ try {
   `);
   const migration = new URL('../src/db/schema-sql/207_cli_sitzungen.sql', import.meta.url);
   await db.query(await readFile(migration, 'utf8'));
-  const { bindeCliSitzung, leseGebundeneCliSitzungen, meldeCliSitzungen } =
+  const { bindeCliSitzung, bindeCliSitzungBeiAnmeldung, leseGebundeneCliSitzungen, meldeCliSitzungen } =
     await import('../dist/services/cli-sitzungsregister.js');
   const accountId = randomUUID();
   const host = {accountId, host:'test-host'};
@@ -128,11 +128,17 @@ try {
   assert.deepEqual(await leseGebundeneCliSitzungen('a'),[]);
   assert.equal(await meldeCliSitzungen(fremd,[sitzung]),0);
   assert.equal(await meldeCliSitzungen(host,[{...sitzung,pid:4322}]),0);
+  await db.query("CREATE TABLE projects(name text,hostname text,path text,enabled boolean)");
+  await db.query("INSERT INTO projects VALUES ('p',$1,'/test/cli',true)",[host.host]);
   assert.equal(await bindeCliSitzung(fremd,'a',lauf,sitzung.sitzungs_id,bindBeleg),false);
   assert.equal(await bindeCliSitzung({...host,host:'fremder-host'},'a',lauf,sitzung.sitzungs_id,bindBeleg),false);
   assert.equal(await bindeCliSitzung(host,'a',lauf,sitzung.sitzungs_id,'0'.repeat(64)),false);
   assert.equal(await bindeCliSitzung(host,'a',lauf,sitzung.sitzungs_id,bindBeleg),true);
   assert.equal(await bindeCliSitzung(host,'a',lauf,sitzung.sitzungs_id,bindBeleg),true);
+  assert.equal(await bindeCliSitzungBeiAnmeldung(fremd.accountId,'p','a',lauf,sitzung.sitzungs_id,bindBeleg),false);
+  assert.equal(await bindeCliSitzungBeiAnmeldung(accountId,'p-fremd','a',lauf,sitzung.sitzungs_id,bindBeleg),false);
+  assert.equal(await bindeCliSitzungBeiAnmeldung(accountId,'p','a',lauf,sitzung.sitzungs_id,'0'.repeat(64)),false);
+  assert.equal(await bindeCliSitzungBeiAnmeldung(accountId,'p','a',lauf,sitzung.sitzungs_id,bindBeleg),true);
   const [gebunden] = await leseGebundeneCliSitzungen('a');
   const { bind_hash, ...generation } = sitzung;
   assert.deepEqual(gebunden,{...generation,identity_id:'a',host:host.host,aktiv:true});

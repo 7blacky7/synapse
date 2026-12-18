@@ -1180,7 +1180,7 @@ export type { AusweisModell, ModellwechselEingabe } from './services/plattform-a
 export { fuehreStartOrtZustellungenAus, letzterStartOrtZustellStand, leseStartOrtZustellWerte } from './services/agent-startort-zustellung.js';
 export type { StartOrtZustellStand, StartOrtZustellAgent } from './services/agent-startort-zustellung.js';
 export { fuehreIdentitaetsZustellungAus, leseVersandZustellungen } from './services/hauptagent-zustellung.js';
-export { bindeCliSitzung, meldeCliSitzungen, type BezeugteCliSitzung } from './services/cli-sitzungsregister.js';
+export { bindeCliSitzung, bindeCliSitzungBeiAnmeldung, meldeCliSitzungen, type BezeugteCliSitzung } from './services/cli-sitzungsregister.js';
 export { AGENT_START_PROPERTIES, fuehreAgentenStartAus, istAgentStartAktion } from './services/agent-start.js';
 export { leseDesktopKontext, setzeDesktopKontext, leseDesktopCliAngebote, entscheideDesktopCliAngebot, DESKTOP_ENTSCHEIDUNGEN } from './services/desktop-start-vorbereitung.js';
 export type { VersandZustellstatus } from './services/hauptagent-zustellung.js';

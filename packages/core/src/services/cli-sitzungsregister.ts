@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { setTimeout as warte } from 'node:timers/promises';
 import { getPool } from '../db/client.js';
 
 export interface CliSitzung {
@@ -34,13 +35,38 @@ export async function meldeCliSitzungen(principal: CliHostPrincipal, sitzungen: 
 /** Verbraucht den Beleg für genau einen Lauf. Eine identische Wiederholung ist nach Antwortverlust möglich. */
 export async function bindeCliSitzung(principal: CliHostPrincipal, identityId: string, laufId: string,
   sitzungsId: string, bindBeleg: string): Promise<boolean> {
+  return fuehreCliBindungAus(principal.accountId, principal.host, null, identityId, laufId,
+    sitzungsId, createHash('sha256').update(bindBeleg).digest('hex'));
+}
+
+/** HTTP kennt keinen lokalen Host. Nur die bezeugte Prozessgeneration liefert ihn. */
+export async function bindeCliSitzungBeiAnmeldung(konto: string | null, projekt: string, identityId: string,
+  laufId: string, sitzungsId: string, bindBeleg: string): Promise<boolean> {
   const hash = createHash('sha256').update(bindBeleg).digest('hex');
+  // Das periodische Daemon-Snapshot kann bei einem neuen Wrapper noch unterwegs sein.
+  for (const pause of [0,250,750,2000,3000,5000]) {
+    if (pause) await warte(pause);
+    const { rows:[stand] } = await getPool().query<{gemeldet:boolean; aktiv:boolean}>(
+      `SELECT EXISTS (SELECT 1 FROM cli_sitzungen WHERE sitzungs_id=$1) AS gemeldet,
+        EXISTS (SELECT 1 FROM agent_identitaet_laeufe WHERE id=$2 AND identity_id=$3 AND status='aktiv') AS aktiv`,
+      [sitzungsId, laufId, identityId]);
+    if (!stand.aktiv) return false;
+    if (stand.gemeldet) return fuehreCliBindungAus(konto, null, projekt, identityId, laufId, sitzungsId, hash);
+  }
+  return false;
+}
+
+async function fuehreCliBindungAus(konto: string | null, host: string | null, projekt: string | null,
+  identityId: string, laufId: string, sitzungsId: string, hash: string): Promise<boolean> {
   try {
     const r = await getPool().query(
       `WITH bindung AS (
          UPDATE cli_sitzungen s SET lauf_id=l.id
          FROM agent_identitaet_laeufe l JOIN agent_identitaeten i ON i.id=l.identity_id
-         WHERE s.sitzungs_id=$1 AND s.account_id=$2 AND s.host=$3 AND s.bind_hash=$4
+         WHERE s.sitzungs_id=$1 AND ($2::uuid IS NULL OR s.account_id=$2) AND ($3::text IS NULL OR s.host=$3)
+           AND s.bind_hash=$4
+           AND ($7::text IS NULL OR EXISTS (SELECT 1 FROM projects p
+             WHERE p.name=$7 AND p.hostname=s.host AND p.enabled AND p.path NOT LIKE '/virtual/%'))
            AND s.gueltig_bis>NOW() AND (s.lauf_id IS NULL OR s.lauf_id=l.id)
            AND i.id=$5 AND i.account_id=s.account_id AND i.status='aktiv'
            AND l.id=$6 AND l.status='aktiv'
@@ -57,7 +83,7 @@ export async function bindeCliSitzung(principal: CliHostPrincipal, identityId: s
          ON CONFLICT (identity_id,weg) DO NOTHING
        )
        SELECT id FROM bindung`,
-      [sitzungsId, principal.accountId, principal.host, hash, identityId, laufId]);
+      [sitzungsId, konto, host, hash, identityId, laufId, projekt]);
     return r.rowCount === 1;
   } catch (error) {
     // Zweite Sitzung konkurriert um die exklusive Laufbindung.
