@@ -116,6 +116,7 @@ export type {ReverseFortschrittStand} from './services/reverse-fortschritt.js';
  * @packageDocumentation
  */
 
+export { CHAT_NACHRICHTENFOLGE_PROPERTIES, sendeChatNachrichtenfolge } from './services/chat-nachrichtenfolge.js';
 export { ChatEmpfaengerFehler, lesbarerStartKoordinator } from './services/kommunikation-agent.js';
 export { fuehreSpecialistIdentitaetsAktion } from './services/specialist-identitaet.js';
 export { DESKTOP_DEBUG_PROPERTIES, fuehreDesktopDebugAus, fuehreDesktopSpecialistAktion } from './services/desktop-specialist-steuerung.js';

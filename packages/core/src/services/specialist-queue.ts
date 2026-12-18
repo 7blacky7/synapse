@@ -221,6 +221,36 @@ export type SpecialistZielRuntime = typeof SPECIALIST_ZIEL_RUNTIMES[number];
 const dauerhaftWartendeDesktopInstallation = `(action='desktop_cli_installieren'
   AND args->>'desktop_angebot_bis_abschluss' IS NOT DISTINCT FROM 'true')`;
 
+const chatFolgeAuftrag = `(action='zustellen' AND args->>'cc_send_chat_folge' IS NOT DISTINCT FROM 'true')`;
+const chatFolgeWartezeit = "interval '15 minutes'";
+
+function bucheChatFolgeAbschluss(auftraege: string) {
+  return `UPDATE agent_zustellungen z
+    SET status=CASE WHEN b.bestaetigt THEN 'zugestellt' ELSE 'fehler' END,
+      zugestellt_am=CASE WHEN b.bestaetigt THEN j.completed_at ELSE NULL END,
+      letzter_grund=CASE
+        WHEN b.bestaetigt THEN 'cc_send'
+        WHEN j.status='rejected' THEN 'folge_nicht_geclaimt'
+        WHEN j.result->>'error' ~ '^[a-z0-9_]{1,80}$' THEN j.result->>'error'
+        ELSE 'folge_unbestaetigt'
+      END
+    FROM ${auftraege} j
+    CROSS JOIN LATERAL (
+      SELECT CASE
+        WHEN j.result->>'weg'='cc_send' AND j.result->>'gesendet' ~ '^[0-5]$'
+          AND (j.result->>'zustell_beleg'='pty' OR (j.status='failed' AND j.result @> '{"success":false}'))
+        THEN (j.result->>'gesendet')::int ELSE 0
+      END AS anzahl
+    ) q
+    CROSS JOIN LATERAL (
+      SELECT p.position <= q.anzahl AS bestaetigt,p.position
+      FROM generate_series(1,5) AS p(position)
+    ) b(bestaetigt, position)
+    WHERE j.action='zustellen' AND j.args->>'cc_send_chat_folge'='true'
+      AND z.identity_id=j.target_identity_id AND z.weg='chat' AND z.job_id=j.id::text
+      AND z.status='pending' AND z.zustellung->>'folgen_index'=b.position::text`;
+}
+
 function keineAndereDesktopInstallation(hostSql: string) {
   return `(j.action<>'desktop_cli_installieren' OR NOT EXISTS (
     SELECT 1 FROM specialist_jobs in_arbeit WHERE in_arbeit.action='desktop_cli_installieren'
@@ -255,7 +285,34 @@ export async function claimDesktopKontoJob(accountId:string, host:string, daemon
                  AND (start.result->'desktop_sitzung' IS NULL OR (start.result->'desktop_sitzung') @> (j.args->'desktop_sitzung'))
                ))
            ))
-           AND (j.created_at>NOW()-interval '30 seconds' OR ${dauerhaftWartendeDesktopInstallation})
+           AND (NOT (j.args ? 'cc_send_folge') OR (j.action='zustellen' AND EXISTS (
+             SELECT 1 FROM cli_sitzungen s JOIN agent_identitaet_laeufe l ON l.id=s.lauf_id AND l.status='aktiv'
+             JOIN agent_identitaeten i ON i.id=l.identity_id AND i.status='aktiv' AND i.account_id=s.account_id
+             WHERE i.id=j.target_identity_id AND i.project=j.project AND s.account_id=$1 AND s.host=$2
+               AND s.gueltig_bis>NOW() AND s.lauf_id::text=j.args->>'cc_send_lauf_id'
+               AND s.sitzungs_id=j.args->'cc_send_sitzung'->>'sitzungs_id'
+               AND s.pid::text=j.args->'cc_send_sitzung'->>'pid' AND s.boot::text=j.args->'cc_send_sitzung'->>'boot'
+               AND s.prozess_start=j.args->'cc_send_sitzung'->>'prozess_start'
+           ) OR (j.action='zustellen' AND j.args->>'cc_send_chat_folge'='true'
+             AND NOT (j.args ? 'cc_send_sitzung') AND EXISTS (
+               SELECT 1 FROM agent_identitaeten i
+               JOIN agent_identitaet_laeufe l ON l.identity_id=i.id AND l.status='aktiv'
+               WHERE i.id=j.target_identity_id AND i.project=j.project AND i.account_id=$1 AND i.status='aktiv'
+                 AND l.id=j.args->>'cc_send_lauf_id' AND l.id=i.startrezept->'cc_send'->>'lauf_id'
+                 AND i.startrezept->'cc_send'->>'host'=$2
+                 AND i.startrezept->'cc_send'->'pid'=j.args->'cc_send_pid'
+                 AND i.startrezept->'cc_send'->>'am'=j.args->>'cc_send_registriert_am'
+             ))))
+           AND (j.created_at>NOW()-interval '30 seconds' OR ${dauerhaftWartendeDesktopInstallation}
+             OR (j.args->>'cc_send_chat_folge'='true' AND j.created_at>NOW()-${chatFolgeWartezeit}))
+           AND (j.args->>'cc_send_chat_folge' IS DISTINCT FROM 'true' OR NOT EXISTS (
+             SELECT 1 FROM specialist_jobs vorgaenger
+             WHERE vorgaenger.target_identity_id=j.target_identity_id AND vorgaenger.action='zustellen'
+               AND vorgaenger.args->>'cc_send_chat_folge'='true'
+               AND (vorgaenger.status='running' OR (vorgaenger.status='pending'
+                 AND vorgaenger.created_at>NOW()-${chatFolgeWartezeit}
+                 AND (vorgaenger.created_at,vorgaenger.id)<(j.created_at,j.id)))
+           ))
            AND (j.action<>'desktop_debug' OR j.created_at>NOW()-interval '20 seconds')
            AND ${keineAndereDesktopInstallation('$2')}
          ORDER BY j.created_at, j.id LIMIT 1 FOR UPDATE OF j SKIP LOCKED
@@ -425,7 +482,9 @@ export async function completeSpecialistJob(
        WHERE id=$1 AND status='running' AND ($6::text IS NULL OR claimed_by=$6)
          AND ((desktop_konto_id IS NULL AND desktop_claim_token IS NULL) OR desktop_claim_token=$7)
          AND (action<>'desktop_debug' OR $6::text IS NOT NULL)
-       RETURNING project,action,args,target_identity_id,created_at
+       RETURNING id,project,action,args,target_identity_id,created_at,status,result,completed_at
+     ), chat_folge AS (
+       ${bucheChatFolgeAbschluss('job')}
      ), wahl AS (
        UPDATE desktop_cli_angebote a SET verbraucht_am=NOW(), entscheidung='lokal'
        FROM job
@@ -539,15 +598,20 @@ export async function waitForSpecialistJob(
 export async function expirePendingSpecialistJobs(maxAgeSec: number = 30): Promise<number> {
   const pool = getPool();
   const res = await pool.query<{ id: string }>(
-    `UPDATE specialist_jobs
-     SET status = 'rejected',
-         error = 'expired',
-         message = 'Job verworfen — Projekt war laenger als ' || $1::text || 's nicht aktiv. Aktiviere im Tray und sende erneut.',
-         completed_at = NOW(),
-         updated_at = NOW()
-     WHERE status = 'pending' AND NOT ${dauerhaftWartendeDesktopInstallation}
-       AND created_at < NOW() - ($1::integer * interval '1 second')
-     RETURNING id`,
+    `WITH verfallen AS (
+       UPDATE specialist_jobs
+       SET status='rejected',error='expired',
+         message=CASE WHEN ${chatFolgeAuftrag}
+           THEN 'Nachrichtenfolge wurde nicht rechtzeitig abgeholt.'
+           ELSE 'Job verworfen — Projekt war laenger als ' || $1::text || 's nicht aktiv. Aktiviere im Tray und sende erneut.' END,
+         completed_at=NOW(),updated_at=NOW()
+       WHERE status='pending' AND NOT ${dauerhaftWartendeDesktopInstallation}
+         AND created_at < NOW() - (CASE WHEN ${chatFolgeAuftrag}
+           THEN ${chatFolgeWartezeit} ELSE $1::integer * interval '1 second' END)
+       RETURNING id,action,args,target_identity_id,status,result,completed_at
+     ), chat_folge AS (
+       ${bucheChatFolgeAbschluss('verfallen')}
+     ) SELECT id FROM verfallen`,
     [maxAgeSec],
   );
   for (const row of res.rows) {
@@ -578,7 +642,10 @@ export async function findeVerwaisteSpezialistenJobs(): Promise<number> {
        UPDATE specialist_jobs j SET status='failed', error='daemon_nicht_mehr_aktiv',
          message='Der claimende Daemon meldet sich nicht mehr; die letzte Ausführung ist unbestätigt.',
          completed_at=NOW(), updated_at=NOW()
-       FROM verwaist v WHERE j.id=v.id AND j.status='running' RETURNING j.id
+       FROM verwaist v WHERE j.id=v.id AND j.status='running'
+       RETURNING j.id,j.action,j.args,j.target_identity_id,j.status,j.result,j.completed_at
+     ), chat_folge AS (
+       ${bucheChatFolgeAbschluss('fehlgeschlagen')}
      )
      SELECT pg_notify('specialist_job_done_' || replace(id::text,'-','_'),'failed') FROM fehlgeschlagen`,
   );
@@ -602,16 +669,17 @@ export async function pruefeVerwaisteSpezialistenJobs(): Promise<void> {
 export async function gibVerwaisteZustellJobsFrei(identityId: string, host: string, daemonId: string): Promise<string[]> {
   const pool = getPool();
   const res = await pool.query<{ id: string }>(
-    `UPDATE specialist_jobs
-     SET status = 'failed',
-         error = 'daemon_neugestartet',
-         message = 'Zustell-Job eines abgeloesten Daemons freigegeben (P22-T144)',
-         completed_at = NOW(),
-         updated_at = NOW()
-     WHERE action = 'zustellen' AND status = 'running'
-       AND args->>'identity_id' = $1 AND args->>'target_hostname' = $2
-       AND claimed_by IS DISTINCT FROM $3
-     RETURNING id`,
+    `WITH fehlgeschlagen AS (
+       UPDATE specialist_jobs
+       SET status='failed',error='daemon_neugestartet',
+         message='Zustell-Job eines abgeloesten Daemons freigegeben (P22-T144)',
+         completed_at=NOW(),updated_at=NOW()
+       WHERE action='zustellen' AND status='running'
+         AND args->>'identity_id'=$1 AND args->>'target_hostname'=$2 AND claimed_by IS DISTINCT FROM $3
+       RETURNING id,action,args,target_identity_id,status,result,completed_at
+     ), chat_folge AS (
+       ${bucheChatFolgeAbschluss('fehlgeschlagen')}
+     ) SELECT id FROM fehlgeschlagen`,
     [identityId, host, daemonId],
   );
   for (const row of res.rows) {

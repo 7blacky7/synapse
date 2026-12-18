@@ -149,11 +149,15 @@ export interface VersandZustellstatus {
   zugestellt: boolean;
   weg: 'cc_send' | 'mod' | 'inbox';
   grund: string | null;
+  folge_id?: string;
+  position?: number;
+  bestaetigt_am?: string;
 }
 
 interface VersandZeile {
   agent_id: string; inhalt: string; status: string | null; letzter_grund: string | null;
   identity_id: string | null; cc_send: boolean; job_ergebnis: Record<string, unknown> | null; job_fehler: string | null;
+  folge_id: string | null; folgen_index: number | null; zugestellt_am: Date | null;
 }
 
 const UNBESTAETIGT = new Set(['uebergeben_wartet','daemon_neugestartet','daemon_nicht_mehr_aktiv']);
@@ -162,6 +166,12 @@ const KURZE_GRUENDE = new Set(['socket_fehlt','cc_send_fehlgeschlagen','nicht_ve
   'pc_daemon_ohne_wrapper','im_verlauf_belegt','sitzung_unbestaetigt','native_sitzung_fehlt','fehler']);
 
 function versandStatus(z: VersandZeile, daemonAktiv?: boolean): VersandZustellstatus {
+  if (z.folge_id && z.folgen_index !== null) {
+    const zugestellt = z.status === 'zugestellt';
+    return { empfaenger: z.agent_id, zugestellt, weg: 'cc_send', grund: zugestellt ? null : z.letzter_grund ?? 'folge_ausstehend',
+      folge_id: z.folge_id, position: z.folgen_index,
+      ...(zugestellt && z.zugestellt_am ? { bestaetigt_am: z.zugestellt_am.toISOString() } : {}) };
+  }
   const job = werkzeugErgebnis(z.job_ergebnis) ?? {};
   const code = z.letzter_grund?.split(/[ :(]/, 1)[0] || z.job_fehler || null;
   const wartet = (z.status === null || z.status === 'pending') && job.zugestellt !== true;
@@ -200,6 +210,8 @@ export async function leseVersandZustellungen(
   try {
     const r = await getPool().query<VersandZeile>(
       `SELECT q.agent_id,q.identity_id,q.inhalt,z.status,z.letzter_grund,j.result AS job_ergebnis,j.error AS job_fehler,
+         CASE WHEN z.zustellung ? 'folgen_index' THEN z.job_id END AS folge_id,
+         (z.zustellung->>'folgen_index')::int AS folgen_index,z.zugestellt_am,
          COALESCE((q.startrezept->'cc_send'->>'am')::timestamptz > NOW() - interval '24 hours',false) AS cc_send
        FROM (${quelle}) q
        LEFT JOIN agent_zustellungen z ON z.identity_id=q.identity_id AND z.weg=$4 AND z.message_id=q.id
@@ -211,7 +223,7 @@ export async function leseVersandZustellungen(
     const empfaenger: VersandZeile[] = r.rows.filter((z: VersandZeile) => weg === 'chat' ||
       new RegExp(erwaehnungsMuster(z.agent_id).replaceAll('[:alnum:]', '\\p{L}\\p{N}'), 'iu').test(z.inhalt));
     const offeneIdentitaeten = empfaenger.flatMap(z =>
-      z.identity_id && (z.status === null || z.status === 'pending') ? [z.identity_id] : []);
+      z.identity_id && !z.folge_id && (z.status === null || z.status === 'pending') ? [z.identity_id] : []);
     const native = offeneIdentitaeten.length ? await leseGebundeneCliSitzungen(offeneIdentitaeten) : [];
     const daemonAktiv = new Map(native.map(z => [z.identity_id, z.aktiv]));
     return empfaenger.map(z => versandStatus(z, z.identity_id ? daemonAktiv.get(z.identity_id) : undefined));

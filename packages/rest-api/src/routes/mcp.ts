@@ -35,7 +35,7 @@ import { leseW1bSchalter } from '@synapse/core';
 import { initialisiereW1bAnmeldungHinweise, herkunftsortAusKopf, initialisiereZwangsPinHinweise } from '@synapse/core';
 import { bearbeiterAusAufruf } from './task-bearbeiter.js';
 // P22-T13 Paket C: gemeinsame Agentenprojektion (K16.4 Schritt 6) nach dem vollstaendigen Audit.
-import { ChatEmpfaengerFehler, projiziereToolAntwort } from '@synapse/core';
+import { ChatEmpfaengerFehler, CHAT_NACHRICHTENFOLGE_PROPERTIES, projiziereToolAntwort, sendeChatNachrichtenfolge } from '@synapse/core';
 import {
   // Code-Suche
   searchCode,
@@ -730,7 +730,8 @@ export const MCP_TOOLS = [
           description: 'Liste der Agenten (fuer register_batch)',
         },
         sender_id: { type: 'string', description: 'Absender Agent-ID' },
-        content: { type: 'string', description: 'Nachrichteninhalt' },
+        content: { type: 'string', description: 'Inhalt einer einzelnen Nachricht' },
+        ...CHAT_NACHRICHTENFOLGE_PROPERTIES,
         recipient_id: {
           oneOf: [
             { type: 'string' },
@@ -3725,6 +3726,8 @@ async function handleToolCallKern(
           const sendProject = reqStr(args, 'project');
           const senderId = resolveAgentId(str(args, 'sender_id'));
           if (!senderId) throw new Error('Parameter "sender_id" ist erforderlich (oder SYNAPSE_AGENT_NAME setzen)');
+          const folge = await sendeChatNachrichtenfolge(sendProject, senderId, args);
+          if (folge) return { ...folge, action: 'send' };
           const content = reqStr(args, 'content');
           const recipientIds = strArray(args, 'recipient_id');
           const sendeMitStatus = async (empfaenger?: string) => {

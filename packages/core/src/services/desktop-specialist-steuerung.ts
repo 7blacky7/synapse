@@ -96,7 +96,7 @@ const DEBUG_ZEILEN_MAX = 200;
 const DEBUG_ZEILEN_STANDARD = 40;
 
 export const DESKTOP_DEBUG_PROPERTIES = {
-  desktop_debug_aktion: { type: 'string', enum: ['snapshot', 'taste'], description: 'Native Desktop-Sitzung: sichtbare Zeilen lesen oder eine erlaubte Taste senden. Nur User und Koordinator.' },
+  desktop_debug_aktion: { type: 'string', enum: ['snapshot', 'taste'], description: 'Desktop-Sitzung lesen oder eine erlaubte Taste senden. Nur User und Koordinator.' },
   desktop_taste: { type: 'string', enum: DEBUG_TASTEN, description: 'Einzeltaste für desktop_debug/taste. clear sendet den CLI-Befehl /clear.' },
   desktop_zeilen: { type: 'integer', minimum: DEBUG_ZEILEN_MIN, maximum: DEBUG_ZEILEN_MAX,
     description: `Nur für desktop_debug/snapshot. Ganze Zahl von ${DEBUG_ZEILEN_MIN} bis ${DEBUG_ZEILEN_MAX}, Standard ${DEBUG_ZEILEN_STANDARD}.` },

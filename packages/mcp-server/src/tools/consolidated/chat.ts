@@ -26,7 +26,8 @@ import {
   postToInboxTool,
   checkInboxTool,
 } from '../index.js';
-import { resolveAgentId, getProjectRecordById, aktuelleAgentIdentityId, leseVersandZustellungen } from '@synapse/core';
+import { resolveAgentId, getProjectRecordById, aktuelleAgentIdentityId, leseVersandZustellungen,
+  CHAT_NACHRICHTENFOLGE_PROPERTIES, sendeChatNachrichtenfolge } from '@synapse/core';
 
 export const chatTool: ConsolidatedTool = {
   definition: {
@@ -71,7 +72,8 @@ export const chatTool: ConsolidatedTool = {
 
         // ===== send =====
         sender_id: { type: 'string', description: 'Absender Agent-ID' },
-        content: { type: 'string', description: 'Nachrichteninhalt' },
+        content: { type: 'string', description: 'Inhalt einer einzelnen Nachricht' },
+        ...CHAT_NACHRICHTENFOLGE_PROPERTIES,
         recipient_id: {
           oneOf: [
             { type: 'string' },
@@ -153,6 +155,8 @@ export const chatTool: ConsolidatedTool = {
           const sendProject = reqStr(args, 'project');
           const sendSenderId = resolveAgentId(str(args, 'sender_id'));
           if (!sendSenderId) throw new Error('Parameter "sender_id" ist erforderlich (oder SYNAPSE_AGENT_NAME setzen)');
+          const folge = await sendeChatNachrichtenfolge(sendProject, sendSenderId, args);
+          if (folge) return { ...folge, action: 'send' };
           const sendContent = reqStr(args, 'content');
 
           // Array-Support: Gleiche Nachricht an mehrere Empfaenger
