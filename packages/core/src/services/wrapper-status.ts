@@ -403,7 +403,7 @@ export async function steuereHeartbeat(
 
   return {
     project,
-    geaendert: aendert,
+    geaendert: aendert && zeilen.length > 0,
     agenten: zeilen.map(z => ({
       ...(z.identityId ? { identityId: z.identityId } : {}),
       name: z.agentName,

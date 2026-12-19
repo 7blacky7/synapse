@@ -48,6 +48,7 @@
  *
  * ENV (alle optional; Budget/Stufen/Tagesgrenze siehe context7-kontingent.ts):
  *   SYNAPSE_CONTEXT7_AUTO=0              schaltet die Automatik ab (Default: an)
+ *   SYNAPSE_CONTEXT7_MANIFEST_SYNC=1    zieht einen Lauf bei Manifest-Sync und Versionswechsel vor (Default: aus)
  *   SYNAPSE_CONTEXT7_INTERVALL_MIN=10    Abstand der Laeufe in Minuten
  *   SYNAPSE_CONTEXT7_MAX_JE_TICK=2       Bibliotheken je Lauf
  *   SYNAPSE_CONTEXT7_PAUSE_MS=5000       Pause zwischen zwei Context7-Aufrufen
@@ -66,7 +67,8 @@
  *   - ../db/client.js, ./context7.js, ./context7-kontingent.js, ./tech-detection.js, ./tech-docs.js (intern)
  */
 
-import { getPool, imHintergrund } from '../db/client.js';
+import { registriereInternQuelle } from './intern-einblick.js';
+import { getPool, imHintergrund, verbindeListenClient } from '../db/client.js';
 import { schalterHaeltAn } from './intern-schalter.js';
 import { getContext7Client, Context7Fehler, type Context7Bibliothek, type Context7Doc } from './context7.js';
 import { context7Kontingent, type Context7Aufrufart } from './context7-kontingent.js';
@@ -79,6 +81,7 @@ import { speichereContext7Chunks, setzeContext7AbfrageBeobachter } from './tech-
 
 interface Konfig {
   aktiv: boolean;
+  manifestSync: boolean;
   intervallMs: number;
   maxJeTick: number;
   pauseMs: number;
@@ -98,6 +101,7 @@ function envZahl(name: string, ersatz: number): number {
 function konfig(): Konfig {
   return {
     aktiv: process.env.SYNAPSE_CONTEXT7_AUTO !== '0',
+    manifestSync: envZahl('SYNAPSE_CONTEXT7_MANIFEST_SYNC', 0) === 1,
     intervallMs: envZahl('SYNAPSE_CONTEXT7_INTERVALL_MIN', 10) * 60_000,
     maxJeTick: Math.max(1, Math.floor(envZahl('SYNAPSE_CONTEXT7_MAX_JE_TICK', 2))),
     pauseMs: envZahl('SYNAPSE_CONTEXT7_PAUSE_MS', 5_000),
@@ -145,17 +149,84 @@ let ruheGemeldet: string | null = null;
 /** Fingerabdruck je Projekt — nur bei Aenderung laeuft die Erkennung. Leer nach Neustart = einmal alles. */
 const fingerabdruecke = new Map<string, string>();
 /** Eintrag der Warteschlange; prio entscheidet die Reihenfolge (hoeher zuerst). */
-interface Vormerkung { name: string; prio: number }
+const projektVersionen = new Map<string, Map<string, string>>();
+interface Vormerkung { name: string; prio: number; versionGeaendert?: boolean }
 /** Bibliotheken, die abgerufen bzw. geprueft werden sollen (Schluessel = framework klein). */
 const warteschlange = new Map<string, Vormerkung>();
+
+let manifestListenAktiv = false;
+let manifestClient: Awaited<ReturnType<typeof verbindeListenClient>> | null = null;
+let manifestVerbindet = false;
+let manifestFaelligAb = 0;
+const beobachteteDateien = new Set(ERKENNUNGS_DATEINAMEN);
+const messung = { sync_ereignisse: 0, vorgezogene_laeufe: 0, versionschecks: 0,
+  letzter_sync: null as string | null, listen_fehler: null as string | null, lauf_fehler: null as string | null };
+
+async function lauscheAufManifeste(): Promise<void> {
+  if (!manifestListenAktiv || manifestClient || manifestVerbindet) return;
+  manifestVerbindet = true;
+  try {
+    const client = await verbindeListenClient();
+    const beendet = (fehler?: Error): void => {
+      if (manifestClient === client) manifestClient = null;
+      if (fehler) {
+        messung.listen_fehler = fehler.message;
+        void client.end().catch(() => {});
+      }
+    };
+    client.on('error', beendet);
+    client.on('end', () => beendet());
+    client.on('notification', ({ channel, payload }: { channel: string; payload?: string }) => {
+      if (channel !== 'synapse_code_file_change' || !payload) return;
+      let pfad: unknown;
+      try { pfad = JSON.parse(payload).file_path; } catch { return; }
+      if (typeof pfad !== 'string') return;
+      const teile = pfad.split(/[/\\]/);
+      if (teile.includes('node_modules') || !beobachteteDateien.has(teile.at(-1) ?? '')) return;
+      messung.sync_ereignisse++;
+      messung.letzter_sync = new Date().toISOString();
+      if (!manifestFaelligAb) manifestFaelligAb = Date.now() + 15_000;
+    });
+    if (!manifestListenAktiv) {
+      await client.end();
+      return;
+    }
+    manifestClient = client;
+    await client.query('LISTEN synapse_code_file_change');
+    if (manifestClient !== client) return;
+    messung.listen_fehler = null;
+    // Fingerabdrücke holen auch Änderungen nach, die während einer Unterbrechung eingingen.
+    if (!manifestFaelligAb) manifestFaelligAb = Date.now();
+  } catch (error) {
+    messung.listen_fehler = (error as Error).message;
+    const client = manifestClient;
+    manifestClient = null;
+    if (client) await client.end().catch(() => {});
+  } finally {
+    manifestVerbindet = false;
+  }
+}
+
 
 /**
  * Initialisiert die Automatik (einmal, aus dem Parser-Worker der API). Registriert den
  * Beobachter fuer Context7-Abfragen aus der Suche und loggt Einstellungen + Kontingent. Der
  * eigentliche Lauf kommt ueber context7AutomatikTick().
  */
-export function initContext7Automatik(): void {
+export function initContext7Automatik(): () => void {
   const k = konfig();
+  manifestListenAktiv = k.aktiv && k.manifestSync;
+  registriereInternQuelle('context7_automatik', () => ({
+    aktiv: konfig().aktiv,
+    manifest_sync: konfig().manifestSync,
+    listener: manifestClient !== null,
+    laeuft,
+    ruhegrund: ruheGemeldet,
+    warteschlange: warteschlange.size,
+    versionschecks_offen: [...warteschlange.values()].filter((eintrag) => eintrag.versionGeaendert).length,
+    letzter_lauf: letzterLauf ? new Date(letzterLauf).toISOString() : null,
+    ...messung,
+  }));
   setzeContext7AbfrageBeobachter((framework, query) => merkeContext7Abfrage(framework, query));
   console.error(
     k.aktiv
@@ -167,6 +238,12 @@ export function initContext7Automatik(): void {
       `[context7-kontingent] Monat ab ${s.monat}: ${s.verbraucht}/${s.budget} Aufrufe (Rest ${s.rest_prozent} %), Stufe ${s.stufe}, heute ${s.heute}/${s.tagesgrenze}${s.pause_bis && s.pause_bis.getTime() > Date.now() ? `, PAUSE bis ${s.pause_bis.toISOString()}` : ''}`,
     ))
     .catch((err: unknown) => console.error(`[context7-kontingent] Stand nicht lesbar: ${(err as Error).message}`));
+  return () => {
+    manifestListenAktiv = false;
+    const client = manifestClient;
+    manifestClient = null;
+    if (client) void client.end().catch(() => {});
+  };
 }
 
 /**
@@ -185,15 +262,25 @@ export function stosseContext7An(project?: string): void {
  */
 export async function context7AutomatikTick(): Promise<void> {
   const k = konfig();
-  if (!k.aktiv || laeuft || Date.now() - letzterLauf < k.intervallMs) return;
-  // P14-T2: Schalter context7 (intern-Tool) statt context7_automatik_stand.pause_bis von Hand
-  if (await schalterHaeltAn('context7', 'context7-automatik')) return;
+  if (!k.aktiv || laeuft) return;
+  if (k.manifestSync) void lauscheAufManifeste();
+  const jetzt = Date.now();
+  const regulaerFaellig = jetzt - letzterLauf >= k.intervallMs;
+  const manifestFaellig = k.manifestSync && manifestFaelligAb > 0 && manifestFaelligAb <= jetzt;
+  if (!manifestFaellig && !regulaerFaellig) return;
   laeuft = true;
-  letzterLauf = Date.now();
   try {
+    if (await schalterHaeltAn('context7', 'context7-automatik')) return;
+    letzterLauf = Date.now();
+    if (manifestFaellig) {
+      manifestFaelligAb = 0;
+      if (!regulaerFaellig) messung.vorgezogene_laeufe++;
+    }
     await imHintergrund(() => lauf(k)); // P5-T15: nie die Verbindungen der Tool-Anfragen
+    messung.lauf_fehler = null;
   } catch (err) {
-    console.error(`[context7-auto] Lauf fehlgeschlagen: ${(err as Error).message}`);
+    messung.lauf_fehler = (err as Error).message;
+    console.error(`[context7-auto] Lauf fehlgeschlagen: ${messung.lauf_fehler}`);
   } finally {
     laeuft = false;
   }
@@ -210,7 +297,8 @@ export async function erkenneTechnologienAusPg(project: string): Promise<Detecte
        FROM code_files
       WHERE project = $1 AND deleted_at IS NULL AND NOT ignored
         AND file_name = ANY($2::text[])
-        AND file_path NOT LIKE '%node_modules/%'`,
+        AND file_path NOT LIKE '%node_modules/%'
+      ORDER BY file_path`,
     [project, ERKENNUNGS_DATEINAMEN],
   );
   const importe = await pool.query<{ modul: string; endung: string | null }>(
@@ -220,10 +308,21 @@ export async function erkenneTechnologienAusPg(project: string): Promise<Detecte
       LIMIT 20000`,
     [project],
   );
-  return detectTechnologiesAusInhalten(
+  const technologien = detectTechnologiesAusInhalten(
     manifeste.rows.map((r) => ({ pfad: r.file_path, inhalt: r.content ?? '' })),
     importe.rows.map((r) => ({ modul: r.modul, endung: r.endung ?? '' })),
   );
+  if (!technologien.some((t) => t.type === 'language' && t.name === 'rust')) {
+    const rust = await pool.query<{ file_path: string }>(
+      `SELECT file_path FROM code_files WHERE project=$1 AND deleted_at IS NULL AND NOT ignored
+          AND file_name LIKE '%.rs' LIMIT 1`,
+      [project],
+    );
+    if (rust.rows[0]) {
+      technologien.push({ name: 'rust', type: 'language', confidence: 'high', source: rust.rows[0].file_path });
+    }
+  }
+  return technologien;
 }
 
 /**
@@ -282,18 +381,19 @@ async function lauf(k: Konfig): Promise<void> {
   }
   ruheGemeldet = null;
 
-  await sammleNeueBibliotheken();
+  await sammleNeueBibliotheken(k.manifestSync);
   if (kont.stufe === 'voll') await sammleFaelligeChecks(k);
   if (warteschlange.size === 0) return;
 
   const reihenfolge = [...warteschlange].sort((a, b) => b[1].prio - a[1].prio);
   let bearbeitet = 0;
-  for (const [schluessel, { name }] of reihenfolge) {
+  for (const [schluessel, { name, versionGeaendert }] of reihenfolge) {
     if (bearbeitet >= k.maxJeTick) break;
+    if (versionGeaendert && kont.stufe !== 'voll') continue;
     if (bearbeitet > 0) await sleep(k.pauseMs);
     let abbruch: Abbruch | null = null;
     try {
-      abbruch = await bearbeite(k, schluessel, name);
+      abbruch = await bearbeite(k, schluessel, name, k.manifestSync && versionGeaendert === true);
     } catch (err) {
       // Darf nicht vorkommen (bearbeite faengt selbst) — Bibliothek trotzdem nicht endlos wiederholen
       console.error(`[context7-auto] ${name}: ${(err as Error).message}`);
@@ -330,7 +430,7 @@ async function uebernimmBestand(k: Konfig): Promise<void> {
  * Erkennung je Projekt, aber nur wo sich der Fingerabdruck (Manifeste + Zahl der Importe)
  * geaendert hat. Fehlende Bibliotheken -> Warteschlange (mit Prioritaet).
  */
-async function sammleNeueBibliotheken(): Promise<void> {
+async function sammleNeueBibliotheken(manifestSync: boolean): Promise<void> {
   const pool = getPool();
   const projekte = (await pool.query<{ name: string }>(
     `SELECT name FROM projects GROUP BY name HAVING bool_or(enabled)`,
@@ -358,27 +458,38 @@ async function sammleNeueBibliotheken(): Promise<void> {
   const iz = new Map(importZahl.rows.map((r) => [r.project, r.n]));
 
   // Je Bibliothek: Name, ob Framework, ob ein Manifest sie nennt, in wie vielen Projekten sie vorkommt
-  const gewuenscht = new Map<string, { name: string; framework: boolean; manifest: boolean; projekte: number }>();
+  const gewuenscht = new Map<string, { name: string; framework: boolean; manifest: boolean; projekte: number; versionGeaendert: boolean }>();
   for (const projekt of projekte) {
     const fp = `${mf.get(projekt) ?? '-'}|${iz.get(projekt) ?? 0}`;
     if (fingerabdruecke.get(projekt) === fp) continue;
-    if (fp === '-|0') { fingerabdruecke.set(projekt, fp); continue; } // nichts indexiert
+    if (fp === '-|0') {
+      fingerabdruecke.set(projekt, fp);
+      projektVersionen.delete(projekt);
+      continue;
+    }
     try {
       const techs = await erkenneTechnologienAusPg(projekt);
+      const vorherigeVersionen = projektVersionen.get(projekt);
+      const versionen = new Map<string, string>();
       for (const t of techs) {
         // Sprachen/Tools nicht — Context7 liefert dafuer wenig Brauchbares, das Kontingent ist knapp.
         // confidence 'low' = Bibliothek nur als devDependency (Typen, Test-/Build-Zubehoer) -> nicht.
         if (t.type !== 'framework' && t.type !== 'library') continue;
-        if (t.confidence === 'low') continue;
+        if (t.confidence === 'low' || t.context7 === false) continue;
         const schluessel = t.name.toLowerCase();
+        const vorherigeVersion = vorherigeVersionen?.get(schluessel);
+        if (t.version) versionen.set(schluessel, t.version);
+        const versionGeaendert = manifestSync && !!vorherigeVersion && !!t.version && vorherigeVersion !== t.version;
         const bisher = gewuenscht.get(schluessel);
         gewuenscht.set(schluessel, {
           name: t.name,
           framework: (bisher?.framework ?? false) || t.type === 'framework',
           manifest: (bisher?.manifest ?? false) || t.source !== 'imports',
           projekte: (bisher?.projekte ?? 0) + 1,
+          versionGeaendert: versionGeaendert || (bisher?.versionGeaendert ?? false),
         });
       }
+      projektVersionen.set(projekt, versionen);
       fingerabdruecke.set(projekt, fp);
     } catch (err) {
       console.error(`[context7-auto] Erkennung ${projekt} fehlgeschlagen: ${(err as Error).message}`);
@@ -394,14 +505,16 @@ async function sammleNeueBibliotheken(): Promise<void> {
   const bekannt = new Set(vorhanden.rows.map((r) => r.framework));
   let neu = 0;
   for (const [schluessel, w] of gewuenscht) {
-    if (bekannt.has(schluessel)) continue;
+    if (bekannt.has(schluessel) && !w.versionGeaendert) continue;
+    if (w.versionGeaendert) messung.versionschecks++;
     const prio = PRIO_NEU + (w.framework ? PRIO_FRAMEWORK : 0) + (w.manifest ? PRIO_MANIFEST : 0) + w.projekte;
     const vorher = warteschlange.get(schluessel);
     if (vorher) {
       vorher.prio = Math.max(vorher.prio, prio);
+      if (w.versionGeaendert) vorher.versionGeaendert = true;
       continue;
     }
-    warteschlange.set(schluessel, { name: w.name, prio });
+    warteschlange.set(schluessel, { name: w.name, prio, versionGeaendert: w.versionGeaendert });
     neu++;
   }
   if (neu > 0) console.error(`[context7-auto] ${neu} neue Bibliothek(en) vorgemerkt (Warteschlange ${warteschlange.size})`);
@@ -426,7 +539,7 @@ async function sammleFaelligeChecks(k: Konfig): Promise<void> {
  * Bearbeitet EINE Bibliothek: Suche (1 Aufruf), ggf. Docs (1 Aufruf), Register fortschreiben.
  * Fehler werden hier gefangen; Rueckgabe 'kontingent'/'pause' beendet den Lauf.
  */
-async function bearbeite(k: Konfig, schluessel: string, name: string): Promise<Abbruch | null> {
+async function bearbeite(k: Konfig, schluessel: string, name: string, versionGeaendert: boolean): Promise<Abbruch | null> {
   const pool = getPool();
   const zeile = (await pool.query<RegisterZeile>(
     `SELECT framework, anzeige_name, status, library_id, quelle_stand, abgerufen_am, naechster_check
@@ -434,7 +547,8 @@ async function bearbeite(k: Konfig, schluessel: string, name: string): Promise<A
     [schluessel],
   )).rows[0];
   // Inzwischen erledigt (z. B. Such-Auto-Fetch hat sie geholt) -> nichts tun
-  if (zeile?.naechster_check && zeile.naechster_check.getTime() > Date.now()) return null;
+  const sofort = versionGeaendert && (zeile?.status === 'bestand' || zeile?.status === 'abgerufen');
+  if (!sofort && zeile?.naechster_check && zeile.naechster_check.getTime() > Date.now()) return null;
 
   const client = getContext7Client();
   // 'nur_suche' = bisher nur der kleine Such-Fetch -> wie neu behandeln (Gesamtabruf)
@@ -456,7 +570,7 @@ async function bearbeite(k: Konfig, schluessel: string, name: string): Promise<A
 
   // Bestand ohne library_id: beim ersten Check NUR die Zuordnung merken, und auch die nur bei
   // Stufe 'exakt'. Kein Abruf — der Bestand ist da; ein Update holt erst der naechste Check.
-  if (zeile?.status === 'bestand' && !zeile.library_id) {
+  if (zeile?.status === 'bestand' && !zeile.library_id && (!sofort || wahl?.stufe !== 'exakt')) {
     if (wahl && wahl.stufe === 'exakt') {
       await schreibeMetadaten(schluessel, name, wahl.bib, null, k);
     } else {
@@ -486,7 +600,7 @@ async function bearbeite(k: Konfig, schluessel: string, name: string): Promise<A
 
   const quelleStand = bib.lastUpdateDate ? new Date(bib.lastUpdateDate) : null;
   const eigenerStand = zeile?.quelle_stand ?? zeile?.abgerufen_am ?? null;
-  const brauchtAbruf = istNeu || (quelleStand !== null && (eigenerStand === null || quelleStand > eigenerStand));
+  const brauchtAbruf = istNeu || sofort || (quelleStand !== null && (eigenerStand === null || quelleStand > eigenerStand));
 
   if (!brauchtAbruf) {
     // Kein Update bei Context7: nur Metadaten + naechster Check

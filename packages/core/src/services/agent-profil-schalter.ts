@@ -496,6 +496,10 @@ export const PROFIL_PRODUKT_FUNKTIONEN = [
   // P24-T22: Plan-Typpruefung ueber den Pruefknoten mit inhaltsadressierten Quellen (rest-api pruefknoten-vermittler.ts,
   // Knoten-Cache compute-node-agent pruefknoten.ts); global, Standard AUS = Bestand, nur ausdruecklich.
   'pruefknoten_quellen_cache',
+  // G3: Cargo-Cache mit Registry-Abruf vor der Offline-Prüfung; Standard AUS bis Abnahme.
+  'rust_abhaengigkeitscache',
+  // #47732: Build-Skripte/Proc-Makros in einem getrennten netzlosen Rust-Prüfcontainer.
+  'rust_pruefung_buildcode',
   // P29-T8 Stufe 6b: beim Modellwechsel schreibt zuerst der laufende Agent seine Uebergabe (agent-uebergabe-anforderung.ts); Standard AUS, nur ausdruecklich.
   'wechsel_uebergabe_agent',
   // P29-T3: Claude+Codex in EINEM gemeinsamen Container synapse-runtime-cli (cli-container-schalter.ts), Standard AUS, nur ausdruecklich.
@@ -884,7 +888,7 @@ export const STANDARD_EIN_AKTIVE_PROJEKTE: readonly string[] = [
   'seitenleiste_projekt_tasks', 'web_ui_arbeitsbereich', 'web_ui_channel_suche', 'web_ui_agententeam_suche', 'web_ui_agentfenster', 'web_ui_agentfenster_alle',
   'web_ui_netzwerk_details', 'web_ui_live_artefakte', 'editor_modul', 'editor_plan_strom', 'editor_syntax', 'editor_plan_leinwand', 'netzwerk_visum_sonnen', 'datei_vertrag',
   'uebersicht_netzwerk', 'warteschlangen_stau', 'warteschlangen_altbestand', 'asset_publish_recovery', 'shell_ausgabe_voll', 'zwangs_pin', 'schalter_setzen_ohne_ausweis',
-  'embedding_knoten_auftrag', 'pruefknoten', 'pruefcontainer_server_aus', 'runtime_server_aus', 'workspace_server_aus', 'pruefknoten_quellen_cache',
+  'embedding_knoten_auftrag', 'pruefknoten', 'pruefcontainer_server_aus', 'runtime_server_aus', 'workspace_server_aus', 'pruefknoten_quellen_cache', 'rust_abhaengigkeitscache',
   // Regression 14.12.2026 (Antigravity-Spawn liest cli_katalog mit Projekt): zurueck auf den Stand vor Plan 39050.
   'cli_katalog',
   // P22-T383 (Koordinator 14.12.2026): zurueck auf den Stand vor Plan 39050 (Schutzkappe fuer die Antwortzeit, skill-hook.ts liest mit args.project).

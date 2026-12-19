@@ -463,9 +463,14 @@ export async function searchTechDocs(
   if (source) must.push({ key: 'source', match: { value: source } });
 
   /** Fuehrt eine Qdrant-Suche in einer Collection durch */
-  async function searchInCollection(collectionName: string): Promise<TechDocResult[]> {
+  async function searchInCollection(collectionName: string, optional = false): Promise<TechDocResult[]> {
     const results = await searchVectors<Record<string, unknown>>(
-      collectionName, queryVector, limit, must.length ? {must} : undefined);
+      collectionName, queryVector, limit, must.length ? {must} : undefined,
+    ).catch((error: unknown) => {
+      // Projekt-Collections entstehen erst beim ersten Embedding.
+      if (optional && error instanceof Error && 'status' in error && error.status === 404) return [];
+      throw error;
+    });
     return results.map(r => ({
       id: r.id as string,
       score: r.score,
@@ -487,7 +492,7 @@ export async function searchTechDocs(
     const projectCollection = project ? COLLECTIONS.projectDocs(project) : null;
     const [globalResults, projectResults] = await Promise.all([
       searchInCollection(COLLECTIONS.techDocs),
-      projectCollection ? searchInCollection(projectCollection) : Promise.resolve([] as TechDocResult[]),
+      projectCollection ? searchInCollection(projectCollection, true) : Promise.resolve([] as TechDocResult[]),
     ]);
     // Duplikate per id filtern (eine PG-Zeile gehoert in genau eine Collection, Altbestand
     // vor dem Migrationsskript kann aber in beiden liegen)
@@ -502,7 +507,7 @@ export async function searchTechDocs(
     mapped = merged.sort((a, b) => (b.score ?? 0) - (a.score ?? 0)).slice(0, limit);
   } else {
     // scope === 'project' (Default)
-    mapped = await searchInCollection(zielCollection(project));
+    mapped = await searchInCollection(zielCollection(project), Boolean(project));
   }
 
   // Context7 Auto-Fetch: Wenn keine guten Ergebnisse und Framework bekannt (nur bei project/all scope)

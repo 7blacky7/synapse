@@ -109,6 +109,7 @@ export class ParserWorker {
   private timer: NodeJS.Timeout | null = null;
   private running = false;          // Re-Entrancy-Schutz
   private stopped = false;
+  private context7Beenden: (() => void) | null = null;
   private ticksDone = 0;
   private filesDone = 0;
   private chunksEmbedded = 0;
@@ -140,7 +141,7 @@ export class ParserWorker {
       await this.embeddingLoop();
     });
     // P12-T17: Context7-Automatik (eigener Takt, eigene Drosselung — siehe context7-automatik.ts)
-    initContext7Automatik();
+    this.context7Beenden = initContext7Automatik();
     // P14-T4: Stats fuer intern(action:'status')
     registriereInternQuelle('parser_worker', () => this.getStats());
     if(process.env.SYNAPSE_COMPUTE_ADMISSION==='1')registriereInternQuelle('compute_admission',()=>createComputeAdmission().status());
@@ -177,6 +178,8 @@ export class ParserWorker {
 
   shutdown(): void {
     this.stopped = true;
+    this.context7Beenden?.();
+    this.context7Beenden = null;
     if (this.timer) { clearInterval(this.timer); this.timer = null; }
   }
 

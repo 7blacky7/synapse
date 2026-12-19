@@ -36,7 +36,7 @@ export const RUNTIME_TOOL_AKTIONEN = ['runtime_uebersicht', 'runtime_steuern', '
 
 /** Gemeinsame Tool-Parameter (stdio und REST-MCP, specialist). */
 export const RUNTIME_TOOL_PROPERTIES = {
-  identity_id: { type: 'string', description: 'runtime_steuern/runtime_log: Ziel-Identitaet (UUID)' },
+  identity_id: { type: 'string', description: 'heartbeat/runtime_steuern/runtime_log: Ziel-Identitaet (UUID)' },
   aktion: { type: 'string', enum: [...STEUER_AKTIONEN], description: 'runtime_steuern: stop | start (letztes Spawn-Rezept) | restart | wake' },
   grund: { type: 'string', description: 'runtime_steuern/runtime_prozess: Grund (mind. 10 Zeichen, Audit). 1. Aufruf = nur Vorschau + bestaetigung_id' },
   runtime: { type: 'string', description: 'runtime_prozess: Container-Runtime (claude|codex); runtime_modellwechsel: Ziel-CLI-Anbieter (nur Abo: claude|codex)' },

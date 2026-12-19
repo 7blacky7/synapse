@@ -83,6 +83,7 @@ import type { PruefDatei } from './plan-befunde.js';
 import type { FehlerBefund } from './fehlermuster-pruefung.js';
 import { typenBestand, typenZustand, TYPEN_LOCKFILES, type TypenBestand, type TypenInfo } from './build-typen.js';
 import { leseSchalter } from './intern-schalter.js';
+import { leseProfilProduktSchalterGepuffert } from './agent-profil-schalter.js';
 import { lesePlanPruefEinstellungen, leerePlanPruefCache, planPruefBereich, PLAN_PRUEF_ZAHLEN } from './plan-pruef-einstellungen.js';
 
 // ─── Vertrag zum Pruefcontainer (rest-api pruef-container.ts, pruefer_tsbuild.py) ───────────────────────────
@@ -98,7 +99,22 @@ export interface BuildDatei {
 /** P16-T16 E2: Projektpruefer neben TypeScript (Nachrichtenschluessel im Container, pruefer_projekt.py). */
 export type SprachArt = 'kotlinc' | 'javac' | 'rustcheck' | 'gobuild' | 'pyright' | 'cbuild' | 'cppbuild' | 'dartbuild' | 'csharpbuild';
 
+interface RustCacheSchalter { aktiv: boolean; quelle: string; bis: string | null }
+
+async function rustSchalter(funktion: 'rust_abhaengigkeitscache' | 'rust_pruefung_buildcode', project: string): Promise<RustCacheSchalter> {
+  const basis = await leseProfilProduktSchalterGepuffert(funktion, project);
+  if (process.env.SYNAPSE_INTERN_TOOL === '1') {
+    const s = await leseSchalter(funktion);
+    if (s.gesetzt_am && s.modus === 'freigegeben' && (s.dauerhaft || (s.bis && Date.parse(s.bis) > Date.now()))) {
+      return { aktiv: s.gesetzt, quelle: 'intern', bis: s.bis };
+    }
+  }
+  return { aktiv: basis.aktiv, quelle: basis.quelle, bis: null };
+}
+
 export interface BuildAuftrag {
+  rust_abhaengigkeitscache?: RustCacheSchalter;
+  rust_pruefung_buildcode?: RustCacheSchalter;
   dateien: BuildDatei[];
   /** Zu pruefende tsconfig-Dateien (die erzeugten tsconfig.synapse-build.json), projekt-relativ. */
   projekte: string[];
@@ -138,6 +154,8 @@ export interface BuildProjektLauf {
   schritt?: string;
   /** Rust: Graph-Vorprüfung vor Cargo. */
   grund?: string;
+  abhaengigkeitscache?: { zustand: string; abruf_ms?: number };
+  buildcode?: Array<{ crate: string; arten: string[] }>;
   betroffene_crates?: string[];
   /** E2 Pyright: 'unvollstaendig' = Importe nicht aufgeloest (Lauf trotzdem fertig). */
   abdeckung?: string;
@@ -149,6 +167,8 @@ export interface BuildProjektLauf {
 }
 
 export interface BuildLaufErgebnis {
+  abhaengigkeitscache?: { aktiv: boolean; quelle: string; proxy_bereit: boolean };
+  rust_pruefung_buildcode?: { aktiv: boolean; quelle: string };
   status: 'fertig' | 'teilweise' | 'nicht_verfuegbar';
   dauer_ms: number;
   projekte: BuildProjektLauf[];
@@ -752,6 +772,8 @@ function ergebnisKurz(e: BuildLaufErgebnis, fehler: number): Record<string, unkn
   return {
     status: e.status === 'nicht_verfuegbar' ? 'abgebrochen' : e.status, fehler, dauer_ms: e.dauer_ms,
     ...(e.status !== 'fertig' && e.hinweis ? { grund: e.hinweis } : {}),
+    ...(e.abhaengigkeitscache ? { abhaengigkeitscache: e.abhaengigkeitscache } : {}),
+    ...(e.rust_pruefung_buildcode ? { rust_pruefung_buildcode: e.rust_pruefung_buildcode } : {}),
     ...(e.typen ? { typen: e.typen } : {}),
   };
 }
@@ -767,7 +789,9 @@ interface ProjektBasis {
   hinweis?: string;
   erste_fehler: Array<Pick<BuildDiagnose, 'datei' | 'zeile' | 'code' | 'meldung'>>;
   /** P16-T22: Messwerte je Projekt/Schritt (Dauer, hoechster RSS), Speicher des Containers, Typen-Bestand. */
-  laeufe?: Array<{ projekt: string; schritt?: string; status: string; ms: number; rss_mb?: number }>;
+  laeufe?: Array<{ projekt: string; schritt?: string; status: string; ms: number; rss_mb?: number; abhaengigkeitscache?: BuildProjektLauf['abhaengigkeitscache']; buildcode?: BuildProjektLauf['buildcode'] }>;
+  abhaengigkeitscache?: BuildLaufErgebnis['abhaengigkeitscache'];
+  rust_pruefung_buildcode?: BuildLaufErgebnis['rust_pruefung_buildcode'];
   speicher?: BuildLaufErgebnis['speicher'];
   typen?: TypenInfo;
 }
@@ -801,7 +825,12 @@ function merkeBasis(project: string, e: BuildLaufErgebnis, projekte: string[], v
     status: e.status, fehler: diagnosen.length, projekte, vollstaendig, geprueft_am: new Date().toISOString(), dauer_ms: e.dauer_ms,
     ...(e.werkzeug ? { werkzeug: e.werkzeug } : {}), ...(e.hinweis ? { hinweis: e.hinweis } : {}),
     erste_fehler: diagnosen.slice(0, 5).map((d) => ({ datei: d.datei, zeile: d.zeile, code: d.code, meldung: d.meldung.slice(0, 300) })),
-    laeufe: e.projekte.map((p) => ({ projekt: p.projekt, ...(p.schritt ? { schritt: p.schritt } : {}), status: p.status, ms: p.ms, ...(typeof p.rss_mb === 'number' ? { rss_mb: p.rss_mb } : {}) })),
+    laeufe: e.projekte.map((p) => ({ projekt: p.projekt, ...(p.schritt ? { schritt: p.schritt } : {}), status: p.status, ms: p.ms,
+      ...(typeof p.rss_mb === 'number' ? { rss_mb: p.rss_mb } : {}),
+      ...(p.abhaengigkeitscache ? { abhaengigkeitscache: p.abhaengigkeitscache } : {}),
+      ...(p.buildcode ? { buildcode: p.buildcode } : {}) })),
+    ...(e.abhaengigkeitscache ? { abhaengigkeitscache: e.abhaengigkeitscache } : {}),
+    ...(e.rust_pruefung_buildcode ? { rust_pruefung_buildcode: e.rust_pruefung_buildcode } : {}),
     ...(e.speicher ? { speicher: e.speicher } : {}),
     ...(e.typen ? { typen: e.typen } : {}),
   };
@@ -845,7 +874,8 @@ function starteLauf(project: string, v: Vorbereitet, basis?: { projekte: string[
   kette = p.catch(() => undefined);
   laufend.set(v.schluessel, p);
   void p.then((e) => {
-    if (e.status !== 'nicht_verfuegbar') merke(v.schluessel, e);
+    // Ein fehlender Registry-Abruf, Prüfknoten oder Sandbox-Support kann beim nächsten Lauf wieder verfügbar sein.
+    if (e.status !== 'nicht_verfuegbar' && !(v.auftrag.art === 'rustcheck' && e.status === 'teilweise')) merke(v.schluessel, e);
     if (basis) merkeBasis(project, e, basis.projekte, basis.vollstaendig, basis.art);
   }).finally(() => {
     loescheFortschritt(project, fid);
@@ -1119,7 +1149,8 @@ export async function sprachenAktiv(project: string | undefined): Promise<string
   if (Array.isArray(g)) return g;
   const env = process.env.BUILD_PRUEFUNG_SPRACHEN;
   if (env !== undefined) return env.split(',').map((x) => x.trim().toLowerCase()).filter((x) => ALLE_SPRACHEN.includes(x));
-  return ['go', 'python']; // E3-Sprachen ausdrücklich wählen.
+  const rust = project ? await rustSchalter('rust_pruefung_buildcode', project) : null;
+  return rust?.aktiv ? ['go', 'python', 'rust'] : ['go', 'python'];
 }
 
 /** Zaehlt fuer Basis/Status: Fehler (TS ohne schwere = Fehler); nie Importluecken, Warnungen, Hinweise. */
@@ -1215,7 +1246,8 @@ function alleSprachWurzeln(s: SprachDef, quellen: Map<string, string>): string[]
  * Auftrag fuer pruefer_projekt.py: Dateien der Projekte (Go: nur das Modul selbst, verschachtelte Module nur ueber
  * lokales replace; Python: alles unter der Wurzel) plus Cache-Schluessel. Nichts wird erzeugt oder umgeschrieben.
  */
-function bereiteSpracheVor(s: SprachDef, quellen: Map<string, string>, wurzeln: string[], budget: BuildBudget): Vorbereitet {
+function bereiteSpracheVor(s: SprachDef, quellen: Map<string, string>, wurzeln: string[], budget: BuildBudget,
+  rustCache?: RustCacheSchalter, rustBuildcode?: RustCacheSchalter): Vorbereitet {
   const alle = sprachWurzeln(s, quellen);
   // Rust: geschlossener PG-Snapshot inklusive path-/Workspace-/Vendor-Graph und Elternkonfigurationen.
   const pfade = new Set<string>(s.art === 'rustcheck' ? [...quellen.keys()] : []);
@@ -1249,9 +1281,11 @@ function bereiteSpracheVor(s: SprachDef, quellen: Map<string, string>, wurzeln: 
   const projekte = wurzeln.map(projektName);
   const auftrag: BuildAuftrag = {
     art: s.art, dateien, projekte, zeitlimit_ms: budget.zeitlimit_s * 1000, heap_mb: budget.heap_mb,
+    ...(rustCache ? { rust_abhaengigkeitscache: rustCache } : {}),
+    ...(rustBuildcode ? { rust_pruefung_buildcode: rustBuildcode } : {}),
     ...(python_version ? { python_version } : {}),
   };
-  const schluessel = sha(JSON.stringify(['e2', s.art, budget.heap_mb, budget.zeitlimit_s, projekte, python_version ?? null, dateien.map((d) => [d.pfad, sha(d.inhalt)])]));
+  const schluessel = sha(JSON.stringify(['e2', s.art, budget.heap_mb, budget.zeitlimit_s, projekte, python_version ?? null, rustCache ?? null, rustBuildcode ?? null, dateien.map((d) => [d.pfad, sha(d.inhalt)])]));
   return { auftrag, schluessel, bytes, sprache: s.sprache };
 }
 
@@ -1332,8 +1366,11 @@ async function pruefeSpracheFuerPlan(project: string, s: SprachDef, dateien: Pru
     }
     const projekte = wurzeln.map(projektName);
     const basisWurzeln = wurzeln.filter((w) => hatWurzel(s, basisQuellen, w));
-    const a = bereiteSpracheVor(s, basisQuellen, basisWurzeln, budget);
-    const b = bereiteSpracheVor(s, schattenQuellen, wurzeln, budget);
+    const [rustCache, rustBuildcode] = s.art === 'rustcheck' ? await Promise.all([
+      rustSchalter('rust_abhaengigkeitscache', project), rustSchalter('rust_pruefung_buildcode', project),
+    ]) : [];
+    const a = bereiteSpracheVor(s, basisQuellen, basisWurzeln, budget, rustCache, rustBuildcode);
+    const b = bereiteSpracheVor(s, schattenQuellen, wurzeln, budget, rustCache, rustBuildcode);
     const groesste = Math.max(a.bytes, b.bytes);
     if (groesste > budget.max_mb * 1024 * 1024) {
       return {
@@ -1459,7 +1496,10 @@ async function pruefeSpracheBasis(project: string, s: SprachDef, wartenMs: numbe
   const wurzeln = alleSprachWurzeln(s, quellen);
   if (wurzeln.length === 0) return null;
   const projekte = wurzeln.map(projektName);
-  const v = bereiteSpracheVor(s, quellen, wurzeln, budget);
+  const [rustCache, rustBuildcode] = s.art === 'rustcheck' ? await Promise.all([
+    rustSchalter('rust_abhaengigkeitscache', project), rustSchalter('rust_pruefung_buildcode', project),
+  ]) : [];
+  const v = bereiteSpracheVor(s, quellen, wurzeln, budget, rustCache, rustBuildcode);
   if (v.bytes > budget.max_mb * 1024 * 1024) {
     return { gestartet: false, status: 'teilweise', projekte, hinweis: `Schnappschuss ${(v.bytes / 1048576).toFixed(1)} MB > ${budget.max_mb} MB - tmpfs_mb erhoehen.` };
   }

@@ -25,7 +25,15 @@ import type { Ignore } from 'ignore';
 
 const ignore = ignoreLib.default || ignoreLib;
 
-/** Standard-Ignores die immer gelten */
+// Lockdateien sind Projektmetadaten und können projektweise eingeblendet werden.
+const ABSCHALTBARE_STANDARD_IGNORES = [
+  'package-lock.json', 'yarn.lock', 'pnpm-lock.yaml', 'bun.lockb', 'Gemfile.lock', 'poetry.lock', 'composer.lock',
+];
+
+export function istAbschaltbarerStandardIgnore(muster: string): boolean {
+  return ABSCHALTBARE_STANDARD_IGNORES.includes(muster);
+}
+
 const DEFAULT_IGNORES = [
   // Versionskontrolle
   '.git',
@@ -107,15 +115,8 @@ const DEFAULT_IGNORES = [
   '*.pem',
   '*.key',
 
-  // Lock Files (oft gross und wenig informativ)
-  'package-lock.json',
-  'yarn.lock',
-  'pnpm-lock.yaml',
-  'bun.lockb',
-  'Cargo.lock',
-  'Gemfile.lock',
-  'poetry.lock',
-  'composer.lock',
+  // Cargo.lock ist ein Eingang der Rust-Projektprüfung (--locked).
+  ...ABSCHALTBARE_STANDARD_IGNORES,
 ];
 
 /**
@@ -133,7 +134,7 @@ const SPERR_AUSNAHMEN = ['!.env.example', '!.env.sample', '!.env.template', '!/p
  * Laedt die geltenden Ignore-Regeln und erstellt eine Ignore-Instanz.
  *
  * Drei Quellen, in dieser Reihenfolge (spaetere Regel gewinnt, wie bei gitignore):
- *   1. DEFAULT_IGNORES aus dem Code — immer aktiv, nicht abschaltbar.
+ *   1. DEFAULT_IGNORES aus dem Code, abzüglich abschaltbarer Projektstandards.
  *   2. .gitignore vom Dateisystem — bleibt bestehen, sonst muesste man
  *      node_modules/dist doppelt pflegen.
  *   3. Die aktiven Regeln aus project_ignore_rules (IGN-1), sofern der
@@ -180,6 +181,7 @@ function ignoreSignatur(projectPath: string, project?: string): string {
     dateiStempel(path.join(projectPath, '.gitignore')),
     dateiStempel(path.join(projectPath, '.synapseignore')),
     db === null ? 'null' : db.join('\n'),
+    gepufferterStand(project)?.standardAus.join('\n') ?? '',
   ].join('\u0001');
 }
 
@@ -201,8 +203,7 @@ function baueIgnoreInstanz(projectPath: string, project?: string): Ignore {
   ignoreLadeZaehler++;
   const ig = ignore();
 
-  // Standard-Ignores hinzufuegen
-  ig.add(DEFAULT_IGNORES);
+  ig.add(wirksameStandardIgnores(project));
 
   // .gitignore laden wenn vorhanden
   const gitignorePath = path.join(projectPath, '.gitignore');
@@ -367,7 +368,7 @@ export function getDefaultIgnores(): string[] {
  */
 export function ladeSperrRegeln(_projectPath: string, project?: string): Ignore {
   const ig = ignore();
-  ig.add(DEFAULT_IGNORES);
+  ig.add(wirksameStandardIgnores(project));
   ig.add(SPERR_AUSNAHMEN);
 
   const gesperrt = gepufferteSperrRegeln(project);
@@ -398,7 +399,7 @@ const sperrInstanzen = new Map<string, { schluessel: string; ig: Ignore }>();
  */
 export function istGesperrt(relativePath: string, projectPath: string, project?: string): boolean {
   const regeln = gepufferteSperrRegeln(project) ?? [];
-  const schluessel = regeln.join('\n');
+  const schluessel = JSON.stringify([regeln, gepufferterStand(project)?.standardAus ?? []]);
   const merker = project ?? '';
   const stand = sperrInstanzen.get(merker);
   let ig: Ignore;
@@ -424,6 +425,7 @@ export function istGesperrt(relativePath: string, projectPath: string, project?:
 const REGEL_GUELTIGKEIT_MS = 30_000;
 
 interface RegelStand {
+  standardAus: string[];
   /** Alle aktiven Muster — fuer die Sichtbarkeit (Suche, Baum, Embeddings). */
   muster: string[];
   /**
@@ -469,6 +471,11 @@ export function gepufferteSperrRegeln(project?: string): string[] | null {
   return gepufferterStand(project)?.gesperrt ?? null;
 }
 
+function wirksameStandardIgnores(project?: string): string[] {
+  const ausgeschaltet = gepufferterStand(project)?.standardAus ?? [];
+  return DEFAULT_IGNORES.filter(muster => !ausgeschaltet.includes(muster));
+}
+
 /** Gemeinsamer Zugriff samt Nachladen im Hintergrund. */
 function gepufferterStand(project?: string): RegelStand | null {
   if (!project) return null;
@@ -493,6 +500,7 @@ function gepufferterStand(project?: string): RegelStand | null {
 export interface IgnoreRegelZeile {
   pattern: string;
   modus: string;
+  enabled?: boolean;
   befristet_offen: boolean;
   restsekunden: number | string | null;
 }
@@ -507,7 +515,7 @@ export function setzeIgnoreRegelQuelle(quelle: ((project: string) => Promise<Ign
   regelQuelle = quelle;
 }
 
-/** Aktive Regelzeilen eines Projekts direkt aus PG (bisherige Abfrage, unveraendert). */
+/** Aktive Projektregeln und explizit abgeschaltete Standardregeln. */
 export async function ladeIgnoreRegelZeilen(project: string): Promise<IgnoreRegelZeile[]> {
   const { getPool } = await import('../db/client.js');
   // eingeblendet_bis hebt eine Ausblend-Regel voruebergehend auf. Die Pruefung
@@ -516,14 +524,15 @@ export async function ladeIgnoreRegelZeilen(project: string): Promise<IgnoreRege
   const ergebnis = await getPool().query<IgnoreRegelZeile>(
     `SELECT pattern,
             modus,
+            enabled,
             (modus = 'ausgeblendet' AND eingeblendet_bis IS NOT NULL AND eingeblendet_bis > NOW()) AS befristet_offen,
             CASE WHEN eingeblendet_bis > NOW()
                  THEN EXTRACT(EPOCH FROM (eingeblendet_bis - NOW()))
             END AS restsekunden
        FROM project_ignore_rules
-      WHERE project = $1 AND enabled
+      WHERE project = $1 AND (enabled OR (NOT locked AND pattern = ANY($2::text[])))
       ORDER BY sort_order, id`,
-    [project],
+    [project, ABSCHALTBARE_STANDARD_IGNORES],
   );
   return ergebnis.rows;
 }
@@ -535,7 +544,9 @@ export async function aktualisiereIgnoreRegeln(project: string): Promise<number>
     const ergebnis = { rows: await (regelQuelle ?? ladeIgnoreRegelZeilen)(project) };
     // Eine Regel mit laufender Frist zaehlt nicht zur Sichtbarkeitsmenge — genau
     // das ist die Einblendung.
-    const sichtbarkeit = ergebnis.rows.filter((zeile) => !zeile.befristet_offen);
+    const sichtbarkeit = ergebnis.rows.filter(zeile => zeile.enabled !== false && !zeile.befristet_offen);
+    const standardAus = ergebnis.rows.filter(zeile => istAbschaltbarerStandardIgnore(zeile.pattern) &&
+      (zeile.enabled === false || zeile.befristet_offen)).map(zeile => zeile.pattern);
     // Laeuft demnaechst eine Frist ab, muss der Zwischenspeicher SPAETESTENS dann
     // erneuert werden. Sonst bliebe die Datei ueber das Fristende hinaus sichtbar,
     // und eine Zusage "eine Stunde" waere in Wahrheit "eine Stunde plus was der
@@ -545,8 +556,9 @@ export async function aktualisiereIgnoreRegeln(project: string): Promise<number>
       .filter((sek): sek is number => sek !== null && sek > 0)
       .sort((a, b) => a - b)[0];
     regelSpeicher.set(project, {
+      standardAus,
       muster: sichtbarkeit.map((zeile) => zeile.pattern),
-      gesperrt: ergebnis.rows.filter((zeile) => zeile.modus === 'gesperrt').map((zeile) => zeile.pattern),
+      gesperrt: ergebnis.rows.filter(zeile => zeile.enabled !== false && zeile.modus === 'gesperrt').map(zeile => zeile.pattern),
       geladenAm: Date.now(),
       gueltigBis:
         naechsteFrist !== undefined
@@ -589,7 +601,7 @@ export function erklaereIgnore(
   project?: string,
 ): { ignoriert: boolean; regel: string | null; herkunft: 'standard' | 'gitignore' | 'datenbank' | null } {
   const quellen: Array<{ herkunft: 'standard' | 'gitignore' | 'datenbank'; muster: string[] }> = [
-    { herkunft: 'standard', muster: [...DEFAULT_IGNORES] },
+    { herkunft: 'standard', muster: wirksameStandardIgnores(project) },
   ];
 
   const gitignorePfad = path.join(projectPath, '.gitignore');
@@ -638,7 +650,7 @@ export function erklaereSperre(
 ): { gesperrt: boolean; regel: string | null; herkunft: 'standard' | 'datenbank' | null } {
   if (!istGesperrt(relativePath, '', project)) return { gesperrt: false, regel: null, herkunft: null };
   const quellen: Array<['standard' | 'datenbank', readonly string[]]> = [
-    ['standard', DEFAULT_IGNORES],
+    ['standard', wirksameStandardIgnores(project)],
     ['datenbank', gepufferteSperrRegeln(project) ?? []],
   ];
   let treffer: { regel: string; herkunft: 'standard' | 'datenbank' } | null = null;

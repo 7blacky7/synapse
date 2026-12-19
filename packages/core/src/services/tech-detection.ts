@@ -10,9 +10,8 @@
  *   - detectTechnologies(projectPath) — duenner FS-Wrapper fuer den lokalen MCP-Server: liest die
  *     Manifeste von der Platte und gibt sie an den Inhalts-Erkenner weiter.
  *
- * FILTER: Erkannt wird NUR, was in den Listen bekannter Pakete steht (KNOWN_NODE, KNOWN_PYTHON,
- *   KONFIG_DATEIEN). Builtins (fs, path, os, sys, node:*), @types/*, beliebige Plugins usw. kommen
- *   deshalb nie heraus. Eine Bibliothek, die NUR als devDependency steht, bekommt confidence 'low'.
+ * FILTER: Node-/Python-Importe werden mit bekannten Paketnamen abgeglichen. In Manifesten stehen
+ *   direkte Bibliotheken mit ihrer Herkunft; reine Entwicklungsabhängigkeiten erhalten confidence 'low'.
  *
  * INPUT:
  *   - projectPath: string - Absoluter Pfad zum Projektverzeichnis (nur FS-Wrapper)
@@ -28,15 +27,18 @@
  * NEBENEFFEKTE:
  *   - Filesystem: NUR der Wrapper detectTechnologies liest package.json, requirements.txt usw.
  *
- * ABHAENGIGKEITEN: keine externen
+ * ABHAENGIGKEITEN: smol-toml (Cargo-/Python-Manifeste), xmldom (Maven POM)
  */
 
 import * as fs from 'fs';
 import * as path from 'path';
+import { DOMParser } from '@xmldom/xmldom';
+import { parse as parseToml } from 'smol-toml';
 
 export interface DetectedTechnology {
   name: string;
   version?: string;
+  context7?: false; // Koordinaten ohne Nachweis eines öffentlichen Paketregisters lokal anzeigen.
   type: 'framework' | 'library' | 'language' | 'tool';
   confidence: 'high' | 'medium' | 'low';
   source: string; // Wo gefunden (package.json, imports, etc.)
@@ -63,6 +65,10 @@ export const MANIFEST_DATEINAMEN: readonly string[] = [
   'pyproject.toml',
   'Cargo.toml',
   'go.mod',
+  'uv.lock',
+  'pom.xml',
+  'build.gradle',
+  'build.gradle.kts',
 ];
 
 /** Dateinamen, deren blosses VORHANDENSEIN eine Technologie belegt. */
@@ -201,7 +207,7 @@ export async function detectTechnologies(projectPath: string): Promise<DetectedT
   const lies = (relativ: string): void => {
     const voll = path.join(projectPath, relativ);
     try {
-      if (fs.existsSync(voll) && fs.statSync(voll).isFile()) {
+      if (fs.existsSync(voll) && fs.lstatSync(voll).isFile()) {
         manifeste.push({ pfad: relativ, inhalt: fs.readFileSync(voll, 'utf-8') });
       }
     } catch {
@@ -232,6 +238,25 @@ export async function detectTechnologies(projectPath: string): Promise<DetectedT
     }
   }
 
+
+  // Im lokalen Workspace die Mitglieder auch unter verschachtelten Verzeichnissen lesen.
+  // Weder Build-Artefakte noch symbolische Links verfolgen.
+  if (manifeste.some((m) => m.pfad === 'Cargo.toml')) {
+    const ordner = [''];
+    const ignoriert = new Set(['target', 'node_modules', 'vendor']);
+    for (let besucht = 0; ordner.length > 0 && besucht < 4096; besucht++) {
+      const rel = ordner.pop()!;
+      if (rel) lies(path.join(rel, 'Cargo.toml'));
+      try {
+        for (const eintrag of fs.readdirSync(path.join(projectPath, rel), { withFileTypes: true })) {
+          if (eintrag.isDirectory() && !eintrag.name.startsWith('.') && !ignoriert.has(eintrag.name)) {
+            ordner.push(path.join(rel, eintrag.name));
+          }
+        }
+      } catch { /* Unlesbares Verzeichnis ueberspringen. */ }
+    }
+  }
+
   return detectTechnologiesAusInhalten(manifeste);
 }
 
@@ -240,11 +265,118 @@ export async function detectTechnologies(projectPath: string): Promise<DetectedT
  * Manifeste werden am Dateinamen erkannt (egal in welchem Unterordner), Importe ergaenzen mit
  * confidence 'medium' (Bibliothek wird benutzt, steht aber in keinem gefundenen Manifest).
  */
+
+function tabelle(wert: unknown): Record<string, unknown> {
+  return wert !== null && typeof wert === 'object' && !Array.isArray(wert)
+    ? wert as Record<string, unknown> : {};
+}
+
+function liesToml(inhalt: string): Record<string, unknown> {
+  try { return tabelle(parseToml(inhalt)); } catch { return {}; }
+}
+
+function versionVon(wert: unknown): string | undefined {
+  return typeof wert === 'string' && /^[0-9v*^~<>=!,+ .a-z-]{1,100}$/i.test(wert) ? wert : undefined;
+}
+
+function crateTechnologien(daten: Record<string, unknown>, pfad: string): DetectedTechnology[] {
+  const pkg = tabelle(daten.package);
+  const workspace = tabelle(daten.workspace);
+  const technologies: DetectedTechnology[] = [{
+    name: 'rust', type: 'language', confidence: 'high', source: pfad,
+    version: versionVon(pkg['rust-version'] ?? tabelle(workspace.package)['rust-version']),
+  }];
+  if (Object.hasOwn(daten, 'workspace')) {
+    technologies.push({ name: 'Cargo workspace', type: 'tool', confidence: 'high', source: pfad });
+  }
+  const sektionen = [daten, ...Object.values(tabelle(daten.target)).map(tabelle)];
+  for (const [deps, confidence] of [
+    [workspace.dependencies, 'high'],
+    ...sektionen.flatMap((sektion) => [
+      [sektion.dependencies, 'high'], [sektion['build-dependencies'], 'low'], [sektion['dev-dependencies'], 'low'],
+    ] as const),
+  ] as ReadonlyArray<readonly [unknown, DetectedTechnology['confidence']]>) {
+    for (const [key, wert] of Object.entries(tabelle(deps))) {
+      const dep = tabelle(wert);
+      if (dep.path !== undefined || dep.git !== undefined || dep.registry !== undefined || dep.workspace === true) continue;
+      const name = typeof dep.package === 'string' ? dep.package : key;
+      const version = versionVon(typeof wert === 'string' ? wert : dep.version);
+      if (!version || !/^[a-z0-9][a-z0-9_-]{0,63}$/i.test(name)) continue;
+      technologies.push({ name, version, type: 'library', confidence, source: pfad });
+    }
+  }
+  return technologies;
+}
+
+function goTechnologien(inhalt: string, pfad: string): DetectedTechnology[] {
+  const version = inhalt.match(/^go\s+([0-9.]+)\s*$/m)?.[1];
+  const technologies: DetectedTechnology[] = [{ name: 'go', version, type: 'language', confidence: 'high', source: pfad }];
+  let block = false;
+  for (const zeile of inhalt.split('\n')) {
+    const text = zeile.trim();
+    if (/^require\s*\($/.test(text)) { block = true; continue; }
+    if (text === ')') { block = false; continue; }
+    const match = (block ? text : text.match(/^require\s+(.+)/)?.[1])
+      ?.match(/^([a-z0-9.-]+(?:\/[a-z0-9_.-]+)+)\s+(v[0-9][a-z0-9.+-]*)(?:\s*(\/\/.*))?$/i);
+    if (!match) continue;
+    const [, name, version, kommentar] = match;
+    technologies.push({
+      name, version, type: 'library', confidence: kommentar?.startsWith('// indirect') ? 'low' : 'high',
+      source: pfad, context7: false,
+    });
+  }
+  return technologies;
+}
+
+interface ManifestXmlKnoten {
+  nodeName: string;
+  childNodes: ArrayLike<ManifestXmlKnoten>;
+  textContent: string | null;
+}
+
+function jvmTechnologien(inhalt: string, pfad: string, format: string): DetectedTechnology[] {
+  const technologies: DetectedTechnology[] = [{ name: 'Java', type: 'language', confidence: 'high', source: pfad }];
+  const add = (gruppe: string, artifact: string, version?: string, dev = false): void => {
+    if (!/^[a-z0-9][a-z0-9_.-]*$/i.test(gruppe) || !/^[a-z0-9][a-z0-9_.-]*$/i.test(artifact)) return;
+    technologies.push({
+      name: gruppe + ':' + artifact, version: versionVon(version), type: 'library',
+      confidence: dev ? 'low' : 'high', source: pfad, context7: false,
+    });
+  };
+  if (format === 'pom.xml') {
+    // POMs brauchen fuer direkte Koordinaten weder Entitaeten noch externe Ressourcen.
+    if (/<!DOCTYPE/i.test(inhalt)) return technologies;
+    try {
+      const root = new DOMParser({ onError(level: string, message: string) {
+        if (level !== 'warning') throw new Error(message);
+      } }).parseFromString(inhalt, 'application/xml').documentElement as ManifestXmlKnoten | null;
+      const deps = Array.from(root?.childNodes ?? []).find((node) => node.nodeName === 'dependencies');
+      for (const dep of Array.from(deps?.childNodes ?? [])) {
+        if (dep.nodeName !== 'dependency') continue;
+        const lies = (feld: string) => Array.from(dep.childNodes)
+          .find((node) => node.nodeName === feld)?.textContent?.trim() ?? '';
+        add(lies('groupId'), lies('artifactId'), lies('version'), lies('scope') === 'test');
+      }
+    } catch { /* Andere Manifeste weiter auswerten. */ }
+  } else {
+    if (/\bkotlin\s*\(|org\.jetbrains\.kotlin/.test(inhalt)) {
+      technologies.push({ name: 'Kotlin', type: 'language', confidence: 'high', source: pfad });
+    }
+    const text = inhalt.replace(/\/\*[\s\S]*?\*\//g, '');
+    for (const [, konfig, gruppe, artifact, version] of text.matchAll(
+      /^\s*(implementation|api|runtimeOnly|compileOnly|testImplementation|testRuntimeOnly)\s*\(?\s*["']([^:'"\s]+):([^:'"\s]+)(?::([^:'"\s]+))?["']/gm,
+    )) add(gruppe, artifact, version, konfig.startsWith('test'));
+  }
+  return technologies;
+}
+
 export function detectTechnologiesAusInhalten(
   manifeste: ManifestInhalt[],
   importe: ImportQuelle[] = [],
 ): DetectedTechnology[] {
   const technologies: DetectedTechnology[] = [];
+  const locks = new Map(manifeste.filter((m) => /(?:^|[/\\])uv\.lock$/.test(m.pfad))
+    .map((m) => [m.pfad.replace(/uv\.lock$/, 'pyproject.toml'), liesToml(m.inhalt).package] as const));
 
   for (const m of manifeste) {
     const name = m.pfad.split(/[/\\]/).pop() ?? m.pfad;
@@ -261,13 +393,21 @@ export function detectTechnologiesAusInhalten(
         technologies.push(...detectFromRequirements(m.inhalt));
         break;
       case 'pyproject.toml':
-        technologies.push(...detectFromPyproject(m.inhalt));
+        technologies.push(...detectFromPyproject(m.inhalt, m.pfad, locks.get(m.pfad)));
         break;
       case 'Cargo.toml':
-        technologies.push({ name: 'rust', type: 'language', confidence: 'high', source: 'Cargo.toml' });
+        technologies.push(...crateTechnologien(liesToml(m.inhalt), m.pfad));
         break;
       case 'go.mod':
-        technologies.push({ name: 'go', type: 'language', confidence: 'high', source: 'go.mod' });
+        technologies.push(...goTechnologien(m.inhalt, m.pfad));
+        break;
+      case 'uv.lock':
+        technologies.push({ name: 'Python', type: 'language', confidence: 'high', source: m.pfad });
+        break;
+      case 'pom.xml':
+      case 'build.gradle':
+      case 'build.gradle.kts':
+        technologies.push(...jvmTechnologien(m.inhalt, m.pfad, name));
         break;
       default: {
         const konfig = KONFIG_DATEIEN[name];
@@ -377,34 +517,54 @@ function detectFromRequirements(requirements: string): DetectedTechnology[] {
   return technologies;
 }
 
-/**
- * Erkennt Technologien aus pyproject.toml (PEP 621 dependencies und Poetry-Tabellen).
- * Bewusst ohne TOML-Parser: es reicht, bekannte Paketnamen als Abhaengigkeit zu finden.
- */
-function detectFromPyproject(inhalt: string): DetectedTechnology[] {
-  const technologies: DetectedTechnology[] = [];
-  const text = inhalt.toLowerCase();
-
-  for (const [techKey, techInfo] of Object.entries(KNOWN_PYTHON)) {
-    // "fastapi>=0.110" bzw. "fastapi" in einer Liste oder fastapi = "^0.110" in einer Poetry-Tabelle
-    const muster = new RegExp(
-      `(?:^|["'\\s])${techKey}(?:\\[[^\\]]*\\])?(?=[\\s"',=<>~!\\]]|$)\\s*(?:([=<>~!^]=?\\s*[^"',\\s\\]]+)|=\\s*["']([^"']+)["'])?`,
-      'm',
-    );
-    const treffer = text.match(muster);
-    if (treffer) {
-      const roh = (treffer[1] ?? treffer[2] ?? '').replace(/^[=<>~!^]+/, '').trim();
-      technologies.push({
-        name: techInfo.displayName || techKey,
-        version: roh || undefined,
-        type: techInfo.type,
-        confidence: 'high',
-        source: 'pyproject.toml',
-      });
+/** Erkennt direkte Python-Abhaengigkeiten; uv.lock liefert nur deren aufgeloeste Versionen. */
+function detectFromPyproject(inhalt: string, pfad: string, lock: unknown): DetectedTechnology[] {
+  const daten = liesToml(inhalt);
+  const projekt = tabelle(daten.project);
+  const tool = tabelle(daten.tool);
+  const poetry = tabelle(tabelle(tool.poetry).dependencies);
+  const uvQuellen = tabelle(tabelle(tool.uv).sources);
+  const technologies: DetectedTechnology[] = [{
+    name: 'Python', type: 'language', confidence: 'high', source: pfad,
+    version: versionVon(projekt['requires-python'] ?? poetry.python),
+  }];
+  const canonical = (name: string) => name.toLowerCase().replace(/[-_.]+/g, '-');
+  const gelockt = new Map<string, Set<string>>();
+  if (Array.isArray(lock)) {
+    for (const paket of lock.map(tabelle)) {
+      if (typeof paket.name !== 'string') continue;
+      const version = versionVon(paket.version);
+      if (!version) continue;
+      const name = canonical(paket.name);
+      const versionen = gelockt.get(name) ?? new Set<string>();
+      versionen.add(version);
+      gelockt.set(name, versionen);
     }
   }
 
-  technologies.push({ name: 'Python', type: 'language', confidence: 'high', source: 'pyproject.toml' });
+  const add = (rohName: string, version?: string, privat = false): void => {
+    const name = canonical(rohName);
+    if (!/^[a-z0-9][a-z0-9-]{0,99}$/.test(name) || name === 'python') return;
+    const info = Object.hasOwn(KNOWN_PYTHON, name) ? KNOWN_PYTHON[name] : undefined;
+    const versionen = gelockt.get(name);
+    technologies.push({
+      name: info?.displayName ?? name, type: info?.type ?? 'library', confidence: 'high', source: pfad,
+      version: versionen?.size === 1 ? [...versionen][0] : version,
+      ...(!info || privat || Object.keys(uvQuellen).some((key) => canonical(key) === name) ? { context7: false as const } : {}),
+    });
+  };
+  if (Array.isArray(projekt.dependencies)) {
+    for (const dep of projekt.dependencies) {
+      if (typeof dep !== 'string') continue;
+      const [kennung] = dep.split(';', 1);
+      const match = kennung.match(/^\s*([a-z0-9_.-]+)(?:\[[^\]]+\])?\s*(.*)$/i);
+      if (match) add(match[1], versionVon(match[2].trim()), match[2].trim().startsWith('@'));
+    }
+  }
+  for (const [name, wert] of Object.entries(poetry)) {
+    const dep = tabelle(wert);
+    add(name, versionVon(typeof wert === 'string' ? wert : dep.version), !!(dep.git || dep.path || dep.url || dep.source));
+  }
   return technologies;
 }
 
@@ -460,10 +620,11 @@ function deduplicateTechnologies(technologies: DetectedTechnology[]): DetectedTe
   const map = new Map<string, DetectedTechnology>();
 
   for (const tech of technologies) {
-    const key = tech.name.toLowerCase();
+    const key = `${tech.type === 'language' ? 'sprache:' : ''}${tech.name.toLowerCase()}`;
     const existing = map.get(key);
 
-    if (!existing || getConfidenceScore(tech.confidence) > getConfidenceScore(existing.confidence)) {
+    if (!existing || getConfidenceScore(tech.confidence) > getConfidenceScore(existing.confidence)
+        || (tech.confidence === existing.confidence && tech.version && !existing.version)) {
       map.set(key, tech);
     }
   }

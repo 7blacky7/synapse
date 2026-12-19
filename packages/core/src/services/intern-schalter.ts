@@ -41,6 +41,8 @@ export const INTERN_SCHALTER = {
   // P22-T243: befristeter Testoverride fuer die volle Shell-Ausgabe (Produktbasis shell_ausgabe_voll, Standard AUS).
   shell_ausgabe_voll: ['freigegeben'],
   teilprojekt_auszug: ['freigegeben'],
+  rust_abhaengigkeitscache: ['freigegeben'],
+  rust_pruefung_buildcode: ['freigegeben'],
   // P22-T202: befristeter Test-Override der expliziten API-Laufwahl, Produktstandard AUS.
   api_agenten_auswahl: ['freigegeben'],
   // P22-T226: befristeter Testoverride fuer Projektdatei-Vertraege.

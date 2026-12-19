@@ -1,14 +1,72 @@
 /** P22-T15: Explizites Ziel name="identity:<UUID>" (kein Namensfallback). */
 import { getPool } from '../db/client.js';
-import { mitAgentAufrufKontext, aktuellerAgentAufruf, leseAgentBezugModus, loeseAgentZiel } from './agent-bezug.js';
+import { mitAgentAufrufKontext, aktuellerAgentAufruf, leseAgentBezugModus, loeseAgentZiel, type AgentZiel } from './agent-bezug.js';
 import { enqueueSpecialistJob, waitForSpecialistJob, type SpecialistAction } from './specialist-queue.js';
-import { getWrapperStatus, steuereHeartbeat } from './wrapper-status.js';
+import { getWrapperStatus, listWrapperStatus, steuereHeartbeat } from './wrapper-status.js';
 import { postToInbox } from './inbox.js';
+
+async function fuehreSpecialistHeartbeat(args: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const project = typeof args.project === 'string' ? args.project.trim() : '';
+  if (!project) return { success: false, error: 'project_fehlt' };
+  const id = args.identity_id;
+  const name = args.name;
+  if (id !== undefined && (typeof id !== 'string' || !id.trim() || Array.isArray(name))) {
+    return { success: false, error: 'specialist_heartbeat_ziel_ungueltig' };
+  }
+  const namen = name === undefined ? [] : Array.isArray(name) ? name : [name];
+  if (name !== undefined && (!namen.length || namen.some(n => typeof n !== 'string' || !n.trim()))) {
+    return { success: false, error: 'specialist_heartbeat_ziel_ungueltig' };
+  }
+  const enabled = args.heartbeat_enabled;
+  const intervalMs = args.heartbeat_interval_ms;
+  if ((enabled !== undefined && typeof enabled !== 'boolean') ||
+      (intervalMs !== undefined && intervalMs !== null && (typeof intervalMs !== 'number' || !Number.isInteger(intervalMs)))) {
+    return { success: false, error: 'specialist_heartbeat_wert_ungueltig' };
+  }
+  const konfiguration = {
+    ...(typeof enabled === 'boolean' ? { enabled } : {}),
+    ...(intervalMs === null || typeof intervalMs === 'number' ? { intervalMs } : {}),
+  };
+
+  try {
+    let ziele: AgentZiel[] | null = null;
+    if (typeof id === 'string' || namen.length) {
+      const modus = (aktuellerAgentAufruf()?.bezug ?? await leseAgentBezugModus()).modus;
+      const zeilen = await listWrapperStatus(project);
+      ziele = [];
+      for (const n of typeof id === 'string' ? [name ?? 'identity:' + id] : namen) {
+        const zielId = typeof id === 'string' ? id : n.startsWith('identity:') ? n.slice(9) : null;
+        if (zielId !== null) {
+          if (!zielId || (n.startsWith('identity:') && n !== 'identity:' + zielId)) {
+            return { success: false, error: 'specialist_heartbeat_ziel_ungueltig' };
+          }
+          if (modus === 'alt') return { success: false, error: 'specialist_identity_im_altmodus' };
+          if (!zeilen.some(z => z.identityId === zielId)) return { success: false, error: 'specialist_heartbeat_ziel_fehlt' };
+          ziele.push(await loeseAgentZiel(project, { identity_id: zielId, ...(n.startsWith('identity:') ? {} : { agent_id: n }) }));
+          continue;
+        }
+        const treffer = zeilen.filter(z => z.agentName === n);
+        if (!treffer.length) return { success: false, error: 'specialist_heartbeat_ziel_fehlt', name: n };
+        if (treffer.length > 1) return { success: false, error: 'specialist_heartbeat_ziel_mehrdeutig', name: n };
+        const z = treffer[0];
+        ziele.push(z.identityId
+          ? { art: 'identity', project, agent_id: z.agentName, identity_id: z.identityId }
+          : { art: 'legacy', project, agent_id: z.agentName });
+      }
+    }
+    const uebersicht = await steuereHeartbeat(project, ziele, konfiguration);
+    if (ziele && !uebersicht.agenten.length) return { success: false, error: 'specialist_heartbeat_ziel_fehlt', ...uebersicht };
+    return { success: true, ...uebersicht };
+  } catch (error) {
+    return { success: false, error: 'heartbeat_failure', message: (error as Error).message };
+  }
+}
 
 /** null = unveränderter Legacy-Handler. Gleiches Routing für REST und stdio. */
 export async function fuehreSpecialistIdentitaetsAktion(
   args: Record<string, unknown>,
 ): Promise<Record<string, unknown> | null> {
+  if (args.action === 'heartbeat') return fuehreSpecialistHeartbeat(args);
   const specs = args.action === 'spawn_batch' && Array.isArray(args.specialists) ? args.specialists : null;
   const namen = Array.isArray(args.name) ? args.name : null;
   const hatId = typeof args.name === 'string' && args.name.startsWith('identity:')
@@ -28,10 +86,7 @@ export async function fuehreSpecialistIdentitaetsAktion(
       if (identityResult) results.push(identityResult);
       else {
         const action = String(teil.action ?? '');
-        if (action === 'heartbeat') results.push({success:true,...await steuereHeartbeat(String(teil.project),[String(teil.name)],
-          { ...(typeof teil.heartbeat_enabled === 'boolean' ? {enabled:teil.heartbeat_enabled} : {}),
-            ...('heartbeat_interval_ms' in teil ? {intervalMs:teil.heartbeat_interval_ms === null ? null : Number(teil.heartbeat_interval_ms)} : {}) })});
-        else if (['spawn','stop','purge','update_skill'].includes(action)) {
+        if (['spawn','stop','purge','update_skill'].includes(action)) {
           const j=await enqueueSpecialistJob({project:String(teil.project),action:action as SpecialistAction,args:teil});
           const r=await waitForSpecialistJob(j.id,60_000);
           results.push(r.status==='done' ? r.result ?? {success:true} : {success:false,status:r.status,error:r.error});
@@ -50,12 +105,6 @@ export async function fuehreSpecialistIdentitaetsAktion(
   if (action === 'status') {
     const status = await getWrapperStatus(ziel, project);
     return { success: !!status, specialist: status, identity_id: ziel.identity_id };
-  }
-  if (action === 'heartbeat') {
-    const konfiguration = args.heartbeat_enabled !== undefined || args.heartbeat_interval_ms !== undefined
-      ? { ...(typeof args.heartbeat_enabled === 'boolean' ? { enabled: args.heartbeat_enabled } : {}),
-          ...(args.heartbeat_interval_ms === null || typeof args.heartbeat_interval_ms === 'number' ? { intervalMs: args.heartbeat_interval_ms } : {}) } : undefined;
-    return { success: true, ...await steuereHeartbeat(project,[ziel],konfiguration) };
   }
   if (action === 'wake') {
     if (typeof args.message !== 'string' || !args.message) throw new Error('specialist_wake_nachricht_fehlt');

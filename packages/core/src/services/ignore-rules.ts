@@ -28,6 +28,8 @@ import {
   verwirfIgnoreRegeln,
   erklaereIgnore,
   aktualisiereIgnoreRegeln,
+  getDefaultIgnores,
+  istAbschaltbarerStandardIgnore,
   loadGitignore,
   shouldIgnore,
 } from '../watcher/ignore.js';
@@ -110,11 +112,20 @@ export async function blendeVoruebergehendEin(
     return { ok: false, grund: "Dauer nicht verstanden. Erlaubt: '30s', '5m', '2h', '1d' oder eine Zahl (Sekunden)." };
   }
   const pool = getPool();
+  if (istAbschaltbarerStandardIgnore(pattern)) {
+    await pool.query(
+      `INSERT INTO project_ignore_rules(project, pattern, modus) VALUES ($1, $2, 'ausgeblendet')
+       ON CONFLICT DO NOTHING`, [project, pattern]);
+  }
   const vorhanden = await pool.query<{ modus: string }>(
     'SELECT modus FROM project_ignore_rules WHERE project = $1 AND pattern = $2',
     [project, pattern],
   );
-  if (!vorhanden.rowCount) return { ok: false, grund: `Regel "${pattern}" gibt es in diesem Projekt nicht.` };
+  if (!vorhanden.rowCount) {
+    return { ok: false, grund: getDefaultIgnores().includes(pattern)
+      ? `Standard-Sperre "${pattern}" kann nicht abgeschaltet werden.`
+      : `Regel "${pattern}" gibt es in diesem Projekt nicht.` };
+  }
   if (vorhanden.rows[0].modus === 'gesperrt') {
     return {
       ok: false,
@@ -262,12 +273,19 @@ export async function schalteIgnoreRegel(
   agentId?: string | null,
 ): Promise<{ geschaltet: boolean; grund?: string } & Partial<Auswirkung>> {
   const pool = getPool();
-  const vorhanden = await pool.query<{ locked: boolean; enabled: boolean }>(
-    'SELECT locked, enabled FROM project_ignore_rules WHERE project = $1 AND pattern = $2',
-    [project, muster],
+  const standard = istAbschaltbarerStandardIgnore(muster);
+  const neu = standard && !aktiv && ((await pool.query(
+    `INSERT INTO project_ignore_rules(project, pattern, enabled, modus, created_by)
+     VALUES ($1, $2, FALSE, 'ausgeblendet', $3) ON CONFLICT DO NOTHING`, [project, muster, agentId ?? null])).rowCount ?? 0) > 0;
+  const vorhanden = await pool.query<{ locked: boolean; enabled: boolean; befristet: boolean }>(
+    `SELECT locked, enabled, eingeblendet_bis > NOW() AS befristet
+       FROM project_ignore_rules WHERE project = $1 AND pattern = $2`, [project, muster],
   );
   if (!vorhanden.rowCount) {
-    return { geschaltet: false, grund: `Regel "${muster}" gibt es in diesem Projekt nicht.` };
+    if (standard) return { geschaltet: true };
+    return { geschaltet: false, grund: getDefaultIgnores().includes(muster)
+      ? `Standard-Sperre "${muster}" kann nicht abgeschaltet werden.`
+      : `Regel "${muster}" gibt es in diesem Projekt nicht.` };
   }
   if (vorhanden.rows[0].locked && !aktiv) {
     return {
@@ -276,13 +294,13 @@ export async function schalteIgnoreRegel(
         `Sonst wuerde der naechste Durchlauf Paket- oder Build-Verzeichnisse einlesen.`,
     };
   }
-  if (vorhanden.rows[0].enabled === aktiv) {
-    return { geschaltet: true };
+  if (!neu) {
+    if (vorhanden.rows[0].enabled === aktiv && !vorhanden.rows[0].befristet) return { geschaltet: true };
+    await pool.query(
+      'UPDATE project_ignore_rules SET enabled = $3, eingeblendet_bis = NULL, updated_at = NOW() WHERE project = $1 AND pattern = $2',
+      [project, muster, aktiv],
+    );
   }
-  await pool.query(
-    'UPDATE project_ignore_rules SET enabled = $3, updated_at = NOW() WHERE project = $1 AND pattern = $2',
-    [project, muster, aktiv],
-  );
   const auswirkung = await nachRegelAenderung(project);
   await protokolliereIgnoreEreignis({
     project,
@@ -317,7 +335,9 @@ export async function pruefeIgnorePfad(
     herkunft: ergebnis.herkunft,
     hinweis: ergebnis.ignoriert
       ? `Wird durch die Regel "${ergebnis.regel}" (${ergebnis.herkunft}) ignoriert. ` +
-        `Zum Freigeben die Regel abschalten statt sie zu loeschen.`
+        (ergebnis.herkunft === 'standard' && !istAbschaltbarerStandardIgnore(ergebnis.regel ?? '')
+          ? 'Diese Standard-Sperre bleibt wirksam.'
+          : 'Zum Freigeben die Regel abschalten statt sie zu loeschen.')
       : 'Wird nicht ignoriert.',
   };
 }

@@ -22,7 +22,7 @@ import {
   updateSpecialistSkillTool,
   getAgentCapabilitiesTool,
 } from '../index.js';
-import { getWrapperStatus, listWrapperStatus, steuereHeartbeat, EFFORT_STUFEN, selbstAuskunft, waehleSpezialisten, kennzeichnung, ausblendHinweis, beschrifteZeile, veraltetSchwelleMs } from '@synapse/core';
+import { getWrapperStatus, listWrapperStatus, EFFORT_STUFEN, selbstAuskunft, waehleSpezialisten, kennzeichnung, ausblendHinweis, beschrifteZeile, veraltetSchwelleMs } from '@synapse/core';
 import type { WrapperStatusRow } from '@synapse/core';
 import { findeWrapperStatusPerName, leseRuntimeUebersicht, DESKTOP_DEBUG_PROPERTIES, RUNTIME_TOOL_AKTIONEN, RUNTIME_TOOL_PROPERTIES } from '@synapse/core';
 
@@ -438,25 +438,6 @@ export const specialistTool: ConsolidatedTool = {
       case 'capabilities': {
         const { listeDesktopKontoDaemons } = await import('@synapse/core');
         return getAgentCapabilitiesTool(await listeDesktopKontoDaemons());
-      }
-
-      case 'heartbeat': {
-        const project = reqStr(args, 'project');
-        const namen = strArray(args, 'name');
-        const enabled = bool(args, 'heartbeat_enabled');
-        const hatTakt = 'heartbeat_interval_ms' in (args as Record<string, unknown>);
-        const taktRoh = (args as Record<string, unknown>).heartbeat_interval_ms;
-        const uebersicht = await steuereHeartbeat(
-          project,
-          namen ?? null,
-          enabled === undefined && !hatTakt
-            ? undefined
-            : {
-                ...(enabled !== undefined ? { enabled } : {}),
-                ...(hatTakt ? { intervalMs: taktRoh === null ? null : Number(taktRoh) } : {}),
-              },
-        );
-        return { success: true, ...uebersicht };
       }
 
       default: {

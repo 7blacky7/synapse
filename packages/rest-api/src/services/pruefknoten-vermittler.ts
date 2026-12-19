@@ -314,7 +314,10 @@ async function aufKnoten(l: KnotenLauf): Promise<{ antwort: Record<string, unkno
 
 function baueNachricht(a: BuildAuftrag): Record<string, unknown> {
   const zeitlimit_s = Math.max(1, Math.round(a.zeitlimit_ms / 1000));
-  const inhalt = { dateien: a.dateien, projekte: a.projekte, zeitlimit_s, heap_mb: a.heap_mb, ...(a.python_version ? { python_version: a.python_version } : {}) };
+  const inhalt = { dateien: a.dateien, projekte: a.projekte, zeitlimit_s, heap_mb: a.heap_mb,
+    ...(a.rust_abhaengigkeitscache ? { rust_abhaengigkeitscache: a.rust_abhaengigkeitscache } : {}),
+    ...(a.rust_pruefung_buildcode ? { rust_pruefung_buildcode: a.rust_pruefung_buildcode } : {}),
+    ...(a.python_version ? { python_version: a.python_version } : {}) };
   return a.art ? { [a.art]: inhalt } : { build: inhalt };
 }
 
@@ -329,7 +332,10 @@ export async function vermittleBuildPruefung(a: BuildAuftrag, server: ((a: Build
       claimMs: envZahl('SYNAPSE_PRUEFKNOTEN_CLAIM_MS', 15_000), gesamtMs: a.zeitlimit_ms + 120_000, pollMs: 1000,
       ramMb: Math.max(512, Math.round(a.heap_mb) + 512) });
     const roh = k?.antwort[art] as BuildLaufErgebnis | undefined;
-    if (k && roh) {
+    if (k && ((a.rust_abhaengigkeitscache?.aktiv && !roh?.abhaengigkeitscache) ||
+        (a.rust_pruefung_buildcode?.aktiv && !roh?.rust_pruefung_buildcode))) {
+      knotenGrund = 'Pruefknoten verwendet noch ein Image ohne den angeforderten Rust-Pruefmodus.';
+    } else if (k && roh) {
       zaehler.knoten++;
       const ort = `geprueft auf Pruefknoten ${k.knoten}`;
       return { ...roh, dauer_ms: roh.dauer_ms || Date.now() - t0, hinweis: roh.hinweis ? `${roh.hinweis} (${ort})` : ort };

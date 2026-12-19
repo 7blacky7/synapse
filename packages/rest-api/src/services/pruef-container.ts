@@ -162,6 +162,10 @@ export const CONTAINER_SPRACHEN: ContainerSprache[] = [
 ];
 
 const JVM_SPRACHEN = new Set(CONTAINER_SPRACHEN.filter((s) => s.jvm).map((s) => s.sprache));
+const CARGO_CACHE_VOLUME = { Type: 'volume' as const, Source: 'synapse-pruef-abhaengigkeiten', Target: '/opt/pruef/abhaengigkeiten' };
+const CARGO_PROXY_NAME = 'synapse-pruef-cargo-proxy';
+const CARGO_PROXY_LABEL = 'synapse.pruefcontainer.cargo-proxy';
+const CARGO_REGISTRY_ENV = ['PRUEF_CARGO_REGISTRY', 'PRUEF_CARGO_DOWNLOAD_HOST'].map(name => name + '=' + (process.env[name] ?? ''));
 
 export interface PruefContainerConfig {
   socketPath: string;
@@ -344,7 +348,7 @@ export class PruefContainer {
   /** Wird nach jedem erfolgreichen Start mit den Werkzeugversionen aufgerufen. */
   onInfo?: (info: PruefContainerInfo) => void;
 
-  constructor(private readonly docker: Docker, readonly cfg: PruefContainerConfig) {}
+  constructor(private readonly docker: Docker, readonly cfg: PruefContainerConfig, private readonly rustIsoliert = false) {}
 
   /** Idle-Stop-Takt starten (als Worker 'pruefcontainer_idle_stop' pausier- und einzeln ausloesbar). */
   starteTakt(): void {
@@ -589,11 +593,13 @@ export class PruefContainer {
       AttachStderr: true,
       NetworkDisabled: true,
       User: '65532:65532',
-      Env: [`PRUEF_PARALLEL=${this.cfg.parallel}`, `PRUEF_WERKZEUG_TIMEOUT_S=${werkzeugTimeoutS}`, `PRUEF_JVM_IDLE_S=${this.cfg.jvmIdleS}`],
+      Env: [`PRUEF_PARALLEL=${this.cfg.parallel}`, `PRUEF_WERKZEUG_TIMEOUT_S=${werkzeugTimeoutS}`, `PRUEF_JVM_IDLE_S=${this.cfg.jvmIdleS}`,
+        ...CARGO_REGISTRY_ENV, ...(this.rustIsoliert ? ['PRUEF_RUST_ISOLIERT=1'] : [])],
       HostConfig: {
         NetworkMode: 'none',
+        Mounts: [CARGO_CACHE_VOLUME],
         ReadonlyRootfs: true,
-        Tmpfs: { '/tmp': `size=${this.cfg.tmpfsMb}m,noexec,nosuid,nodev,mode=1777` },
+        Tmpfs: { '/tmp': `size=${this.cfg.tmpfsMb}m,${this.rustIsoliert ? 'exec' : 'noexec'},nosuid,nodev,mode=1777` },
         // P16-T26: memMb 0 = keine Speichergrenze (Memory 0; MemorySwap 0 = nicht gesetzt). CPU, PIDs, Sicherheit bleiben.
         Memory: this.cfg.memMb > 0 ? this.cfg.memMb * 1024 * 1024 : 0,
         MemorySwap: this.cfg.memMb > 0 ? this.cfg.memMb * 1024 * 1024 : 0,
@@ -872,6 +878,38 @@ export class PruefContainer {
   }
 
   /** P16-T16 E1: Zaehler der Build-Pruefung (Diagnose). */
+  private cargoProxyStart: Promise<void> | null = null;
+
+  /** Nur die feste Registry-Weiterleitung besitzt Netzwerk. Der Prüfer bleibt davon getrennt. */
+  private async starteCargoProxy(): Promise<void> {
+    let proxy = this.docker.getContainer(CARGO_PROXY_NAME);
+    let status = await proxy.inspect().catch((error: { statusCode?: number }) => {
+      if (error.statusCode !== 404) throw error;
+      return null;
+    });
+    if (!status) {
+      try {
+        proxy = await this.docker.createContainer({
+          name: CARGO_PROXY_NAME, Image: this.cfg.image, User: '65532:65532', Env: CARGO_REGISTRY_ENV,
+          Labels: { [CARGO_PROXY_LABEL]: '1' },
+          Entrypoint: ['python3', '-u', '/opt/pruef/cargo_cache_proxy.py'],
+          HostConfig: { NetworkMode: 'bridge', Mounts: [CARGO_CACHE_VOLUME], ReadonlyRootfs: true,
+            CapDrop: ['ALL'], SecurityOpt: ['no-new-privileges'], PidsLimit: this.cfg.pids,
+            RestartPolicy: { Name: 'unless-stopped' } },
+        });
+      } catch (error) {
+        if ((error as { statusCode?: number }).statusCode !== 409) throw error;
+      }
+      status = await proxy.inspect();
+    }
+    if (status.Config.Labels?.[CARGO_PROXY_LABEL] !== '1') throw new Error('Name des Cargo-Abrufproxys ist belegt.');
+    if (!status.State.Running) {
+      await proxy.start().catch((error: { statusCode?: number }) => {
+        if (error.statusCode !== 304) throw error;
+      });
+    }
+  }
+
   private buildZ = { auftraege: 0, fehler: 0, letzte_ms: null as number | null, letzter_status: null as string | null, budget_neustarts: 0 };
 
   /**
@@ -879,6 +917,16 @@ export class PruefContainer {
    * (der liegt in core). Wirft PruefContainerNichtVerfuegbar, wenn der Container nicht pruefen kann.
    */
   async pruefeBuild(auftrag: BuildAuftrag): Promise<BuildLaufErgebnis> {
+    if (auftrag.art === 'rustcheck' && auftrag.rust_pruefung_buildcode?.aktiv && !this.rustIsoliert) {
+      const memMb = this.cfg.memMb || auftrag.heap_mb + 512;
+      const name = this.cfg.name + '-rust-' + createHash('sha256').update(String(Date.now()) + String(Math.random())).digest('hex').slice(0, 12);
+      const isoliert = new PruefContainer(this.docker, { ...this.cfg, name, memMb, parallel: 1 }, true);
+      try {
+        return await isoliert.pruefeBuild(auftrag);
+      } finally {
+        await isoliert.stoppen('Rust-Prüfung abgeschlossen');
+      }
+    }
     if (Date.now() < this.pauseBis) throw new PruefContainerNichtVerfuegbar(`${this.pauseGrund} (Pause bis ${new Date(this.pauseBis).toISOString()})`);
     this.buildZ.auftraege++;
     this.letzteAktivitaet = Date.now();
@@ -887,9 +935,16 @@ export class PruefContainer {
       await this.bereitMachen();
       // Zeitlimit des Laufs plus Reserve fuer Dateien schreiben/aufraeumen; ohne timeoutInfo (kein Neustart-Zaehler).
       // P16-T16 E2: Go/Python ueber eigene Nachrichtenschluessel (pruefer_projekt.py); TypeScript unveraendert 'build'.
+      if (auftrag.art === 'rustcheck' && auftrag.rust_abhaengigkeitscache?.aktiv) {
+        this.cargoProxyStart ??= this.starteCargoProxy().finally(() => { this.cargoProxyStart = null; });
+        await this.cargoProxyStart;
+      }
       const zeitlimit_s = Math.max(1, Math.round(auftrag.zeitlimit_ms / 1000));
       const nachricht = auftrag.art
-        ? { [auftrag.art]: { dateien: auftrag.dateien, projekte: auftrag.projekte, zeitlimit_s, heap_mb: auftrag.heap_mb, ...(auftrag.python_version ? { python_version: auftrag.python_version } : {}) } }
+        ? { [auftrag.art]: { dateien: auftrag.dateien, projekte: auftrag.projekte, zeitlimit_s, heap_mb: auftrag.heap_mb,
+            ...(auftrag.rust_abhaengigkeitscache ? { rust_abhaengigkeitscache: auftrag.rust_abhaengigkeitscache } : {}),
+            ...(auftrag.rust_pruefung_buildcode ? { rust_pruefung_buildcode: auftrag.rust_pruefung_buildcode } : {}),
+            ...(auftrag.python_version ? { python_version: auftrag.python_version } : {}) } }
         : { build: { dateien: auftrag.dateien, projekte: auftrag.projekte, zeitlimit_s, heap_mb: auftrag.heap_mb } };
       this.buildLaeuft = { art: auftrag.art ?? 'build', seit: new Date().toISOString(), dateien: auftrag.dateien.length, projekte: auftrag.projekte.length };
       const antwort = await this.schicke(nachricht, auftrag.zeitlimit_ms + 30_000) as Antwort;

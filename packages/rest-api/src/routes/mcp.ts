@@ -205,7 +205,6 @@ import {
   enqueueProjectInitJob,
   waitForProjectInitJob,
   expirePendingProjectInitJobs,
-  steuereHeartbeat,
   getProjectInitJob,
   // Channels
   createChannel,
@@ -2707,7 +2706,10 @@ async function handleToolCallKern(
           };
         }
         case 'detect_tech': {
-          const techs = await detectTechnologies(reqStr(args, 'path'));
+          const projekt = str(args, 'project');
+          const techs = projekt
+            ? await erkenneTechnologienAusPg(projekt)
+            : await detectTechnologies(reqStr(args, 'path'));
           return { technologies: techs };
         }
         case 'cleanup':
@@ -4425,32 +4427,6 @@ async function handleToolCallKern(
             ? `Wake gesendet an "${name}" (notify=${notifyOk}, inbox=${inboxId != null})`
             : `Wake-Fehler fuer "${name}": ${wakeErrors.join(', ')}`,
         };
-      }
-
-      // heartbeat ist ein reiner Datenbank-Vorgang: der Koordinator schreibt die
-      // Einstellung nach wrapper_status, jeder Wrapper liest sie bei seinem naechsten
-      // eigenen Tick. Es braucht dafuer weder den lokalen Daemon noch die Job-Queue —
-      // deshalb steht die Action bewusst NICHT in queueableActions.
-      if (action === 'heartbeat') {
-        const namen = strArray(args, 'name');
-        const enabled = bool(args, 'heartbeat_enabled');
-        const hatTakt = 'heartbeat_interval_ms' in (args as Record<string, unknown>);
-        const taktRoh = (args as Record<string, unknown>).heartbeat_interval_ms;
-        try {
-          const uebersicht = await steuereHeartbeat(
-            project,
-            namen ?? null,
-            enabled === undefined && !hatTakt
-              ? undefined
-              : {
-                  ...(enabled !== undefined ? { enabled } : {}),
-                  ...(hatTakt ? { intervalMs: taktRoh === null ? null : Number(taktRoh) } : {}),
-                },
-          );
-          return { success: true, ...uebersicht };
-        } catch (err) {
-          return { success: false, error: 'heartbeat_failure', message: String(err) };
-        }
       }
 
       const actionStr = String(action ?? '');
