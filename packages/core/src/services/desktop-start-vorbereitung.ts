@@ -67,8 +67,34 @@ async function lesePraeferenz(project: string, hostname: string, konto?: string)
 }
 
 function desktopAngebotMoeglich(p: DesktopPruefung, entscheidung: Entscheidung | null): boolean {
-  return p.desktop_aktion_erlaubt && entscheidung !== 'plattform'
-    && ((mussEinrichten(p) && p.installation_anbietbar) || (!cliFehler(p) && entscheidung === null));
+  return p.desktop_aktion_erlaubt && entscheidung !== 'plattform' && mussEinrichten(p) && p.installation_anbietbar;
+}
+
+/** Alte Einrichtungsangebote schließen, ohne eine Tray-Freigabe zu speichern. */
+async function schliesseUeberholtesDesktopAngebot(konto: string, project: string, hostname: string, cli: Cli) {
+  const client = await getPool().connect();
+  try {
+    await client.query('BEGIN');
+    // Wie der Tray-POST sperren. Erst danach den aktuellen Stand seiner Installationsjobs lesen.
+    const { rows } = await client.query<{id:string}>(
+      `SELECT id FROM desktop_cli_angebote WHERE konto=$1 AND projekt=$2 AND hostname=$3 AND cli=$4
+         AND verbraucht_am IS NULL FOR UPDATE`, [konto,project,hostname,cli]);
+    if (rows[0]) {
+      await client.query(
+        `UPDATE desktop_cli_angebote a SET verbraucht_am=NOW(), entscheidung='verwerfen', grund='desktop_cli_bereits_startbereit'
+         WHERE a.id=$1 AND NOT EXISTS (
+           SELECT 1 FROM specialist_jobs j WHERE j.action='desktop_cli_installieren'
+             AND j.args->>'angebot_id'=a.id::text AND j.args->>'desktop_angebot_bis_abschluss'='true'
+             AND j.status IN ('pending','running')
+         )`, [rows[0].id]);
+    }
+    await client.query('COMMIT');
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    throw error;
+  } finally {
+    client.release();
+  }
 }
 
 export async function desktopVorbereiten(project: string, hostname: string, provider: string, name: string, r: Roh, trayAngebot: boolean, konto?: string): Promise<DesktopVorbereitung> {
@@ -79,7 +105,9 @@ export async function desktopVorbereiten(project: string, hostname: string, prov
   const [pruefung, praef] = await Promise.all([desktopCliPruefen(project,hostname,cli,konto),lesePraeferenz(project,hostname,konto)]);
   const entscheidung = praef?.entscheidung ?? null;
   let angebotId: string | undefined;
-  if ((trayAngebot || !!konto) && desktopAngebotMoeglich(pruefung,entscheidung)) {
+  if (!cliFehler(pruefung)) {
+    await schliesseUeberholtesDesktopAngebot(konto ?? praefKonto(),project,hostname,cli);
+  } else if ((trayAngebot || !!konto) && desktopAngebotMoeglich(pruefung,entscheidung)) {
     const ergebnis = await getPool().query<{id:string}>(
       `INSERT INTO desktop_cli_angebote(konto,projekt,hostname,cli,name,pruefung)
        VALUES($1,$2,$3,$4,$5,$6::jsonb)
@@ -96,19 +124,20 @@ export function desktopNichtBereit(d: DesktopVorbereitung): string | null {
   const cliGrund = cliFehler(d.pruefung);
   if (d.pruefung.vorhanden === null) return cliGrund ?? 'cli_pruefung_nicht_verfuegbar';
   if (!d.pruefung.desktop_aktion_erlaubt) return d.pruefung.desktop_grund ?? 'desktop_zustand_unbekannt';
-  if (d.angebotId) return 'desktop_nur_im_tray_einrichten';
+  if (cliGrund && d.angebotId) return 'desktop_nur_im_tray_einrichten';
   if (d.entscheidung === 'spaeter') return 'desktop_spaeter_gewaehlt';
   if (cliGrund && !mussEinrichten(d.pruefung)) return cliGrund;
   if (cliGrund && !d.pruefung.installation_anbietbar) return 'desktop_cli_einrichtung_unverfuegbar';
-  if (cliGrund || d.entscheidung === null) return 'desktop_angebot_fehlt';
-  return null;
+  return cliGrund ? 'desktop_angebot_fehlt' : null;
 }
 
 export async function desktopZurAusfuehrung(project: string, hostname: string, d: DesktopVorbereitung): Promise<DesktopVorbereitung> {
   const [pruefung,praef] = await Promise.all([desktopCliPruefen(project,hostname,d.pruefung.cli,d.konto),lesePraeferenz(project,hostname,d.konto)]);
   const entscheidung = praef?.entscheidung ?? null;
   let angebotId: string | undefined;
-  if (desktopAngebotMoeglich(pruefung,entscheidung)) {
+  if (!cliFehler(pruefung)) {
+    await schliesseUeberholtesDesktopAngebot(d.konto ?? praefKonto(),project,hostname,pruefung.cli);
+  } else if (desktopAngebotMoeglich(pruefung,entscheidung)) {
     const r = await getPool().query<{id:string}>(
       `SELECT id FROM desktop_cli_angebote WHERE konto=$1 AND projekt=$2 AND hostname=$3 AND cli=$4
         AND verbraucht_am IS NULL AND ($5::uuid IS NULL OR id=$5)`,
