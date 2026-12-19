@@ -1017,6 +1017,7 @@ export type {
   UeberwachungZustand, Massnahme as UeberwachungMassnahme, UeberwachungStand, UeberwachungEreignis, ContainerBeobachtung, RuntimeBeobachtung, ProbeDiagnose, ProbeFehlerKlasse,
   Entscheidung as UeberwachungEntscheidung, UeberwachungsDienste, TaktBericht as UeberwachungTaktBericht, FreeAusfuehrer, KettenRuntime, KettenSchritt,
 } from './services/runtime-ueberwachung.js';
+export { meldeAgentAboLimit, leseAgentAboReset, leseAboApiFallback, ABO_API_WECHSEL_AKTEUR } from './services/agent-abo-limit.js';
 export { leseRuntimeSynapseMods, runtimeModsUmgebung, RUNTIME_SYNAPSE_MODS_FUNKTION } from './services/runtime-synapse-mods.js';
 export type { RuntimeModStand } from './services/runtime-synapse-mods.js';
 export { baueRuntimeModPolicy, runtimeModStartStand, RUNTIME_MOD_PLUGIN, PROVIDER_MIT_RUNTIME_MODS, providerHatRuntimeMods } from './services/runtime-mod-policy.js';
@@ -1800,7 +1801,7 @@ export { loeseThoughtIdsAuf, pruefeIdEingabe } from './services/thought-ids.js';
 export { leseUpdateAnker, hatUpdateAnker, pruefeUpdateAnker } from './services/update-anker.js';
 export type { UpdateAnker } from './services/update-anker.js';
 // Spawn-Eingaben in Worker-Form (P7-T9)
-export { normalisiereSpawnEintrag, normalisiereSpawnBatch, baueSpawnJobArgs, pruefeSpawnEffort, SPAWN_BATCH_MAX } from './services/specialist-spawn-args.js';
+export { normalisiereSpawnEintrag, normalisiereSpawnBatch, baueSpawnJobArgs, leseHeartbeatBeimSpawn, pruefeSpawnEffort, SPAWN_BATCH_MAX } from './services/specialist-spawn-args.js';
 export type { SpawnArgs, SpawnOptionen } from './services/specialist-spawn-args.js';
 // Proposals: PG als Quelle der Wahrheit + Praefix-IDs (P10-T29)
 export { holeProposalsMitProblemen, aendereProposalPerId, setzeProposalStatusPerId, loescheProposalsPerId } from './services/proposals.js';
@@ -1897,7 +1898,7 @@ export {
 } from './services/agent-meta-yaml.js';
 export type { AgentMetaFelder } from './services/agent-meta-yaml.js';
 export { AGENTEN_WISSENSARTEN, skillTextMitEintrag, rendereAgentenWissen, pruefeProjektShareMount,
-  bereiteProjektAgentenWissenVor, aendereProjektAgentenWissen } from './services/projekt-agent-wissen.js';
+  bereiteProjektAgentenWissenVor, aendereProjektAgentenWissen, loescheProjektAgentenShare } from './services/projekt-agent-wissen.js';
 export type { WrapperStatusRow, HeartbeatKonfiguration, HeartbeatUebersicht } from './services/wrapper-status.js';
 
 // Skills (EXPERIMENTAL — Qdrant Skill-DB access)

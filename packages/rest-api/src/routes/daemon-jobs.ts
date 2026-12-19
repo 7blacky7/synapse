@@ -743,6 +743,7 @@ export async function daemonJobsRoutes(fastify: FastifyInstance, optionen: Daemo
     return mitAgentAufrufKontext({ principal:null, bezug }, async () => {
     let ziel: AgentZiel = { art: 'legacy', project, agent_id: agent };
     let actor: AgentZiel | null = null;
+    let spawnArgs: Record<string, unknown> | null = null;
     if (body.identity_id !== undefined) {
       if (bezug.modus === 'alt') return startAblehnung(409, 'daemon_identity_im_altmodus');
       try { ziel = await loeseAgentZiel(project, { identity_id: body.identity_id, agent_id: agent }); }
@@ -750,7 +751,7 @@ export async function daemonJobsRoutes(fastify: FastifyInstance, optionen: Daemo
       // Nur der ausführende Daemon eines laufenden ID-Auftrags darf dessen Zustand ändern.
       if (!body.auftrag_id) return startAblehnung(403, 'daemon_identity_auftrag_fehlt', 'identitaet_nicht_gebunden');
       const bindung = await getPool().query(
-        "SELECT j.actor_identity_id,i.agent_id AS actor_name FROM specialist_jobs j LEFT JOIN agent_identitaeten i ON i.id=j.actor_identity_id AND i.project=j.project WHERE j.id=$1 AND j.project=$2 AND j.target_identity_id=$3 AND j.claimed_by=$4 AND j.status='running' AND (j.desktop_konto_id IS NULL OR (j.desktop_konto_id=$5 AND j.desktop_claim_token=$6))",
+        "SELECT j.actor_identity_id,i.agent_id AS actor_name,CASE WHEN j.action='spawn' THEN j.args END AS spawn_args FROM specialist_jobs j LEFT JOIN agent_identitaeten i ON i.id=j.actor_identity_id AND i.project=j.project WHERE j.id=$1 AND j.project=$2 AND j.target_identity_id=$3 AND j.claimed_by=$4 AND j.status='running' AND (j.desktop_konto_id IS NULL OR (j.desktop_konto_id=$5 AND j.desktop_claim_token=$6))",
         [body.auftrag_id, project, body.identity_id, d.daemonId, d.accountId ?? null, d.tokenHash ?? null]);
       // P22-T6: der Runtime-Daemon fuehrt auch Runtime-Auftraege (Neustart/Modellwechsel/Stop) ueber dieselben Tools aus;
       // gebunden ist dann der von ihm geclaimte Auftrag mit gueltiger Lease (Projekt der Runtime ist oben geprueft).
@@ -762,6 +763,7 @@ export async function daemonJobsRoutes(fastify: FastifyInstance, optionen: Daemo
       }
       if (!bindung.rows.length) return startAblehnung(403, 'daemon_identity_auftrag_falsch', 'identitaet_nicht_gebunden');
       const a = bindung.rows[0];
+      spawnArgs = a.spawn_args ?? null;
       if (a.actor_identity_id && a.actor_name) actor = { art:'identity',project,agent_id:a.actor_name,identity_id:a.actor_identity_id };
     }
     switch (aktion) {
@@ -860,11 +862,13 @@ export async function daemonJobsRoutes(fastify: FastifyInstance, optionen: Daemo
       case 'wrapper_status':
         await upsertWrapperStatus(body.zeile as unknown as Parameters<typeof upsertWrapperStatus>[0], ziel);
         return { success: true, aktion };
-      case 'heartbeat_beim_spawn':
-        // P22-T6: Identitaeten ueber heartbeatBeimSpawnFuerZiel (Main: startrezept.heartbeat, Standard AUS; sonst an/adaptiv).
-        if (ziel.art === 'identity') await heartbeatBeimSpawnFuerZiel(project, ziel);
-        else await setzeHeartbeatBeimSpawn(project, agent);
+      case 'heartbeat_beim_spawn': {
+        if (ziel.art === 'identity') {
+          const { leseHeartbeatBeimSpawn } = await import('@synapse/core');
+          await heartbeatBeimSpawnFuerZiel(project, ziel, spawnArgs ? leseHeartbeatBeimSpawn(spawnArgs) : undefined);
+        } else await setzeHeartbeatBeimSpawn(project, agent);
         return { success: true, aktion };
+      }
       case 'wrapper_pid': {
         if (ziel.art === 'identity') return { success: true, aktion, pid: (await getWrapperStatus(ziel, project))?.wrapperPid ?? null };
         const { rows } = await getPool().query<{ wrapper_pid: number | null }>(

@@ -1,4 +1,5 @@
 import { leseApiLaufWahl, leseWirksameApiLaufWahl, mitApiWahlSperre, type ApiLaufWahl } from '@synapse/core';
+import { fuehreAboApiWechselTakt } from '../api-agent-auswahl.js';
 import { AgentRuntimeRepository } from './repository.js';
 import { CodexRuntimeDriver } from './codex-driver.js';
 import { ClaudeRuntimeDriver } from './claude-driver.js';
@@ -211,6 +212,7 @@ export class AgentRuntimeManager {
     if (this.wechselLaeuft) return;
     this.wechselLaeuft = true;
     try {
+      void fuehreAboApiWechselTakt().catch((error: unknown) => console.error('[abo-api-wechsel]', String(error)));
       if (!(await leseHauptagentSchalter()).aktiv) return;
       await fuehreRuntimeWechselAus({
         weiseMainZu: (runtime) => this.repository.assignMain(runtime),

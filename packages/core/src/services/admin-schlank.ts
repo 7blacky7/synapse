@@ -126,6 +126,7 @@ export const PROFIL_SCHALTER_ZWECK: Readonly<Record<string, string>> = {
   sse_gemeinsamer_listen: 'SSE /events ueber einen gemeinsamen LISTEN-Client statt je Stream eine Pool-Verbindung.',
   log_strom: 'Benannte Shell-Log-Stroeme.',
   main_agentenverwaltung: 'Main verwaltet Agenten/Koordinatoren in allen User-Projekten.',
+  abo_limit_api_wechsel: 'Bei erkanntem Abo-Limit befristet auf den vorab bestätigten API-Fallback-Alias des Projekts wechseln.',
   synapse_koordinator_global: 'Der verifizierte Koordinator aus dem Heimatprojekt synapse verwaltet alle Projekte.',
   koordinator_projektverwaltung: 'Koordinatoren verwalten jedes Projekt ausser synapse (Projektschalter, Build-Einstellungen, Kennungen).',
   koordinator_heartbeat: 'Heartbeat der Koordinatoren ueber die API.',

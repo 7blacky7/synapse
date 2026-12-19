@@ -25,6 +25,10 @@ try{
  for(const {tablename}of(await admin.query("SELECT tablename FROM pg_tables WHERE schemaname='public' ORDER BY tablename")).rows){
   const q='"'+tablename.replaceAll('"','""')+'"';await admin.query('CREATE TABLE '+schema+'.'+q+' (LIKE public.'+q+' INCLUDING ALL)');
  }
+ // Der vorkonfigurierte Testbestand kann vor den Desktop-Migrationen liegen.
+ const desktopMigrationen = await Promise.all(['209_desktop_cli_start.sql','211_desktop_konto.sql'].map(datei =>
+  readFile(new URL('../../core/src/db/schema-sql/'+datei,import.meta.url),'utf8')));
+ await admin.query('BEGIN; SET LOCAL search_path TO '+schema+';\n'+desktopMigrationen.join('\n')+'\nCOMMIT;');
  const serials=await admin.query("SELECT table_name,column_name FROM information_schema.columns WHERE table_schema=$1 AND column_default LIKE 'nextval(%'",[schema]);
  for(const [i,r]of serials.rows.entries()){
   const q=s=>'"'+s.replaceAll('"','""')+'"',seq=schema+'.private_serial_'+i;
@@ -102,6 +106,50 @@ try{
    }});
  await f.takt();await f.warteAufTurns();await f.beende();
  check(fallback===1,'Budgetfallback genau ein kontrollierter CLI-Start',fallback);
+ // P35-T36 (#48059/#48061): Abo-Limit wechselt wirklich über die bestehende Auswahl, Kontext bleibt beim CLI.
+ const aboname='t202-abo', abo=await vor(aboname,'spezialist');
+ const freigabe=await C.setzeApiFreigabe(USER,{identity_id:abo.identity_id,modelle:[anfrage.modell],grenze_usd:0.05,grund:'P35-T36 explizite API-Freigabe'});
+ check(freigabe.rolle==='spezialist'&&freigabe.aktiv,'P35-T36 (#48141): explizite API-Freigabe für Container-Spezialisten',freigabe);
+ await C.setzeProfilProduktSchalter({ebene:'projekt',project:P,funktion:'abo_limit_api_wechsel',aktiv:true,grund:'P35-T36 Testschalter'},{system:'user'});
+ check((await C.fuehreRuntimeUeberwachungAdminAus('runtime_ueberwachung',{project:P,ueberwachung_modus:'abo_api_setzen',
+   abo_api_modell:anfrage.modell,grund:'P35-T36 bestätigter Testalias'},USER)).success,'P35-T36 Projektalias wird gesetzt');
+ await pool.query("UPDATE agent_identitaeten SET start_ort='container', start_ziel='claude' WHERE id=$1",[abo.identity_id]);
+ await pool.query(`INSERT INTO agent_identitaet_wrapper_status(identity_id,project,agent_name,status,provider,model,last_activity)
+   VALUES($1,$2,$3,'idle','antigravity','antigravity',NOW())`,[abo.identity_id,P,aboname]);
+ await pool.query("INSERT INTO specialist_jobs(project,action,args,target_identity_id,status) VALUES($1,'spawn',$2,$3,'done')",
+   [P,JSON.stringify({name:aboname,model:'antigravity',cli_id:'agy',target_runtime:'claude',expertise:'Test',task:'Testauftrag'}),abo.identity_id]);
+
+ const {agyAboLimitReset}=await import('../../agents/dist/abo-limit.js');
+ const contextReset=agyAboLimitReset('Context window is full.');
+ if (contextReset) await C.meldeAgentAboLimit({identity_id:abo.identity_id,project:P,agent:aboname,runtime:'agy',status:'rejected',resets_at:contextReset});
+ await A.fuehreAboApiWechselTakt();
+ check(await C.leseApiLaufWahl(abo.identity_id)===null,'P35-T36 (User #48061): voller Kontext löst keinen Wechsel aus');
+ const aboReset=agyAboLimitReset('⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h7m30s.');
+ const gemeldet=await C.meldeAgentAboLimit({identity_id:abo.identity_id,project:P,agent:aboname,runtime:'agy',status:'rejected',resets_at:aboReset});
+ check(gemeldet.limit===true&&!!gemeldet.resets_at,'P35-T36 (agy Originalwortlaut): Reset ist gespeichert',gemeldet);
+ let stoppFehler=null;
+ const fakeDaemon=setInterval(async ()=>{
+  try {
+   const jobs=await pool.query(`UPDATE specialist_jobs SET status='running' WHERE action='stop' AND status='pending'
+     AND project=$1 AND target_identity_id=$2 RETURNING id`,[P,abo.identity_id]);
+   assert.ok(jobs.rows.length<=1, 'P35-T36 höchstens ein Stop-Job für dieselbe Identität');
+   const j=jobs.rows[0];
+   if(j){
+    await pool.query("UPDATE agent_identitaet_wrapper_status SET status='stopped' WHERE identity_id=$1",[abo.identity_id]);
+    await C.completeSpecialistJob(j.id,{status:'done',result:{success:true}});
+   }
+  } catch(e) { stoppFehler=e; }
+ },50);
+ try{await A.fuehreAboApiWechselTakt();}finally{clearInterval(fakeDaemon);}
+ if(stoppFehler)throw stoppFehler;
+ const aboWahl=await C.leseApiLaufWahl(abo.identity_id);
+ check((await A.apiAuswahlStand(abo.identity_id,USER)).identity.rolle==='spezialist','P35-T36 (#48141): API-Laufwahl erkennt den Spezialisten');
+ check(aboWahl?.wer===C.ABO_API_WECHSEL_AKTEUR&&aboWahl?.phase==='aktiv','P35-T36 (User #48059): Abo-Limit wechselt über Stop zur freigegebenen API-Wahl',aboWahl);
+ await pool.query("UPDATE agent_identitaeten SET startrezept=jsonb_set(startrezept,'{abo_limit,reset_ms}',to_jsonb($2::bigint)) WHERE id=$1",[abo.identity_id,Date.now()-1]);
+ await A.fuehreAboApiWechselTakt();
+ const wieder=await pool.query("SELECT args FROM specialist_jobs WHERE target_identity_id=$1 AND args ? 'abo_rueckkehr'",[abo.identity_id]);
+ check(wieder.rows.length===1&&wieder.rows[0].args.model==='antigravity'&&wieder.rows[0].args.target_runtime==='claude',
+   'P35-T36 (User #48059): Reset reiht ursprünglichen agy-Lauf ein',wieder.rows);
  // Main startet als API ohne konfigurierte/angemeldete CLI; Budget bleibt unveraendert.
  const main=await A.starteApiAuswahl({...anfrage,identity_id:'main',idempotenz_schluessel:randomUUID()},USER);
  check(main.identity_id!==id,'Main eigene bestehende/angelegte Identitaet');

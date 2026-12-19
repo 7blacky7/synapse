@@ -15,6 +15,7 @@
  */
 
 import { pruefeEffort, waehleEffort } from './effort.js'
+import type { HeartbeatKonfiguration } from './wrapper-status.js'
 
 export const SPAWN_BATCH_MAX = 10
 
@@ -29,6 +30,8 @@ export interface SpawnArgs {
   channel?: string
   allowed_tools?: string[]
   keep_alive?: boolean
+  heartbeat_enabled?: boolean
+  heartbeat_interval_ms?: number | null
   effort?: string
 }
 
@@ -61,6 +64,18 @@ function boolWert(wert: unknown): boolean | undefined {
   if (wert === 'true') return true
   if (wert === 'false') return false
   return undefined
+}
+
+export function leseHeartbeatBeimSpawn(roh: Roh): HeartbeatKonfiguration | undefined {
+  const enabled = boolWert(roh.heartbeat_enabled)
+  const intervalMs = roh.heartbeat_interval_ms
+  if (roh.heartbeat_enabled !== undefined && enabled === undefined) throw new Error('heartbeat_enabled muss boolesch sein')
+  if (intervalMs !== undefined && intervalMs !== null &&
+      (typeof intervalMs !== 'number' || !Number.isInteger(intervalMs) || intervalMs < 5_000 || intervalMs > 2_147_483_647)) {
+    throw new Error('heartbeat_interval_ms muss null oder eine ganze Zahl zwischen 5000 und 2147483647 sein')
+  }
+  if (enabled === undefined && intervalMs === undefined) return undefined
+  return { ...(enabled === undefined ? {} : { enabled }), ...(intervalMs === undefined ? {} : { intervalMs }) }
 }
 
 function listeVonText(wert: unknown): string[] | undefined {
@@ -120,6 +135,13 @@ export function normalisiereSpawnEintrag(roh: unknown, opt: SpawnOptionen): Spaw
   const tools = listeVonText(erstes(r, 'allowed_tools', 'allowedTools'))
   if (tools) args.allowed_tools = tools
   if (keepAlive !== undefined) args.keep_alive = keepAlive
+  try {
+    const heartbeat = leseHeartbeatBeimSpawn(r)
+    if (heartbeat?.enabled !== undefined) args.heartbeat_enabled = heartbeat.enabled
+    if (heartbeat?.intervalMs !== undefined) args.heartbeat_interval_ms = heartbeat.intervalMs
+  } catch (error) {
+    return { ok: false, fehler: (error as Error).message }
+  }
   if (effortRoh !== undefined) args.effort = String(effortRoh)
   return { ok: true, args }
 }

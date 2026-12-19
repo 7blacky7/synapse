@@ -71,6 +71,8 @@ export async function pruefeSteuerRecht(akteur: SteuerAkteur | null, project: st
     'SELECT rolle, project, status FROM agent_identitaeten WHERE id = $1', [akteur.identity_id]);
   const z = r.rows[0];
   if (!z || z.status !== 'aktiv') fehler('recht_fehlt');
+  const { synapseKoordinatorHatProjektzugriff } = await import('./agent-bezug.js');
+  if (synapseKoordinatorHatProjektzugriff(project, akteur.identity_id)) return 'identity:' + akteur.identity_id;
   if (z.rolle === 'main' || (z.rolle === 'koordinator' && z.project === project)) return 'identity:' + akteur.identity_id;
   fehler('recht_fehlt', { grund: 'nur User, Main oder Koordinator des Projekts' });
 }

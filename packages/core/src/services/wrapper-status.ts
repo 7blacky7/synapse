@@ -25,6 +25,7 @@ function wrapperZiel(agent: string | AgentZiel, project: string): AgentZiel {
 
 export interface WrapperStatusRow {
   identityId?: string | null
+  aboLimitBis?: Date | null
   agentName: string
   project: string
   wrapperPid: number | null
@@ -65,6 +66,7 @@ export interface WrapperStatusRow {
 function mapRow(row: Record<string, unknown>): WrapperStatusRow {
   return {
     ...(row.identity_id ? { identityId: row.identity_id as string } : {}),
+    ...(row.abo_limit_ms ? { aboLimitBis: new Date(Number(row.abo_limit_ms)) } : {}),
     agentName: row.agent_name as string,
     project: row.project as string,
     wrapperPid: row.wrapper_pid as number | null,
@@ -221,8 +223,10 @@ export async function getWrapperStatus(
     ? await loeseAgentZiel(project, { identity_id: agentName.slice(9) }) : agentName
   const z = wrapperZiel(eingabe, project)
   const pool = getPool()
-  const { rows } = await pool.query(
-    `SELECT *, last_activity::text AS last_activity_exakt FROM ${z.art === 'identity' ? 'agent_identitaet_wrapper_status' : 'wrapper_status'} WHERE ${z.art === 'identity' ? 'identity_id' : 'agent_name'} = $1 AND project = $2`,
+  const { rows } = await pool.query(z.art === 'identity'
+    ? `SELECT w.*, w.last_activity::text AS last_activity_exakt, i.startrezept->'abo_limit'->>'reset_ms' AS abo_limit_ms
+         FROM agent_identitaet_wrapper_status w JOIN agent_identitaeten i ON i.id=w.identity_id WHERE w.identity_id=$1 AND w.project=$2`
+    : 'SELECT *, last_activity::text AS last_activity_exakt FROM wrapper_status WHERE agent_name=$1 AND project=$2',
     [z.art === 'identity' ? z.identity_id : z.agent_id, project],
   )
   return rows.length > 0 && (alle || rows[0].status !== 'entfernt') ? mapRow(rows[0]) : null
@@ -257,7 +261,10 @@ export async function listWrapperStatus(project: string, mitEntfernten = false):
     [project],
   )
   if ((aktuellerAgentAufruf()?.bezug ?? await leseAgentBezugModus()).modus !== 'alt') {
-    const identities = await pool.query('SELECT *, last_activity::text AS last_activity_exakt FROM agent_identitaet_wrapper_status WHERE project=$1 ORDER BY last_activity DESC', [project])
+    const identities = await pool.query(`SELECT w.*, w.last_activity::text AS last_activity_exakt,
+      i.startrezept->'abo_limit'->>'reset_ms' AS abo_limit_ms
+      FROM agent_identitaet_wrapper_status w JOIN agent_identitaeten i ON i.id=w.identity_id
+      WHERE w.project=$1 ORDER BY w.last_activity DESC`, [project])
     const alle = [...rows, ...identities.rows].map(mapRow).sort((a,b) => b.lastActivity.getTime() - a.lastActivity.getTime())
     return ohneEntfernte(project, alle.filter(z => mitEntfernten || z.status !== 'entfernt'), (z) => ({ agent: z.agentName, identity: z.identityId }))
   }
@@ -296,6 +303,7 @@ export async function setzeHeartbeatKonfiguration(
   project: string,
   agentNames: Array<string | AgentZiel> | null,
   konfiguration: HeartbeatKonfiguration,
+  dauerhaft = false,
 ): Promise<WrapperStatusRow[]> {
   const setzt: string[] = []
   const werte: unknown[] = [project]
@@ -333,7 +341,14 @@ export async function setzeHeartbeatKonfiguration(
     for (const ziel of identitaeten) wrapperZiel(ziel, project)
     const idWerte = agentNames?.length ? [...werte.slice(0, -1), identitaeten.map(z => z.identity_id)] : werte
     const idFilter = agentNames?.length ? ` AND identity_id = ANY($${idWerte.length}::TEXT[])` : ''
-    const ids = await pool.query(`UPDATE agent_identitaet_wrapper_status SET ${setzt.join(', ')} WHERE project=$1${idFilter} RETURNING *, last_activity::text AS last_activity_exakt`, idWerte)
+    const update = `UPDATE agent_identitaet_wrapper_status SET ${setzt.join(', ')} WHERE project=$1${idFilter}
+      RETURNING *, last_activity::text AS last_activity_exakt`
+    const ids = await pool.query(dauerhaft ? `WITH geaendert AS (${update}), gespeichert AS (
+      UPDATE agent_identitaeten i SET startrezept = COALESCE(i.startrezept, '{}'::jsonb) ||
+        jsonb_build_object('specialist_heartbeat', jsonb_build_object(
+          'enabled', w.heartbeat_enabled, 'intervalMs', w.heartbeat_interval_ms))
+      FROM geaendert w WHERE i.id = w.identity_id AND i.project = w.project
+    ) SELECT * FROM geaendert` : update, idWerte)
     return [...rows, ...ids.rows].map(mapRow)
   }
   return rows.map(mapRow)
@@ -400,7 +415,7 @@ export async function steuereHeartbeat(
   }
 
   const zeilen = aendert && konfiguration
-    ? await setzeHeartbeatKonfiguration(project, agentNames, konfiguration)
+    ? await setzeHeartbeatKonfiguration(project, agentNames, konfiguration, true)
     : (await listWrapperStatus(project)).filter(
         z => !agentNames || agentNames.length === 0 || agentNames.some(a => typeof a === 'string' ? !z.identityId && a === z.agentName : a.art === 'identity' ? a.identity_id === z.identityId : !z.identityId && a.agent_id === z.agentName),
       )

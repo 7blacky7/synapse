@@ -29,6 +29,7 @@ import {
 import {
   detectClaudeCli,
   canSpawn,
+  ApiWissen,
   ensureAgentDir,
   erzeugeWissen,
   readSkill,
@@ -98,13 +99,13 @@ function jsonResult(data: Record<string, unknown>) {
 export async function spawnSpecialistTool(
   name: string, model: SpecialistConfig['model'] | string, expertise: string, task: string,
   project: string, projectPath: string, cwd?: string, channel?: string, allowedTools?: string[],
-  keepAlive?: boolean, effort?: string, optionen?: { agyGesperrteModelle?: readonly string[] },
+  keepAlive?: boolean, effort?: string, optionen?: { agyGesperrteModelle?: readonly string[]; heartbeat?: Parameters<ReturnType<typeof spezialistenDatenweg>['heartbeatBeimSpawn']>[2] },
 ) {
   const { mitAgentLaufUmgebung } = await import('@synapse/agents');
   const startEnv = { ...spezialistenDatenweg().wrapperUmgebung(), ...await holeAgentStartUmgebung(name, project),
     SYNAPSE_AGY_EFFORT_GESPERRTE_MODELLE: JSON.stringify(optionen?.agyGesperrteModelle ?? null) };
   return mitAgentLaufUmgebung(name, project, startEnv, () => spawnSpecialistMitUmgebung(
-    name, model, expertise, task, project, projectPath, cwd, channel, allowedTools, keepAlive, effort, startEnv));
+    name, model, expertise, task, project, projectPath, cwd, channel, allowedTools, keepAlive, effort, startEnv, optionen?.heartbeat));
 }
 
 async function spawnSpecialistMitUmgebung(
@@ -120,6 +121,7 @@ async function spawnSpecialistMitUmgebung(
   keepAlive?: boolean,
   effort?: string,
   agentStartUmgebung: Record<string,string> = {},
+  heartbeat?: Parameters<ReturnType<typeof spezialistenDatenweg>['heartbeatBeimSpawn']>[2],
 ) {
   // 1. Modell aufloesen + provider-spezifische Checks
   const { resolveModel, listAliases, loadFromDb } = await import('@synapse/agents');
@@ -466,9 +468,8 @@ async function spawnSpecialistMitUmgebung(
       channels: [channel ?? `${project}-general`],
       connectedMcp: false,
     });
-    // P7-T25: ein Neu-Spawn erbt die Heartbeat-Einstellung der alten Zeile NICHT mehr
-    // (abgeschalteter Heartbeat machte den Agenten still) — zurueck auf an + adaptiv.
-    await datenweg.heartbeatBeimSpawn(project, name);
+    // P7-T25: kein alter Wrapperstatus als Vorgabe. P35-T41: gesetzte Identitätswerte gelten weiter.
+    await datenweg.heartbeatBeimSpawn(project, name, heartbeat);
   } catch (err) {
     console.error(`[Synapse] PG-Status-Init fuer "${name}" fehlgeschlagen (non-fatal): ${err}`);
   }
@@ -626,6 +627,7 @@ export async function purgeSpecialistTool(
   name: string,
   projectPath: string,
   project?: string,
+  projektShare?: boolean,
 ) {
   const steps: Record<string, unknown> = {};
   if (!name || name.includes('/') || name.includes('\\') || name.includes('..') || name === '.') {
@@ -707,8 +709,9 @@ export async function purgeSpecialistTool(
 
   // 4. Agent-Verzeichnis komplett loeschen (FS)
   // Sicherheits-Check ist in purgeAgentDir selbst (verhindert path traversal)
+  if (projektShare) steps.fs_share_pfad = join(projectPath, '.synapse', 'agents', name);
   try {
-    await purgeAgentDir(projectPath, name);
+    steps.fs_pfade = await purgeAgentDir(projectPath, name, projektShare);
     steps.fs_purged = 'ok';
   } catch (err) {
     steps.fs_purged = `Fehler: ${err}`;
@@ -727,14 +730,17 @@ export async function purgeSpecialistTool(
         projektPfad: projectPath,
         log: (msg, ...args) => console.error(`[Synapse][wissen] ${msg}`, ...args),
       });
-      if (wissen.art !== 'datei') {
+      if (wissen.art !== 'datei' || (projektShare && agentLaufIdentitaet(name))) {
         // ⚠️ ZAHL UND WEG, nicht nur der Weg. Vorher stand hier allein wissen.art
         // ('api') — das sagt WO geloescht wurde, aber nicht OB etwas da war. Ein
         // purge, der ins Leere greift, sah damit aus wie einer, der aufgeraeumt
         // hat, und ein still wachsender Bestand zu entfernten Agenten waere
         // niemandem aufgefallen. Die Einheit steht dabei, weil sie am Weg haengt.
-        const anzahl = await wissen.loescheAlles(name);
-        steps.wissen_geloescht = { weg: wissen.art, anzahl, einheit: 'zeilen' };
+        const dbWissen = wissen.art === 'datei'
+          ? new ApiWissen({ projekt: project, projektPfad: projectPath, log: () => {} })
+          : wissen;
+        const anzahl = await dbWissen.loescheAlles(name);
+        steps.wissen_geloescht = { weg: dbWissen.art, anzahl, einheit: 'zeilen' };
       }
     } catch (err) {
       steps.wissen_geloescht = `Fehler: ${err}`;

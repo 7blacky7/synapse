@@ -856,16 +856,18 @@ interface ContainerAgent {
 }
 
 /** K3: Identitaeten mit lebendem Wrapper im Container dieser Runtime (Pfad unter /projects, Runtime aus dem letzten spawn-Job). */
-async function agentenDerRuntime(db: Db, rt: UeberwachteRuntime, mainId: string | null): Promise<ContainerAgent[]> {
+async function agentenDerRuntime(db: Db, rt: UeberwachteRuntime, mainId: string | null, nurOhneGemeldetesAboLimit = false): Promise<ContainerAgent[]> {
   const r = await db.query<{ identity_id: string; project: string; agent_name: string | null; model: string | null; wrapper_pid: number | null; ziel: string | null }>(
     `SELECT w.identity_id, w.project, w.agent_name, w.model, w.wrapper_pid,
             (SELECT j.args->>'target_runtime' FROM specialist_jobs j WHERE j.target_identity_id = w.identity_id AND j.project = w.project
                AND j.action = 'spawn' ORDER BY j.created_at DESC LIMIT 1) AS ziel
        FROM agent_identitaet_wrapper_status w
-      WHERE w.status IN ('running','idle') AND w.socket_path LIKE $1
+      WHERE w.status IN ('running','idle') AND LEFT(w.socket_path, LENGTH($1)) = $1
+        AND (NOT $3::boolean OR NOT EXISTS (SELECT 1 FROM agent_identitaeten i WHERE i.id=w.identity_id
+          AND (i.startrezept->'abo_limit'->>'reset_ms')::bigint > EXTRACT(EPOCH FROM NOW()) * 1000))
         -- schon unterwegs auf eine andere Runtime (offener Umzug mit anderem Ziel): nicht noch einmal umziehen
         AND NOT EXISTS (SELECT 1 FROM runtime_ueberwachung_umzuege u WHERE u.identity_id = w.identity_id
-                          AND u.status IN ('aktiv','wechsel_stop','zurueck_stop') AND u.nach_runtime <> $2)`, [RUNTIME_PROJEKTE_WURZEL + '/%', rt]);
+                          AND u.status IN ('aktiv','wechsel_stop','zurueck_stop') AND u.nach_runtime <> $2)`, [RUNTIME_PROJEKTE_WURZEL + '/', rt, nurOhneGemeldetesAboLimit]);
   return r.rows.map(z => ({
     identity_id: z.identity_id, project: z.project, agent_name: z.agent_name, model: z.model, wrapper_pid: z.wrapper_pid,
     runtime: (UEBERWACHTE_RUNTIMES as readonly string[]).includes(z.ziel ?? '') ? z.ziel as UeberwachteRuntime : (/^codex/.test(z.model ?? '') ? 'codex' : 'claude'),
@@ -944,7 +946,7 @@ async function fuehreKetteAus(d: UeberwachungsDienste, e: RuntimeUeberwachungWer
     // abgeloest = schon gefenct: Agenten, die damals kein Ziel hatten, ziehen nach, sobald eines frei ist (ohne neues Ereignis).
     const fencing = zustand === 'ausgefallen';
     const nachzug = zustand === 'abgeloest';
-    const agenten = await agentenDerRuntime(pool, rt, mainId);
+    const agenten = await agentenDerRuntime(pool, rt, mainId, zustand === 'erschoepft');
     if (!fencing && agenten.length === 0) continue;
     if (fencing) bericht.kette.push({ art: 'abgeloest', von: rt, meldung: agenten.length + ' Agent(en) betroffen' });
     if (fencing && !trocken) {
@@ -1282,10 +1284,11 @@ export async function leseRuntimeUeberwachung(o: { ereignisse?: number } = {}): 
 // admin(action:'runtime_ueberwachung')
 // ---------------------------------------------------------------------------------------------
 export const RUNTIME_UEBERWACHUNG_ADMIN_ACTIONS = ['runtime_ueberwachung'] as const;
-export const RUNTIME_UEBERWACHUNG_MODI = ['status', 'setzen', 'entfernen', 'takt_trocken', 'takt_jetzt', 'cli_update_jetzt'] as const;
+export const RUNTIME_UEBERWACHUNG_MODI = ['status', 'setzen', 'entfernen', 'takt_trocken', 'takt_jetzt', 'cli_update_jetzt', 'abo_api_status', 'abo_api_setzen'] as const;
 export const RUNTIME_UEBERWACHUNG_ADMIN_PARAMETER: Record<string, Record<string, unknown>> = {
   ueberwachung_modus: { type: 'string', enum: [...RUNTIME_UEBERWACHUNG_MODI], description: 'runtime_ueberwachung: status (Standard) | setzen | entfernen | takt_trocken (nur bewerten) | takt_jetzt | cli_update_jetzt' },
   ueberwachung_werte: { type: 'object', additionalProperties: true, description: 'runtime_ueberwachung setzen: Einstellwerte {name: wert}' },
+  abo_api_modell: { type: ['string','null'], description: 'runtime_ueberwachung abo_api_setzen: bestätigter API-Fallback-Alias des Projekts, null entfernt ihn' },
   ueberwachung_namen: { type: 'array', items: { type: 'string', enum: [...RUNTIME_UEBERWACHUNG_EINSTELLUNG_NAMEN] }, description: 'runtime_ueberwachung entfernen: Einstellwerte auf den Code-Standard zuruecksetzen' },
 };
 
@@ -1337,6 +1340,19 @@ export async function fuehreRuntimeUeberwachungAdminAus(action: string, args: Re
     const za = zielEinstellungAngabe(args);
     if (za && (modus === 'status' || modus === 'setzen' || modus === 'entfernen')) return await runtimeZielAntwort(action, modus, za, args, wer, project);
     switch (modus) {
+      case 'abo_api_status':
+      case 'abo_api_setzen': {
+        if (!project) return fehler('project_fehlt');
+        await pruefeProfilVerwalter(wer, project);
+        const { leseAboApiFallback, setzeAboApiFallback } = await import('./agent-abo-limit.js');
+        const abo_api = modus === 'abo_api_setzen'
+          ? await setzeAboApiFallback(project, args.abo_api_modell, args.grund, wer)
+          : await leseAboApiFallback(project);
+        const stand = await getPool().query(
+          "SELECT agent_id, startrezept->'abo_limit' AS abo_limit FROM agent_identitaeten WHERE project=$1 AND status='aktiv' AND startrezept ? 'abo_limit' ORDER BY agent_id",
+          [project]);
+        return { success: true, action, modus, project, abo_api, agenten: stand.rows };
+      }
       case 'status':
         await pruefeProfilVerwalter(wer, project);
         return { success: true, action, modus, ...(await leseRuntimeUeberwachung()) };

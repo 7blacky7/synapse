@@ -115,6 +115,12 @@ async function anKoordinatoren(d: MeldeDienste, project: string, text: string, a
   await versuche('Channel-Post', () => d.channel(project, text));
 }
 
+/** Der Anbieter hat das Abo begrenzt. Das verändert keinen Aufgabenstatus. */
+export async function meldeAboLimitHinweis(project: string, agent: string, resetsAt: string): Promise<void> {
+  const zeit = new Date(resetsAt).toLocaleString('de-DE', { timeZone: 'Europe/Berlin' });
+  await anKoordinatoren(meldeDienste, project, `${agent}: Abo-Limit bis ${zeit} (Europe/Berlin).`, agent);
+}
+
 /** Eine Ablehnung melden. null = Schalter AUS, Agent unbekannt oder schon gemeldet. */
 export async function meldeAblehnung(
   e: { identity_id?: string | null; project?: string; agent?: string; grund: string; anfrage?: unknown; quelle: string; schluessel?: string },

@@ -52,7 +52,7 @@ assert.equal((await S.fuehreRuntimeAgentenAktion({action:'runtime_steuern',besta
 assert.deepEqual([...S.RUNTIME_TOOL_AKTIONEN],['runtime_uebersicht','runtime_steuern','runtime_log','runtime_prozesse','runtime_prozess','runtime_modellwechsel']);
 assert.ok(S.RUNTIME_TOOL_PROPERTIES.bestaetigung&&S.RUNTIME_TOOL_PROPERTIES.aktion.enum.includes('restart'));
 
-assert.equal(D.maskiere('a sai_ABC_def b Bearer xyz.1 token=geheim sk-1234567890'),'a sai_[WERT] b Bearer [WERT] token=[WERT] sk-[WERT]');
+assert.equal(D.maskiere('a sai_abc123 b Bearer xyz.1 token=geheim sk-1234567890'),'a sai_abc123 b Bearer [WERT] token=[WERT] sk-[WERT]');
 // R7 (Abnahme): Kappung hostabhaengig -> eigener Prozess gezielt ueber ab_pid, Paging ueber naechste_ab_pid
 const eigen=await D.leseProzessliste(process.pid,1);
 assert.ok(eigen.success&&eigen.prozesse.length===1&&eigen.prozesse[0].pid===process.pid,'eigener Prozess per ab_pid');

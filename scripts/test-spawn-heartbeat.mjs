@@ -59,8 +59,8 @@ await pruefe('setzt heartbeat_enabled=true UND heartbeat_interval_ms=NULL fuer g
 
 await pruefe('spawnSpecialistTool ruft setzeHeartbeatBeimSpawn im PG-Status-Init, nach dem Upsert, non-fatal', async () => {
   const src = await readFile(new URL('../packages/mcp-server/dist/tools/specialists.js', import.meta.url), 'utf8');
-  const iUpsert = src.indexOf('upsertWrapperStatus({');
-  const iReset = src.indexOf('setzeHeartbeatBeimSpawn(');
+  const iUpsert = src.indexOf('datenweg.wrapperStatus({');
+  const iReset = src.indexOf('datenweg.heartbeatBeimSpawn(');
   assert.ok(iReset > 0, 'kein Aufruf im spawn-Tool');
   assert.ok(iUpsert > 0 && iReset > iUpsert, 'Reset muss NACH dem Upsert der Zeile kommen');
   const bereich = src.slice(iUpsert - 200, iReset + 200);

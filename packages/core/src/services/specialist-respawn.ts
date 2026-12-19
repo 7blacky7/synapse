@@ -38,6 +38,8 @@ import { enqueueSpecialistJob } from './specialist-queue.js';
 import { berechneKontextSchwellen, type KontextSchwellen } from './kontext-korridor.js';
 import { HAUPTAGENT_PROJEKT } from './virtuelle-projekte.js';
 import { getPool } from '../db/client.js';
+import { aktuelleAgentIdentityId } from './agent-bezug.js';
+import { WRAPPER_ZIEL_SQL, runtimeProjektPfad } from './runtime-daemon-zugang.js';
 
 const MARKER_PREFIX = '/tmp/.specialist-rotate-pending-';
 
@@ -189,9 +191,22 @@ export async function maybeTriggerRespawn(
     };
   }
 
-  if (optionen.ueberDaemon) {
+  const identityId = aktuelleAgentIdentityId(project, source);
+  let runtime: 'claude' | 'codex' | null = null;
+  if (identityId && pgRow?.identityId === identityId) {
+    const ziel = await getPool().query<{ runtime: string | null }>(
+      `SELECT ${WRAPPER_ZIEL_SQL} AS runtime FROM agent_identitaet_wrapper_status w
+        WHERE w.identity_id = $1 AND w.project = $2`, [identityId, project]).catch(() => null);
+    if (!ziel) return { triggered: false, message: 'Neustart-Ziel des Wrappers konnte nicht gelesen werden.' };
+    const startRuntime = ziel.rows[0]?.runtime;
+    if (startRuntime === 'claude' || startRuntime === 'codex') runtime = startRuntime;
+  }
+  if (optionen.ueberDaemon || runtime) {
     try {
-      await enqueueSpecialistJob({ project, action: 'rotate', args: { name: source } });
+      const args = runtime
+        ? { name: source, identity_id: identityId, target_runtime: runtime, project_path: runtimeProjektPfad(project) }
+        : { name: source };
+      await enqueueSpecialistJob({ project, action: 'rotate', args });
     } catch (err) {
       return {
         triggered: false,

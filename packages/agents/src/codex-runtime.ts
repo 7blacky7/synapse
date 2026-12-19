@@ -205,20 +205,7 @@ export function leseCodexZeile(line: string): CodexEreignis {
   return {};
 }
 
-/**
- * P22-T58: Codex meldet ein erschoepftes Abo nur als Fehlertext (exec --json: turn.failed/error), z. B. "You've hit your usage
- * limit ... Try again in 2 days 3 hours" bzw. "Usage limit reached". resetsAt (Sekunden seit Epoch) nur bei relativer Angabe
- * "in ..."; sonst null (die API nimmt dann kontingent_ohne_reset_minuten).
- */
-export function codexLimitAus(text: string, jetzt = Date.now()): { resetsAt: number | null } | null {
-  if (!/usage limit|out of credits|rate limit reached/i.test(text)) return null;
-  const rel = /try again in ([^.]+)/i.exec(text);
-  if (!rel) return { resetsAt: null };
-  const faktor: Record<string, number> = { day: 86_400, hour: 3_600, minute: 60, min: 60, second: 1, sec: 1 };
-  let sek = 0;
-  for (const m of rel[1].matchAll(/(\d+)\s*(day|hour|minute|min|second|sec)s?/gi)) sek += Number(m[1]) * (faktor[m[2].toLowerCase()] ?? 0);
-  return { resetsAt: sek > 0 ? Math.round(jetzt / 1000) + sek : null };
-}
+export { codexAboLimit as codexLimitAus } from './abo-limit.js';
 
 /**
  * P30-T9: Codex meldet eine Sperre der Anfrage nur als Fehlertext (z. B. "flagged for potentially high-risk", "violates our usage
@@ -227,6 +214,9 @@ export function codexLimitAus(text: string, jetzt = Date.now()): { resetsAt: num
 export function codexAblehnungAus(text: string): string | null {
   return /flagged for|usage polic|content polic|violat\w* (?:our|the) (?:usage )?polic|safety (?:system|filter)|cyber_policy/i.test(text) ? text.replace(/\s+/g, ' ').slice(0, 300) : null;
 }
+
+import console from 'node:console';
+import { codexAboLimit } from './abo-limit.js';
 
 function emit(obj: Record<string, unknown>): void {
   process.stdout.write(JSON.stringify(obj) + '\n');
@@ -348,7 +338,8 @@ async function main(): Promise<void> {
     // P30-T9: gesperrte Anfrage (Sicherheitsfilter) als ablehnung_event; der Wrapper meldet sie an die API, ohne Modellsprung.
     const abgelehnt = r.fehler ? codexAblehnungAus(r.fehler) : null;
     if (abgelehnt) emit({ type: 'ablehnung_event', session_id: sessionId, ablehnung: { grund: abgelehnt } });
-    const limit = r.fehler ? codexLimitAus(r.fehler) : null;
+    const limit = r.fehler ? codexAboLimit(r.fehler) : null;
+    if (limit && !limit.resetsAt) console.error('[codex-runtime] Abo-Limit ohne erkennbare Resetzeit');
     if (limit) emit({ type: 'rate_limit_event', session_id: sessionId, rate_limit_info: { status: 'rejected', resetsAt: limit.resetsAt, rateLimitType: 'codex_usage_limit' } });
     else if (!r.fehler) emit({ type: 'rate_limit_event', session_id: sessionId, rate_limit_info: { status: 'allowed', rateLimitType: 'codex_usage_limit' } });
     emit({

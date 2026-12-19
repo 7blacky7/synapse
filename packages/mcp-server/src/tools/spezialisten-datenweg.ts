@@ -15,6 +15,7 @@ import {
   beginneSitzung,
   upsertWrapperStatus,
   setzeHeartbeatBeimSpawn,
+  heartbeatBeimSpawnFuerZiel,
   markiereWrapperPurge,
   removeInboxForAgent,
   stoppeLokalenWrapper,
@@ -42,7 +43,7 @@ export interface SpezialistenDatenweg {
   channelBeitreten(project: string, channel: string, agentName: string): Promise<boolean>;
   sitzungNeu(name: string, project: string): Promise<void>;
   wrapperStatus(zeile: WrapperStatusZeile): Promise<void>;
-  heartbeatBeimSpawn(project: string, name: string): Promise<void>;
+  heartbeatBeimSpawn(project: string, name: string, heartbeat?: Parameters<typeof heartbeatBeimSpawnFuerZiel>[2]): Promise<void>;
   stoppeWrapper(name: string, projectPath: string, project?: string, opt?: WrapperStopOptionen): Promise<Record<string, unknown>>;
   ausAllenChannels(name: string, project?: string): Promise<number>;
   chatAbmelden(name: string, project?: string): Promise<void>;
@@ -64,8 +65,16 @@ export const pgSpezialistenDatenweg: SpezialistenDatenweg = {
   generalChannel: (project, createdBy, agentName) => ensureGeneralChannel(project, createdBy, agentName),
   channelBeitreten: (project, channel, agentName) => joinChannel(project, channel, agentName),
   sitzungNeu: async (name, project) => { await beginneSitzung(name, project, 'neu'); },
-  wrapperStatus: (zeile) => upsertWrapperStatus(zeile),
-  heartbeatBeimSpawn: (project, name) => setzeHeartbeatBeimSpawn(project, name),
+  wrapperStatus: (zeile) => {
+    const id = agentLaufIdentitaet(zeile.agentName);
+    return upsertWrapperStatus(zeile, id ? { art: 'identity', project: zeile.project, agent_id: zeile.agentName, identity_id: id } : undefined);
+  },
+  heartbeatBeimSpawn: (project, name, heartbeat) => {
+    const id = agentLaufIdentitaet(name);
+    return id
+      ? heartbeatBeimSpawnFuerZiel(project, { art: 'identity', project, agent_id: name, identity_id: id }, heartbeat)
+      : setzeHeartbeatBeimSpawn(project, name);
+  },
   stoppeWrapper: (name, projectPath, project, opt) => stoppeLokalenWrapper(name, projectPath, project, undefined, opt),
   // P9-T27 Nachbesserung (291473c2 Nr. 1, Altbefund seit 354135ca): mit Projekt nur dieses Projekt;
   // ohne Projekt bleibt das bisherige globale Verhalten (Aufrufer ohne project-Angabe).

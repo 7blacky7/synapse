@@ -24,7 +24,7 @@ import { HAUPTAGENT_PROJEKT } from './virtuelle-projekte.js';
 import { HAUPTAGENT_AGENT_ID, hauptagentHeartbeatAusStartrezept } from './hauptagent-dienst.js';
 import { enqueueSpecialistJob, waitForSpecialistJob, SPECIALIST_ZIEL_RUNTIMES, type SpecialistZielRuntime } from './specialist-queue.js';
 import { runtimeProjektPfad, runtimeDaemonZugangStatus, wrapperRuntime, WRAPPER_ZIEL_SQL } from './runtime-daemon-zugang.js';
-import { setzeHeartbeatKonfiguration } from './wrapper-status.js';
+import { setzeHeartbeatKonfiguration, type HeartbeatKonfiguration } from './wrapper-status.js';
 import { claimeRuntimeAuftraege, meldeRuntimeAuftrag, meldeAuftragFortschritt, type AuftragFuerDaemon } from './runtime-auftraege-ausfuehrung.js';
 import type { AgentZiel } from './agent-bezug.js';
 import { leseCliModelleSchalter, pruefeModellFuerRuntime, effortFuerStart, pruefeEffortFuerModell } from './hauptagent-modelle.js';
@@ -527,17 +527,24 @@ export async function fuehreRuntimeWechselAus(d: RuntimeWechselDienste): Promise
 // Heartbeat beim Spawn (Daten-Route heartbeat_beim_spawn)
 // ---------------------------------------------------------------------------------------------
 /**
- * Identitaets-Spawn: Main aus startrezept.heartbeat (Standard AUS), alle anderen wie bisher (an, adaptiv).
- * Ersetzt fuer Identitaeten den festen Aufruf { enabled: true, intervalMs: null } der Daten-Route.
+ * Identitaets-Spawn: ausdruecklichen Spezialisten-Heartbeat aus dem Startrezept laden.
+ * API-Freigabe, Koordinator-Einstellung und Main behalten ihre eigenen Vorgaben.
  */
-export async function heartbeatBeimSpawnFuerZiel(project: string, ziel: Extract<AgentZiel, { art: 'identity' }>): Promise<void> {
+export async function heartbeatBeimSpawnFuerZiel(project: string, ziel: Extract<AgentZiel, { art: 'identity' }>,
+  ueberschreiben?: HeartbeatKonfiguration): Promise<void> {
   if (project !== HAUPTAGENT_PROJEKT) {
-    // P22-T179: API-Agent (aktive Freigabe, Schalter api_agenten EIN) -> Heartbeat der Freigabe, Standard AUS (jeder Weckruf kostet).
-    const api = await (await import('./api-agent-freigabe.js')).apiFreigabeHeartbeat(project, ziel.identity_id);
-    if (api) { await setzeHeartbeatKonfiguration(project, [ziel], api); return; }
-    // P22-T107: Koordinator mit eigener Einstellung (Schalter koordinator_heartbeat EIN) -> diese, sonst Standard (an, adaptiv).
-    const k = await (await import('./koordinator-heartbeat.js')).koordinatorHeartbeatBeimSpawn(project, ziel.identity_id);
-    await setzeHeartbeatKonfiguration(project, [ziel], k ?? { enabled: true, intervalMs: null });
+    const r = await getPool().query<{ heartbeat: HeartbeatKonfiguration | null }>(
+      "SELECT startrezept->'specialist_heartbeat' AS heartbeat FROM agent_identitaeten WHERE id=$1 AND project=$2",
+      [ziel.identity_id, project]);
+    const gespeichert = r.rows[0]?.heartbeat;
+    const vorgabe = typeof gespeichert?.enabled === 'boolean' ? gespeichert
+      : await (await import('./api-agent-freigabe.js')).apiFreigabeHeartbeat(project, ziel.identity_id)
+        ?? await (await import('./koordinator-heartbeat.js')).koordinatorHeartbeatBeimSpawn(project, ziel.identity_id)
+        ?? { enabled: true, intervalMs: null };
+    await setzeHeartbeatKonfiguration(project, [ziel], {
+      ...vorgabe,
+      ...ueberschreiben,
+    }, !!ueberschreiben);
     return;
   }
   const r = await getPool().query<{ startrezept: unknown }>('SELECT startrezept FROM agent_identitaeten WHERE id=$1 AND project=$2',

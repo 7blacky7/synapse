@@ -172,6 +172,8 @@ try{
     gesehen=j;
     await pool.query("INSERT INTO agent_identitaet_wrapper_status(identity_id,project,agent_name,status,busy,last_activity,heartbeat_enabled,model) VALUES($1,$2,$3,'running',false,NOW(),true,'sonnet') ON CONFLICT DO NOTHING",
      [j.target_identity_id,j.project,j.args.name]);
+    if (j.action==='spawn') await C.heartbeatBeimSpawnFuerZiel(j.project,
+     {art:'identity',project:j.project,agent_id:j.args.name,identity_id:j.target_identity_id},C.leseHeartbeatBeimSpawn(j.args));
     await C.completeSpecialistJob(j.id,{status:'done',result:ergebnis({success:true,message:'Spezialist gestartet'})});
    }
    if(!jobs.length)await pause(50);
@@ -184,7 +186,71 @@ try{
   check(gesehen?.args?.target_runtime==='claude'&&gesehen?.args?.identity_id===r.identity_id&&gesehen?.args?.keep_alive===true&&gesehen?.target_identity_id===r.identity_id,'Job-Args: target_runtime, identity_id, keep_alive',gesehen?.args);
   check(!JSON.stringify(gesehen?.args??{}).includes('sai_'),'kein Ausweis in den Job-Args');
   const i=await pool.query('SELECT agent_id,rolle,status FROM agent_identitaeten WHERE id=$1',[r.identity_id]);
-  check(i.rows[0]?.agent_id==='spez-c'&&i.rows[0]?.status==='aktiv','Identitaet spez-c angelegt',i.rows);
+  check(i.rows[0]?.agent_id==='spez-c'&&i.rows[0]?.status==='aktiv'&&i.rows[0]?.rolle==='spezialist','Identitaet spez-c als Spezialist angelegt',i.rows);
+  // P35-T40: echter Kennungs-Onboardingweg plus Claim durch den Container-Testdaemon.
+  const T=await load('packages/core/dist/services/agent-token-tools.js');
+  const R=await load('packages/core/dist/services/specialist-respawn.js');
+  const {token}=await C.ausweisFuerStart(P,r.identity_id,USER);
+  const anmelden=()=>T.mitAgentToolAufruf('chat',{action:'anmelden',token},'p35-t40',async k=>k.antwort);
+  const erster=await anmelden();
+  if (!erster?.success || erster.principal?.rolle!=='spezialist') throw new Error('T40: Spezialist konnte sich nicht anmelden');
+  const korridor=await R.pruefeRespawnKorridor({model:'sonnet',tokens:1});
+  assert.ok(korridor.schwellen.handoffTokens>0);
+  await pool.query('UPDATE agent_identitaet_wrapper_status SET tokens_input=$2,tokens_output=0 WHERE identity_id=$1',[r.identity_id,korridor.schwellen.handoffTokens-1]);
+  await C.setzeProfilProduktSchalter({ebene:'projekt',project:P,funktion:'agent_start_ort',aktiv:false,grund:'P35-T40: Container-Ziel aus Spawn belegen'},{system:'user'});
+  try {
+   const handoff=()=>T.mitAgentToolAufruf('thought',{action:'add',token,project:P,content:'T40 vor dem Neustart',tags:['auto-handoff','session-uebergabe'],trigger_respawn:true},'p35-t40',async k=>{
+    const stand=await C.addThought(P,k.principal.agent_id,'T40 vor dem Neustart',['auto-handoff','session-uebergabe']);
+    return {stand,respawn:await R.maybeTriggerRespawn(P,k.principal.agent_id,{ueberDaemon:true})};
+   });
+   const zuFrueh=await handoff();
+   assert.equal(zuFrueh.respawn.triggered,false);
+   const rotationen=()=>pool.query("SELECT id FROM specialist_jobs WHERE project=$1 AND action='rotate' ORDER BY created_at",[P]);
+   assert.equal((await rotationen()).rowCount,0);
+   await pool.query('UPDATE agent_identitaet_wrapper_status SET tokens_input=$2 WHERE identity_id=$1',[r.identity_id,korridor.schwellen.handoffTokens]);
+   const start=Date.now();
+   const uebergabe=await handoff();
+   assert.equal(uebergabe.stand.source_identity_id,r.identity_id);
+   assert.equal(uebergabe.respawn.triggered,true,uebergabe.respawn.message);
+   const {rows:[rotate]}=await rotationen();
+   assert.ok(rotate);
+   const job=await C.waitForSpecialistJob(rotate.id,10_000);
+   assert.equal(job.status,'done');
+   assert.equal(gesehen?.id,rotate.id);
+   assert.equal(gesehen?.target_identity_id,r.identity_id);
+   assert.equal(gesehen?.args?.target_runtime,'claude');
+   const zweiter=await anmelden();
+   assert.equal(zweiter.principal.identity_id,erster.principal.identity_id);
+   assert.notEqual(zweiter.principal.lauf_id,erster.principal.lauf_id);
+   assert.equal(zweiter.agentOnboarding?.handoff?.id,uebergabe.stand.id);
+   check(Date.now()-start<60_000,'P35-T40: gleicher Spezialist, neuer Lauf und Handoff innerhalb einer Minute in der Fixture');
+  } finally {
+   await C.setzeProfilProduktSchalter({ebene:'projekt',project:P,funktion:'agent_start_ort',aktiv:true,grund:'Fake-Daemon-Ziel'},{system:'user'});
+  }
+  const hbZiel={art:'identity',project:P,agent_id:'spez-c',identity_id:r.identity_id};
+  const hb=()=>C.getWrapperStatus(hbZiel,P);
+  const hbSpawn=ueberschreiben=>alsUser(()=>C.spawneImContainer({
+   project:P,name:'spez-c',model:'sonnet',expertise:'Pruefer',task:'Container-Aufgabe',...ueberschreiben,
+  }));
+  await C.setzeHeartbeatKonfiguration(P,[hbZiel],{enabled:false,intervalMs:20_000});
+  assert.equal((await hbSpawn()).success,true);
+  assert.equal((await hb()).heartbeatEnabled,true,'P35-T41: ungekennzeichnete Identität startet mit EIN');
+  assert.equal((await hb()).heartbeatIntervalMs,null,'P35-T41: ungekennzeichnete Identität startet adaptiv');
+  const hbGesetzt=await C.fuehreSpecialistIdentitaetsAktion({
+   action:'heartbeat',project:P,identity_id:r.identity_id,heartbeat_enabled:false,heartbeat_interval_ms:20_000,
+  });
+  assert.equal(hbGesetzt.geaendert,true);
+  await C.setzeHeartbeatKonfiguration(P,[hbZiel],{enabled:true,intervalMs:null});
+  assert.equal((await hbSpawn()).success,true);
+  assert.equal((await hb()).heartbeatEnabled,false,'P35-T41: ausdrückliches AUS bleibt nach Spawn erhalten');
+  assert.equal((await hb()).heartbeatIntervalMs,20_000,'P35-T41: der ausdrückliche Takt bleibt erhalten');
+  const hbUeberschrieben=await hbSpawn({heartbeat_enabled:true,heartbeat_interval_ms:null});
+  assert.equal(hbUeberschrieben.success,true);
+  assert.equal(gesehen.args.heartbeat_enabled,true);
+  assert.equal(gesehen.args.heartbeat_interval_ms,null);
+  await C.heartbeatBeimSpawnFuerZiel(P,hbZiel);
+  check((await hb()).heartbeatEnabled && (await hb()).heartbeatIntervalMs===null,
+   'P35-T41: ausdrückliche Spawn-Werte überschreiben die Einstellung dauerhaft');
   await C.fuehreContainerAdminAus('container_kontingent',{project:P,kontingent_modus:'setzen',container_agenten_max:5,grund:'P35-T33'},USER);
   let sechster;
   for (const n of ['spez-d','spez-e','spez-f','spez-g','spez-h']) {

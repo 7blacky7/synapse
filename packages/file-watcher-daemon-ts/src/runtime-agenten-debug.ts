@@ -2,7 +2,7 @@
  * P22-T116: Daemon-Seite der Runtime-Agenten-Diagnose (Jobs log_lesen, prozesse, prozess_signal aus specialist_jobs).
  * Schalter und Rechte prueft die API (core runtime-agenten-steuerung.ts) BEVOR ein Job entsteht; hier nur begrenztes Lesen.
  * log_lesen: Dateien unter ~/.synapse/agent-runs/<identity>/logs (je Datei hoechstens max_bytes vom Ende, hoechstens 6 Dateien),
- *   Geheimnisse grob maskiert (Ausweise sai_, Bearer, sk-/key=).
+ *   Zugangsdaten maskiert, öffentliche Agentenkennungen bleiben lesbar.
  * prozesse: /proc dieses Rechners/Containers (hoechstens 400 Prozesse): PID, PPID, Kommando (200 Zeichen), Laufzeit, CPU-%,
  *   RSS, Identitaet/Agent aus SYNAPSE_AGENT_IDENTITY_ID/SYNAPSE_AGENT_NAME im environ (falls lesbar).
  * prozess_signal: liest den Prozess unmittelbar vorher neu (Rueckgabe prozess) und sendet das Signal; nie PID <= 1, nie sich selbst.
@@ -10,6 +10,7 @@
 import { readdir, readFile, stat, open } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { maskiereShellText } from '@synapse/core'
 import { leseRuntimePids } from './runtime-pids.js'
 
 const MAX_DATEIEN = 6
@@ -18,11 +19,7 @@ const HZ = 100
 const SIGNALE = ['SIGTERM', 'SIGINT', 'SIGHUP', 'SIGKILL', 'SIGUSR1', 'SIGUSR2'] as const
 
 export function maskiere(text: string): string {
-  return text
-    .replace(/sai_[A-Za-z0-9_-]+/g, 'sai_[WERT]')
-    .replace(/(Bearer\s+)[A-Za-z0-9._~+\/-]+=*/gi, '$1[WERT]')
-    .replace(/\bsk-[A-Za-z0-9_-]{8,}/g, 'sk-[WERT]')
-    .replace(/((?:token|key|secret|password|passwort)\s*[=:]\s*)\S+/gi, '$1[WERT]')
+  return maskiereShellText(text).text.replace(/\bsk-[A-Za-z0-9_-]{8,}/g, 'sk-[WERT]')
 }
 
 async function ende(pfad: string, max: number): Promise<{ text: string; groesse: number; gekappt: boolean }> {

@@ -329,12 +329,19 @@ export async function stopSpecialist(project: string, specName: string): Promise
 }
 
 /**
- * Bereinigt einen Spezialisten
+ * Fragt einen Purge an oder bestätigt die offene Rückfrage.
  */
-export async function purgeSpecialist(project: string, specName: string): Promise<any> {
+export async function purgeSpecialist(project: string, specName: string,
+  bestaetigung?: { id: string; grund: string }): Promise<{
+    success: boolean; stufe?: string; bestaetigung_id?: string; hinweis?: string; geloescht_wuerden?: string[]; message?: string; error?: string;
+  }> {
   const response = await apiFetch(
     `${API_BASE}/projects/${encodeURIComponent(project)}/specialists/${encodeURIComponent(specName)}/purge`,
-    { method: 'POST' }
+    bestaetigung ? {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'bestaetigen', ...bestaetigung }),
+    } : { method: 'POST' }
   );
   if (!response.ok) {
     const error = await response.json().catch(() => ({}));

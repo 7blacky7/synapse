@@ -12,8 +12,18 @@ test('P35-T38: Stop und neue Nachricht bleiben sichtbar, aber lösen keinen Stau
   await db.connect();
   t.after(() => db.end());
   await db.query(`
-    CREATE TEMP TABLE agent_identitaet_wrapper_status (identity_id text PRIMARY KEY, status text);
-    CREATE TEMP TABLE agent_identitaeten (id text PRIMARY KEY, status text);
+    CREATE TEMP TABLE agent_identitaet_wrapper_status (
+      identity_id text PRIMARY KEY, status text, project text DEFAULT 'fixture',
+      last_activity timestamptz DEFAULT now(), wrapper_pid int DEFAULT 42
+    );
+    CREATE TEMP TABLE agent_identitaeten (
+      id text PRIMARY KEY, status text, project text DEFAULT 'fixture', start_ort text, start_ziel text
+    );
+    CREATE TEMP TABLE agent_identitaet_laeufe (identity_id text, status text, erstellt_am timestamptz);
+    CREATE TEMP TABLE specialist_jobs (
+      id int PRIMARY KEY, project text, target_identity_id text, action text, status text,
+      args jsonb, result jsonb, created_at timestamptz, completed_at timestamptz
+    );
     CREATE TEMP TABLE agent_entfernungen (identity_id text, wiederhergestellt_am timestamptz);
     CREATE TEMP TABLE agent_zustellungen (
       identity_id text, status text, versuche int, naechster_versuch timestamptz
@@ -35,5 +45,28 @@ test('P35-T38: Stop und neue Nachricht bleiben sichtbar, aber lösen keinen Stau
   `)).rows[0];
   assert.deepEqual(await werte(), { offen: 2, faellig: 0, zurueck: 2, angehalten: 2, empfaenger: 1 });
   await db.query("UPDATE agent_identitaet_wrapper_status SET status = 'idle' WHERE identity_id = 'agent'");
-  assert.deepEqual(await werte(), { offen: 2, faellig: 2, zurueck: 0, angehalten: 0, empfaenger: 0 });
+  const faellig = { offen: 2, faellig: 2, zurueck: 0, angehalten: 0, empfaenger: 0 };
+  const angehalten = { offen: 2, faellig: 0, zurueck: 2, angehalten: 2, empfaenger: 1 };
+  assert.deepEqual(await werte(), faellig);
+
+  await t.test('P35-T44 (#48133): Container-Stop mit aktiver Identität und veralteter Wrapperzeile', async () => {
+    await db.query(`
+      UPDATE agent_identitaeten SET start_ort = 'container', start_ziel = 'claude';
+      UPDATE agent_identitaet_wrapper_status SET last_activity = now() - interval '1 minute';
+      INSERT INTO specialist_jobs VALUES
+        (1, 'fixture', 'agent', 'stop', 'done', '{"target_runtime":"claude"}',
+         '{"success":false,"steps":{"prozess_beendet":"ungeprueft"}}', now() - interval '20 seconds', now() - interval '10 seconds');
+    `);
+    assert.deepEqual(await werte(), faellig, 'Ein unbelegter Stop hält nichts an');
+    const ergebnis = { success: true, wrapper_pid: 42, steps: { prozess_beendet: true } };
+    const mcpErgebnis = { content: [{ type: 'text', text: JSON.stringify(ergebnis) }] };
+    await db.query('UPDATE specialist_jobs SET result = $1 WHERE id = 1', [mcpErgebnis]);
+    assert.deepEqual(await werte(), angehalten, 'Beendeter Wrapper zählt trotz aktiver Identität als angehalten');
+    await db.query("UPDATE agent_identitaet_wrapper_status SET wrapper_pid = 43, last_activity = now()");
+    assert.deepEqual(await werte(), faellig, 'Nach dem Wiederanlauf sind beide Nachrichten wieder fällig');
+    await db.query('DELETE FROM agent_identitaet_wrapper_status');
+    assert.deepEqual(await werte(), angehalten, 'Stop-Beleg gilt auch ohne Wrapper-Zeile');
+    await db.query("INSERT INTO agent_identitaet_laeufe VALUES ('agent', 'aktiv', now())");
+    assert.deepEqual(await werte(), faellig, 'Eine neue Anmeldung hebt den alten Stop-Beleg auf');
+  });
 });

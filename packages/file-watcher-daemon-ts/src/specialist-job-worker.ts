@@ -31,6 +31,9 @@ import {
   meldeWorkerArbeit,
   pruefeWrapperProzess,
   CLI_CONTAINER_STANDARD,
+  pruefeProjektShareMount,
+  runtimeProjektPfad,
+  leseHeartbeatBeimSpawn,
   type SpecialistJobRow,
   type SpecialistJobCompletion,
 } from '@synapse/core'
@@ -61,11 +64,14 @@ const DAEMON_ID = DAEMON_API_ID
  * trigger_respawn: dort laeuft core im API-Container, und nur der Daemon sitzt
  * auf dem Rechner des Wrappers. Liefert den geschriebenen Pfad.
  */
-export function schreibeRotationsMarker(name: string, verzeichnis = '/tmp'): string {
+export function schreibeRotationsMarker(name: string, verzeichnis = '/tmp', identityId?: string): string {
   if (!/^[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(name) || name.includes('..')) {
     throw new Error(`Ungueltiger Spezialisten-Name fuer den Rotations-Marker: "${name}"`)
   }
-  const pfad = join(verzeichnis, `.specialist-rotate-pending-${name}`)
+  if (identityId !== undefined && !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(identityId)) {
+    throw new Error('Ungueltige Identitaet fuer den Rotations-Marker')
+  }
+  const pfad = join(verzeichnis, identityId ? `.specialist-rotate-identity-${identityId}` : `.specialist-rotate-pending-${name}`)
   writeFileSync(pfad, `${new Date().toISOString()}\n`, 'utf8')
   return pfad
 }
@@ -297,9 +303,11 @@ async function dispatchSpecialistActionGebunden(
         Array.isArray(args.allowed_tools) ? (args.allowed_tools as string[]) : undefined,
         typeof args.keep_alive === 'boolean' ? args.keep_alive : undefined,
         args.effort != null ? String(args.effort) : undefined,
-        args.cli_id === 'agy' && Array.isArray(args.agy_effort_gesperrte_modelle)
-          ? { agyGesperrteModelle: args.agy_effort_gesperrte_modelle.filter((z): z is string => typeof z === 'string') }
-          : undefined,
+        {
+          heartbeat: leseHeartbeatBeimSpawn(args),
+          ...(args.cli_id === 'agy' && Array.isArray(args.agy_effort_gesperrte_modelle)
+            ? { agyGesperrteModelle: args.agy_effort_gesperrte_modelle.filter((z): z is string => typeof z === 'string') } : {}),
+        },
       )) as Record<string, unknown>
     })
 
@@ -323,6 +331,7 @@ async function dispatchSpecialistActionGebunden(
             Array.isArray(s.allowed_tools) ? (s.allowed_tools as string[]) : undefined,
             typeof s.keep_alive === 'boolean' ? s.keep_alive : undefined,
             s.effort != null ? String(s.effort) : undefined,
+            { heartbeat: leseHeartbeatBeimSpawn(s) },
           )) as Record<string, unknown>)
           if (r.success === false && typeof r.error === 'string' && (r.error.startsWith('runtime_pid_') || r.error === 'runtime_pids_erschoepft')) {
             errors.push(`${s.name}: ${String(r.message)}`)
@@ -372,15 +381,17 @@ async function dispatchSpecialistActionGebunden(
 
     case 'purge': {
       const names = Array.isArray(args.name) ? (args.name as unknown[]).map(String) : [String(args.name)]
-      const projectPath = String(args.project_path)
-      const purgeProject = args.project ? String(args.project) : undefined
+      const projektShare = typeof args.target_runtime === 'string'
+      if (projektShare && args.target_runtime !== workerEnv.SYNAPSE_RUNTIME_NAME) throw new Error('purge_runtime_ziel_falsch')
+      const projectPath = projektShare ? runtimeProjektPfad(job.project) : String(args.project_path)
+      if (projektShare) await pruefeProjektShareMount()
       if (names.length === 1) {
-        return (await tools.purgeSpecialistTool(names[0], projectPath, purgeProject)) as Record<string, unknown>
+        return (await tools.purgeSpecialistTool(names[0], projectPath, job.project, projektShare)) as Record<string, unknown>
       }
       const results: Array<Record<string, unknown>> = []
       const errors: string[] = []
       for (const n of names) {
-        try { results.push((await tools.purgeSpecialistTool(n, projectPath, purgeProject)) as Record<string, unknown>) }
+        try { results.push((await tools.purgeSpecialistTool(n, projectPath, job.project, projektShare)) as Record<string, unknown>) }
         catch (e) { errors.push(`${n}: ${e}`) }
       }
       return { results, count: results.length, errors }
@@ -439,7 +450,8 @@ async function dispatchSpecialistActionGebunden(
       // Neustart-Aufforderung aus maybeTriggerRespawn (REST-Weg). Der Korridor-
       // Check ist dort schon bestanden; hier nur noch der Marker.
       const name = String(args.name)
-      const marker = schreibeRotationsMarker(name)
+      const identityId = args.target_runtime && typeof args.identity_id === 'string' ? args.identity_id : undefined
+      const marker = schreibeRotationsMarker(name, undefined, identityId)
       return { success: true, name, marker, message: `Rotations-Marker fuer "${name}" geschrieben` }
     }
 

@@ -1,5 +1,5 @@
 import { constants } from 'node:fs';
-import { mkdir, open, readFile, realpath } from 'node:fs/promises';
+import { lstat, mkdir, open, readFile, realpath, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { leseAgentMetaYaml, serialisiereAgentMeta } from './agent-meta-yaml.js';
 import { istSkillAgentName } from './specialist-skill-name.js';
@@ -43,7 +43,7 @@ export async function pruefeProjektShareMount(): Promise<void> {
   }
 }
 
-async function mitWissensordner<T>(projektPfad: string, agent: string, anlegen: boolean, arbeit: (pfad: string) => Promise<T>): Promise<T> {
+async function mitWissensordner<T>(projektPfad: string, agent: string, anlegen: boolean, arbeit: (pfad: string) => Promise<T>, nurEltern = false): Promise<T> {
   if (!istSkillAgentName(agent) || await realpath(join(projektPfad, '..')) !== join(projektPfad, '..')) {
     throw new Error('api_wissensshare_pfad_ungueltig');
   }
@@ -53,7 +53,7 @@ async function mitWissensordner<T>(projektPfad: string, agent: string, anlegen: 
   const fds = [];
   let pfad = root;
   try {
-    for (const segment of [projekt, '.synapse', 'agents', agent]) {
+    for (const segment of [projekt, '.synapse', 'agents', ...(nurEltern ? [] : [agent])]) {
       const kind = join(pfad, segment);
       if (anlegen) await mkdir(kind).catch((error: { code?: string }) => {
         if (error.code !== 'EEXIST') throw error;
@@ -110,6 +110,22 @@ export async function bereiteProjektAgentenWissenVor(projektPfad: string, agent:
     await schreibeDatei(join(dir, 'system-prompt.txt'), prompt);
     return prompt;
   });
+}
+
+/** Entfernt den Projekt-Share eines Agenten über den geöffneten Elternordner. */
+export async function loescheProjektAgentenShare(projektPfad: string, agent: string): Promise<string> {
+  const anteil = join(projektPfad, '.synapse', 'agents', agent);
+  try {
+    await mitWissensordner(projektPfad, agent, false, async dir => {
+      const ziel = join(dir, agent);
+      await rm(ziel, { recursive: true, force: true });
+      await lstat(ziel);
+      throw new Error('projekt_wissensshare_nicht_entfernt');
+    }, true);
+  } catch (error) {
+    if ((error as { code?: string }).code !== 'ENOENT') throw error;
+  }
+  return anteil;
 }
 
 /** update_skill schreibt in einen bereits angelegten Share, niemals in einen anderen Laufordner. */

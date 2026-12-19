@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process'
+import console from 'node:console'
 import { agentLaufSchluessel } from './agent-lauf.js'
 import { starteClaudeMitPromptdatei } from './claude-prompt-start.js'
 import { createInterface, type Interface } from 'node:readline'
@@ -14,6 +15,7 @@ import { detectClaudeCli } from './detect.js'
 import type { StreamEvent, SendMessageResult } from './types.js'
 import { resolveModel, cliModelArgFuer, effortFuerCli, istCodexEintrag, cliMeldetUnbekanntesModell } from './models.js'
 import { claudeToolAusgabe, pruefeToolAusgabeClaudeVersion, runtimeModStartStand } from '@synapse/core'
+import { agyAboLimitReset, claudeAboLimit } from './abo-limit.js'
 import { runtimeModPolicyAusUmgebung } from './runtime-mod-policy.js'
 
 interface AgentProcess {
@@ -415,12 +417,24 @@ class ProcessManager extends EventEmitter {
 
         // P22-T58: Abo-Kontingent an den Wrapper (Claude stream-json rate_limit_event; codex-runtime sendet dasselbe Format).
         if (event.type === 'rate_limit_event') {
-          this.emit('kontingent', agent.agentName, (event as unknown as { rate_limit_info?: Record<string, unknown> }).rate_limit_info)
-        } else if (event.type === 'result' && (event as unknown as { is_error?: boolean }).is_error && typeof event.result === 'string'
-          && /usage limit reached/i.test(event.result)) {
-          // Aelteres Textformat "Claude AI usage limit reached|<epoch>" ohne strukturiertes Event.
-          const reset = /\|(\d{9,13})/.exec(event.result)
-          this.emit('kontingent', agent.agentName, { status: 'rejected', resetsAt: reset ? Number(reset[1]) : null, rateLimitType: 'usage_limit_text' })
+          const info = (event as unknown as { rate_limit_info?: Record<string, unknown> }).rate_limit_info
+          if (!String(info?.rateLimitType ?? '').match(/context|kontext/i)) this.emit('kontingent', agent.agentName, info)
+        } else if (event.type === 'result' && process.env.SYNAPSE_CLI_RECHTE === 'container'
+          && resolveModel(agent.model)?.provider === 'antigravity') {
+          const reset = agyAboLimitReset(event.result)
+          if (reset) this.emit('kontingent', agent.agentName, { status: 'rejected', resetsAt: reset, rateLimitType: 'individual_quota' })
+          else if (typeof event.result === 'string' && /^(?:⚠|individual quota)/i.test(event.result.trim())) {
+            console.error('[ProcessManager] agy: Abo-Limit-Hinweis ohne unterstütztes Resetformat')
+          }
+        } else if (event.type === 'result' && (event as unknown as { is_error?: boolean }).is_error
+          && typeof event.result === 'string' && resolveModel(agent.model)?.provider === 'anthropic') {
+          const limit = claudeAboLimit(event.result)
+          if (limit) {
+            if (!limit.resetsAt) console.error('[ProcessManager] Claude Code: Abo-Limit ohne erkennbare Resetzeit')
+            this.emit('kontingent', agent.agentName, { status: 'rejected', resetsAt: limit.resetsAt, rateLimitType: 'usage_limit_text' })
+          } else if (/^You(?:'|’)ve hit your limit\b|\busage limit reached\b/i.test(event.result)) {
+            console.error('[ProcessManager] Claude Code: Abo-Limit-Hinweis in unbekanntem Format')
+          }
         }
 
         // P30-T9: Ablehnung (Claude stop_reason refusal; Codex-Sperrmeldung als ablehnung_event) hoechstens einmal je Turn melden.

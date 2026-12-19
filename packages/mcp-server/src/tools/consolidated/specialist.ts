@@ -16,7 +16,6 @@ import { ConsolidatedTool, reqStr, str, bool, strArray } from './types.js';
 import { AGENT_START_PROPERTIES, fuehreAgentenStartAus, istAgentStartAktion } from '@synapse/core';
 import {
   stopSpecialistTool,
-  purgeSpecialistTool,
   specialistStatusTool,
   wakeSpecialistTool,
   updateSpecialistSkillTool,
@@ -37,7 +36,7 @@ export const specialistTool: ConsolidatedTool = {
         action: {
           type: 'string',
           enum: ['spawn', 'spawn_batch', 'bestaetigen', 'stop', 'purge', 'status', 'wake', 'update_skill', 'capabilities', 'heartbeat', 'selbst', 'desktop_debug', ...RUNTIME_TOOL_AKTIONEN],
-          description: 'Die auszuführende Aktion. selbst = Selbstauskunft eines Spezialisten (agent_id Pflicht, project optional): Modell, Effort, Kontext, Tokens, Schwellen, Cutoff — nur aus DB/Registry, nichts geschaetzt. spawn_batch = mehrere Spezialisten in einem Call starten (specialists-Array). purge = Stop + komplette Entfernung (FS-Verzeichnis, status.json, Channel-Memberships, Chat-Session). Auto-Respawn unmoeglich danach.',
+          description: 'Die auszuführende Aktion. selbst = Selbstauskunft eines Spezialisten (agent_id Pflicht, project optional): Modell, Effort, Kontext, Tokens, Schwellen, Cutoff — nur aus DB/Registry, nichts geschaetzt. spawn_batch = mehrere Spezialisten in einem Call starten (specialists-Array). purge = Rückfrage zur endgültigen Entfernung. Erst bestaetigen mit ID und Grund führt sie aus.',
         },
 
         // spawn parameters
@@ -147,11 +146,11 @@ export const specialistTool: ConsolidatedTool = {
         // heartbeat parameters
         heartbeat_enabled: {
           type: 'boolean',
-          description: 'fuer heartbeat: false = der Spezialist schlaegt nicht mehr von selbst (bleibt aber per wake erreichbar), true = wieder an. Weglassen = unveraendert.',
+          description: 'Für heartbeat und Identitäts-Spawn: false = aus, true = an. Weglassen übernimmt die Identitätseinstellung.',
         },
         heartbeat_interval_ms: {
           type: ['number', 'null'],
-          description: 'fuer heartbeat: fester Takt in Millisekunden (min. 5000), oder null fuer die adaptive Ladder (10s..60min). Weglassen = unveraendert. WEGLASSEN und NULL sind NICHT dasselbe.',
+          description: 'Für heartbeat und Identitäts-Spawn: fester Takt in Millisekunden (min. 5000), null = adaptiv. Weglassen übernimmt den gesetzten Takt.',
         },
         specialists: {
           type: 'array',
@@ -165,6 +164,8 @@ export const specialistTool: ConsolidatedTool = {
               channel: { type: 'string' },
               allowed_tools: { type: 'array', items: { type: 'string' } },
               keep_alive: { type: 'boolean' },
+              heartbeat_enabled: { type: 'boolean' },
+              heartbeat_interval_ms: { type: ['number', 'null'] },
               effort: { type: 'string', enum: [...EFFORT_STUFEN], description: 'Effort-Stufe, siehe effort' },
             },
             required: ['name', 'model', 'expertise', 'task'],
@@ -188,7 +189,7 @@ export const specialistTool: ConsolidatedTool = {
     if (args.hostname !== undefined) {
       if (typeof args.hostname !== 'string') return { success: false, error: 'hostname_ungueltig' };
       if (args.ort === 'container') return { success: false, error: 'zielhost_widerspruch' };
-      if (action !== 'stop' && action !== 'purge' && action !== 'update_skill') {
+      if (action !== 'stop' && action !== 'update_skill') {
         return { success: false, error: 'hostname_fuer_aktion_ungueltig' };
       }
       const core = await import('@synapse/core');
@@ -252,29 +253,6 @@ export const specialistTool: ConsolidatedTool = {
         const name = reqStr(args, 'name');
         const projectPath = reqStr(args, 'project_path');
         return await stopSpecialistTool(name, projectPath, str(args, 'project'));
-      }
-
-      case 'purge': {
-        // Array-Support: Mehrere Spezialisten purgen
-        const names = strArray(args, 'name');
-        const purgeProject = str(args, 'project');
-        if (names && names.length > 1) {
-          const projectPath = reqStr(args, 'project_path');
-          const settled = await Promise.allSettled(
-            names.map(n => purgeSpecialistTool(n, projectPath, purgeProject ?? undefined))
-          );
-          const results: Array<Record<string, unknown>> = [];
-          const errors: string[] = [];
-          for (const r of settled) {
-            if (r.status === 'fulfilled') results.push(r.value as Record<string, unknown>);
-            else errors.push(String(r.reason));
-          }
-          return { results, count: results.length, errors };
-        }
-
-        const name = reqStr(args, 'name');
-        const projectPath = reqStr(args, 'project_path');
-        return await purgeSpecialistTool(name, projectPath, purgeProject ?? undefined);
       }
 
       case 'status': {

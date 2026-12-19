@@ -350,6 +350,30 @@ const INBOX_WRAPPER_BEREIT = `(CASE WHEN t.to_identity_id IS NULL THEN EXISTS (
   SELECT 1 FROM agent_identitaet_wrapper_status w WHERE w.identity_id=t.to_identity_id AND w.status IN ('running','idle')
 ) END)`;
 
+// P35-T44: Auch ohne beendete Wrapperzeile gilt der belegte Stop des
+// aktuellen Container-Ziels, bis ein neuer Lauf oder Wrapper belegt ist.
+const CONTAINER_STOP_BELEGT = `EXISTS (
+  SELECT 1 FROM agent_identitaeten i
+  JOIN LATERAL (
+    SELECT j.completed_at, COALESCE(CASE WHEN pg_input_is_valid(j.result #>> '{content,0,text}', 'jsonb')
+      THEN (j.result #>> '{content,0,text}')::jsonb END, j.result) AS ergebnis
+    FROM specialist_jobs j
+    WHERE j.project = i.project AND j.target_identity_id = i.id AND j.action = 'stop'
+      AND j.status = 'done' AND j.completed_at IS NOT NULL AND j.args->>'target_runtime' = i.start_ziel
+    ORDER BY j.completed_at DESC, j.id DESC LIMIT 1
+  ) s ON true
+  WHERE i.id = t.identity_id AND i.status = 'aktiv' AND i.start_ort = 'container'
+    AND s.ergebnis @> '{"success":true,"steps":{"prozess_beendet":true}}'::jsonb
+    AND NOT EXISTS (SELECT 1 FROM agent_identitaet_wrapper_status w
+      WHERE w.identity_id = i.id AND w.project = i.project AND w.status IN ('running','idle')
+        AND (w.last_activity > s.completed_at OR to_jsonb(w.wrapper_pid) IS DISTINCT FROM s.ergebnis->'wrapper_pid'))
+    AND NOT EXISTS (SELECT 1 FROM agent_identitaet_laeufe l
+      WHERE l.identity_id = i.id AND l.status = 'aktiv' AND l.erstellt_am > s.completed_at)
+    AND NOT EXISTS (SELECT 1 FROM specialist_jobs j
+      WHERE j.project = i.project AND j.target_identity_id = i.id AND j.action = 'spawn'
+        AND j.status IN ('running','done') AND j.created_at > s.completed_at)
+)`;
+
 // P35-T38: Pending bleibt für den regulären Wiederanlauf erhalten. Nur
 // ausdrücklich gestoppte oder entfernte Ziele zählen nicht als fällige Arbeit.
 const ZUSTELL_EMPFAENGER_ANGEHALTEN = `(
@@ -358,6 +382,7 @@ const ZUSTELL_EMPFAENGER_ANGEHALTEN = `(
   OR EXISTS (SELECT 1 FROM agent_identitaeten i WHERE i.id = t.identity_id AND i.status = 'deaktiviert')
   OR EXISTS (SELECT 1 FROM agent_entfernungen e
     WHERE e.identity_id = t.identity_id AND e.wiederhergestellt_am IS NULL)
+  OR ${CONTAINER_STOP_BELEGT}
 )`;
 
 const ID_PROJEKT = `(SELECT i.project FROM agent_identitaeten i WHERE i.id = t.identity_id)`;

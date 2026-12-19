@@ -77,7 +77,8 @@ export interface RuntimeAgentEintrag {
   quelle: 'identitaet' | 'legacy';
   ort: 'container' | 'pc' | 'unbekannt';
   runtime: string | null;
-  status: WrapperStatusRow['status'];
+  status: WrapperStatusRow['status'] | 'limit';
+  resets_at?: string;
   busy: boolean;
   letzte_aktivitaet: string;
   inaktiv_sekunden: number;
@@ -156,6 +157,11 @@ export function baueRuntimeUebersicht(rows: WrapperStatusRow[], opts: { jetzt?: 
       e.beendet = a.beendet ?? (a.veraltet_verworfen ? { veraltet_verworfen: true } : null);
       if (a.anzeige_status === 'beendet_durch_neustart') e.warnungen = e.warnungen.map(w => (w === 'crashed' ? 'beendet_durch_neustart' : w));
       e.du_selbst = !!opts.selbst_identity_id && row.identityId === opts.selbst_identity_id;
+    }
+    if (row.aboLimitBis && row.aboLimitBis.getTime() > jetzt) {
+      e.status = 'limit';
+      e.resets_at = row.aboLimitBis.toISOString();
+      e.heartbeat.an = false;
     }
     warnungen += e.warnungen.length;
     const k = runtime && ort !== 'unbekannt' ? ort + ':' + runtime : ort;

@@ -136,7 +136,7 @@ try{
  await section('B Einstellungen',async()=>{
   const e=await C.leseRuntimeUeberwachungEinstellungen();
   check(e.takt_sekunden.wert===15&&e.takt_sekunden.quelle==='standard','Standard mit Quelle');
-  check(e.zurueck_automatisch.wert===true&&e.wiederbelebung_minuten.wert===10&&e.container_memory_mb.wert===2048&&e.cli_behalten.wert===4,'Standards laut Vertrag');
+  check(e.zurueck_automatisch.wert===true&&e.wiederbelebung_minuten.wert===10&&e.container_memory_mb.wert===0&&e.cli_behalten.wert===4,'Standards laut Vertrag');
   check(!('cli_autoupdate' in e),'cli_autoupdate entfallen (Update aus der API)');
   const s=await setze({takt_sekunden:20});
   check(s.takt_sekunden.wert===20&&s.takt_sekunden.quelle==='einstellung'&&s.takt_sekunden.gesetzt_von==='user','setzen -> Quelle einstellung');

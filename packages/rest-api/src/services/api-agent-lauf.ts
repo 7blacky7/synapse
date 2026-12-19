@@ -33,6 +33,7 @@ import { error as protokolliereFehler } from 'node:console';
 import {
   AGENTEN_WISSENSARTEN, aendereProjektAgentenWissen, type AgentPrincipal,
   bereiteProjektAgentenWissenVor, pruefeProjektShareMount, runtimeProjektPfad, istVirtuellesProjekt, leseRuntimeUeberwachungWerte,
+  leseAgentAboReset, ABO_API_WECHSEL_AKTEUR,
   getPool, eintraegeAusNachricht, fuehreApiNachrichtAus, leseApiEinstellungen, leseApiModelle, ausweisFuerStart, leseApiLaufSchalter, leseApiLaufEinstellungen,
   leseApiLaufWahl, mitApiWahlSperre, schreibeApiLaufWahl, importiereSitzungsEintraege,
   schreibeWechselZeile, setzeGemesseneTokens, leseApiVerlaufHauptverlaufSchalter, baueStartkontext, baueUebergabeText,
@@ -702,6 +703,14 @@ export class LaufVerwaltung {
    * entsteht aus Verlauf und offenen Eingaengen (Werkzeugaufruf thought als der Agent, kostet kein API-Budget).
    */
   private async rueckfallContainer(l: LaufZeile, s: Sitzung, code: string): Promise<void> {
+    if ((await leseApiLaufWahl(l.identity_id))?.wer === ABO_API_WECHSEL_AKTEUR) {
+      const reset = await leseAgentAboReset(l.identity_id);
+      if (reset) {
+        this.stat.ruckfall_container.letzter = { identity_id: l.identity_id, project: l.project, code, wartet_auf_abo_reset: new Date(reset).toISOString() };
+        await this.gibFrei(l, { status: 'fehler', fehler: code });
+        return;
+      }
+    }
     const offen = (await this.db.query<EingangZeile>(
       'SELECT id, text, quelle, absender, erstellt_am FROM api_agent_eingang WHERE identity_id = $1 AND erledigt_am IS NULL ORDER BY id', [l.identity_id])).rows;
     const ctx: TurnKontext = { verlaufAn: (await leseApiVerlaufHauptverlaufSchalter(l.project).catch(() => ({ aktiv: false }))).aktiv, mainChat: false, letzteTextRef: null };

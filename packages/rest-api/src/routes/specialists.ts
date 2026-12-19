@@ -341,52 +341,28 @@ export async function specialistRoutes(fastify: FastifyInstance): Promise<void> 
    */
   fastify.post<{
     Params: { name: string; specName: string };
-    Body: { hostname?: string };
+    Body: Record<string, unknown>;
   }>('/api/projects/:name/specialists/:specName/purge', async (request, reply) => {
     const project = request.params.name;
     const specName = request.params.specName;
 
     try {
-      const { id, hostname } = await enqueueSpecialistJob({
-        project,
-        hostname: request.body?.hostname,
-        action: 'purge',
-        args: { name: specName },
-      });
-
-      const result = await waitForSpecialistJob(id, 60_000);
-      // Siehe stop-Route: bis 02.08.2026 war dieser Aufrufweg in keiner Statistik.
-      // purge ist die zerstoerendste Aktion des Systems (danach sind die Skill-Dateien
-      // weg, siehe koordinator-lesson-purge-vs-stop) — ausgerechnet sie war ungezaehlt.
-      void logToolCall({
-        project,
-        agentId: null,
-        source: 'web-ui',
-        tool: 'specialist',
-        action: 'purge',
-        argsPreview: JSON.stringify({ name: specName }),
-        ok: result.status === 'done',
-        error: result.error ?? null,
-      });
-      if (result.status === 'done') {
-        return { ...(result.result ?? { success: true, message: `Spezialist "${specName}" bereinigt` }), ...(hostname ? { hostname } : {}) };
+      const body = request.body ?? {};
+      if (body.action !== undefined && body.action !== 'purge' && body.action !== 'bestaetigen') {
+        return reply.code(400).send({ success:false, error:'aktion_ungueltig' });
       }
-
-      return reply.status(400).send({
-        success: false,
-        status: result.status,
-        error: result.error,
-        ...(hostname ? { hostname } : {}),
-        message: result.message ?? `Bereinigung von Spezialist "${specName}" fehlgeschlagen.`,
-      });
+      const wer = await profilAkteur(request, project);
+      const authorization = request.headers.authorization;
+      const userSitzung = wer.user && authorization ? createHash('sha256').update(authorization).digest('hex') : undefined;
+      const args = body.action === 'bestaetigen'
+        ? { ...body, project } : { action:'purge', project, name:specName, hostname:body.hostname };
+      const lauf = () => fuehreAgentenStartAus(args, { akteur:wer.akteur, userSitzung, purgeName:specName });
+      const result = wer.user ? await mitUserHerkunft('web-ui-chat', lauf) : await lauf();
+      if (result.success || result.stufe === 'rueckfrage') return result;
+      return reply.code(result.error === 'recht_fehlt' ? 403 : 409).send(result);
     } catch (error) {
-      if (error instanceof DaemonZielhostFehler) {
-        return reply.status(error.statusCode).send({ success: false, error: error.code, message: error.message });
-      }
-      return reply.status(500).send({
-        success: false,
-        error: { message: String(error) },
-      });
+      if (error instanceof RouteFehler) return reply.code(error.status).send({ success:false, error:error.code });
+      return reply.code(500).send({ success:false, error:'purge_fehlgeschlagen' });
     }
   });
 

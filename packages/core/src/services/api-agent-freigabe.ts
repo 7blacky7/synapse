@@ -28,7 +28,7 @@ import type { AusweisAkteur } from './agent-profil-vertrag.js';
 
 export const API_AGENTEN_FUNKTION = 'api_agenten' as const;
 /** Rollen mit Freigabe; der Main hat seinen eigenen Weg (P22-T8, Schalter hauptagent + Funktion api). */
-export const API_AGENT_ROLLEN = ['subagent', 'koordinator'] as const;
+export const API_AGENT_ROLLEN = ['subagent', 'koordinator', 'spezialist'] as const;
 
 function fehler(code: string, details?: Record<string, unknown>): never { throw new ProfilVerwaltungFehler(code, details); }
 const zahl = (x: unknown): number => (x === null || x === undefined ? 0 : Number(x));

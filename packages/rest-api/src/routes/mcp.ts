@@ -909,7 +909,7 @@ export const MCP_TOOLS = [
   // 10. specialist
   {
     name: 'specialist',
-    description: 'Lifecycle persistenter Sub-Hilfsagenten (Spezialisten) im eigenen Projekt-Workspace: anlegen (spawn / spawn_batch), ansprechen (wake), Skill-Konfiguration aktualisieren, pausieren (stop) oder endgueltig deprovisionieren (purge). Spezialisten sind vom User explizit konfigurierte lokale Helfer-Instanzen, gestartet als Subprozess via Claude-CLI auf dem Projekt-PC. Wirkt ausschliesslich auf registrierte Spezialisten-Namen im angegebenen project_path. Keine freien Dateipfade, keine Wildcards, keine Shell-Kommandos, keine externen Systeme. Optionales agent_id ermoeglicht Attribution und serverseitige Hook-Deduplizierung.',
+    description: 'Lifecycle persistenter Sub-Hilfsagenten (Spezialisten) im eigenen Projekt-Workspace: anlegen (spawn / spawn_batch), ansprechen (wake), Skill-Konfiguration aktualisieren, pausieren (stop) oder endgültige Entfernung anfragen (purge, danach bestaetigen mit ID und Grund). Spezialisten sind vom User explizit konfigurierte lokale Helfer-Instanzen, gestartet als Subprozess via Claude-CLI auf dem Projekt-PC. Wirkt ausschliesslich auf registrierte Spezialisten-Namen im angegebenen project_path. Keine freien Dateipfade, keine Wildcards, keine Shell-Kommandos, keine externen Systeme. Optionales agent_id ermoeglicht Attribution und serverseitige Hook-Deduplizierung.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -971,8 +971,8 @@ export const MCP_TOOLS = [
         section: { type: 'string', enum: ['regeln', 'fehler', 'patterns'], description: 'Abschnitt der SKILL.md (legacy, optional fuer: update_skill). Alternative: file' },
         file: { type: 'string', enum: ['rules', 'errors', 'patterns', 'context'], description: 'Ziel-Datei (neu, optional fuer: update_skill). Alternative zu section (legacy).' },
         skill_action: { type: 'string', enum: ['add', 'remove'], description: 'Hinzufuegen oder entfernen (erforderlich fuer: update_skill)' },
-        heartbeat_enabled: { type: 'boolean', description: 'fuer heartbeat: false = der Spezialist schlaegt nicht mehr von selbst (bleibt aber per wake erreichbar), true = wieder an. Weglassen = unveraendert.' },
-        heartbeat_interval_ms: { type: ['number', 'null'], description: 'fuer heartbeat: fester Takt in Millisekunden (min. 5000), oder null fuer die adaptive Ladder (10s..60min). Weglassen = unveraendert. WEGLASSEN und NULL sind NICHT dasselbe.' },
+        heartbeat_enabled: { type: 'boolean', description: 'Für heartbeat und Identitäts-Spawn: false = aus, true = an. Weglassen übernimmt die Identitätseinstellung.' },
+        heartbeat_interval_ms: { type: ['number', 'null'], description: 'Für heartbeat und Identitäts-Spawn: fester Takt in Millisekunden (min. 5000), null = adaptiv. Weglassen übernimmt den gesetzten Takt.' },
         content: { type: 'string', description: 'Inhalt des Eintrags (erforderlich fuer: update_skill)' },
       },
       required: ['action'],
@@ -4454,7 +4454,7 @@ async function handleToolCallKern(
       }
 
       const actionStr = String(action ?? '');
-      const queueableActions = ['stop', 'purge', 'update_skill'];
+      const queueableActions = ['stop', 'update_skill'];
       const agentHost = args.hostname;
       if (agentHost !== undefined && typeof agentHost !== 'string') return { success: false, error: 'hostname_ungueltig' };
 
@@ -4472,7 +4472,7 @@ async function handleToolCallKern(
       try {
         const { id, hostname } = await enqueueSpecialistJob({
           project,
-          action: actionStr as 'stop' | 'purge' | 'update_skill',
+          action: actionStr as 'stop' | 'update_skill',
           args,
           hostname: agentHost,
         });

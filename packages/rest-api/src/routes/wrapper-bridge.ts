@@ -53,6 +53,7 @@ import {
   bucheAgentVerbrauch,
   importiereSitzungsEintraege,
   meldeRuntimeKontingent,
+  meldeAgentAboLimit,
   meldeAblehnung,
 } from '@synapse/core';
 import { abonniere, stromSicht, stromGesundheit } from '../services/wrapper-stream.js';
@@ -772,8 +773,14 @@ export async function wrapperBridgeRoutes(fastify: FastifyInstance): Promise<voi
       return reply.status(400).send({ success: false, error: { code: 'kontingent_ungueltig', message: 'runtime und status (rejected|allowed) erforderlich' } });
     }
     try {
-      const r = await meldeRuntimeKontingent({ runtime, status, resets_at: request.body?.resets_at, art: alsText(request.body?.art), project, agent });
-      return { success: true, project, agent, ...r };
+      const identity_id = aktuelleAgentIdentityId(project, agent);
+      const limit = identity_id
+        ? await meldeAgentAboLimit({ identity_id, project, agent, runtime, status, resets_at: request.body?.resets_at })
+        : { limit: false, resets_at: null };
+      const r = runtime === 'agy'
+        ? { gemeldet: limit.limit, kontingent_bis: limit.resets_at }
+        : await meldeRuntimeKontingent({ runtime, status, resets_at: request.body?.resets_at, art: alsText(request.body?.art), project, agent });
+      return { success: true, project, agent, ...r, ...limit };
     } catch (error) {
       zaehler.fehler += 1;
       return reply.status(500).send({ success: false, error: { message: String(error) } });

@@ -205,7 +205,7 @@ async function reiheSpecialistJobEin(args: {
   }) : null;
   if (ziel) {
     jobArgs = { ...jobArgs, project: args.project, project_path: ziel.path, target_hostname: ziel.hostname };
-  } else if (desktopCliAuftrag || (args.action === 'stop' && jobArgs.target_runtime === undefined)) {
+  } else if (desktopCliAuftrag || ((args.action === 'stop' || args.action === 'purge') && jobArgs.target_runtime === undefined)) {
     throw new DaemonZielhostFehler('projekt_nicht_auf_diesem_host', 409);
   }
   const zielAntwort = ziel ? { hostname: ziel.hostname } : {};

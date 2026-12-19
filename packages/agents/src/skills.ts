@@ -1,7 +1,7 @@
-import { readFile, writeFile, mkdir, readdir, rename, access, rm } from 'node:fs/promises'
+import { readFile, writeFile, mkdir, readdir, rename, access, lstat, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { agentLaufPfad, agentWissenPfad, projektWissensShareAktiv } from './agent-lauf.js'
-import { serialisiereAgentMeta, leseAgentMetaYaml, istSkillAgentName, skillTextMitEintrag, rendereAgentenWissen } from '@synapse/core'
+import { serialisiereAgentMeta, leseAgentMetaYaml, istSkillAgentName, skillTextMitEintrag, rendereAgentenWissen, loescheProjektAgentenShare } from '@synapse/core'
 
 // ---------------------------------------------------------------------------
 // Types
@@ -44,12 +44,21 @@ export async function ensureAgentWissenDir(projectPath: string, agentName: strin
  * Sicherheits-Check: agentName darf weder leer sein noch '/' oder '..' enthalten,
  * sonst koennte rm -rf in fremde Pfade greifen.
  */
-export async function purgeAgentDir(projectPath: string, agentName: string): Promise<void> {
-  if (!agentName || agentName.includes('/') || agentName.includes('..') || agentName === '.') {
+export async function purgeAgentDir(projectPath: string, agentName: string, projektShare = projektWissensShareAktiv()): Promise<string[]> {
+  if (!istSkillAgentName(agentName) || agentName.includes('..')) {
     throw new Error(`Ungueltiger agentName fuer purge: "${agentName}"`)
   }
   const dir = agentDir(projectPath, agentName)
-  await rm(dir, { recursive: true, force: true })
+  const pfade = projektShare ? [await loescheProjektAgentenShare(projectPath, agentName)] : []
+  if (!pfade.includes(dir)) {
+    await rm(dir, { recursive: true, force: true })
+    const rest = await lstat(dir).catch((error: { code?: string }) => {
+      if (error.code !== 'ENOENT') throw error
+    })
+    if (rest) throw new Error('agent_laufordner_nicht_entfernt')
+    pfade.push(dir)
+  }
+  return pfade
 }
 
 function todayDate(): string {

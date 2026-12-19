@@ -209,9 +209,16 @@ function Dashboard({ project }: DashboardProps) {
   };
 
   const handlePurge = async (name: string) => {
-    if (!confirm(`Spezialist "${name}" wirklich komplett aus der DB löschen/bereinigen?`)) return;
     try {
-      await purgeSpecialist(project, name);
+      const rueckfrage = await purgeSpecialist(project, name);
+      if (rueckfrage.stufe !== 'rueckfrage' || !rueckfrage.bestaetigung_id) {
+        throw new Error(rueckfrage.message || rueckfrage.error || 'Purge-Rückfrage fehlt');
+      }
+      const grund = prompt(`Spezialist "${name}" endgültig entfernen?\n${rueckfrage.hinweis || ''}\n${rueckfrage.geloescht_wuerden?.join(', ') || ''}\nGrund (mindestens 10 Zeichen)`);
+      if (grund === null) return;
+      if (grund.trim().length < 10) throw new Error('Der Grund muss mindestens 10 Zeichen lang sein.');
+      const result = await purgeSpecialist(project, name, { id: rueckfrage.bestaetigung_id, grund });
+      if (!result.success) throw new Error(result.message || result.error || 'Purge fehlgeschlagen');
       loadSpecialistsOnly();
     } catch (err) {
       alert(`Fehler beim Bereinigen: ${err instanceof Error ? err.message : String(err)}`);

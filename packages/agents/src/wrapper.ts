@@ -22,7 +22,7 @@
 import { createServer, type Server, type Socket } from 'node:net'
 import process from 'node:process'
 import { agentLaufSchluessel } from './agent-lauf.js'
-import { setzeDbProzess } from '@synapse/core'
+import { setzeDbProzess, resetZeitMs } from '@synapse/core'
 import { unlinkSync, chmodSync, existsSync } from 'node:fs'
 import { readFile, unlink } from 'node:fs/promises'
 import { homedir } from 'node:os'
@@ -382,7 +382,7 @@ function consumeFileChangesText(): string | null {
  */
 function scheduleNextHeartbeat(): void {
   if (shuttingDown || !processAlive) return
-  const delay = !heartbeatAktiv
+  const delay = aboLimitBis > Date.now() ? Math.min(aboLimitBis - Date.now(), 2_147_000_000) : !heartbeatAktiv
     ? WAECHTER_TAKT_MS
     : festerTaktMs !== null
       ? festerTaktMs
@@ -403,7 +403,7 @@ function scheduleNextHeartbeat(): void {
  * level='warm': Reset auf max 30s (Default; nur ein Tick, evtl. nichts Konkretes)
  */
 function triggerImmediateHeartbeat(reason: string, level: 'hot' | 'warm' = 'hot'): void {
-  if (!heartbeatState || shuttingDown || !processAlive) return
+  if (!heartbeatState || shuttingDown || !processAlive || aboLimitBis > Date.now()) return
   log('LISTEN-Trigger (%s, %s) → sofortiger Heartbeat', reason, level)
   if (level === 'hot') onHeartbeatEvent(heartbeatState)
   else onHeartbeatWarmEvent(heartbeatState)
@@ -645,14 +645,20 @@ async function meldeAblehnung(info: { grund?: string; anfrage?: string }): Promi
 }
 
 let letzterKontingentStatus = 'allowed'
+let aboLimitBis = 0
 async function meldeKontingent(info: Record<string, unknown> | undefined): Promise<void> {
   const status = typeof info?.status === 'string' ? info.status : null
   const anbieter = resolveModel(AGENT_MODEL)?.provider
-  const runtimeArt = anbieter === 'anthropic' ? 'claude' : anbieter === 'openai' ? 'codex' : null
+  const runtimeArt = anbieter === 'anthropic' ? 'claude' : anbieter === 'openai' ? 'codex' : anbieter === 'antigravity' ? 'agy' : null
   if ((status !== 'rejected' && status !== 'allowed') || !runtimeArt || !PROJECT_NAME || !transport.meldeKontingent) return
-  if (status === letzterKontingentStatus) return
-  letzterKontingentStatus = status
   const reset = info?.resetsAt
+  if (status === letzterKontingentStatus && (status === 'allowed' || aboLimitBis > Date.now())) return
+  letzterKontingentStatus = status
+  if (process.env.SYNAPSE_CLI_RECHTE === 'container') {
+    const jetzt = Date.now()
+    const ende = resetZeitMs(reset)
+    aboLimitBis = status === 'allowed' ? 0 : (ende && ende > jetzt ? Math.min(ende, jetzt + 31 * 86400_000) : jetzt + 60 * 60_000)
+  }
   try {
     await transport.meldeKontingent(runtimeArt, {
       status, resets_at: typeof reset === 'number' || typeof reset === 'string' ? reset : null,
@@ -1045,6 +1051,8 @@ async function wakeAgent(message: string, optionen: { leerlaufWake?: boolean } =
 // ---------------------------------------------------------------------------
 
 const RESPAWN_MARKER_PATH = `/tmp/.specialist-rotate-pending-${AGENT_NAME}`
+const respawnIdentityId = process.env.SYNAPSE_AGENT_IDENTITY_ID
+const RESPAWN_IDENTITY_MARKER_PATH = respawnIdentityId ? `/tmp/.specialist-rotate-identity-${respawnIdentityId}` : null
 
 // Pre-Rotation Auto-Handoff Hinweis: einmal pro Wrapper-Lauf, sobald der
 // Agent in den Korridor-Bereich kommt. Verhindert Spam bei jedem Heartbeat.
@@ -1072,8 +1080,10 @@ let markerTimerId: ReturnType<typeof setInterval> | null = null
  * Liefert true, wenn rotiert wurde.
  */
 async function pruefeRotationsMarker(quelle: 'heartbeat' | 'timer' | 'turn-ende'): Promise<boolean> {
+  const marker = RESPAWN_IDENTITY_MARKER_PATH && existsSync(RESPAWN_IDENTITY_MARKER_PATH)
+    ? RESPAWN_IDENTITY_MARKER_PATH : RESPAWN_MARKER_PATH
   const aktion = rotationsMarkerAktion({
-    vorhanden: existsSync(RESPAWN_MARKER_PATH),
+    vorhanden: existsSync(marker),
     busy: agentBusy,
     rotationLaeuft,
     beendet: shuttingDown || !processAlive,
@@ -1081,7 +1091,7 @@ async function pruefeRotationsMarker(quelle: 'heartbeat' | 'timer' | 'turn-ende'
   if (aktion !== 'rotieren') return false
   log('RESPAWN-MARKER erkannt (%s) → Rotation', quelle)
   try {
-    await unlink(RESPAWN_MARKER_PATH)
+    await unlink(marker)
   } catch {
     // Marker schon weg → ok
   }
@@ -1132,7 +1142,7 @@ async function nachholPoll(): Promise<void> {
 }
 
 async function heartbeatPoll() {
-  if (shuttingDown || !processAlive) return
+  if (shuttingDown || !processAlive || aboLimitBis > Date.now()) return
 
   // EIN Sammelabruf fuer den ganzen Tick (Schritt 3, 02.08.2026).
   // Vorher fragte der Tick nacheinander: Konfiguration, Channel-Nachrichten,
@@ -1255,7 +1265,7 @@ mcp__synapse__thought({
   "project": "<dein-projekt-name>",
   "source": "${AGENT_NAME}",
   "content": "AUTO-HANDOFF: <kurze Zusammenfassung deines Stands>",
-  "tags": ["auto-handoff"],
+  "tags": ["auto-handoff", "session-uebergabe"],
   "trigger_respawn": true
 })
 

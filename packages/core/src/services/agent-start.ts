@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { getPool } from '../db/client.js';
 import { aktuellerAccountZugang } from './auth-account.js';
 import { desktopVorbereiten, desktopNichtBereit, desktopZurAusfuehrung, initialisiereDesktopKontext, leseDesktopKontext, type DesktopVorbereitung } from './desktop-start-vorbereitung.js';
-import { aktuellerW1bAkteur, pflichtText, ProfilVerwaltungFehler, pruefeProfilVerwalter } from './agent-profil-verwalter.js';
+import { aktuellerW1bAkteur, pflichtText, ProfilVerwaltungFehler, profilTransaktion, pruefeProfilVerwalter } from './agent-profil-verwalter.js';
 import type { W1bAkteur } from './agent-profil-vertrag.js';
 import { agentVorbereiten, AGENT_NAMENSREGEL } from './agent-ausweis-dienst.js';
 import { agyTransport, runtimeFuerModell, spawneImContainer } from './agent-container.js';
@@ -14,13 +14,16 @@ import { personaBeimErstellen, pruefePersonaOption, type PersonaOption } from '.
 import { normalisiereSpawnEintrag, pruefeSpawnEffort, SPAWN_BATCH_MAX, type SpawnArgs } from './specialist-spawn-args.js';
 import { enqueueDesktopKontoJob, enqueueSpecialistJob, waitForSpecialistJob, type SpecialistZielRuntime } from './specialist-queue.js';
 
+import { bereitePurgeVor, fuehreBestaetigtenPurgeAus, protokollierePurge, pruefePurgeSchalter, PURGE_DATEN, PURGE_HINWEIS, type PurgeZiel } from './specialist-purge.js';
+import { schwaerzeToolLogText } from './tool-args-schwaerzen.js';
+
 export const AGENT_STARTARTEN = ['desktop_cli','container_cli','api_agent'] as const;
 type Startart = typeof AGENT_STARTARTEN[number];
 type Roh = Record<string, unknown>;
 type PersonaWunsch = PersonaOption & { user_auftrag?: string };
 type Start = { startart: Startart; ziel: string; args: SpawnArgs; persona?: PersonaWunsch; persona_name?: string; desktop?: DesktopVorbereitung };
-type Bestaetigung = { projekt: string; agents: Start[] };
-type Kontext = { akteur?: W1bAkteur; userSitzung?: string; keepAliveStandard?: boolean; nurDesktop?: boolean };
+type Bestaetigung = { projekt: string; agents: Array<Start | PurgeZiel>; bestaetigt_am: Date };
+type Kontext = { akteur?: W1bAkteur; userSitzung?: string; keepAliveStandard?: boolean; nurDesktop?: boolean; purgeName?: string };
 
 const FALL_SKILL = 'fall-agent-start-startart';
 const HINWEIS = 'Kläre beim User, ob die CLI auf seinem PC oder ein Agent im Projekt (Container oder API, Web-UI) gemeint ist. Persona ist optional.';
@@ -45,11 +48,12 @@ export const AGENT_START_PROPERTIES = {
       expertise: { type: 'string' }, task: { type: 'string' }, hostname: { type: 'string' },
       channel: { type: 'string' }, cwd: { type: 'string' }, effort: { type: 'string' },
       keep_alive: { type: 'boolean' }, allowed_tools: { type: 'array', items: { type: 'string' } },
+      heartbeat_enabled: { type: 'boolean' }, heartbeat_interval_ms: { type: ['number', 'null'] },
     },
   } },
 };
 export const istAgentStartAktion = (aktion: unknown): boolean =>
-  aktion === 'spawn' || aktion === 'spawn_batch' || aktion === 'bestaetigen';
+  aktion === 'spawn' || aktion === 'spawn_batch' || aktion === 'bestaetigen' || aktion === 'purge';
 
 function fehler(code: string): never { throw new ProfilVerwaltungFehler(code); }
 
@@ -165,7 +169,8 @@ async function starte(s: Start, akteur: W1bAkteur, grund: string): Promise<Roh> 
   if (s.startart === 'desktop_cli' && !desktop) fehler('desktop_vorschau_veraltet');
   let id = await vorhandeneIdentitaet(project,s.args.name);
   if (!id && (s.startart === 'desktop_cli' || s.persona)) {
-    const a = await agentVorbereiten({ project, name:s.args.name, rolle:'subagent', modell:s.args.model, startart:'spezialist', grund }, akteur);
+    const rolle = s.startart === 'container_cli' ? 'spezialist' : 'subagent';
+    const a = await agentVorbereiten({ project, name:s.args.name, rolle, modell:s.args.model, startart:'spezialist', grund }, akteur);
     id = a.identity_id;
   }
   if (desktop && id) await initialisiereDesktopKontext(project,s.ziel,s.args.name,id,desktop.konto);
@@ -214,25 +219,43 @@ export async function fuehreAgentenStartAus(e: Roh, kontext: Kontext = {}): Prom
       if (!/^[\da-f]{8}(-[\da-f]{4}){3}-[\da-f]{12}$/i.test(id)) fehler('bestaetigung_ungueltig');
       const grund = pflichtText(e.grund,'grund_ungueltig',10,1000);
       const project = typeof e.project === 'string' ? e.project : null;
-      const offen = await db.query<{projekt:string}>(
-        `SELECT projekt FROM agenten_start_bestaetigungen
-          WHERE id=$1 AND aufrufer=$2 AND ($3::text IS NULL OR projekt=$3) AND bestaetigt_am IS NULL AND gueltig_bis>NOW()
+      const offen = await db.query<Pick<Bestaetigung,'projekt' | 'agents'>>(
+        `SELECT projekt,agents FROM agenten_start_bestaetigungen
+          WHERE id=$1 AND aufrufer=$2 AND ($3::text IS NULL OR projekt=$3) AND bestaetigt_am IS NULL AND gueltig_bis>NOW() AND agents IS NOT NULL
             AND (NOT $4 OR (jsonb_array_length(agents)>0 AND NOT EXISTS (
               SELECT 1 FROM jsonb_array_elements(agents) s WHERE s->>'startart' IS DISTINCT FROM 'desktop_cli'
             )))`, [id,wer,project,kontext.nurDesktop === true]);
       if (!offen.rows[0]) fehler('bestaetigung_unbekannt_oder_abgelaufen');
-      await pruefeProfilVerwalter(akteur, offen.rows[0].projekt);
-      const r = await db.query<Bestaetigung>(
+      const vorschau = offen.rows[0];
+      const ziele = vorschau.agents.filter((s): s is PurgeZiel => s.startart === 'purge');
+      const purge = ziele.length > 0;
+      if (kontext.purgeName !== undefined && (!purge || ziele.length !== 1 || ziele[0].anfrage_name !== kontext.purgeName)) {
+        fehler('bestaetigung_unbekannt_oder_abgelaufen');
+      }
+      await pruefeProfilVerwalter(akteur, vorschau.projekt);
+      const debug = purge ? await pruefePurgeSchalter(vorschau.projekt) : undefined;
+      if (debug && !debug.aktiv) return { success:false, error:'specialist_purge_aus', debug };
+      const auditGrund = purge ? schwaerzeToolLogText(grund) ?? grund : grund;
+      const einloesen = async (tx: Pick<typeof db,'query'>) => (await tx.query<Bestaetigung>(
         `WITH offen AS (
            SELECT id,agents FROM agenten_start_bestaetigungen WHERE id=$1 AND aufrufer=$2
              AND projekt=$3 AND bestaetigt_am IS NULL AND gueltig_bis>NOW() FOR UPDATE
          )
          UPDATE agenten_start_bestaetigungen b SET bestaetigt_am=NOW(), grund=$4, agents=NULL
-         FROM offen WHERE b.id=offen.id RETURNING b.projekt, offen.agents`, [id,wer,offen.rows[0].projekt,grund]);
-      const auftrag = r.rows[0];
+         FROM offen WHERE b.id=offen.id RETURNING b.projekt, offen.agents, b.bestaetigt_am`, [id,wer,vorschau.projekt,auditGrund])).rows[0];
+      if (purge) {
+        const info = await profilTransaktion(async c => {
+          const auftrag = await einloesen(c);
+          if (!auftrag) fehler('bestaetigung_unbekannt_oder_abgelaufen');
+          return protokollierePurge(c, auftrag.projekt, ziele, akteur, id, auditGrund, auftrag.bestaetigt_am);
+        });
+        return { ...await fuehreBestaetigtenPurgeAus(vorschau.projekt, ziele, auditGrund, info), debug };
+      }
+      const auftrag = await einloesen(db);
       if (!auftrag) fehler('bestaetigung_unbekannt_oder_abgelaufen');
       const results: Roh[] = [];
       for (const s of auftrag.agents) {
+        if (s.startart === 'purge') fehler('bestaetigung_ungueltig');
         try {
           const ergebnis = await starte(s,akteur,grund);
           if (ergebnis.success === true && typeof ergebnis.identity_id === 'string') {
@@ -251,8 +274,13 @@ export async function fuehreAgentenStartAus(e: Roh, kontext: Kontext = {}): Prom
     const project = pflichtText(e.project,'project_fehlt',1,128);
     await pruefeProfilVerwalter(akteur,project);
     if (!(await db.query('SELECT 1 FROM projects WHERE name=$1 AND enabled LIMIT 1',[project])).rows[0]) fehler('projekt_nicht_aktiv');
-    const roh = e.agents ?? (e.action === 'spawn_batch' ? e.specialists : [e]);
-    if (!Array.isArray(roh) || roh.length < 1 || roh.length > SPAWN_BATCH_MAX) fehler('agents_anzahl_ungueltig');
+    const purge = e.action === 'purge';
+    const debug = purge ? await pruefePurgeSchalter(project) : undefined;
+    if (debug && !debug.aktiv) return { success:false, error:'specialist_purge_aus', debug };
+    if (purge && kontext.nurDesktop) fehler('aktion_ungueltig');
+    const ziele = purge ? await bereitePurgeVor(project,e,SPAWN_BATCH_MAX) : [];
+    const roh = purge ? [] : e.agents ?? (e.action === 'spawn_batch' ? e.specialists : [e]);
+    if (!Array.isArray(roh) || (!purge && roh.length < 1) || roh.length > SPAWN_BATCH_MAX) fehler('agents_anzahl_ungueltig');
     if (kontext.nurDesktop && roh.some(v => objekt(v).startart !== 'desktop_cli')) fehler('desktop_startart_erforderlich');
     const starts: Start[] = [];
     const namen = new Set<string>();
@@ -272,7 +300,10 @@ export async function fuehreAgentenStartAus(e: Roh, kontext: Kontext = {}): Prom
          UPDATE agenten_start_bestaetigungen SET agents=NULL WHERE agents IS NOT NULL AND gueltig_bis<=NOW()
        )
        INSERT INTO agenten_start_bestaetigungen(id,projekt,aufrufer,agents,gueltig_bis)
-       VALUES($1,$2,$3,$4::jsonb,NOW()+interval '10 minutes') RETURNING gueltig_bis`, [id,project,wer,JSON.stringify(starts)]);
+       VALUES($1,$2,$3,$4::jsonb,NOW()+interval '10 minutes') RETURNING gueltig_bis`, [id,project,wer,JSON.stringify(purge ? ziele : starts)]);
+    if (purge) return { success:false, gestartet:false, stufe:'rueckfrage', bestaetigung_id:id, gueltig_bis:r.rows[0].gueltig_bis,
+      agenten:ziele.map(z => z.args), geloescht_wuerden:PURGE_DATEN, hinweis:PURGE_HINWEIS, debug,
+      bestaetigen:{ action:'bestaetigen',id,grund:'<mindestens 10 Zeichen>' } };
     return { success:true, gestartet:false, stufe:'rueckfrage', bestaetigung_id:id, gueltig_bis:r.rows[0].gueltig_bis,
       agents:starts.map(zusammenfassung), fall_skill:FALL_SKILL, hinweis:HINWEIS,
       hinweise:[...new Set(starts.flatMap(s => s.desktop?.angebotId

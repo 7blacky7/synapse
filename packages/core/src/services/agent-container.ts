@@ -115,7 +115,7 @@ async function identitaetFuer(project: string, name: string, model: string, akte
     return { identity_id: r.rows[0].id, neu: false };
   }
   const { agentVorbereiten } = await import('./agent-ausweis-dienst.js');
-  const a = await agentVorbereiten({ project, name, rolle: 'subagent', modell: model, startart: 'spezialist',
+  const a = await agentVorbereiten({ project, name, rolle: 'spezialist', modell: model, startart: 'spezialist',
     grund: 'P22-T82: Spezialist im Runtime-Container (specialist spawn ort container)' }, akteur);
   return { identity_id: a.identity_id, neu: true };
 }
