@@ -8,11 +8,9 @@
  *  - zuschnitt: individueller Tool-/Aktionszuschnitt eines bestaetigten Token-Profils (Paket C
  *    liefert ihn ueber loeseToolZuschnitt). Ohne Zuschnitt = exakt heutiges Verhalten.
  *
- * intern (b930e4af): Bei SYNAPSE_INTERN_TOOL=1 fuer ALLE. Ein Profil-Zuschnitt gilt fuer intern
- * NUR, wenn der USER das fuer dieses Profil festgelegt hat (intern_user_festgelegt). Allgemeine
- * Typ-/Allowlist-/Standardregeln greifen fuer intern nicht. Der Kern schaltet intern nie EIN: ist
- * das Tool nicht im Inventar (Startparameter AUS), bleibt es weg. Die Ausnahme 'main-synapse ohne
- * intern' ist bestehende Transportregel des Hauptagenten, keine Rollen-Sperre.
+ * intern: Die MCP-Berechtigung prüft agent-token-tools.ts vor Liste und Aufruf.
+ * Ein Profilzuschnitt gilt für intern nur bei ausdrücklicher User-Festlegung.
+ * Die bestehenden Transportgrenzen des Hauptagenten gelten zusätzlich.
  * Fachliche Rollen-/Objektpruefungen bleiben in den Handlern; ein Zuschnitt erweitert keine Rechte.
  */
 export type ZugriffsRegel = 'erlaubt' | 'verweigert';

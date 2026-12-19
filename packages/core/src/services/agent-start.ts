@@ -185,7 +185,7 @@ async function starte(s: Start, akteur: W1bAkteur, grund: string): Promise<Roh> 
   const job = desktop?.konto ? await enqueueDesktopKontoJob({project,action:'spawn',host:s.ziel,accountId:desktop.konto,
     identityId:id,startActorIdentityId,args:{...args,project_path:undefined,cwd:undefined}})
     : await enqueueSpecialistJob({project,action:'spawn',hostname:s.ziel,args,startActorIdentityId});
-  const r = await waitForSpecialistJob(job.id,60_000);
+  const r = await waitForSpecialistJob(job.id, desktop?.pruefung.cli === 'agy' ? 120_000 : 60_000);
   if (r.status === 'done') {
     return { ...r.result, success:r.result?.success === true, job_id:job.id, identity_id:id, kontext_gesichert:id ? (await leseDesktopKontext(id)).aktiv : false };
   }

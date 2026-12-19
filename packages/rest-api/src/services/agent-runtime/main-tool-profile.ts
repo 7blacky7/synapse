@@ -24,15 +24,16 @@ export const HAUPTAGENT_IDENTITAET_SCOPE = 'hauptagent:identitaet:';
  */
 export const AGENT_IDENTITAET_SCOPE = 'agent:identitaet:';
 const DESKTOP_MCP_IDENTITAET_SCOPE = 'agent:desktop-mcp:';
-const desktopMcpAnfragen = new WeakSet<FastifyRequest>();
+const mcpUserAnfragen = new WeakSet<FastifyRequest>();
 
-/** Der Auth-Hook übergibt den bereits geprüften Bearer-Scope. */
-export function merkeDesktopMcpAnfrage(request: FastifyRequest, scope: string | null): void {
-  if (scope?.startsWith(DESKTOP_MCP_IDENTITAET_SCOPE)) desktopMcpAnfragen.add(request);
+/** Der Auth-Hook übergibt den bereits geprüften OAuth-Access-Token des Instanz-Admins. */
+export function merkeMcpUserAnfrage(request: FastifyRequest, row: AuthTokenRow): void {
+  if (row.kind === 'access' && row.client_id && row.account_rolle === 'instanz_admin' &&
+      row.scope?.split(/\s+/).includes('mcp:tools')) mcpUserAnfragen.add(request);
 }
 
-export function istDesktopMcpAnfrage(request: FastifyRequest): boolean {
-  return desktopMcpAnfragen.has(request);
+export function istMcpUserAnfrage(request: FastifyRequest): boolean {
+  return mcpUserAnfragen.has(request);
 }
 
 export function agentIdentitaetScope(identityId: string): string {
@@ -257,9 +258,9 @@ export function mainToolListe<T extends { name: string }>(tools: T[], access: Ma
 
 /** tools/list mit Profilteil (nur bei W1b-Durchsetzung und identitaetsgebundenem Transporttoken). */
 export async function mainToolListeMitProfil<T extends { name: string; inputSchema?: { properties?: Record<string, unknown> } }>(
-  tools: T[], access: MainToolAccess, transportToken?: string,
+  tools: T[], access: MainToolAccess, transportToken?: string, internMcpUser = false,
 ): Promise<T[]> {
-  return gateToolListe(tools, { transport: access, transportToken });
+  return gateToolListe(tools, { transport: access, transportToken, internMcpUser });
 }
 
 /** tokenAufruf (nur unter W1b-Durchsetzung): Akteur kommt aus dem Token, keine synthetische Main-ID vergleichen (K16.1). */

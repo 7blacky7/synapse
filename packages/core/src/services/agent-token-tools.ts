@@ -34,8 +34,10 @@ import { leseAgentKennungWerbung, textMitAgentKennung, kennungsText } from './ag
 import { feldBedeutung, modellNachBezeugung, sammleSelbstangaben, actorAliasFelder, bindeVerschachtelteActorFelder, selbstKonflikte, SELBSTFELD_REGELN, type Selbstangaben } from './agent-selbstfelder.js';
 // P22-T56: tools/list je Verbindung (Variante aus entscheideToolListeVerbindung).
 import type { ToolListeEntscheidung } from './tool-liste-verbindung.js';
-import { entscheideToolAufruf, entscheideToolListe, istNichtSperrbareAktion, type TransportZugang } from './tool-gate.js';
-import { loeseToolZuschnitt, TEXT_AGENT_TOKEN_FEHLT } from './agent-profil-vertrag.js';
+import { aktuelleUserHerkunft } from './user-herkunft.js';
+import { internToolAktiv } from './intern-tool-aktiv.js';
+import { aktionRegel, definitionsAktionen, entscheideToolAufruf, entscheideToolListe, istNichtSperrbareAktion, type ToolZuschnitt, type TransportZugang } from './tool-gate.js';
+import { loeseToolZuschnitt, TEXT_AGENT_TOKEN_FEHLT, type ProfilInhalt } from './agent-profil-vertrag.js';
 import { bereiteZuschnittSnapshotVor, wendeProfilLimitsAn } from './agent-zuschnitt.js';
 import { zaehle as zaehleZuschnitt } from './agent-zuschnitt-kontext.js';
 import {
@@ -285,33 +287,87 @@ async function ausweisVerbindungTools<T extends { name: string; inputSchema?: { 
   });
 }
 
-/**
- * P22-T13 K16.2: tools/list ueber das EINE Gate. Transportteil (Hauptagent) immer wie bisher;
- * Profilteil nur bei W1b-Durchsetzung UND gueltigem identitaetsgebundenem Transporttoken.
- * Ohne Nachweis neutrale Liste (gewaehrt keine Ausfuehrungsrechte; jeder call prueft frisch).
- */
+type InternRegel = (aktion?: string) => boolean;
+
+function internAusdruecklichErlaubt(z: Pick<ToolZuschnitt, 'tools' | 'aktionen'>, aktion?: string): boolean {
+  const regel = aktion ? z.aktionen?.['intern.' + aktion] : undefined;
+  return (regel ?? z.tools?.intern) === 'erlaubt';
+}
+
+/** Dieselbe Rollen- und Profilregel für die MCP-Liste und die Ausführung. */
+async function internMcpRegel(
+  principal: AgentTokenAnmeldung | undefined,
+  user: boolean,
+  zuschnitt?: ToolZuschnitt | null,
+): Promise<InternRegel> {
+  if (!internToolAktiv()) return () => false;
+  if (!principal) return () => user;
+  const aktuell = zuschnitt === undefined
+    ? await loeseToolZuschnitt(agentPrincipalAusAnmeldung(principal)) : zuschnitt;
+  if (principal.rolle === 'koordinator') return aktion => !aktuell || aktionRegel('intern', aktion, aktuell) === 'erlaubt';
+  if (!aktuell?.intern_user_festgelegt || aktuell.quelle !== 'profil') return () => false;
+
+  // Die aktuelle Regel muss von der jüngsten durch den User gespeicherten
+  // Profilrevision gedeckt sein. Eine ältere Freigabe lässt sich so nicht per Rollback reaktivieren.
+  const { rows } = await getPool().query<{ zuschnitt: ProfilInhalt['zuschnitt'] }>(
+    `SELECT snapshot->'zuschnitt' AS zuschnitt FROM agent_profil_revisionen
+     WHERE identity_id=$1 AND wer='user' AND actor_identity_id IS NULL ORDER BY revision DESC LIMIT 1`,
+    [principal.identitaet.id],
+  );
+  const festgelegt = rows[0]?.zuschnitt;
+  if (!festgelegt?.intern_user_festgelegt?.user_auftrag?.trim()) return () => false;
+  return aktion => internAusdruecklichErlaubt(aktuell, aktion) && internAusdruecklichErlaubt(festgelegt, aktion);
+}
+
+function filtereInternMcpListe<T extends { name: string; inputSchema?: { properties?: Record<string, unknown> } }>(
+  liste: T[],
+  erlaubt: InternRegel,
+): T[] {
+  return liste.flatMap(tool => {
+    if (tool.name !== 'intern') return [tool];
+    const aktionen = definitionsAktionen(tool);
+    if (!aktionen) return erlaubt() ? [tool] : [];
+    const freigegeben = aktionen.filter(aktion => erlaubt(aktion));
+    if (!freigegeben.length) return [];
+    if (freigegeben.length === aktionen.length) return [tool];
+    const properties = tool.inputSchema?.properties;
+    const action = properties?.action as Record<string, unknown> | undefined;
+    return [{ ...tool, inputSchema: { ...tool.inputSchema,
+      properties: { ...properties, action: { ...action, enum: freigegeben } } } }];
+  });
+}
+
+/** Gemeinsame Werkzeugliste für HTTP-MCP und stdio. */
 export async function gateToolListe<T extends { name: string; inputSchema?: { properties?: Record<string, unknown> } }>(
-  tools: T[], e: { transport?: TransportZugang | null; transportToken?: string },
+  tools: T[], e: { transport?: TransportZugang | null; transportToken?: string; internMcpUser?: boolean },
 ): Promise<T[]> {
   const basis = entscheideToolListe(tools, { transport: e.transport });
-  if (!e.transportToken || e.transport?.error) return basis;
-  if (!(await leseW1bSchalter('durchsetzung')).freigegeben) return basis;
-  if (!(await ausweisTokenAktiv(null, e.transportToken))) return basis;
+  const hatIntern = basis.some(tool => tool.name === 'intern');
+  const ohneIntern = hatIntern ? basis.filter(tool => tool.name !== 'intern') : basis;
+  if (e.transport?.error) return ohneIntern;
+  if (!e.transportToken) {
+    return hatIntern
+      ? filtereInternMcpListe(basis, await internMcpRegel(undefined, e.internMcpUser === true || !!aktuelleUserHerkunft()))
+      : basis;
+  }
   try {
+    const durchsetzung = (await leseW1bSchalter('durchsetzung')).freigegeben;
+    if (!durchsetzung && !hatIntern) return basis;
+    if (!(await ausweisTokenAktiv(null, e.transportToken))) return ohneIntern;
     const p = await pruefeAgentToken(e.transportToken);
     const z = await loeseToolZuschnitt(agentPrincipalAusAnmeldung(p));
-    return z ? entscheideToolListe(basis, { zuschnitt: z }) : basis;
+    const liste = hatIntern ? filtereInternMcpListe(basis, await internMcpRegel(p, false, z)) : basis;
+    return durchsetzung && z ? entscheideToolListe(liste, { zuschnitt: z }) : liste;
   } catch {
-    // Auflage C2 (P22-T13 Paket C): Token-/Resolverfehler bei tools/list -> NEUTRALE Liste (Transportteil wie
-    // bisher, ohne Profilzuschnitt). Bewusst: eine Liste gewaehrt keine Rechte; jeder tools/call prueft frisch
-    // und lehnt bei Resolverfehler fail-closed mit profil_nicht_pruefbar ab. Diagnose: Zaehler liste_fallback.
     zaehleZuschnitt('liste_fallback');
-    return basis;
+    return ohneIntern;
   }
 }
 
 /** P22-T13 K16.1: Herkunft der Argumente; REST sichert Originale VOR jeder Vorbelegung. */
 export interface AgentToolAufrufOptionen {
+  /** Serverseitig bestätigter OAuth-Zugang des Users für die intern-Prüfung. */
+  internMcpUser?: boolean;
   /** vom Aufrufer tatsaechlich gesendete Argumente */
   originalArgs?: Record<string, unknown>;
   /** vom Transport serverseitig vorbelegte Felder (z. B. agent_id aus access.agentId/derivedAgentId) */
@@ -357,6 +413,14 @@ export async function mitAgentToolAufruf<T>(
 ): Promise<T> {
   return mitAgentAufrufKontext({ principal: null, bezug: await leseAgentBezugModus() }, async () => {
     const kontext = await bereiteAgentToolAufrufVor(tool, eingabe, serverInstanceId, transportToken, erlaubteParameter, optionen);
+    if (tool === 'intern' && internToolAktiv() && !kontext.antwort) {
+      const kennungGesendet = transportToken !== undefined || Object.hasOwn(eingabe, 'agent_kennung') || Object.hasOwn(eingabe, 'token');
+      const user = !kennungGesendet && (optionen?.internMcpUser === true || !!aktuelleUserHerkunft());
+      const erlaubt = await internMcpRegel(kontext.principal, user).catch(() => () => false);
+      const aktion = typeof kontext.args.action === 'string' ? kontext.args.action : undefined;
+      if (!erlaubt(aktion)) kontext.antwort = { success: false, error: 'intern_nicht_freigegeben',
+        message: 'Für intern ist eine berechtigte Kennung oder ein geprüfter User-Zugang erforderlich.' };
+    }
     // P10-T90: Zwangs-Pin VOR dem Handler (REST und stdio). Sperre = nur DIESER Aufruf wird abgelehnt (kontext.antwort), kein Zustand
     // wird veraendert (offene Plaene/Ops/Reservierungen bleiben). Hinweise kommen ueber die Hinweisquellen-Registry (Quelle zwangs_pin).
     const zpAufrufer = zwangsPinAufrufer(kontext.principal);
@@ -572,6 +636,10 @@ async function bereiteAgentToolAufrufVorKern(
       antwort: { success: false, error: kennung.fehler, message: TEXT_AGENT_KENNUNG_WIDERSPRUCH } };
   }
   eingabe = kennung.eingabe;
+  if (tool === 'intern' && transportToken !== undefined && Object.hasOwn(eingabe, 'token') && eingabe.token !== transportToken) {
+    return { aktiv: true, args: {},
+      antwort: { success: false, error: 'intern_nicht_freigegeben', message: 'Die Kennung muss zur MCP-Verbindung gehören.' } };
+  }
   const bezug = aktuellerAgentAufruf()?.bezug ?? await leseAgentBezugModus();
   const args = { ...eingabe };
   const token = Object.hasOwn(eingabe, 'token') ? feld(eingabe, 'token') : transportToken;
