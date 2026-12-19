@@ -17,7 +17,7 @@
  *                    die uebrigen erscheinen als eigene Eintraege (art 'wrapper'); archiv-* und entfernte bleiben draussen
  */
 import {
-  ermittleAgentHerkunft,
+  ermittleAgentenHerkunft,
   getPool,
   kennzeichnung,
   leseAnmeldungen,
@@ -117,7 +117,7 @@ function wrapperKontext(w: TeamWrapper | null): Record<string, unknown> | null {
 }
 
 export async function ladeAgentenTeam(project: string, optionen: { hauptagent?: boolean } = {}): Promise<Record<string, unknown>> {
-  const ident = await markiereEntfernteProfile(project, (await getPool().query<IdentZeile>(IDENT_SQL, [project, optionen.hauptagent === true])).rows, false);
+  const ident: IdentZeile[] = await markiereEntfernteProfile(project, (await getPool().query<IdentZeile>(IDENT_SQL, [project, optionen.hauptagent === true])).rows, false);
 
   const auswahl = waehleSpezialisten(await listWrapperStatus(project), { alle: true });
   const wrapperZeilen = await ohneEntfernte(project, auswahl.sichtbar.filter((z) => !z.row.agentName.startsWith('archiv-')),
@@ -140,15 +140,19 @@ export async function ladeAgentenTeam(project: string, optionen: { hauptagent?: 
     }
   }
 
-  // Wrapper-Zeilen einer Identitaet werden VOR dem ersten await entnommen; was bleibt, sind Spezialisten ohne Ausweis.
-  const agenten: TeamAgent[] = await Promise.all(ident.map(async (i) => {
+  const identNamen = new Set(ident.map(i => i.agent_id));
+  const weitereWrapper = [...wrapper.entries()].filter(([name]) => !identNamen.has(name));
+  const herkunft = await ermittleAgentenHerkunft(project, [
+    ...ident.map(i => ({ agent: i.agent_id, identity_id: i.identity_id })),
+    ...weitereWrapper.map(([name]) => ({ agent: name })),
+  ]);
+  const agenten: TeamAgent[] = ident.map((i, index) => {
     const w = wrapper.get(i.agent_id) ?? null;
     wrapper.delete(i.agent_id);
     const a = anmeldung.get(i.identity_id);
     const kontext = (i.start_ort === 'container' && w) || w?.tokens.percent === null
       ? wrapperKontext(w)
       : a?.kontext && (a.kontext as { quelle?: string }).quelle !== 'nicht_verfuegbar' ? a.kontext as Record<string, unknown> : wrapperKontext(w);
-    const h = await ermittleAgentHerkunft(project, { agent: i.agent_id, identity_id: i.identity_id });
     return {
       schluessel: 'identity:' + i.identity_id, art: 'identitaet', name: i.name, agent_id: i.agent_id, identity_id: i.identity_id,
       rolle: i.rolle, typ: i.typ, modell: i.modell ?? w?.model ?? null, ausweis: i.ausweis_gueltig ? 'gueltig' : 'keiner',
@@ -157,19 +161,19 @@ export async function ladeAgentenTeam(project: string, optionen: { hauptagent?: 
         zeit: (a.zeit as Zeit) ?? null, anlass: typeof a.anlass === 'string' ? a.anlass : null, aufruf: typeof a.aufruf === 'string' ? a.aufruf : null,
         lauf_status: typeof a.lauf_status === 'string' ? a.lauf_status : null, ort: typeof a.ort === 'string' ? a.ort : null,
       } : null,
-      kontext, herkunft: h,
+      kontext, herkunft: herkunft[index],
       start_ort: startOrtAn ? startOrtAnzeige({ start_ort: i.start_ort, start_ziel: i.start_ziel, start_ort_art: i.start_ort_art,
         start_ort_quelle: i.start_ort_quelle, start_ort_am: i.start_ort_am, vorgabe: i.start_ort_vorgabe }) : null,
       wrapper: w,
       aktuelle_task: aktuelleTaskFuer(aktuelle, { identity_id: i.identity_id, agent_id: i.agent_id }),
     };
-  }));
-  const nurWrapper: TeamAgent[] = await Promise.all([...wrapper.entries()].map(async ([name, w]) => ({
+  });
+  const nurWrapper: TeamAgent[] = weitereWrapper.map(([name, w], index) => ({
     schluessel: 'wrapper:' + name, art: 'wrapper' as const, name, agent_id: name, identity_id: null, rolle: null, typ: null,
     modell: w.model, ausweis: null, zuletzt_aktiv: w.last_activity, lauf_status: null, letzte_anmeldung: null, kontext: wrapperKontext(w),
-    herkunft: await ermittleAgentHerkunft(project, { agent: name }), start_ort: null, wrapper: w,
+    herkunft: herkunft[ident.length + index], start_ort: null, wrapper: w,
     aktuelle_task: aktuelleTaskFuer(aktuelle, { agent_id: name }),
-  })));
+  }));
 
   return {
     success: true,

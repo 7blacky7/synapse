@@ -627,7 +627,7 @@ export {
 export type { KohortenDef } from './services/warteschlangen-adapter.js';
 export { vergissWarteschlangenTelemetrie, TEILINSTANZEN_MAX } from './services/warteschlangen-register.js';
 export { embeddingFortschritt } from './embeddings/index.js';
-export { dbPoolZustaende } from './db/client.js';
+export { dbPoolZustaende, leseHauptpoolLockWartende } from './db/client.js';
 export { getParserFortschritt } from './parser/worker-pool.js';
 export { workerLebenszeichen } from './services/worker-steuerung.js';
 export { buildNachlaufZustand } from './services/build-pruefung.js';
@@ -1951,7 +1951,7 @@ export {
   ladeArtefakt,
   ARTEFAKT_HTML_MAX,
 } from './services/artefakt.js';
-export { herkunftAusDaemonId, ermittleAgentHerkunft, onlineKoordinatoren } from './services/agent-herkunft.js';
+export { herkunftAusDaemonId, ermittleAgentHerkunft, ermittleAgentenHerkunft, onlineKoordinatoren } from './services/agent-herkunft.js';
 export type { AgentHerkunft, HerkunftsArt, OnlineKoordinator } from './services/agent-herkunft.js';
 export type { ArtefaktEingabe, ArtefaktZeile, ArtefaktUebersicht } from './services/artefakt.js';
 export {

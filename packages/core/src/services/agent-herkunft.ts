@@ -34,9 +34,95 @@ export function herkunftAusDaemonId(daemonId: string): AgentHerkunft {
   return { art: 'sonstig', ort: daemonId, quelle };
 }
 
+type HerkunftZiel = { agent: string; identity_id?: string | null };
+type IdentitaetsOrt = { start_ort: string | null; start_ziel: string | null };
+type WrapperOrt = { socket_path: string | null; provider: string | null };
+
+function ordneIdentitaetsOrt(s: IdentitaetsOrt | undefined, w: WrapperOrt | undefined): AgentHerkunft | null {
+  if (s?.start_ort === 'container') return { art: 'unraid', ort: s.start_ziel, quelle: 'agent_identitaeten.start_ort' };
+  if (s?.start_ort === 'daemon') return { art: 'pc', ort: s.start_ziel, quelle: 'agent_identitaeten.start_ort' };
+  if (w?.socket_path?.startsWith('/root/.synapse/agent-runs/')) return { art: 'unraid', ort: w.provider === 'openai' ? 'codex' : 'claude', quelle: 'agent_identitaet_wrapper_status.socket_path' };
+  if (w?.socket_path) return { art: 'pc', ort: null, quelle: 'agent_identitaet_wrapper_status.socket_path' };
+  if (s?.start_ort === 'extern') return { art: 'sonstig', ort: s.start_ziel, quelle: 'agent_identitaeten.start_ort' };
+  return null;
+}
+
+async function herkunftAusIdentitaeten(project: string, ids: string[]): Promise<Map<string, AgentHerkunft>> {
+  const orte = new Map<string, AgentHerkunft>();
+  if (!ids.length) return orte;
+  try {
+    const { runtimeUebersichtAktiv } = await import('./runtime-agenten-uebersicht.js');
+    if (!(await runtimeUebersichtAktiv(project))) return orte;
+    const r = await getPool().query<IdentitaetsOrt & WrapperOrt & { id: string }>(
+      `SELECT z.id, i.start_ort, i.start_ziel, w.socket_path, w.provider
+         FROM unnest($2::text[]) AS z(id)
+         LEFT JOIN agent_identitaeten i ON i.id=z.id
+         LEFT JOIN LATERAL (
+           SELECT socket_path, provider FROM agent_identitaet_wrapper_status
+            WHERE identity_id=z.id AND project=$1 ORDER BY last_activity DESC LIMIT 1
+         ) w ON i.start_ort IS DISTINCT FROM 'container' AND i.start_ort IS DISTINCT FROM 'daemon'`,
+      [project, ids],
+    );
+    for (const z of r.rows) {
+      const ort = ordneIdentitaetsOrt(z, z);
+      if (ort) orte.set(z.id, ort);
+    }
+  } catch { /* Anzeige: Altweg */ }
+  return orte;
+}
+
+/** Herkunft für eine Übersicht in Eingabereihenfolge. Liest die Jobhistorie pro Projekt einmal. */
+export async function ermittleAgentenHerkunft(project: string, agenten: readonly HerkunftZiel[]): Promise<AgentHerkunft[]> {
+  if (!agenten.length) return [];
+  if (agenten.length === 1) return [await ermittleAgentHerkunft(project, agenten[0])];
+  const ids = [...new Set(agenten.flatMap(a => a.identity_id ? [a.identity_id] : []))];
+  const direkt = await herkunftAusIdentitaeten(project, ids);
+  const ergebnis = agenten.map(a => a.identity_id ? direkt.get(a.identity_id) ?? UNBEKANNT : UNBEKANNT);
+  const offen = agenten.flatMap((agent, index) => ergebnis[index] === UNBEKANNT ? [{ agent, index }] : []);
+  if (!offen.length) return ergebnis;
+  try {
+    const r = await getPool().query<{ nr: string; claimed_by: string | null; hat_wrapper: boolean; herkunftsort: string | null }>(
+      `WITH ziele AS (
+         SELECT * FROM unnest($2::text[], $3::text[]) WITH ORDINALITY AS z(identity_id, agent, nr)
+       ), jobs AS MATERIALIZED (
+         SELECT claimed_by, claimed_at, target_identity_id,
+                ARRAY[args->>'name', args->>'agent', args->>'agent_name', args->>'specName'] AS namen
+           FROM specialist_jobs WHERE project=$1 AND claimed_by IS NOT NULL
+       ), treffer AS (
+         SELECT z.nr, j.claimed_by, j.claimed_at FROM jobs j JOIN ziele z ON j.target_identity_id=z.identity_id
+         UNION ALL
+         SELECT z.nr, j.claimed_by, j.claimed_at FROM jobs j
+           CROSS JOIN LATERAL unnest(j.namen) AS n(name) JOIN ziele z ON n.name=z.agent
+       ), letzte AS (
+         SELECT DISTINCT ON (nr) nr, claimed_by FROM treffer ORDER BY nr, claimed_at DESC NULLS LAST
+       )
+       SELECT z.nr, j.claimed_by, w.gefunden IS NOT NULL AS hat_wrapper, l.herkunftsort
+         FROM ziele z LEFT JOIN letzte j USING (nr)
+         LEFT JOIN LATERAL (
+           SELECT 1 AS gefunden FROM wrapper_status WHERE project=$1 AND agent_name=z.agent LIMIT 1
+         ) w ON j.claimed_by IS NULL
+         LEFT JOIN LATERAL (
+           SELECT herkunftsort FROM agent_identitaet_laeufe
+            WHERE identity_id=z.identity_id AND herkunftsort IS NOT NULL ORDER BY erstellt_am DESC LIMIT 1
+         ) l ON j.claimed_by IS NULL AND w.gefunden IS NULL`,
+      [project, offen.map(x => x.agent.identity_id ?? null), offen.map(x => x.agent.agent)],
+    );
+    for (const z of r.rows) {
+      const index = offen[Number(z.nr) - 1].index;
+      if (z.claimed_by !== null) ergebnis[index] = herkunftAusDaemonId(z.claimed_by);
+      else if (z.hat_wrapper) ergebnis[index] = { art: 'pc', ort: null, quelle: 'wrapper_status' };
+      else if (z.herkunftsort !== null) ergebnis[index] = { art: 'sonstig', ort: z.herkunftsort, quelle: 'agent_identitaet_laeufe.herkunftsort' };
+    }
+  } catch {
+    // Bei einer Teilmigration gelten die einzelnen Fallbacks wie bisher, ohne die DB parallel zu belasten.
+    for (const { agent, index } of offen) ergebnis[index] = await ermittleAgentHerkunft(project, agent);
+  }
+  return ergebnis;
+}
+
 export async function ermittleAgentHerkunft(
   project: string,
-  agent: { agent: string; identity_id?: string | null },
+  agent: HerkunftZiel,
 ): Promise<AgentHerkunft> {
   const pool = getPool();
   const identityId = agent.identity_id ?? null;
@@ -80,16 +166,11 @@ export async function herkunftAusIdentitaet(project: string, identityId: string)
     const i = await pool.query<{ start_ort: string | null; start_ziel: string | null }>(
       'SELECT start_ort, start_ziel FROM agent_identitaeten WHERE id::text = $1', [identityId]);
     const s = i.rows[0];
-    if (s?.start_ort === 'container') return { art: 'unraid', ort: s.start_ziel, quelle: 'agent_identitaeten.start_ort' };
-    if (s?.start_ort === 'daemon') return { art: 'pc', ort: s.start_ziel, quelle: 'agent_identitaeten.start_ort' };
+    if (s?.start_ort === 'container' || s?.start_ort === 'daemon') return ordneIdentitaetsOrt(s, undefined);
     const w = await pool.query<{ socket_path: string | null; provider: string | null }>(
       'SELECT socket_path, provider FROM agent_identitaet_wrapper_status WHERE identity_id = $1 AND project = $2 ORDER BY last_activity DESC LIMIT 1', [identityId, project]);
-    const z = w.rows[0];
-    if (z?.socket_path?.startsWith('/root/.synapse/agent-runs/')) return { art: 'unraid', ort: z.provider === 'openai' ? 'codex' : 'claude', quelle: 'agent_identitaet_wrapper_status.socket_path' };
-    if (z?.socket_path) return { art: 'pc', ort: null, quelle: 'agent_identitaet_wrapper_status.socket_path' };
-    if (s?.start_ort === 'extern') return { art: 'sonstig', ort: s.start_ziel, quelle: 'agent_identitaeten.start_ort' };
-  } catch { /* Anzeige: Altweg */ }
-  return null;
+    return ordneIdentitaetsOrt(s, w.rows[0]);
+  } catch { return null; /* Anzeige: Altweg */ }
 }
 
 export interface OnlineKoordinator {

@@ -186,6 +186,7 @@ export const RUNTIME_UEBERWACHUNG_EINSTELLUNGEN = {
   mod_inbox_verfall_minuten: { art: 'zahl', standard: 30, min: 1, max: 1440 },
   // Muss ueber dem status.json-Takt (30 s) und dem Long-Poll des Daemons (~25 s) liegen.
   daemon_frisch_sekunden: { art: 'zahl', standard: 90, min: 45, max: 900 },
+  auth_token_touch_abstand_sekunden: { art: 'zahl', standard: 5, min: 1, max: 10 },
   probe_timeout_sekunden: { art: 'zahl', standard: 10, min: 2, max: 60 },
   ack_frist_sekunden: { art: 'zahl', standard: 120, min: 30, max: 3600 },
   neustart_erlaubt: { art: 'bool', standard: true },

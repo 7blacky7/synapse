@@ -19,7 +19,11 @@
 import { randomBytes, createHash } from 'node:crypto';
 import { OTP } from 'otplib';
 import * as QRCode from 'qrcode';
-import { getPool, logToolCall, BESTANDS_ACCOUNT_ID, accountsErzwungen, aktuellerAccountZugang, type AccountRolle } from '@synapse/core';
+import {
+  getPool, logToolCall, BESTANDS_ACCOUNT_ID, accountsErzwungen, aktuellerAccountZugang, type AccountRolle,
+  imHintergrund, leseProfilProduktSchalter, leseRuntimeUeberwachungEinstellungen, registriereInternQuelle,
+  dbPoolZustaende, leseHauptpoolLockWartende,
+} from '@synapse/core';
 
 /**
  * otplib v13 ist klassenbasiert (kein `authenticator`-Singleton mehr wie v12).
@@ -515,16 +519,66 @@ function aktiverTokenAccount(row: AuthTokenRow | undefined): AuthTokenRow | null
   return row;
 }
 
-/**
- * Validiert ein Klartext-Token: liefert die Zeile, wenn vorhanden UND nicht
- * abgelaufen, sonst null. Aktualisiert bei Erfolg last_used_at (touch).
- * Abgelaufene Tokens werden als ungueltig behandelt (null).
- */
+const AUTH_TOKEN_TOUCH_FUNKTION = 'auth_token_touch_drosseln' as const;
+const AUTH_TOKEN_TOUCH_CACHE_MS = 5_000;
+
+type TokenTouchStand = {
+  aktiv: boolean; quelle: string; abstand_sekunden: number | null; abstand_quelle: string | null; letzter_fehler: string | null;
+};
+let tokenTouchCache: { bis: number; stand: TokenTouchStand } | null = null;
+let tokenTouchAbfrage: Promise<TokenTouchStand> | null = null;
+
+async function leseTokenTouchStand(): Promise<TokenTouchStand> {
+  if (tokenTouchCache && tokenTouchCache.bis > Date.now()) return tokenTouchCache.stand;
+  if (tokenTouchAbfrage) return tokenTouchAbfrage;
+  const abfrage: Promise<TokenTouchStand> = imHintergrund(async () => {
+    const s = await leseProfilProduktSchalter(AUTH_TOKEN_TOUCH_FUNKTION, null);
+    const aktiv = s.aktiv && !s.letzter_fehler;
+    const abstand = aktiv ? (await leseRuntimeUeberwachungEinstellungen()).auth_token_touch_abstand_sekunden : null;
+    return { aktiv, quelle: s.quelle, abstand_sekunden: abstand?.wert ?? null,
+      abstand_quelle: abstand?.quelle ?? null, letzter_fehler: s.letzter_fehler };
+  }).catch((): TokenTouchStand => ({ aktiv: false, quelle: 'fehler', abstand_sekunden: null, abstand_quelle: null,
+    letzter_fehler: 'auth_token_touch_einstellung_nicht_lesbar' })).then((stand: TokenTouchStand) => {
+    tokenTouchCache = { stand, bis: Date.now() + AUTH_TOKEN_TOUCH_CACHE_MS };
+    return stand;
+  }).finally(() => { tokenTouchAbfrage = null; });
+  tokenTouchAbfrage = abfrage;
+  return abfrage;
+}
+
+registriereInternQuelle('auth_token_nutzung', async () => {
+  const [stand, locks] = await Promise.all([leseTokenTouchStand(), leseHauptpoolLockWartende()]);
+  return { funktion: AUTH_TOKEN_TOUCH_FUNKTION, ...stand,
+    hauptpool: { wartend: dbPoolZustaende().find((p: { name: string }) => p.name === 'haupt')?.waiting ?? 0, ...locks } };
+});
+
+/** Validiert den Token frisch aus PostgreSQL. Bei aktiver Drosselung kann der Nutzungstouch eine gesperrte Zeile überspringen. */
 export async function validateToken(token: string): Promise<AuthTokenRow | null> {
   if (!token) return null;
   const tokenHash = hashToken(token);
   const pool = getPool();
-  // Touch last_used_at nur wenn nicht abgelaufen; RETURNING liefert die Zeile.
+  const touch = await leseTokenTouchStand();
+  if (touch.aktiv && touch.abstand_sekunden !== null) {
+    // Der Touch versucht nur eine fällige Zeile zu sperren. Die Validierung selbst liest unabhängig davon.
+    const res = await pool.query<AuthTokenRow>(
+      `WITH beruehrt AS (
+         UPDATE auth_tokens SET last_used_at=NOW()
+           WHERE token_hash = (
+             SELECT t.token_hash FROM auth_tokens t
+              WHERE t.token_hash=$1 AND (t.expires_at IS NULL OR t.expires_at>NOW())
+                AND (t.last_used_at IS NULL OR t.last_used_at<=NOW()-($2::int * interval '1 second'))
+              FOR UPDATE SKIP LOCKED
+           )
+         RETURNING last_used_at
+       )
+       SELECT token_hash, kind, client_id, scope, label, redirect_uri, code_challenge, parent_token, created_at, expires_at,
+              COALESCE((SELECT last_used_at FROM beruehrt), last_used_at) AS last_used_at, ${ACCOUNT_FELDER}
+         FROM auth_tokens WHERE token_hash=$1 AND (expires_at IS NULL OR expires_at>NOW())`,
+      [tokenHash, touch.abstand_sekunden],
+    );
+    return aktiverTokenAccount(res.rows[0]);
+  }
+  // Ohne Schalter gilt der bisherige Touch bei jeder erfolgreichen Tokenabfrage.
   const res = await pool.query<AuthTokenRow>(
     `UPDATE auth_tokens
         SET last_used_at = NOW()

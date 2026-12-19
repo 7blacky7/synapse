@@ -107,6 +107,7 @@ export async function verbindeListenClient(): Promise<Client> {
 
 let _pool: Pool | null = null;
 let _hintergrundPool: Pool | null = null;
+const hauptVerbindungsPids = new Set<number>();
 
 // P27-T4: Checkout-/Release-Bewegung je Pool (Stau-Waechter: Dauer durchgehender Wartephase OHNE Checkout). Nur Zaehler,
 // keine Probeverbindung.
@@ -145,6 +146,25 @@ export function dbPoolZustaende(): Array<{
   });
 }
 
+/** Wartende SQL-Sperren im Hauptpool dieses Prozesses. Die Probe belegt einen Hintergrund-Slot. */
+export async function leseHauptpoolLockWartende(): Promise<{ sperrwartend: number | null; auth_token_sperrwartend: number | null }> {
+  if (!hauptVerbindungsPids.size) return { sperrwartend: 0, auth_token_sperrwartend: 0 };
+  try {
+    const r = await getHintergrundPool().query<{ sperrwartend: number; auth_token_sperrwartend: number }>({
+      text: `SELECT count(*)::int AS sperrwartend,
+                    count(*) FILTER (WHERE query ILIKE '%UPDATE auth_tokens%')::int AS auth_token_sperrwartend
+               FROM pg_stat_activity
+              WHERE pid=ANY($1::int[]) AND datname=current_database() AND application_name=$2
+                AND state='active' AND wait_event_type='Lock'`,
+      values: [[...hauptVerbindungsPids], 'synapse-' + dbProzess],
+      query_timeout: 2_000,
+    } as import('pg').QueryConfig & { query_timeout: number });
+    return r.rows[0];
+  } catch {
+    return { sperrwartend: null, auth_token_sperrwartend: null };
+  }
+}
+
 /** Markierung "dieser Ablauf ist Hintergrundarbeit" — vererbt sich auf alle Folge-Promises/Timer. */
 const hintergrundKontext = new AsyncLocalStorage<true>();
 
@@ -167,6 +187,14 @@ function hauptPool(): Pool {
       connectionTimeoutMillis: kleinerProzess() ? 10_000 : 0,
       ...(dbProzess === 'api' && { idle_in_transaction_session_timeout: dbIdleTransaktionTimeoutMs() }),
       application_name: 'synapse-' + dbProzess,
+    });
+    _pool.on('connect', (client: unknown) => {
+      const pid = (client as { processID?: number }).processID;
+      if (typeof pid === 'number') hauptVerbindungsPids.add(pid);
+    });
+    _pool.on('remove', (client: unknown) => {
+      const pid = (client as { processID?: number }).processID;
+      if (typeof pid === 'number') hauptVerbindungsPids.delete(pid);
     });
     _pool.on('error', err => console.error('[Synapse] Ruhende DB-Verbindung:', err.message));
     beobachtePool(_pool);
