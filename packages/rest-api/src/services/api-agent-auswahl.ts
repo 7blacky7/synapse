@@ -12,7 +12,10 @@ import {
   runtimeProjektPfad, leseRuntimeAgentenGrenzen, erzeugeVerlaufUebergabe, fordereAgentUebergabeAn, aktuellerApiKey, ProfilVerwaltungFehler, offeneCliStarts,
   leseApiLaufwahlRobust, API_LAUFWAHL_ROBUST_FUNKTION, apiAnbindungStand,
   leseAboApiFallback, ABO_API_WECHSEL_AKTEUR, API_AGENT_ROLLEN, type SteuerAkteur, type ApiFreigabe,
+  leseAboKette, leseFreeAboAusfuehrer, wechslePlattformAgentAbo, ABO_KETTE_PROVIDER, jobInhalt,
 } from '@synapse/core';
+import { findeAboKandidaten, type AboKetteDienste, type AboKetteStand, type AboSignal } from './abo-kette.js';
+import { waehleFreiesAboModell, pruefeFreiesAboModell } from './abo-kette-free.js';
 import { openRouterSchluessel, deepseekSchluessel, deepseekBasis } from './api-agent-transport.js';
 import { leseDeepseekSchalter, deepseekTarif, API_DEEPSEEK_FUNKTION, DEEPSEEK_SPITZE_UTC, leseVeniceSchalter, API_VENICE_FUNKTION, aktuellerVeniceKey } from '@synapse/core';
 
@@ -129,7 +132,7 @@ export async function starteApiAuswahl(e: StartApiEingabe, akteur: SteuerAkteur 
   return wechsleAufApi(e, akteur);
 }
 
-async function wechsleAufApi(e: StartApiEingabe, akteur: SteuerAkteur | null, abo?: { ziel: NonNullable<Awaited<ReturnType<typeof ziel>>>; resetMs: number }) {
+async function wechsleAufApi(e: StartApiEingabe, akteur: SteuerAkteur | null, abo?: { ziel: NonNullable<Awaited<ReturnType<typeof ziel>>>; resetMs: number; kostenlos?: true }) {
   const id = typeof e.identity_id === 'string' ? e.identity_id : '';
   const modell = typeof e.modell === 'string' ? e.modell.trim() : '';
   const grund = typeof e.grund === 'string' ? e.grund.trim() : '';
@@ -140,19 +143,21 @@ async function wechsleAufApi(e: StartApiEingabe, akteur: SteuerAkteur | null, ab
   const schluessel = typeof e.idempotenz_schluessel === 'string' ? e.idempotenz_schluessel.trim() : null;
   if(schluessel && !/^[a-zA-Z0-9_-]{16,128}$/.test(schluessel)) fehler('idempotenz_ungueltig');
   const auftrag_hash=createHash('sha256').update(auftrag).digest('hex');
-  let s = abo ? await apiAuswahlStandFuerZiel(abo.ziel) : await apiAuswahlStand(id,akteur);
-  if(schluessel && s.wahl?.idempotenz_schluessel===schluessel && s.wahl.phase==='aktiv') {
+  const kostenlos = abo?.kostenlos === true;
+  let s = kostenlos ? null : abo ? await apiAuswahlStandFuerZiel(abo.ziel) : await apiAuswahlStand(id,akteur);
+  if(schluessel && s?.wahl?.idempotenz_schluessel===schluessel && s.wahl.phase==='aktiv') {
     if(s.wahl.modell!==modell || s.wahl.auftrag_hash!==auftrag_hash) fehler('idempotenz_konflikt');
     return {identity_id:s.identity!.identity_id,wahl:s.wahl,idempotent:true,eingang:{id:s.wahl.eingang_id}};
   }
-  const m = pruefeModell(s,modell);
-  if (!s.identity) {
+  const m = s ? pruefeModell(s,modell) : { anbieter: 'free-pool' };
+  if (kostenlos && abo) await pruefeKostenloseAboWahl(abo.ziel.project, modell);
+  if (s && !s.identity) {
     if (id !== 'main' || akteur?.art !== 'user') fehler('identitaet_unbekannt');
     const angelegt = await stelleMainIdentitaetSicher({art:'user'});
     s = await apiAuswahlStand(angelegt.identity_id,akteur);
     pruefeModell(s,modell);
   }
-  const z = s.identity!;
+  const z = abo?.ziel ?? s!.identity!;
   const wer = abo ? ABO_API_WECHSEL_AKTEUR : await pruefeSteuerRecht(akteur,z.project);
   const w: ApiLaufWahl = { laufart:'api', modell, anbieter:m.anbieter, phase:'wechsel', grund, wer, am:new Date().toISOString(), ...(schluessel ? {idempotenz_schluessel:schluessel,auftrag_hash} : {}) };
   // Fix Modellwechsel (User-Befund 14.12.2026): Laeuft gerade ein Turn (aktive Lease), SOFORT mit lauf_turn_aktiv ablehnen, nicht erst nach
@@ -209,12 +214,16 @@ async function wechsleAufApi(e: StartApiEingabe, akteur: SteuerAkteur | null, ab
     while (robust.aktiv && nachher.length && Date.now() < stoppFrist) { await new Promise(r => setTimeout(r, 1_000)); nachher = await lebend(); }
     if (nachher.length) fehler(robust.aktiv && stopps.some(s => !s.erfolgreich) ? 'stop_fehlgeschlagen' : 'stop_nicht_bestaetigt',
       robust.aktiv ? { schalter: API_LAUFWAHL_ROBUST_FUNKTION, stopps, frist_ms: stoppFristMs } : undefined);
-    if (abo) {
+    if (abo?.kostenlos) {
+      if (!(await leseAboKette(z.project)).aktiv || !(await pruefeFreiesAboModell(modell))) fehler('free_kostenbeleg_fehlt');
+    } else if (abo) {
       const stand = await leseAboApiFallback(z.project);
       if (!stand.aktiv || stand.modell !== modell || abo.resetMs <= Date.now()) fehler('abo_api_fallback_nicht_freigegeben');
     }
-    const frisch = abo ? await apiAuswahlStandFuerZiel(z) : await apiAuswahlStand(z.identity_id,akteur);
-    pruefeModell(frisch,modell);
+    if (!kostenlos) {
+      const frisch = abo ? await apiAuswahlStandFuerZiel(z) : await apiAuswahlStand(z.identity_id,akteur);
+      pruefeModell(frisch,modell);
+    }
     return await mitApiWahlSperre([z.identity_id],async db=>{
       await keineOffenenStarts(db,z.identity_id,z.project,z.agent_id);
       const turn = await db.query("SELECT 1 FROM api_agent_laeufe WHERE identity_id=$1 AND lease_token IS NOT NULL AND lease_bis>NOW()",[z.identity_id]);
@@ -228,8 +237,8 @@ async function wechsleAufApi(e: StartApiEingabe, akteur: SteuerAkteur | null, ab
       const eingang = await legeApiEingangAn({identity_id:z.identity_id,text:(uebergabe ? (agentUebergabe ? 'Laufwechsel (Agenten-Uebergabe): Lies zuerst deine Übergabe thought ' : 'Laufwechsel: Lies zuerst deine Übergabe thought ')+uebergabe.thought_id+'.\n\n' : '')+auftrag,quelle:'auftrag',absender:wer},db);
       await schreibeApiLaufWahl(db,z.identity_id,{...w,phase:'aktiv',eingang_id:eingang.id});
       await db.query("INSERT INTO agent_identitaet_audit(identity_id,wer,aktion,neu,grund) VALUES($1,$2,'api_laufwahl',$3::jsonb,$4)",
-        [z.identity_id,wer,JSON.stringify({modell,anbieter:m.anbieter,kosten_bestaetigt:true,eingang_id:eingang.id,...(abo ? { bestaetigt_durch: 'projekt_fallback', reset_ms: abo.resetMs } : {})}),grund]);
-      return {identity_id:z.identity_id,lauf, eingang,wahl:{...w,phase:'aktiv'},hinweis:'Auftrag eingereiht; Kosten werden erst nach dem Turn gemessen.', debug_uebergabe:agentUe,
+        [z.identity_id,wer,JSON.stringify({modell,anbieter:m.anbieter,kosten_bestaetigt:!kostenlos,eingang_id:eingang.id,...(abo ? { bestaetigt_durch: kostenlos ? 'free_kostenbeleg' : 'projekt_fallback', reset_ms: abo.resetMs } : {})}),grund]);
+      return {identity_id:z.identity_id,lauf, eingang,wahl:{...w,phase:'aktiv'},hinweis:kostenlos ? 'Auftrag im geprüften Free-Pool eingereiht.' : 'Auftrag eingereiht; Kosten werden erst nach dem Turn gemessen.', debug_uebergabe:agentUe,
         ...(robust.aktiv ? {debug_stopp:{schalter:API_LAUFWAHL_ROBUST_FUNKTION,stopps,frist_ms:stoppFristMs}} : {})};
     });
   } catch(error) {
@@ -237,12 +246,30 @@ async function wechsleAufApi(e: StartApiEingabe, akteur: SteuerAkteur | null, ab
     throw error;
   }
 }
+async function pruefeKostenloseAboWahl(project: string, modell: string): Promise<void> {
+  const konfig = await leseAboKette(project);
+  if (!konfig.aktiv || !(await pruefeFreiesAboModell(modell))) fehler('free_kostenbeleg_fehlt');
+  const [einst, aktiv] = await Promise.all([leseApiLaufEinstellungen(), getPool().query<{ n: number }>(
+    "SELECT count(*)::int AS n FROM api_agent_laeufe WHERE lease_token IS NOT NULL AND lease_bis>NOW()")]);
+  if (aktiv.rows[0].n >= einst.api_laeufe_max.wert) fehler('api_laufplaetze_belegt');
+}
+
+export async function uebernehmeKostenlosenAboLauf(e: { identity_id: string; project: string; modell: string; reset_ms: number }): Promise<void> {
+  const z = await ladeSteuerZiel(e.identity_id);
+  if (z.project !== e.project || z.ort !== 'container' || z.status !== 'aktiv' || !(API_AGENT_ROLLEN as readonly string[]).includes(z.rolle)) fehler('abo_wechsel_quelle_ungueltig');
+  await wechsleAufApi({ identity_id: e.identity_id, modell: e.modell, grund: 'Abo-Ausweichkette mit geprüften Nullkosten',
+    auftrag: 'Setze deine Arbeit im geprüften kostenlosen Modell fort, bis dein bisheriges Abo wieder verfügbar ist.',
+    idempotenz_schluessel: 'abo-free-' + e.identity_id + '-' + e.reset_ms,
+  }, null, { ziel: z, resetMs: e.reset_ms, kostenlos: true });
+}
+
 interface AboWechselZeile {
   id: string;
   project: string;
   agent_id: string;
-  limit: { provider: string; runtime: string; modell: string | null; reset_ms: number; rueck_eingaenge?: string[] };
+  limit: AboSignal | null;
   wahl: ApiLaufWahl | null;
+  kette: AboKetteStand | null;
 }
 
 export function aboApiWechselSchritt(stand: {
@@ -253,18 +280,19 @@ export function aboApiWechselSchritt(stand: {
   return stand.freigegeben && !!stand.modell && stand.wahl === null ? 'api' : 'warten';
 }
 
-async function rueckkehrAufAbo(z: AboWechselZeile): Promise<void> {
+async function rueckkehrAufAbo(z: AboWechselZeile, limit: AboSignal): Promise<void> {
   const pool = getPool();
-  const marker = z.id + ':' + z.limit.reset_ms;
+  const marker = z.id + ':' + limit.reset_ms;
+  const feld = z.kette ? ['abo_kette', 'ursprung', 'rueck_eingaenge'] : ['abo_limit', 'rueck_eingaenge'];
   const job = (await pool.query<{ id: string; status: string; result: unknown }>(
     "SELECT id::text,status,result FROM specialist_jobs WHERE target_identity_id=$1 AND project=$2 AND action='spawn' AND args->>'abo_rueckkehr'=$3 ORDER BY created_at DESC LIMIT 1",
     [z.id,z.project,marker])).rows[0];
   if (job && jobErfolgreich(job)) {
     await mitApiWahlSperre([z.id], async db => {
       await db.query("UPDATE api_agent_eingang SET erledigt_am=NOW() WHERE identity_id=$1 AND id::text=ANY($2::text[]) AND erledigt_am IS NULL",
-        [z.id,z.limit.rueck_eingaenge ?? []]);
-      await db.query("UPDATE agent_identitaeten SET startrezept=startrezept-'abo_limit' WHERE id=$1 AND startrezept->'abo_limit'->>'reset_ms'=$2",
-        [z.id,String(z.limit.reset_ms)]);
+        [z.id,limit.rueck_eingaenge ?? []]);
+      await db.query("UPDATE agent_identitaeten SET startrezept=startrezept-'abo_limit'-'abo_kette' WHERE id=$1 AND startrezept#>>$2::text[]=$3",
+        [z.id,[...feld.slice(0,-1), 'reset_ms'],String(limit.reset_ms)]);
     });
     return;
   }
@@ -275,15 +303,15 @@ async function rueckkehrAufAbo(z: AboWechselZeile): Promise<void> {
   const letzterSpawn = (await pool.query<{ args: Record<string, unknown> }>(
     `SELECT args FROM specialist_jobs WHERE target_identity_id=$1 AND project=$2 AND action='spawn'
       AND args->>'target_runtime'=$3 AND NOT (args ? 'abo_rueckkehr') AND status='done' ORDER BY created_at DESC LIMIT 1`,
-    [z.id,z.project,z.limit.runtime])).rows[0]?.args;
-  const spawn = letzterSpawn ?? (z.project === HAUPTAGENT_PROJEKT ? {
+    [z.id,z.project,limit.runtime])).rows[0]?.args;
+  const spawn = z.kette?.rezept ?? letzterSpawn ?? (z.project === HAUPTAGENT_PROJEKT ? {
     expertise: HAUPTAGENT_EXPERTISE, task: HAUPTAGENT_AUFGABE, keep_alive: true,
   } : null);
-  if (!spawn || !z.limit.modell) throw new Error('abo_rueckkehr_startrezept_fehlt');
+  if (!spawn || !limit.modell) throw new Error('abo_rueckkehr_startrezept_fehlt');
   const wieder = await mitApiWahlSperre([z.id], async db => {
-    const aktuell = (await db.query<{ wahl: ApiLaufWahl | null; rueck: string[] | null }>(
-      "SELECT startrezept->'api_lauf_wahl' AS wahl, startrezept->'abo_limit'->'rueck_eingaenge' AS rueck FROM agent_identitaeten WHERE id=$1",
-      [z.id])).rows[0];
+    const aktuell: { wahl: ApiLaufWahl | null; rueck: string[] | null } | undefined = (await db.query(
+      "SELECT startrezept->'api_lauf_wahl' AS wahl, startrezept#>$2::text[] AS rueck FROM agent_identitaeten WHERE id=$1",
+      [z.id,feld])).rows[0];
     if (!aktuell || (aktuell.wahl && aktuell.wahl.wer !== ABO_API_WECHSEL_AKTEUR)) return null;
     if (!aktuell.wahl && !aktuell.rueck) return null;
     const lease = await db.query<{ aktiv: boolean }>(
@@ -292,49 +320,196 @@ async function rueckkehrAufAbo(z: AboWechselZeile): Promise<void> {
     const offen = (await db.query<{ id: string; text: string }>(
       "SELECT id::text,text FROM api_agent_eingang WHERE identity_id=$1 AND erledigt_am IS NULL ORDER BY id", [z.id])).rows;
     const mainAufgabe = z.project === HAUPTAGENT_PROJEKT && typeof spawn.task === 'string' ? spawn.task + '\n\n' : '';
-    const auftrag = mainAufgabe + 'Das Abo-Limit wurde zurückgesetzt. Setze deine Arbeit im bisherigen CLI-Modell fort.'
+    const handoff = z.kette ? await erzeugeVerlaufUebergabe(z.id, { runtime: limit.runtime, modell: limit.modell }, 'abo_reset', null) : null;
+    const auftrag = mainAufgabe + (handoff ? 'Lies zuerst deine Übergabe thought ' + handoff.thought_id + '.\n\n' : '')
+      + 'Das Abo-Limit wurde zurückgesetzt. Setze deine Arbeit im bisherigen CLI-Modell fort.'
       + (offen.length ? '\n\nOffene Eingänge während der API-Phase:\n' + offen.map(e => e.text).join('\n\n') : '');
     if (auftrag.length > 200_000) throw new Error('abo_rueckkehr_eingaenge_zu_gross');
     const ids = offen.map(e => e.id);
     await db.query(`UPDATE api_agent_laeufe SET status='gestoppt', letzter_fehler='rueckfall_container: Abo-Reset', aktualisiert_am=NOW()
       WHERE identity_id=$1`, [z.id]);
     await schreibeApiLaufWahl(db,z.id,null);
-    await db.query("UPDATE agent_identitaeten SET startrezept=jsonb_set(startrezept,'{abo_limit,rueck_eingaenge}',$2::jsonb,true) WHERE id=$1",
-      [z.id,JSON.stringify(ids)]);
+    await db.query("UPDATE agent_identitaeten SET startrezept=jsonb_set(startrezept,$2::text[],$3::jsonb,true) WHERE id=$1",
+      [z.id,feld,JSON.stringify(ids)]);
     return { auftrag };
   });
   if (!wieder) return;
   await enqueueSpecialistJob({ project: z.project, action: 'spawn', args: {
-    ...spawn, name: z.agent_id, identity_id: z.id, model: z.limit.modell, target_runtime: z.limit.runtime,
+    ...spawn, name: z.agent_id, identity_id: z.id, model: limit.modell, target_runtime: limit.runtime,
     project_path: runtimeProjektPfad(z.project), task: wieder.auftrag, abo_rueckkehr: marker,
   } });
 }
 
+type AboKetteZeile = AboWechselZeile & { limit: AboSignal | null };
+async function schreibeAboKettenStand(z: AboKetteZeile, stand: AboKetteStand | null): Promise<void> {
+  const basis = "UPDATE agent_identitaeten SET startrezept=";
+  await getPool().query(stand
+    ? basis + "jsonb_set(COALESCE(startrezept,'{}'::jsonb),'{abo_kette}',$3::jsonb,true) WHERE id=$1 AND project=$2 AND status='aktiv'"
+    : basis + "startrezept-'abo_kette' WHERE id=$1 AND project=$2", stand ? [z.id,z.project,JSON.stringify(stand)] : [z.id,z.project]);
+}
+async function schliesseCliAboKette(z: AboKetteZeile, stand: AboKetteStand): Promise<void> {
+  await getPool().query(`UPDATE agent_identitaeten SET startrezept=(CASE WHEN startrezept->'abo_limit'->>'reset_ms'=$3
+    AND startrezept->'abo_limit'->>'provider'=$4 THEN startrezept-'abo_limit' ELSE startrezept END)-'abo_kette'
+    WHERE id=$1 AND project=$2`, [z.id,z.project,String(z.limit?.reset_ms ?? ''),z.limit?.provider ?? '']);
+  await merkeAboKette(z, 'abo_reset_rueckkehr', { ziel: { runtime: stand.ursprung.runtime, modell: stand.ursprung.modell } });
+}
+async function merkeAboKette(z: AboKetteZeile, grund: string, extra: Record<string, unknown> = {}): Promise<void> {
+  await getPool().query(`UPDATE agent_identitaeten SET startrezept=jsonb_set(COALESCE(startrezept,'{}'::jsonb),
+    '{abo_kette_debug}',COALESCE(startrezept->'abo_kette_debug','{}'::jsonb)||$3::jsonb,true) WHERE id=$1 AND project=$2`,
+    [z.id,z.project,JSON.stringify({ grund, ...extra, am: new Date().toISOString() })]);
+}
+
+async function aboSpawnRezept(z: AboKetteZeile) {
+  const jobs: { rows: Array<{ args: Record<string, unknown>; status: string; result: unknown }> } = await getPool().query(
+    "SELECT args,status,result FROM specialist_jobs WHERE target_identity_id=$1 AND project=$2 AND action='spawn' AND status='done' ORDER BY created_at DESC LIMIT 10",
+    [z.id,z.project]);
+  const j = jobs.rows.find(jobErfolgreich);
+  const specialist = jobInhalt(j?.result)?.specialist as { wrapperPid?: unknown } | undefined;
+  return { args: j?.args ?? null, pid: Number(specialist?.wrapperPid) || null };
+}
+
+async function fuehreAboKetteAus(z: AboKetteZeile, jetzt: number, dienste?: AboKetteDienste): Promise<'halten' | 'api'> {
+  const k = await leseAboKette(z.project);
+  let stand = z.kette;
+  if (!stand && (!k.aktiv || z.wahl || z.limit?.rueck_eingaenge)) return 'api';
+  if (z.wahl?.wer && z.wahl.wer !== ABO_API_WECHSEL_AKTEUR) {
+    if (stand) await schreibeAboKettenStand(z, null);
+    return 'halten';
+  }
+  if (stand && (z.wahl?.wer === ABO_API_WECHSEL_AKTEUR || stand.ursprung.rueck_eingaenge)) {
+    if (stand.ursprung.reset_ms <= jetzt && z.wahl?.phase !== 'wechsel') {
+      await rueckkehrAufAbo(z, stand.ursprung);
+    }
+    return 'halten';
+  }
+  if (z.wahl) return 'halten';
+
+  const quelle = await ladeSteuerZiel(z.id);
+  if (quelle.rolle === 'main') return 'api';
+  if (quelle.project !== z.project || quelle.ort !== 'container' || quelle.status !== 'aktiv') {
+    if (stand) await schreibeAboKettenStand(z, null);
+    return 'halten';
+  }
+  const wrapper = quelle.wrapper;
+  const pid = wrapper?.wrapperPid;
+  const abgestuerztMitMeldung = wrapper?.status === 'crashed' && z.limit?.wrapper_pid === pid && z.limit?.provider === wrapper.provider;
+  if (!pid || !wrapper || (!['running','idle'].includes(wrapper.status ?? '') && !abgestuerztMitMeldung)) {
+    if (stand) await merkeAboKette(z, 'wrapper_nicht_bestaetigt');
+    return 'halten';
+  }
+  const rezept = await aboSpawnRezept(z);
+  if (stand?.vorgemerkt && rezept.pid === pid && rezept.args?.model === stand.vorgemerkt.modell
+    && (rezept.args.audit as { wer?: string } | undefined)?.wer === 'abo-kette') {
+    if (stand.vorgemerkt.rueckkehr && stand.ursprung.provider === wrapper.provider) {
+      await schliesseCliAboKette(z, stand);
+      return 'halten';
+    }
+    stand = { ...stand, ziel: { ...stand.vorgemerkt, pid }, vorgemerkt: undefined };
+    await schreibeAboKettenStand(z, stand);
+  }
+  if (stand?.ziel && wrapper.provider !== ABO_KETTE_PROVIDER[stand.ziel.runtime]) {
+    await schreibeAboKettenStand(z, null);
+    await merkeAboKette(z, 'cli_lauf_gewechselt');
+    return 'halten';
+  }
+  if (stand?.ziel && stand.ziel.pid !== pid && (rezept.pid !== pid || rezept.args?.model !== stand.ziel.modell
+    || (rezept.args.audit as { wer?: string } | undefined)?.wer !== 'abo-kette')) {
+    await schreibeAboKettenStand(z, null);
+    await merkeAboKette(z, 'cli_generation_gewechselt');
+    return 'halten';
+  }
+  if (stand && stand.ursprung.reset_ms <= jetzt) {
+    if (!stand.ziel) {
+      await schreibeAboKettenStand(z, null);
+      return 'halten';
+    }
+    const original = Object.entries(ABO_KETTE_PROVIDER).find(([, anbieter]) => anbieter === stand!.ursprung.provider)?.[0] as keyof typeof ABO_KETTE_PROVIDER | undefined;
+    if (!original || !stand.ursprung.modell || !dienste || !quelle.runtime) return 'halten';
+    const kandidaten = await findeAboKandidaten({ project: z.project, quelle: quelle.runtime,
+      reihenfolge: [original], limits: stand.limits, jetzt, dienste, rueckkehrModell: stand.ursprung.modell });
+    if (kandidaten[0]?.zustand !== 'frei') {
+      await merkeAboKette(z, 'ursprungsabo_noch_nicht_bereit', { kandidaten });
+      return 'halten';
+    }
+    const ziel = { runtime: original, modell: stand.ursprung.modell };
+    await schreibeAboKettenStand(z, { ...stand, vorgemerkt: { ...ziel, rueckkehr: true } });
+    const r = await wechslePlattformAgentAbo({ ...ziel, identity_id: z.id, project: z.project, wrapper_pid: pid, rueckkehr: stand.rezept });
+    if (r.success === true) await schliesseCliAboKette(z, stand);
+    else await merkeAboKette(z, String(r.error ?? 'abo_rueckkehr_fehlgeschlagen'), { ziel });
+    return 'halten';
+  }
+
+  const signal = z.limit;
+  if (!k.aktiv || !signal || signal.reset_ms <= jetzt || signal.provider !== wrapper.provider) return 'halten';
+  if (!stand) {
+    if (!rezept.args || !signal.modell || rezept.args.target_runtime !== signal.runtime || (rezept.pid && rezept.pid !== pid)) {
+      await merkeAboKette(z, 'abo_startrezept_nicht_bestaetigt');
+      return 'api';
+    }
+    stand = { ursprung: signal, rezept: rezept.args, limits: {} };
+  }
+  stand.limits[signal.provider] = signal.reset_ms;
+  await schreibeAboKettenStand(z, stand);
+  const kandidaten = dienste ? await findeAboKandidaten({project: z.project, quelle: signal.runtime,
+    reihenfolge: k.reihenfolge, limits: stand.limits, jetzt, dienste }) : [];
+  for (const kandidat of kandidaten) {
+    if (kandidat.zustand !== 'frei' || !kandidat.modell) continue;
+    const ziel = { runtime: kandidat.runtime, modell: kandidat.modell };
+    stand.vorgemerkt = ziel;
+    await schreibeAboKettenStand(z, stand);
+    await merkeAboKette(z, 'cli_wechsel', { kandidaten, ziel });
+    const r = await wechslePlattformAgentAbo({ ...ziel, identity_id: z.id, project: z.project, wrapper_pid: pid });
+    const neuePid = Number((r.debug as { neu_wrapper_pid?: unknown } | undefined)?.neu_wrapper_pid);
+    if (r.success === true && neuePid) {
+      await schreibeAboKettenStand(z, { ...stand, ziel: { ...ziel, pid: neuePid }, vorgemerkt: undefined });
+      return 'halten';
+    }
+    stand.vorgemerkt = undefined;
+    await schreibeAboKettenStand(z, stand);
+    await merkeAboKette(z, String(r.error ?? 'cli_wechsel_nicht_bestaetigt'), { kandidaten, ziel });
+    return 'halten';
+  }
+  const ausfuehrer = leseFreeAboAusfuehrer();
+  if (ausfuehrer) {
+    const frei = await waehleFreiesAboModell();
+    const debug = { kandidaten, free_kandidaten: frei.kandidaten };
+    if (frei.ref) {
+      await merkeAboKette(z, 'free_modell_belegt', { ...debug, ziel: { runtime: 'free-pool', modell: frei.ref } });
+      await ausfuehrer({ identity_id: z.id, project: z.project, modell: frei.ref, reset_ms: signal.reset_ms });
+      return 'halten';
+    }
+    await merkeAboKette(z, 'free_modell_ohne_beleg', debug);
+  } else await merkeAboKette(z, 'free_worker_fehlt', { kandidaten });
+  return 'api';
+}
+
 /** Derselbe serverseitige Wechsel wie bei der Laufwahl, ausschließlich nach bezeugter Abo-Meldung und Projektfreigabe. */
-export async function fuehreAboApiWechselTakt(): Promise<void> {
+export async function fuehreAboApiWechselTakt(dienste?: AboKetteDienste): Promise<void> {
   const db = await getPool().connect();
   try {
     const sperre = await db.query<{ aktiv: boolean }>("SELECT pg_try_advisory_lock(hashtext('synapse:abo-api-wechsel')) AS aktiv");
     if (!sperre.rows[0]?.aktiv) return;
     try {
       const zeilen = await db.query<AboWechselZeile>(`SELECT id::text, project, agent_id, startrezept->'abo_limit' AS "limit",
-        startrezept->'api_lauf_wahl' AS wahl FROM agent_identitaeten
-        WHERE status='aktiv' AND startrezept ? 'abo_limit' AND (
+        startrezept->'api_lauf_wahl' AS wahl, startrezept->'abo_kette' AS kette FROM agent_identitaeten
+        WHERE status='aktiv' AND (startrezept ? 'abo_kette' OR (startrezept ? 'abo_limit' AND (
           startrezept->'api_lauf_wahl'->>'wer'=$1
           OR startrezept->'abo_limit' ? 'rueck_eingaenge'
-          OR (startrezept->'api_lauf_wahl' IS NULL AND (startrezept->'abo_limit'->>'reset_ms')::bigint > $2))
-        ORDER BY COALESCE((startrezept->'abo_limit'->>'letzte_pruefung_ms')::bigint,0) LIMIT 12`,
+          OR (startrezept->'api_lauf_wahl' IS NULL AND (startrezept->'abo_limit'->>'reset_ms')::bigint > $2))))
+        ORDER BY COALESCE((startrezept->>'abo_takt_ms')::bigint,0) LIMIT 12`,
         [ABO_API_WECHSEL_AKTEUR,Date.now()]);
 
       if (!zeilen.rows.length) return;
       const jetzt = Date.now();
-      await db.query(`UPDATE agent_identitaeten SET startrezept=jsonb_set(startrezept,'{abo_limit,letzte_pruefung_ms}',to_jsonb($2::bigint),true)
-        WHERE id=ANY($1::text[]) AND startrezept ? 'abo_limit'`, [zeilen.rows.map(z => z.id),jetzt]);
+      await db.query(`UPDATE agent_identitaeten SET startrezept=jsonb_set(startrezept,'{abo_takt_ms}',to_jsonb($2::bigint),true)
+        WHERE id=ANY($1::text[])`, [zeilen.rows.map(z => z.id),jetzt]);
       const fehlerhafte: Array<{ id: string; code: string }> = [];
       for (const z of zeilen.rows) {
         try {
+          if (await fuehreAboKetteAus(z, jetzt, dienste) === 'halten') continue;
+          if (!z.limit) continue;
           if (z.limit.reset_ms <= jetzt && (z.limit.rueck_eingaenge || z.wahl?.wer === ABO_API_WECHSEL_AKTEUR)) {
-            await rueckkehrAufAbo(z);
+            await rueckkehrAufAbo(z, z.limit);
             continue;
           }
           if (z.wahl || z.limit.reset_ms <= jetzt) continue;
@@ -353,9 +528,11 @@ export async function fuehreAboApiWechselTakt(): Promise<void> {
             auftrag:'Das Abo ist vorübergehend am Limit. Setze deine Arbeit mit dem freigegebenen API-Modell fort.',
             idempotenz_schluessel:'abo-'+z.id+'-'+z.limit.reset_ms,
           }, null, { ziel: quelle, resetMs: z.limit.reset_ms });
+          if (z.kette || (await leseAboKette(z.project)).aktiv) await merkeAboKette(z, 'api_fallback_freigegeben',
+            { ziel: { runtime: 'api', modell: konfig.modell } });
         } catch (error) {
           const code = error instanceof ProfilVerwaltungFehler ? error.code : (error as Error).message;
-
+          if (z.kette) await merkeAboKette(z, code.slice(0,200));
           fehlerhafte.push({ id: z.id, code: code.slice(0,200) });
         }
       }

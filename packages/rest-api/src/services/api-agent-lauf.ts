@@ -33,7 +33,7 @@ import { error as protokolliereFehler } from 'node:console';
 import {
   AGENTEN_WISSENSARTEN, aendereProjektAgentenWissen, type AgentPrincipal,
   bereiteProjektAgentenWissenVor, pruefeProjektShareMount, runtimeProjektPfad, istVirtuellesProjekt, leseRuntimeUeberwachungWerte,
-  leseAgentAboReset, ABO_API_WECHSEL_AKTEUR,
+  leseAgentAboReset, ABO_API_WECHSEL_AKTEUR, leseProfilProduktSchalter,
   getPool, eintraegeAusNachricht, fuehreApiNachrichtAus, leseApiEinstellungen, leseApiModelle, ausweisFuerStart, leseApiLaufSchalter, leseApiLaufEinstellungen,
   leseApiLaufWahl, mitApiWahlSperre, schreibeApiLaufWahl, importiereSitzungsEintraege,
   schreibeWechselZeile, setzeGemesseneTokens, leseApiVerlaufHauptverlaufSchalter, baueStartkontext, baueUebergabeText,
@@ -440,8 +440,8 @@ export class LaufVerwaltung {
       let einst: ApiLaufEinstellungen | null = null;
       const einstellungen = async () => (einst ??= await leseApiLaufEinstellungen(this.db));
       if (this.aktiv.size) await this.pruefeAktive((await einstellungen()).lease_sekunden.wert);
-      const r = await this.db.query<{ identity_id: string; project: string }>(
-        `SELECT l.identity_id, l.project FROM api_agent_laeufe l
+      const r = await this.db.query<{ identity_id: string; project: string; anbieter: string }>(
+        `SELECT l.identity_id, l.project, l.anbieter FROM api_agent_laeufe l
           WHERE (l.status = 'bereit' OR (l.status = 'laeuft' AND (l.lease_bis IS NULL OR l.lease_bis < NOW())))
             AND EXISTS (SELECT 1 FROM api_agent_eingang e WHERE e.identity_id = l.identity_id AND e.erledigt_am IS NULL AND e.faellig_ab <= NOW())
           ORDER BY (SELECT min(e.faellig_ab) FROM api_agent_eingang e WHERE e.identity_id = l.identity_id AND e.erledigt_am IS NULL)
@@ -452,12 +452,15 @@ export class LaufVerwaltung {
       for (const z of r.rows) {
         if (this.aktiv.size >= e.api_laeufe_max.wert) break;
         if (this.aktiv.has(z.identity_id)) continue;
-        let an = schalter.get(z.project);
+        const frei = z.anbieter === 'free-pool';
+        const schalterKey = frei ? z.project + ':abo_kette' : z.project;
+        let an = schalter.get(schalterKey);
         if (an === undefined) {
-          const s = await leseApiLaufSchalter(z.project);
-          an = s.aktiv;
-          schalter.set(z.project, an);
-          if (an) delete this.stat.schalter_aus[z.project]; else this.stat.schalter_aus[z.project] = s.debug;
+          const s = frei ? await leseProfilProduktSchalter('abo_kette', z.project) : await leseApiLaufSchalter(z.project);
+          an = s.aktiv && !s.letzter_fehler;
+          schalter.set(schalterKey, an);
+          if (an) delete this.stat.schalter_aus[schalterKey];
+          else this.stat.schalter_aus[schalterKey] = frei ? 'abo_kette aus' : (s as Awaited<ReturnType<typeof leseApiLaufSchalter>>).debug;
         }
         if (!an) continue;
         const lauf = await this.sperre(z.identity_id, e.lease_sekunden.wert);

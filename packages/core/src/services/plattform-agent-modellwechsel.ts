@@ -494,23 +494,40 @@ export async function wechslePlattformAgentModell(e: ModellwechselEingabe, akteu
   }
 }
 
+type AboWechselAuftrag = { identity_id: string; project: string; wrapper_pid: number; runtime: string; modell: string;
+  rueckkehr?: Record<string, unknown> };
+
+export async function wechslePlattformAgentAbo(a: AboWechselAuftrag): Promise<Record<string, unknown>> {
+  await pruefeCliAnbindung(a.runtime, a.modell);
+  return wechsleIntern({ identity_id: a.identity_id, runtime: a.runtime, modell: a.modell,
+    effort: a.rueckkehr?.effort,
+    grund: a.rueckkehr ? 'Rückkehr nach Reset des ursprünglichen Abos' : 'Abo-Limit: angemeldetes Abo im selben CLI-Container',
+  }, null, {}, { z: null }, a);
+}
+
 async function wechsleIntern(e: ModellwechselEingabe, akteur: SteuerAkteur | null, opt: ModellwechselOptionen,
-  ziel: { z: { identity_id: string; project: string } | null }): Promise<Record<string, unknown>> {
+  ziel: { z: { identity_id: string; project: string } | null }, abo?: AboWechselAuftrag): Promise<Record<string, unknown>> {
   const z = await ladeSteuerZiel(String(e.identity_id ?? ''));
   ziel.z = { identity_id: z.identity_id, project: z.project };
   // P22-T326 Fix 2: Schalter modellwechsel_rezept_erzeugen EIN -> API-Lauf erst nach allen Pruefungen beenden (fuehreWechselAus).
   // AUS -> Bestand-Reihenfolge: zuerst beenden, wie bisher der Chip ueber POST /api/main-agent/api/laeufe/cli.
   const apiNachPruefung = opt.vorAusfuehrung ? await modellwechselRezeptAktiv(z.project) : false;
   const apiLaufVorher = opt.vorAusfuehrung && !apiNachPruefung ? await opt.vorAusfuehrung() : null;
-  if (!(await plattformModellwechselAktiv(z.project))) fehler('funktion_aus', { schalter: PLATTFORM_MODELLWECHSEL_FUNKTION, project: z.project });
-  const wer = await pruefeSteuerRecht(akteur, z.project);
+  if (abo) {
+    const s = await leseProfilProduktSchalter('abo_kette', z.project);
+    if ((!abo.rueckkehr && (!s.aktiv || s.letzter_fehler)) || z.project !== abo.project || z.status !== 'aktiv'
+      || z.ort !== 'container' || z.wrapper?.wrapperPid !== abo.wrapper_pid) fehler('abo_wechsel_quelle_ungueltig');
+  } else if (!(await plattformModellwechselAktiv(z.project))) {
+    fehler('funktion_aus', { schalter: PLATTFORM_MODELLWECHSEL_FUNKTION, project: z.project });
+  }
+  const wer = abo ? 'abo-kette' : await pruefeSteuerRecht(akteur, z.project);
   const grund = typeof e.grund === 'string' ? e.grund.trim() : '';
   if (grund.length < 10) fehler('grund_fehlt', { min_zeichen: 10 });
   if (z.rolle === 'main') fehler('ziel_ist_main', { hinweis: 'Main wechselt ueber /api/main-agent/wechsel bzw. Runtime-Auftrag' });
   let modell = text(e.modell);
   if (!modell) fehler('modell_fehlt');
   // P22-T326 F1: Schalter modellwechsel_rezept_erzeugen EIN -> juengster erfolgreicher Spawn, sonst juengster, sonst erzeugt. AUS = Bestand.
-  const rezeptAn = await modellwechselRezeptAktiv(z.project);
+  const rezeptAn = !!abo || await modellwechselRezeptAktiv(z.project);
   const rezeptRows = await getPool().query<SpawnJobZeile>(
     "SELECT args, status::text AS status, result FROM specialist_jobs WHERE target_identity_id = $1 AND action = 'spawn' ORDER BY created_at DESC LIMIT $2", [z.identity_id, rezeptAn ? 20 : 1]);
   const wahl = waehleStartrezept(rezeptRows.rows, z, rezeptAn);
@@ -522,7 +539,8 @@ async function wechsleIntern(e: ModellwechselEingabe, akteur: SteuerAkteur | nul
   // den Transport von spawneImContainer (agyTransport, cli_id agy); Freigabe je Modell unter Anbindungen (pruefeCliAnbindung oben).
   const { AGY_MODELL_SCHLUESSEL } = await import('./anbindung-freigaben.js');
   if (text(e.runtime, 32) === 'agy' || AGY_MODELL_SCHLUESSEL.test(modell!)) {
-    if (!AGY_MODELL_SCHLUESSEL.test(modell!)) fehler('modell_passt_nicht', { modell, runtime: 'agy', hinweis: 'Antigravity-Modelle heissen agy/<id>' });
+    const originalesStandardmodell = abo?.rueckkehr?.cli_id === 'agy' && modell === 'antigravity';
+    if (!originalesStandardmodell && !AGY_MODELL_SCHLUESSEL.test(modell!)) fehler('modell_passt_nicht', { modell, runtime: 'agy', hinweis: 'Antigravity-Modelle heissen agy/<id>' });
     const { agyTransport } = await import('./agent-container.js');
     const transport = await agyTransport(z.project);
     if (LAUFENDE_WECHSEL.has(z.identity_id)) fehler('wechsel_laeuft', { identity_id: z.identity_id });
@@ -530,7 +548,7 @@ async function wechsleIntern(e: ModellwechselEingabe, akteur: SteuerAkteur | nul
     try {
       return await fuehreWechselAus({ z, rezept, wer, grund, modell: modell!, runtime: transport, effort: null, bisherRt, imContainer: true, pruefQuelle: 'agy',
         rezeptAn, rezeptQuelle: wahl.quelle, uebernahme: e.uebernahme_bestaetigt === true, cliId: 'agy',
-        vorAusfuehrung: apiNachPruefung ? opt.vorAusfuehrung : undefined, apiLaufVorher,
+        abo, vorAusfuehrung: apiNachPruefung ? opt.vorAusfuehrung : undefined, apiLaufVorher,
         nachFehlschlag: apiNachPruefung ? opt.nachFehlschlag : undefined });
     } finally { LAUFENDE_WECHSEL.delete(z.identity_id); }
   }
@@ -561,7 +579,7 @@ async function wechsleIntern(e: ModellwechselEingabe, akteur: SteuerAkteur | nul
   try {
     return await fuehreWechselAus({ z, rezept, wer, grund, modell: modell!, runtime, effort, bisherRt, imContainer, pruefQuelle: p.quelle,
       rezeptAn, rezeptQuelle: wahl.quelle, uebernahme: e.uebernahme_bestaetigt === true,
-      vorAusfuehrung: apiNachPruefung ? opt.vorAusfuehrung : undefined, apiLaufVorher,
+      abo, vorAusfuehrung: apiNachPruefung ? opt.vorAusfuehrung : undefined, apiLaufVorher,
       nachFehlschlag: apiNachPruefung ? opt.nachFehlschlag : undefined });
   } finally { LAUFENDE_WECHSEL.delete(z.identity_id); }
 }
@@ -571,7 +589,7 @@ async function fuehreWechselAus(w: { z: Awaited<ReturnType<typeof ladeSteuerZiel
   vorAusfuehrung?: () => Promise<Record<string, unknown>>; apiLaufVorher?: Record<string, unknown> | null;
   nachFehlschlag?: (vorher: ApiVorher) => Promise<Record<string, unknown>>;
   /** 'agy' = Antigravity im gemeinsamen CLI-Container (runtime ist dann der Transport claude|codex). */
-  cliId?: 'agy' }): Promise<Record<string, unknown>> {
+  cliId?: 'agy'; abo?: AboWechselAuftrag }): Promise<Record<string, unknown>> {
   const { z, rezept, wer, grund, modell, runtime, effort, imContainer, rezeptAn } = w;
   const grenzen = await leseRuntimeAgentenGrenzen();
   const audit: Record<string, unknown> = { wer, grund, am: new Date().toISOString(), von: { modell: rezept.model ?? null, runtime: w.bisherRt }, nach: { modell, runtime, effort }, ort: z.ort, kosten_art: kostenArt(runtime),
@@ -627,6 +645,8 @@ async function fuehreWechselAus(w: { z: Awaited<ReturnType<typeof ladeSteuerZiel
   if (apiLauf) audit.api_lauf = apiLauf;
   // P22-T326 F3: Profilstand vor dem Wechsel (fuer die Wiederherstellung, wenn der Start scheitert und kein Rueckfall laeuft).
   const profilVorher = rezeptAn ? await leseProfilStand(z.identity_id) : null;
+  const aboUebergabe = w.abo ? await (await import('./hauptagent-verlauf.js')).erzeugeVerlaufUebergabe(
+    z.identity_id, { modell, runtime }, 'runtime_wechsel', null) : null;
   let stopOk = false;
   if (laeuft) {
     const stopZiel = z.ort === 'container' && z.runtime ? { target_runtime: z.runtime, project_path: runtimeProjektPfad(z.project) }
@@ -646,8 +666,12 @@ async function fuehreWechselAus(w: { z: Awaited<ReturnType<typeof ladeSteuerZiel
   let neuPid: number | null = null;
   let neuLauf: { job_id: string | null; wrapper_pid: number | null; lauf_hash: string | null } | null = null;
   if (!abbruch) {
-    const { audit: _a, effort: _e, ...rest } = rezept as Record<string, unknown>;
+    const { audit: _a, effort: _e, ...rest } = w.abo?.rueckkehr ?? rezept;
     const spawnArgs: Record<string, unknown> = { ...rest, name, identity_id: z.identity_id, model: modell, ...(effort ? { effort } : {}), audit };
+    if (aboUebergabe) {
+      const text = 'Lies zuerst deine Übergabe thought ' + aboUebergabe.thought_id + '.';
+      spawnArgs.task = text + (typeof rest.task === 'string' ? '\n\n' + rest.task : '');
+    }
     // Antigravity: cli_id agy setzen; beim Wechsel weg von Antigravity eine alte cli_id aus dem Rezept entfernen.
     if (w.cliId) spawnArgs.cli_id = w.cliId; else delete spawnArgs.cli_id;
     if (imContainer) { spawnArgs.target_runtime = runtime; spawnArgs.project_path = runtimeProjektPfad(z.project); delete spawnArgs.target_hostname; }

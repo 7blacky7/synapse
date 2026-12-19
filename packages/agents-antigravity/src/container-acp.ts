@@ -1,7 +1,7 @@
 /**
  * P29-T3: Ein privater ACP-Kanal pro Antigravity-Wrapper im CLI-Container.
  * Der Wrapper serialisiert Turns. Kein globales --continue und keine automatische
- * Freigabe lokaler Werkzeuge. Die Anmeldung prüft der Job-Worker vor dem Start.
+ * Freigabe lokaler Werkzeuge. Der ACP-Start entscheidet über die Anmeldung.
  */
 import process from 'node:process';
 import { spawn, type ChildProcessByStdio } from 'node:child_process';
@@ -184,9 +184,12 @@ export async function verbindeAgy(kind: Kanal, cwd: string, zugang: SynapseZugan
         turn.ping();
         return;
       }
-      if (!offen || m.id !== offen.id || m.error || !m.result || typeof m.result !== 'object') {
-        return stop('agy_acp_antwortfehler');
+      if (!offen || m.id !== offen.id) return stop('agy_acp_antwortfehler');
+      if (m.error?.code === -32000 && typeof m.error.message === 'string'
+          && /^Authentication required[.!]?$/i.test(m.error.message.trim())) {
+        return stop('agy_anmeldung_fehlt');
       }
+      if (m.error || !m.result || typeof m.result !== 'object') return stop('agy_acp_antwortfehler');
       const anfrage = offen;
       offen = undefined;
       anfrage.ok(m.result);
@@ -194,7 +197,7 @@ export async function verbindeAgy(kind: Kanal, cwd: string, zugang: SynapseZugan
   });
 
   let gewaehltesModell = modellId;
-  const startFrist = effort ? setTimeout(() => stop('agy_effort_zeitlimit'), 15_000) : undefined;
+  const startFrist = setTimeout(() => stop(effort ? 'agy_effort_zeitlimit' : 'agy_acp_start_zeitlimit'), 15_000);
   try {
     const init = await frage('initialize', { protocolVersion: 1, clientCapabilities: {},
       clientInfo: { name: 'synapse', version: '1' } });
@@ -212,7 +215,8 @@ export async function verbindeAgy(kind: Kanal, cwd: string, zugang: SynapseZugan
       gewaehltesModell = effortVariante(neu, modellId, effort);
       try {
         await frage('session/set_model', { sessionId, modelId: gewaehltesModell });
-      } catch {
+      } catch (error) {
+        if (error instanceof Error && error.message === 'agy_anmeldung_fehlt') throw error;
         throw new Error('agy_effort_nicht_bestaetigt');
       }
     } else if (modellId) {

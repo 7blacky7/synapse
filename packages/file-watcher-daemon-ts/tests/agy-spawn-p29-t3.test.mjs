@@ -27,10 +27,15 @@ const workerModule = {
       z.probe = { datei, argv, optionen, eingabeZu: false };
       return { stdin: { end() { z.probe.eingabeZu = true; fertig(z.fehler); } } };
     }`,
+  './runtime-pids.js': `
+    export const mitRuntimePidReserve = lauf => lauf();
+    export const leseRuntimePids = async () => ({current: 1024, max: 1024});
+    export const istRuntimeForkFehler = e => e.code === 'EAGAIN';
+    export const runtimePidsErschoepft = pids => ({success:false,error:'runtime_pids_erschoepft',debug:{pids}});`,
   './daemon-auftrag.js': 'export const mitDaemonAuftrag = (_, fn) => fn();',
   './agent-start-api.js': `
     export const installiereAgentStartQuelle = null;
-    export const holeAgentStartApi = async () => ({ SYNAPSE_AGENT_IDENTITY_ID: 'probe-id' });`,
+    export const holeAgentStartApi = async name => ({ SYNAPSE_AGENT_IDENTITY_ID: name + '-id' });`,
   './spezialisten-datenweg-api.js': `
     export const installiereSpezialistenApiWeg = null, apiSpezialistenDatenweg = {}, holeModelleApi = null;`,
   '@synapse/agents': `
@@ -46,7 +51,8 @@ const workerModule = {
     export const CLI_CONTAINER_STANDARD = z.host, getPool = null, verbindeListenClient = null,
       lokalerProjektpfad = null, reapLokaleWrapper = null, claimPendingSpecialistJob = null,
       completeSpecialistJob = null, expirePendingSpecialistJobs = null, registriereWorker = null,
-      workerPausiert = null, meldeWorkerArbeit = null, pruefeWrapperProzess = null;`,
+      workerPausiert = null, meldeWorkerArbeit = null, pruefeWrapperProzess = null,
+      pruefeProjektShareMount = null, runtimeProjektPfad = null, leseHeartbeatBeimSpawn = () => undefined;`,
 };
 const coreModule = {
   '../db/client.js': `export const getPool = () => ({ query: async sql => {
@@ -110,7 +116,7 @@ test('P29-T3 45339 · Startablehnungen ohne PC-Fallback', async t => {
   const agy = async () => (await leseVorschau()).modelle.find(m => m.id === 'antigravity').ort_container;
   await assert.rejects(leseSpawnOptionen('p29', {art:'identitaet'}), {code:'recht_fehlt'}, a + ' GET Recht');
   Object.assign(zustand, {freigabe:false, limit:1, daemon:true, auswahl:false});
-  assert.deepEqual((await leseVorschau()).modelle, [], a + ' GET Schalter AUS');
+  assert.equal((await agy()).grund, 'spezialisten_container_aus', a + ' GET Schalter AUS');
   zustand.freigabe = true;
   assert.equal((await agy()).grund, 'agy_instanz_nicht_aktiv', a + ' GET Auswahl fehlt');
   zustand.auswahl = true;
@@ -119,7 +125,7 @@ test('P29-T3 45339 · Startablehnungen ohne PC-Fallback', async t => {
   assert.deepEqual((await agy()).letzte_pruefung, {stand:'agy_anmeldung_fehlt', zeit:new Date(0).toISOString()},
     a + ' GET historische Anmeldung');
   zustand.limit = 0;
-  assert.equal((await agy()).grund, 'kontingent_erreicht', a + ' GET Kontingent');
+  assert.equal((await agy()).grund, 'pruefung_beim_start', a + ' GET zählt ohne CLI-Abo-Kontingent weiter');
   assert.equal(zustand.probe, undefined, a + ' GET startet keine Probe');
 
   const { dispatchSpecialistAction } = await import(worker);
@@ -128,20 +134,20 @@ test('P29-T3 45339 · Startablehnungen ohne PC-Fallback', async t => {
   await assert.rejects(dispatchSpecialistAction(job), { message: 'agy_container_bindung_fehlt' }, w + ' falscher Host');
   assert.equal(zustand.probe, undefined, w + ' vor Login abgelehnt');
   zustand.env.SYNAPSE_RUNTIME_HOST = host;
-  for (const [fehler, code] of [
-    [{code:'ENOENT'}, 'agy_binary_fehlt'], [{code:1}, 'agy_anmeldung_fehlt'],
-    [{killed:true}, 'agy_anmeldepruefung_zeitlimit'],
-    [{code:'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'}, 'agy_anmeldepruefung_ausgabe_zu_gross'],
-  ]) {
-    zustand.fehler = fehler;
-    await assert.rejects(dispatchSpecialistAction(job), { message: code }, w + ' ' + code);
-    assert.equal(zustand.starts, 0, w + ' kein Start bei ' + code);
-  }
+  zustand.fehler = {code:'ENOENT'};
+  await assert.rejects(dispatchSpecialistAction(job), { message: 'agy_binary_fehlt' }, w + ' fehlendes Binary');
+  zustand.fehler = {code:'EAGAIN'};
+  assert.equal((await dispatchSpecialistAction(job)).error, 'runtime_pids_erschoepft', w + ' gemessenes PID-Limit');
+  assert.equal(zustand.starts, 0, w + ' kein Start bei fehlendem Binary oder Fork-Erschöpfung');
   // C1 aus 45339: keine hängende Probe, keine Eingabe und keine unbeschränkte Ausgabe.
   const { datei, argv, optionen, eingabeZu } = zustand.probe;
   assert.deepEqual([datei, argv, eingabeZu, optionen.timeout, optionen.maxBuffer, optionen.killSignal],
     ['/usr/local/bin/agy', ['login','--status'], true, 10000, 16384, 'SIGKILL'], w + ' C1');
   zustand.fehler = null;
-  await dispatchSpecialistAction(job);
-  assert.equal(zustand.starts, 1, w + ' positive Kontrolle nur mit simuliertem Login');
+  assert.equal((await dispatchSpecialistAction(job)).success, true);
+  zustand.fehler = {code:1};
+  const zweiter = { ...job, target_identity_id:'probe-b-id', args:{...job.args,name:'probe-b'} };
+  assert.equal((await dispatchSpecialistAction(zweiter)).success, true,
+    'P35-T28 (#48345, 8e652fad): der zweite Start erreicht ACP trotz generischem Status-Exit');
+  assert.equal(zustand.starts, 2, w + ' beide Starts im selben Container');
 });

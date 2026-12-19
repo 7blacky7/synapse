@@ -1,6 +1,7 @@
 /**
  * P22-T183 B7 (Bauplan 7b28536d): EINSTIEGE in den Lauf der API-Agenten IM synapse-api-Prozess. Alle nur bei Produkt-Schalter
- * api_agenten_lauf_intern EIN im Projekt; AUS (oder kein API-Modell bzw. kein Lauf) liefert null und der Aufrufer bleibt beim
+ * api_agenten_lauf_intern EIN im Projekt. P35-T45: für einen vorhandenen Free-Pool-Lauf gilt abo_kette.
+ * AUS (oder kein API-Modell bzw. kein Lauf) liefert null und der Aufrufer bleibt beim
  * Bestand (Daemon-Job, Wrapper, Inbox-Poll).
  *   a) spawneAlsApiLauf: specialist spawn mit einem Modell der Provider anthropic-api | openrouter-api (egal welcher ort). Identitaet
  *      wie beim Container-Spawn (vorhandene unter dem Namen, sonst agent_vorbereiten), Lauf anlegen, Auftrag als erster Eingang
@@ -19,6 +20,7 @@ import { getPool } from '../db/client.js';
 import { ProfilVerwaltungFehler, aktuellerW1bAkteur, pflichtText, pruefeProfilVerwalter } from './agent-profil-verwalter.js';
 import type { AusweisAkteur, W1bAkteur } from './agent-profil-vertrag.js';
 import { rolleFuerAgent } from './agent-rollen.js';
+import { leseProfilProduktSchalter } from './agent-profil-schalter.js';
 import { istVirtuellesProjekt } from './virtuelle-projekte.js';
 import { API_DEEPSEEK_FUNKTION, leseDeepseekSchalter } from './api-deepseek.js';
 import { leseApiLaufSchalter, legeApiLaufAn, legeApiEingangAn, RUECKFALL_MARKE_SQL, type ApiEingangQuelle } from './api-agent-lauf-dienst.js';
@@ -160,12 +162,12 @@ export async function spawneAlsApiLauf(e: ApiSpawnEingabe, authentifiziert?: W1b
 /** null = kein API-Lauf unter dem Namen bzw. Schalter AUS -> Bestand (Daemon-Stop). */
 export async function stoppeAlsApiLauf(project: string, name: unknown, agentId?: unknown): Promise<Record<string, unknown> | null> {
   if (typeof name !== 'string' || !name.trim()) return null;
-  const r = await getPool().query<{ identity_id: string; status: string; rueckfall: boolean }>(
-    `SELECT l.identity_id, l.status, ${RUECKFALL_MARKE_SQL} AS rueckfall FROM api_agent_laeufe l WHERE l.project = $1 AND l.agent_id = $2`,
+  const r = await getPool().query<{ identity_id: string; status: string; rueckfall: boolean; anbieter: string }>(
+    `SELECT l.identity_id, l.status, l.anbieter, ${RUECKFALL_MARKE_SQL} AS rueckfall FROM api_agent_laeufe l WHERE l.project = $1 AND l.agent_id = $2`,
     [project, name.trim()]).catch(() => null);
   const l = r?.rows[0];
   // Im Rueckfall laeuft der Agent im Container: stop geht an den Bestand (Daemon).
-  if (!l || l.rueckfall || !(await leseApiLaufSchalter(project)).aktiv) return null;
+  if (!l || l.rueckfall || (l.anbieter !== 'free-pool' && !(await leseApiLaufSchalter(project)).aktiv)) return null;
   try {
     const akteur = akteurAus(agentId);
     if (!akteur) fehler('recht_fehlt', { grund: 'API-Lauf stoppen nur der User oder ein Koordinator des Projekts' });
@@ -198,8 +200,8 @@ export async function stelleApiLaufZu(project: string, ziel: unknown, text: stri
       if (ziel.startsWith('identity:')) identity = ziel.slice('identity:'.length); else name = ziel;
     }
     if (!identity && !name) return false;
-    const r = await getPool().query<{ identity_id: string; project: string; agent_id: string; rueckfall: boolean }>(
-      `SELECT l.identity_id, l.project, l.agent_id, ${RUECKFALL_MARKE_SQL} AS rueckfall FROM api_agent_laeufe l
+    const r = await getPool().query<{ identity_id: string; project: string; agent_id: string; rueckfall: boolean; anbieter: string }>(
+      `SELECT l.identity_id, l.project, l.agent_id, l.anbieter, ${RUECKFALL_MARKE_SQL} AS rueckfall FROM api_agent_laeufe l
         WHERE ($1::text IS NOT NULL AND l.identity_id = $1) OR ($1::text IS NULL AND l.project = $2 AND l.agent_id = $3) LIMIT 1`,
       [identity, project, name]);
     const l = r.rows[0];
@@ -207,8 +209,22 @@ export async function stelleApiLaufZu(project: string, ziel: unknown, text: stri
     // Rueckfall auf Container (Tageslimit): die Nachricht bleibt nur in Inbox/Chat, der Container-Agent liest sie (Bestand).
     if (l.rueckfall) { zustellung.im_rueckfall += 1; return false; }
     if (absender && absender === l.agent_id) return false;
-    if (!(await leseApiLaufSchalter(l.project)).aktiv) { zustellung.schalter_aus += 1; return false; }
-    await legeApiEingangAn({ identity_id: l.identity_id, text, quelle, absender });
+    const schalter = l.anbieter === 'free-pool'
+      ? await leseProfilProduktSchalter('abo_kette', l.project) : await leseApiLaufSchalter(l.project);
+    if (!schalter.aktiv || schalter.letzter_fehler) { zustellung.schalter_aus += 1; return false; }
+    const eingabe = { identity_id: l.identity_id, text, quelle, absender };
+    if (l.anbieter === 'free-pool') {
+      // Dieselbe Sperre wie die Abo-Rückkehr. So werden nach deren Eingangssichtung keine Nachrichten im alten Lauf eingereiht.
+      const zugestellt = await mitApiWahlSperre([l.identity_id], async db => {
+        const stand = await db.query(
+          `SELECT 1 FROM api_agent_laeufe l WHERE identity_id=$1 AND anbieter='free-pool' AND NOT (${RUECKFALL_MARKE_SQL})`,
+          [l.identity_id]);
+        if (!stand.rows.length) return false;
+        await legeApiEingangAn(eingabe, db);
+        return true;
+      });
+      if (!zugestellt) { zustellung.im_rueckfall += 1; return false; }
+    } else await legeApiEingangAn(eingabe);
     zustellung.zugestellt += 1;
     zustellung.letzte = new Date().toISOString();
     return true;

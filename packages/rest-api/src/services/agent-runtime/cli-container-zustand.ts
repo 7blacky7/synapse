@@ -33,6 +33,16 @@ function probeAgy(zugriff: { execCapture(name: string, command: string[], env: s
   return agyLaeuft;
 }
 
+/** Liest die Anmeldung des lokalen gemeinsamen Containers für einen anstehenden Wechsel. */
+export async function pruefeAgyAnmeldungFuerAbo(): Promise<AgyAnmeldung> {
+  const zugriff = runtimeZugriff('claude');
+  const ort = await leseRuntimeOrt('claude');
+  if (!zugriff || !ort || ort.ort === 'knoten') return 'unbekannt';
+  await zugriff.aufloesen?.();
+  if (zugriff.art !== 'lokal') return 'unbekannt';
+  return probeAgy(zugriff);
+}
+
 const STATI: readonly CliContainerStatus[] = ['not_created', 'created', 'running', 'stopped', 'error'];
 const stand = (s: unknown): CliContainerStatus => (STATI as readonly string[]).includes(String(s)) ? s as CliContainerStatus : 'unbekannt';
 const dockerStand = (s: unknown): CliContainerStatus =>

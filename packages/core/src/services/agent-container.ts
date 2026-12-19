@@ -140,6 +140,7 @@ async function letzteAgyPruefung(project: string): Promise<LetztePruefung | null
         AND args->>'target_runtime' IN ('claude','codex') AND target_identity_id IS NOT NULL
         AND completed_at IS NOT NULL
         AND ((status='done' AND (result->>'success' IS DISTINCT FROM 'false'
+                    OR result->>'error' = ANY($2::text[])
                     OR result->>'error' IN ('runtime_pids_erschoepft','runtime_pid_reserve_fehlt','runtime_pid_status_unbekannt')))
              OR (status='failed' AND error='specialist_exception' AND message=ANY($2::text[])))
        ORDER BY created_at DESC LIMIT 1`, [project, AGY_PRUEFCODES]);

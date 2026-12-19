@@ -75,6 +75,7 @@ import { EMBEDDING_AUFTRAG_EINSTELLUNGEN_SCHEMA_SQL } from './embedding-auftrag-
 import { RUNTIME_KNOTEN_SCHEMA_SQL } from './runtime-knoten-schema.js';
 // P29-T3: CLI-Katalog (191).
 import { CLI_KATALOG_SCHEMA_SQL } from './cli-katalog-schema.js';
+import { RUNTIME_INSTANZ_SCHEMA_SQL } from './runtime-instanz-schema.js';
 // P22-T287: Produkt-Schalter je Agent (182).
 import { AGENT_PROFIL_SCHALTER_ZIEL_SCHEMA_SQL } from './agent-profil-schalter-ziel-schema.js';
 import { API_AGENT_SCHLUESSEL_SCHEMA_SQL } from './api-agent-schluessel-schema.js';
@@ -3529,6 +3530,7 @@ ${AGENT_PROFIL_SCHALTER_ZIEL_SCHEMA_SQL}
 ${EMBEDDING_AUFTRAG_EINSTELLUNGEN_SCHEMA_SQL}
 ${RUNTIME_KNOTEN_SCHEMA_SQL}
 ${CLI_KATALOG_SCHEMA_SQL}
+${RUNTIME_INSTANZ_SCHEMA_SQL}
 `;
 
 /** Fehlercodes, bei denen ein neuer Versuch sinnvoll ist: Deadlock, Sperre nicht zu bekommen, Serialisierung. */

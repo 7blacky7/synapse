@@ -410,19 +410,25 @@ async function spawnSpecialistMitUmgebung(
   //      gestarteten Agenten (sonst nur "main_turn_fehlgeschlagen" ohne Ursache beim naechsten Turn).
   if (identityId && wrapperPid) {
     const agyEffort = agyContainer && effortWirksam;
-    const grund = agyEffort
-      ? await pruefeWrapperStart(projectPath, name, wrapperPid, 30_000, socketPath)
+    const grund = agyContainer
+      ? await pruefeWrapperStart(projectPath, name, wrapperPid, 30_000, socketPath,
+        agyEffort ? 'agy_effort_zeitlimit' : 'agy_acp_start_zeitlimit')
       : await pruefeWrapperStart(projectPath, name, wrapperPid);
     if (grund) {
       await heartbeatController.disconnectFromWrapper(name).catch(() => undefined);
+      if (agyContainer && wrapper.exitCode === null && wrapper.signalCode === null) wrapper.kill('SIGTERM');
+      if (agyContainer && /\bagy_anmeldung_fehlt\b/.test(grund)) {
+        return jsonResult({ success: false, error: 'agy_anmeldung_fehlt',
+          message: 'Antigravity meldet fehlende Anmeldung. Im Terminal dieses CLI-Containers anmelden und den Start erneut anfordern.' });
+      }
       if (agyEffort) {
-        if (wrapper.exitCode === null && wrapper.signalCode === null) wrapper.kill('SIGTERM');
         const code = /\b(agy_effort_[a-z_]+)\b/.exec(grund)?.[1] ?? 'agy_effort_nicht_bestaetigt';
         const hinweis = code === 'agy_effort_modell_gesperrt' ? 'Die passende Antigravity-Variante ist in Anbindungen gesperrt.'
           : `Antigravity hat Effort "${effortWirksam}" nicht bestätigt. Modellvarianten mit agy models prüfen und ggf. als agy/<id> auswählen.`;
         return jsonResult({ success: false, error: code, message: hinweis });
       }
-      return jsonResult({ success: false, message: `Spawn von "${name}" fehlgeschlagen: ${grund}` });
+      const agyCode = agyContainer ? /\b(agy_acp_[a-z_]+)\b/.exec(grund)?.[1] : undefined;
+      return jsonResult({ success: false, ...(agyCode ? { error: agyCode } : {}), message: `Spawn von "${name}" fehlgeschlagen: ${grund}` });
     }
   }
 
@@ -540,7 +546,8 @@ async function beendeAltenIdentitaetsWrapper(projectPath: string, name: string):
  * P22-T66: Lebt der Wrapper einige Sekunden nach dem Spawn noch? Stirbt er (Startfehler der CLI, Projektordner fehlt),
  * kommt der Grund aus start-fehler.txt im Laufordner (agents start-fehler.ts). null = laeuft.
  */
-async function pruefeWrapperStart(projectPath: string, name: string, pid: number, fristMs = 8000, warteAufSocket?: string): Promise<string | null> {
+async function pruefeWrapperStart(projectPath: string, name: string, pid: number, fristMs = 8000,
+  warteAufSocket?: string, zeitlimitGrund = 'agy_effort_zeitlimit'): Promise<string | null> {
   const ende = Date.now() + fristMs;
   while (Date.now() < ende) {
     if (!prozessLebt(pid)) {
@@ -549,7 +556,7 @@ async function pruefeWrapperStart(projectPath: string, name: string, pid: number
     if (warteAufSocket && await heartbeatController.connectToWrapper(name, warteAufSocket).then(() => true, () => false)) return null;
     await new Promise(r => setTimeout(r, 250));
   }
-  return warteAufSocket ? 'agy_effort_zeitlimit' : null;
+  return warteAufSocket ? zeitlimitGrund : null;
 }
 
 /** Wartet bis zur Frist auf den Tod des Prozesses. Rueckgabe: ist er tot? */

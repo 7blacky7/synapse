@@ -1,5 +1,5 @@
 import { leseApiLaufWahl, leseWirksameApiLaufWahl, mitApiWahlSperre, type ApiLaufWahl } from '@synapse/core';
-import { fuehreAboApiWechselTakt } from '../api-agent-auswahl.js';
+import { fuehreAboApiWechselTakt, uebernehmeKostenlosenAboLauf } from '../api-agent-auswahl.js';
 import { AgentRuntimeRepository } from './repository.js';
 import { CodexRuntimeDriver } from './codex-driver.js';
 import { ClaudeRuntimeDriver } from './claude-driver.js';
@@ -12,7 +12,7 @@ import { fuehreMainWarteschlangeAus, warteschlangeAktiv } from '@synapse/core';
 import { fuehreStartOrtZustellungenAus, fuehreModInboxZustellungenAus, pruefeVerwaisteSpezialistenJobs } from '@synapse/core';
 import { registriereCliModellKatalog, standardModellFuerRuntime, type CliModellRuntime, type StandardModellWahl } from '@synapse/core';
 import {
-  fuehreUeberwachungsTaktAus, leseRuntimeUeberwachungWerte, registriereUeberwachungsDienste, fuehreCliUpdatesAus, type UeberwachungsDienste, type UeberwachungTaktBericht,
+  fuehreUeberwachungsTaktAus, leseRuntimeUeberwachungWerte, registriereUeberwachungsDienste, registriereFreeAusfuehrer, fuehreCliUpdatesAus, type UeberwachungsDienste, type UeberwachungTaktBericht,
 } from '@synapse/core';
 
 /**
@@ -55,6 +55,12 @@ export class AgentRuntimeManager {
     this.warteschlangeTimer.unref();
     // P22-T58: Ueberwachung der Runtime-Container (Container nur Prozesshalter, Entscheidungen hier in der API).
     registriereUeberwachungsDienste(this.ueberwachungsDienste);
+    registriereFreeAusfuehrer({
+      abo: uebernehmeKostenlosenAboLauf,
+      verfuegbar: async () => ({ ja: false, grund: 'nur_abo_kette_mit_kostenbeleg' }),
+      uebernehme: async () => { throw new Error('free_abo_modellbeleg_fehlt'); },
+      beende: async () => { throw new Error('free_abo_rueckkehr_ueber_abo_kette'); },
+    });
     // P24-T23: Hooks der Knoten-Runtime-Auftraege (work_jobs runtime_auftrag) in diesem Prozess anmelden.
     void starteRuntimeKnotenVermittler().catch((e) => console.error('[agent-runtime] runtime-knoten-vermittler:', (e as Error).message));
     // P22-T62: core prueft/waehlt Main-Modelle an den ausgelesenen CLI-Listen (Schalter hauptagent_cli_modelle).
@@ -212,7 +218,7 @@ export class AgentRuntimeManager {
     if (this.wechselLaeuft) return;
     this.wechselLaeuft = true;
     try {
-      void fuehreAboApiWechselTakt().catch((error: unknown) => console.error('[abo-api-wechsel]', String(error)));
+      void fuehreAboApiWechselTakt({ status: runtime => this.driver(runtime).status(), modell: runtime => this.standardModell(runtime) }).catch((error: unknown) => console.error('[abo-api-wechsel]', String(error)));
       if (!(await leseHauptagentSchalter()).aktiv) return;
       await fuehreRuntimeWechselAus({
         weiseMainZu: (runtime) => this.repository.assignMain(runtime),

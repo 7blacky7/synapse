@@ -150,6 +150,164 @@ try{
  const wieder=await pool.query("SELECT args FROM specialist_jobs WHERE target_identity_id=$1 AND args ? 'abo_rueckkehr'",[abo.identity_id]);
  check(wieder.rows.length===1&&wieder.rows[0].args.model==='antigravity'&&wieder.rows[0].args.target_runtime==='claude',
    'P35-T36 (User #48059): Reset reiht ursprünglichen agy-Lauf ein',wieder.rows);
+ // P35-T45 (Auftrag #48342 / Tests a,d,e,f,g,h): gemeinsamer CLI-Container und kontrollierter Modellpool ohne externe Aufrufe.
+ check(!(await C.leseAboKette(P)).aktiv,'P35-T45 #48342 Abo-Kette bleibt trotz global alle standardmäßig AUS');
+ await C.setzeProfilProduktSchalter({ebene:'projekt',project:P,funktion:'abo_kette',aktiv:true,grund:'P35-T45 Testschalter'},{system:'user'});
+ const reihenfolge=await C.fuehreRuntimeUeberwachungAdminAus('runtime_ueberwachung',{project:P,ueberwachung_modus:'abo_api_setzen',
+  abo_cli_reihenfolge:['codex','claude'],grund:'P35-T45 ausdrückliche CLI-Reihenfolge'},USER);
+ check(reihenfolge.abo_kette?.reihenfolge?.join(',')==='codex,claude' && reihenfolge.abo_api?.modell===anfrage.modell,
+  'P35-T45 #48342 PG-Reihenfolge lässt bestätigten T36-Alias bestehen',reihenfolge.abo_kette);
+ await pool.query(`INSERT INTO agent_runtime_instances(runtime,driver,role,root_path,image,container_name,model)
+  VALUES('claude','claude','main','/projects','fixture-image',$1,'sonnet'),
+   ('codex','codex','main','/projects','fixture-image',$1,'codex') ON CONFLICT(runtime) DO NOTHING`,[C.CLI_CONTAINER_STANDARD]);
+ await pool.query(await readFile(new URL('../../core/src/db/schema-sql/190_venice.sql',import.meta.url),'utf8'));
+
+ let codexLogin=true, folgePid=6400;
+ const cliDienste={
+  status:async rt=>({container:{id:'fixture-gemeinsam',name:C.CLI_CONTAINER_STANDARD,status:'running'},
+   installed:true,authentication:{status:rt==='codex'&&!codexLogin?'not_authenticated':'authenticated'}}),
+  modell:async rt=>rt==='claude'?'sonnet':'codex',
+ };
+ const startAbo=async name=>{
+  const a=await vor(name,'spezialist');
+  const pid=folgePid++;
+  await pool.query("UPDATE agent_identitaeten SET start_ort='container', start_ziel='claude' WHERE id=$1",[a.identity_id]);
+  await pool.query(`INSERT INTO agent_identitaet_wrapper_status(identity_id,project,agent_name,status,provider,model,last_activity,wrapper_pid)
+   VALUES($1,$2,$3,'idle','anthropic','sonnet',NOW(),$4)`,[a.identity_id,P,name,pid]);
+  await pool.query("INSERT INTO specialist_jobs(project,action,args,target_identity_id,status,result) VALUES($1,'spawn',$2,$3,'done',$4)",
+   [P,{name,model:'sonnet',target_runtime:'claude',expertise:'T45',task:'Fixture P35-T45'},a.identity_id,{success:true,specialist:{wrapperPid:pid}}]);
+  return {...a,name};
+ };
+ const signal=async(a,runtime,ende)=>C.meldeAgentAboLimit({identity_id:a.identity_id,project:P,agent:a.name,
+   runtime,status:'rejected',resets_at:new Date(ende).toISOString()});
+ const standAbo=async a=>(await pool.query("SELECT startrezept FROM agent_identitaeten WHERE id=$1",[a.identity_id])).rows[0].startrezept;
+ const setzeReset=async (a,feld)=>pool.query(`UPDATE agent_identitaeten SET startrezept=jsonb_set(startrezept,$2::text[],to_jsonb($3::bigint))
+   WHERE id=$1`,[a.identity_id,feld,Date.now()-1]);
+ const taktMitDaemon=async a=>{
+  let fehler, tick=null;
+  const bearbeite=async()=>{
+   try {
+    const j=(await pool.query(`UPDATE specialist_jobs SET status='running' WHERE action IN ('stop','spawn') AND status='pending'
+     AND project=$1 AND target_identity_id=$2 RETURNING id,action,args`,[P,a.identity_id])).rows[0];
+    if(!j)return;
+    const pid=folgePid++;
+    if(j.action==='stop') await pool.query("UPDATE agent_identitaet_wrapper_status SET status='stopped' WHERE identity_id=$1",[a.identity_id]);
+    else {
+     const provider=j.args.target_runtime==='codex'?'openai':'anthropic';
+     await pool.query("UPDATE agent_identitaeten SET start_ziel=$2 WHERE id=$1",[a.identity_id,j.args.target_runtime]);
+     await pool.query("UPDATE agent_identitaet_wrapper_status SET status='idle',wrapper_pid=$2,provider=$3,model=$4 WHERE identity_id=$1",
+      [a.identity_id,pid,provider,j.args.model]);
+    }
+    await C.completeSpecialistJob(j.id,{status:'done',result:{success:true,...(j.action==='spawn'?{specialist:{wrapperPid:pid}}:{})}});
+   } catch(e){fehler=e;}
+  };
+  const id=setInterval(()=>{if(!tick)tick=bearbeite().finally(()=>{tick=null;});},30);
+  try{await A.fuehreAboApiWechselTakt(cliDienste);}finally{clearInterval(id);await tick;}
+  if(fehler)throw fehler;
+ };
+ const alt=await startAbo('t45-cli');
+ if(contextReset)await signal(alt,'claude',contextReset);
+ await A.fuehreAboApiWechselTakt(cliDienste);
+ check(!(await standAbo(alt)).abo_kette,'P35-T45 #48342 (g) voller Kontext ohne Abo-Wechsel');
+ const ende=Date.now()+45*60_000;
+ await signal(alt,'claude',ende);
+ await taktMitDaemon(alt);
+ let t45=await standAbo(alt);
+ check(t45.abo_kette?.ziel?.runtime==='codex' && !t45.api_lauf_wahl && t45.abo_kette?.ursprung?.modell==='sonnet',
+  'P35-T45 #48342 (a) gleiches Konto und gleiche Identität von Claude zu angemeldetem Codex',t45.abo_kette_debug);
+ await setzeReset(alt,['abo_kette','ursprung','reset_ms']);
+ await setzeReset(alt,['abo_limit','reset_ms']);
+ await pool.query("UPDATE agent_identitaeten SET startrezept=jsonb_set(startrezept,'{abo_kette,limits,anthropic}',to_jsonb($2::bigint)) WHERE id=$1",
+  [alt.identity_id,Date.now()-1]);
+ await taktMitDaemon(alt);
+ t45=await standAbo(alt);
+ check(!t45.abo_kette && t45.abo_kette_debug?.grund==='abo_reset_rueckkehr',
+  'P35-T45 #48342 (f) bestätigte Rückkehr zum originalen CLI-Startrezept',t45.abo_kette_debug);
+ 
+ const blockNetz=globalThis.fetch;
+ const abgerufen=[];
+ const nullRef='openrouter/fixture/zero:free';
+ const freieEnv=Object.entries(process.env).filter(([k])=>k.startsWith('FREEPOOL_'));
+ for(const [k] of freieEnv)delete process.env[k];
+ process.env.FREEPOOL_OPENROUTER_API_KEY='fixture-ohne-echten-schluessel';
+ const option=(id,context_length,pricing)=>({id,context_length,pricing,supported_parameters:['tools']});
+ const modelle=[
+  option('fixture/unbekannt:free',900000,{}),
+  option('fixture/fehler:free',800000,{prompt:'0',completion:'0',request:'0'}),
+  option('fixture/zero:free',700000,{prompt:'0',completion:'0',request:'0'}),
+ ];
+ globalThis.fetch=async (eingang,init)=>{
+  const u=new URL(String(eingang));
+  if(u.hostname==='models.dev')return Response.json({});
+  if(u.hostname==='opencode.ai'&&u.pathname.endsWith('/models'))return Response.json({data:[]});
+  if(u.hostname!=='openrouter.ai')return blockNetz(eingang,init);
+  if(u.pathname.endsWith('/models'))return Response.json({data:modelle});
+  assert.ok(u.pathname.endsWith('/chat/completions'),'P35-T45 ausschließlich Modellfixture');
+  const a=JSON.parse(init.body);abgerufen.push(a);
+  if(a.model==='fixture/fehler:free')return Response.json({error:{code:'FreeTierError'}});
+  return Response.json({model:a.model,usage:{cost:0,prompt_tokens:1,completion_tokens:1},
+    choices:[{finish_reason:'stop',message:{role:'assistant',content:'Fixture'}}]});
+ };
+ C.registriereFreeAusfuehrer({abo:A.uebernehmeKostenlosenAboLauf,verfuegbar:async()=>({ja:false}),uebernehme:async()=>({}),
+  beende:async()=>{}});
+ try{
+  const frei=await startAbo('t45-free');
+  await pool.query(`INSERT INTO runtime_ueberwachung_stand(runtime,kontingent_bis) VALUES('codex',$1)
+   ON CONFLICT(runtime) DO UPDATE SET kontingent_bis=EXCLUDED.kontingent_bis`,[new Date(ende)]);
+  await signal(frei,'claude',ende);
+  await taktMitDaemon(frei);
+  const wahl=await C.leseApiLaufWahl(frei.identity_id);
+  check(wahl?.anbieter==='free-pool'&&wahl.modell===nullRef,'P35-T45 #48342 (d) beide Abos im Limit, Modellprobe mit Nullkosten',wahl);
+  check(abgerufen.some(a=>a.model==='fixture/fehler:free')&&!abgerufen.some(a=>a.model==='fixture/unbekannt:free'),
+   'P35-T45 #48242 (e) FreeTierError übersprungen, fehlender Preis bleibt ohne Request',abgerufen.map(a=>a.model));
+  check((await standAbo(frei)).abo_kette_debug?.kandidaten?.some(k=>k.runtime==='codex'&&k.zustand==='abo_limit'),
+   'P35-T45 #48342 (d) Debug weist gültiges CLI-Limit aus');
+  const T=await import('../dist/services/api-agent-transport.js');
+  const freeAntwort=await T.rufeKostenlosenAboTransport({kontext:{identity_id:frei.identity_id,project:P,agent_id:frei.name,zugang:'agent'},
+   modell:nullRef,max_tokens:20,verlauf:[{rolle:'user',inhalt:[{typ:'text',text:'Test'}]}]});
+  check(freeAntwort.kosten.usd===0&&freeAntwort.anbieter==='free-pool','P35-T45 Produktions-Transport bleibt auf exaktem Nullkostenmodell',freeAntwort.kosten);
+  await C.setzeProfilProduktSchalter({ebene:'projekt',project:P,funktion:'api_agenten_lauf_intern',aktiv:false,grund:'P35-T45 kostenloser Lauf getrennt'}, {system:'user'});
+  try {
+   check(await C.stelleApiLaufZu(P,'identity:'+frei.identity_id,'P35-T45 echte PN im Fixture','chat','t202-koord'),
+    'P35-T45 #48342 Free-Agent erhält PN über die vorhandene Identitätszustellung bei T36-Laufschalter AUS');
+   await pool.query('UPDATE api_agent_eingang SET faellig_ab=NOW() WHERE identity_id=$1',[frei.identity_id]);
+   const worker=new LaufVerwaltung({db:pool,liste:async()=>[],ausweis:async()=>frei.token,
+    aufruf:async()=>({content:[{type:'text',text:'P35-T45 Free Agent Fixture'}]})});
+   try{
+    check((await worker.takt()).gestartet.includes(frei.identity_id),
+     'P35-T45 #48342 identitätsgebundene Laufverwaltung startet Free-Turn mit gesondertem Schalter');
+    await worker.warteAufTurns();
+   } finally {await worker.beende();}
+   const offen=(await pool.query('SELECT 1 FROM api_agent_eingang WHERE identity_id=$1 AND erledigt_am IS NULL',[frei.identity_id])).rows;
+   check(offen.length===0,'P35-T45 #48342 geprüfter Free-Transport verarbeitet neue und bestehende Eingänge',offen.length);
+  } finally {await C.setzeProfilProduktSchalter({ebene:'projekt',project:P,funktion:'api_agenten_lauf_intern',aktiv:true,grund:'P35-T45 T36-Fixture wieder aktiv'}, {system:'user'});}
+  await setzeReset(frei,['abo_kette','ursprung','reset_ms']);
+  await taktMitDaemon(frei);
+  check((await pool.query("SELECT args FROM specialist_jobs WHERE target_identity_id=$1 AND args ? 'abo_rueckkehr'",[frei.identity_id])).rows[0]?.args?.model==='sonnet',
+   'P35-T45 #48342 (f) API-Free-Phase reiht nach ursprünglichem Reset exaktes CLI-Modell ein');
+  await taktMitDaemon(frei);
+  await A.fuehreAboApiWechselTakt(cliDienste);
+  
+  C.uebernimmFreigabe(nullRef,false);
+  codexLogin=false;
+  await pool.query("UPDATE runtime_ueberwachung_stand SET kontingent_bis=NULL WHERE runtime='codex'");
+  const bezahlt=await startAbo('t45-bezahlt');
+  await C.setzeApiFreigabe(USER,{identity_id:bezahlt.identity_id,modelle:[anfrage.modell],grenze_usd:0.05,grund:'P35-T45 bestätigter T36-Fallback'});
+  await signal(bezahlt,'claude',ende);
+  await taktMitDaemon(bezahlt);
+  const bWahl=await C.leseApiLaufWahl(bezahlt.identity_id);
+  const bStand=await standAbo(bezahlt);
+  check(bStand.abo_kette_debug?.kandidaten?.some(k=>k.runtime==='codex'&&k.zustand==='nicht_angemeldet'),
+   'P35-T45 #48342 (h) CLI ohne Login wird übersprungen',bStand.abo_kette_debug);
+  check(bWahl?.anbieter==='openrouter-api'&&bWahl.modell===anfrage.modell,
+   'P35-T45 #48242 (e) ohne belegtes Free-Modell nur ausdrücklich autorisierter T36-API-Fallback',bWahl);
+ } finally {
+  C.uebernimmFreigabe(nullRef,null);
+  C.registriereFreeAusfuehrer(null);
+  delete process.env.FREEPOOL_OPENROUTER_API_KEY;
+  for(const [k,v] of freieEnv)process.env[k]=v;
+  globalThis.fetch=blockNetz;
+ }
  // Main startet als API ohne konfigurierte/angemeldete CLI; Budget bleibt unveraendert.
  const main=await A.starteApiAuswahl({...anfrage,identity_id:'main',idempotenz_schluessel:randomUUID()},USER);
  check(main.identity_id!==id,'Main eigene bestehende/angelegte Identitaet');

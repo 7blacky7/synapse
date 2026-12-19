@@ -17,6 +17,7 @@
  */
 import Anthropic from '@anthropic-ai/sdk';
 import { anthropicWerkzeuge } from './api-anthropic-schema.js';
+import { pruefeFreiesAboModell, rufeFreiesAboZiel } from './abo-kette-free.js';
 import {
   reserviereApiAufruf, schliesseApiAufrufAb, leseApiModelle, aktuellerApiKey, ausweichApiKey, anthropicKopfzeilenAktuell, istWorkspaceFehlt, API_WORKSPACE_HINWEIS,
   API_ANBIETER, API_ANBIETER_OPENROUTER, API_ANBIETER_DEEPSEEK, API_DEEPSEEK_FUNKTION, leseDeepseekSchalter, API_ANBIETER_VENICE, API_VENICE_FUNKTION, API_ANBIETER_ENDPUNKT, endpunktZugang, EndpunktFehler, anfrageZusatz, leseVeniceSchalter, aktuellerVeniceKey, nachAnthropic, vonAnthropic, stopAusAnthropic, nachOpenAi, werkzeugeNachOpenAi, antwortAusOpenAi,
@@ -140,6 +141,31 @@ export interface TransportAnfrage {
   /** Nur Tests: fetch fuer OpenRouter, Fabrik fuer den Anthropic-Client. */
   holen?: typeof fetch;
   anthropicFabrik?: (o: ConstructorParameters<typeof Anthropic>[0]) => Anthropic;
+}
+
+/** Ausschließlich für den serverseitig gebundenen Free-Pool-Lauf. */
+export async function rufeKostenlosenAboTransport(a: TransportAnfrage): Promise<Omit<TransportErgebnis, 'anbieter'> & { anbieter: 'free-pool' }> {
+  const schalter = await leseProfilProduktSchalter('abo_kette', a.kontext.project);
+  if (!schalter.aktiv || schalter.letzter_fehler) throw new TransportFehler('abo_kette_aus', 403);
+  const ziel = await pruefeFreiesAboModell(a.modell);
+  if (!ziel) throw new TransportFehler('free_kostenbeleg_fehlt', 503);
+  const werkzeuge = werkzeugeNachOpenAi(a.werkzeuge ?? []);
+  const frist = AbortSignal.timeout(ZEITLIMIT_MS);
+  const signal = a.signal ? AbortSignal.any([a.signal, frist]) : frist;
+  const daten = await rufeFreiesAboZiel(ziel, {
+    messages: nachOpenAi(a.system ?? '', a.verlauf ?? []),
+    max_tokens: a.max_tokens,
+    ...(werkzeuge.length ? { tools: werkzeuge } : {}),
+  }, signal).catch(() => null);
+  if (!daten) throw new TransportFehler('free_antwort_ohne_kostenbeleg', 503);
+  const teil = antwortAusOpenAi((daten.choices as unknown[])[0]);
+  const nutzung = nutzungAusOpenAi(daten.usage);
+  return {
+    anbieter: 'free-pool', anthropic_nachricht: null,
+    antwort: { inhalt: teil.inhalt, stop: teil.stop, stop_roh: teil.stop_roh, nutzung, kosten_usd: 0 },
+    kosten: { usd: 0, usd_quelle: 'modellprobe_und_antwort' },
+    rest_usd: 0, kontext_tokens: kontextAus(nutzung),
+  };
 }
 
 export interface TransportErgebnis {

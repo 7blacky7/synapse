@@ -24,11 +24,14 @@ import {
   waechterTakt, leseMeldungen, erledigeMeldung, setzeStillstandMinuten,
   leseVeniceKeyStand, setzeVeniceKey, entferneVeniceKey,
   CliKatalogFehler, leseCliKatalogSchalter, stelleKatalogSicher, listeKatalog, leseAuswahl, setzeAuswahl, CLI_CONTAINER_STANDARD, normalisiereInstanz, gleicheInstanz, waehleInstanz,
+  accountsErzwungen, BESTANDS_ACCOUNT_ID, RuntimeInstanzFehler, listeRuntimeInstanzen, listeRuntimeInstanzFreigaben,
+  setzeRuntimeInstanzFreigabe, widerrufeRuntimeInstanzFreigabe,
   aktuellerAccountZugang, pruefeEndpunktKonto, koordinatorSicht, gibProjektFrei, entzieheProjekt, sichtbareUserProjekte,
   EndpunktFehler, leseEndpunkteSchalter, listeEndpunkte, speichereEndpunkt, loescheEndpunkt, testeEndpunkt, importiereModelle, ENDPUNKT_PARAMETER, ENDPUNKT_TYPEN,
 } from '@synapse/core';
 import { trayEndpunktAuftrag, trayEndpunktKnoten } from '../services/tray-endpunkt-vermittler.js';
 import { testeVeniceKey } from '../services/venice-key-test.js';
+import { accountPrincipal, RUNTIME_INSTANZEN_PFAD } from '../services/account-autorisation.js';
 import { routerDienste } from '../services/anbindung-router-wechsel.js';
 import { abgleichQuellen } from '../services/anbindung-abgleich-quellen.js';
 import type { getAgentRuntimeManager } from '../services/agent-runtime/manager.js';
@@ -489,6 +492,55 @@ export async function anbindungenRoutes(fastify: FastifyInstance, deps: Anbindun
     const schalter = await leseEndpunkteSchalter().catch(() => null);
     return reply.code(status).send({ success: false, error: { code: error.code, message: error.code, details: error.details ?? null }, schalter });
   };
+
+  // P35-T46 Stufe 1: Konto-Freigaben für bereits bereitgestellte Container.
+  const runtimeInstanzKonto = (request: FastifyRequest): string => {
+    const konto = accountPrincipal(request)?.account_id;
+    if (!konto && accountsErzwungen()) throw new ProfilVerwaltungFehler('recht_fehlt');
+    return konto ?? BESTANDS_ACCOUNT_ID;
+  };
+  const runtimeInstanzFehler = (reply: FastifyReply, error: unknown) => {
+    if (!(error instanceof RuntimeInstanzFehler)) return deps.fehler(reply, error);
+    const status = error.code === 'funktion_aus' ? 409
+      : ['instanz_unbekannt', 'freigabe_abgelehnt'].includes(error.code) ? 404 : 400;
+    return reply.code(status).send({ success: false, error: { code: error.code, message: error.code } });
+  };
+
+  const instanzPfad = RUNTIME_INSTANZEN_PFAD;
+  fastify.get(instanzPfad, async (request, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    try {
+      return { success: true, instanzen: await listeRuntimeInstanzen(runtimeInstanzKonto(request)) };
+    } catch (error) { return runtimeInstanzFehler(reply, error); }
+  });
+
+  fastify.get<{ Params: { id: string } }>(instanzPfad + '/:id/freigaben', async (request, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    try {
+      return { success: true, freigaben: await listeRuntimeInstanzFreigaben(request.params.id, runtimeInstanzKonto(request)) };
+    } catch (error) { return runtimeInstanzFehler(reply, error); }
+  });
+
+  type FreigabeParams = { id: string; konto: string };
+  fastify.put<{ Params: FreigabeParams; Body: { rechte?: unknown; gueltig_bis?: unknown } }>(
+    instanzPfad + '/:id/freigaben/:konto', async (request, reply) => {
+      reply.header('Cache-Control', 'no-store');
+      try {
+        const { id, konto } = request.params;
+        const freigabe = await setzeRuntimeInstanzFreigabe(id, runtimeInstanzKonto(request), konto,
+          request.body?.rechte, request.body?.gueltig_bis);
+        return { success: true, freigabe };
+      } catch (error) { return runtimeInstanzFehler(reply, error); }
+    });
+
+  fastify.delete<{ Params: FreigabeParams }>(instanzPfad + '/:id/freigaben/:konto', async (request, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    try {
+      const { id, konto } = request.params;
+      const widerrufen = await widerrufeRuntimeInstanzFreigabe(id, runtimeInstanzKonto(request), konto);
+      return { success: true, widerrufen };
+    } catch (error) { return runtimeInstanzFehler(reply, error); }
+  });
 
   fastify.get('/api/anbindungen/endpunkte', async (request, reply) => {
     try {

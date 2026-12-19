@@ -286,9 +286,10 @@ async function dispatchSpecialistActionGebunden(
         } catch (e) {
           const probe = e as {code?: unknown; killed?: boolean; pidLimit?: boolean};
           if (probe.pidLimit || probe.code === 'EAGAIN') return runtimePidsErschoepft(await leseRuntimePids());
-          if (probe.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') throw new Error('agy_anmeldepruefung_ausgabe_zu_gross');
-          if (probe.killed) throw new Error('agy_anmeldepruefung_zeitlimit');
-          throw new Error(probe.code === 'ENOENT' ? 'agy_binary_fehlt' : 'agy_anmeldung_fehlt');
+          if (probe.code === 'ENOENT') throw new Error('agy_binary_fehlt');
+          // P35-T28: login --status kann scheitern, waehrend ACP den vorhandenen Login nutzt.
+          // Nur die Antwort auf den ACP-Start belegt, ob die Anmeldung fehlt.
+          console.warn('[specialist-worker] agy-Statusprobe ohne Ergebnis; ACP-Start entscheidet');
         }
       }
       return (await tools.spawnSpecialistTool(

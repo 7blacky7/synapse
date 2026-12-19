@@ -7,6 +7,7 @@ export { erstelleEditorAbbild, leseEditorAbbild, leseEditorAbbildDatei } from '.
 export { EDITOR_PLAN_STROM_FUNKTION, EDITOR_PLAN_STROM_GRENZEN, editorPlanZustand, editorStromPlan, leseEditorPlanOffen, leseEditorPlanStrom, leseEditorPlanVerlauf, leseEditorPlanErgebnis, EDITOR_PLAN_LEINWAND_FUNKTION, leseEditorPlanAenderungen } from './services/editor-plan-strom.js';
 
 export * from './services/api-agent-auswahl.js';
+export * from './services/runtime-instanz.js';
 export { istSkillAgentName } from './services/specialist-skill-name.js';
 export { BESTANDS_ACCOUNT_ID, accountsErzwungen, aktuellerAccountZugang, mitAccountZugang, ausweisPasstZumAccount } from './services/auth-account.js';
 export type { AccountRolle, AccountZugang, Berechtigungsklasse } from './services/auth-account.js';
@@ -1010,14 +1011,14 @@ export {
   leseRuntimeStatusStabil,
   leseUeberwachungStaende, leseUeberwachungEreignisse, markiereRuntimeAngehalten, bewerteRuntime, fuehreUeberwachungsTaktAus,
   letzterUeberwachungsTakt, registriereUeberwachungsDienste, leseRuntimeUeberwachung, ueberwachungKurz, istRuntimeUeberwachungAdminAction,
-  fuehreRuntimeUeberwachungAdminAus, registriereFreeAusfuehrer, fuehreCliUpdatesAus, leseUmzuege, meldeRuntimeKontingent, resetZeitMs,
+  fuehreRuntimeUeberwachungAdminAus, registriereFreeAusfuehrer, leseFreeAboAusfuehrer, fuehreCliUpdatesAus, leseUmzuege, meldeRuntimeKontingent, resetZeitMs,
 } from './services/runtime-ueberwachung.js';
 export type {
   UeberwachteRuntime, RuntimeUeberwachungSchalter, RuntimeUeberwachungEinstellungName, RuntimeUeberwachungWerte, RuntimeUeberwachungEinstellungen,
   UeberwachungZustand, Massnahme as UeberwachungMassnahme, UeberwachungStand, UeberwachungEreignis, ContainerBeobachtung, RuntimeBeobachtung, ProbeDiagnose, ProbeFehlerKlasse,
   Entscheidung as UeberwachungEntscheidung, UeberwachungsDienste, TaktBericht as UeberwachungTaktBericht, FreeAusfuehrer, KettenRuntime, KettenSchritt,
 } from './services/runtime-ueberwachung.js';
-export { meldeAgentAboLimit, leseAgentAboReset, leseAboApiFallback, ABO_API_WECHSEL_AKTEUR } from './services/agent-abo-limit.js';
+export { meldeAgentAboLimit, leseAgentAboReset, leseAboApiFallback, ABO_API_WECHSEL_AKTEUR, leseAboKette, ABO_KETTE_PROVIDER, type AboKetteCli } from './services/agent-abo-limit.js';
 export { leseRuntimeSynapseMods, runtimeModsUmgebung, RUNTIME_SYNAPSE_MODS_FUNKTION } from './services/runtime-synapse-mods.js';
 export type { RuntimeModStand } from './services/runtime-synapse-mods.js';
 export { baueRuntimeModPolicy, runtimeModStartStand, RUNTIME_MOD_PLUGIN, PROVIDER_MIT_RUNTIME_MODS, providerHatRuntimeMods } from './services/runtime-mod-policy.js';
@@ -1180,7 +1181,7 @@ export { RUNTIME_STEUERUNG_FUNKTION, STEUER_AKTIONEN, PROZESS_SIGNALE, STEUER_GR
 export { RUNTIME_AGENTEN_GRENZEN_STANDARD, grenzenAusWerten, leseRuntimeAgentenGrenzen, runtimeAgentenGrenzenJetzt } from './services/runtime-agenten-grenzen.js';
 export type { SteuerAkteur, SteuerAktion, SteuerZiel, ProzessSignal, RuntimeProzess, ProzessWarnung } from './services/runtime-agenten-steuerung.js';
 // P22-T117: Modell-/CLI-Wechsel fuer Plattform-Agenten (Schalter plattform_agent_modellwechsel, Std AUS).
-export { PLATTFORM_MODELLWECHSEL_FUNKTION, ABO_RUNTIMES, PLATTFORM_LAUF_HEADER, PLATTFORM_LAUF_ENV, modellSichtbarFuerLauf, plattformModellwechselAktiv, kostenArt, kostenEntscheidung, plattformLaufHash, istIdentitaetsLaufSocket, merkeModellAbsicht, bestaetigteStarts, merkeAusweisModellNachStart, spawnSperreNachStop, ausweisModellFuerAnmeldung, wechslePlattformAgentModell } from './services/plattform-agent-modellwechsel.js';
+export { PLATTFORM_MODELLWECHSEL_FUNKTION, ABO_RUNTIMES, PLATTFORM_LAUF_HEADER, PLATTFORM_LAUF_ENV, modellSichtbarFuerLauf, plattformModellwechselAktiv, kostenArt, kostenEntscheidung, plattformLaufHash, istIdentitaetsLaufSocket, merkeModellAbsicht, bestaetigteStarts, merkeAusweisModellNachStart, spawnSperreNachStop, ausweisModellFuerAnmeldung, wechslePlattformAgentModell, wechslePlattformAgentAbo } from './services/plattform-agent-modellwechsel.js';
 export type { AusweisModell, ModellwechselEingabe } from './services/plattform-agent-modellwechsel.js';
 export { fuehreStartOrtZustellungenAus, letzterStartOrtZustellStand, leseStartOrtZustellWerte } from './services/agent-startort-zustellung.js';
 export type { StartOrtZustellStand, StartOrtZustellAgent } from './services/agent-startort-zustellung.js';

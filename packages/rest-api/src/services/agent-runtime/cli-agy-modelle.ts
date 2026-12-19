@@ -54,6 +54,18 @@ function lese(zugriff: KontingentZugriff, jetzt: number): Promise<void> {
   return laeuft;
 }
 
+/** P35-T45: der Abo-Wechsel wartet auf die Liste, bevor er zur nächsten Stufe geht. */
+export async function leseAgyModelleFuerAbo(zugriff: KontingentZugriff): Promise<AgyModell[]> {
+  const jetzt = Date.now();
+  if (stand && jetzt - stand.zeit < AGY_MODELLE_VERALTET_MS) return stand.modelle;
+  if (laeuft) await laeuft;
+  else if (letzterVersuchMs === null || jetzt - letzterVersuchMs >= AGY_MODELLE_KLICK_PAUSE_MS) {
+    letzterVersuchMs = jetzt;
+    await lese(zugriff, jetzt);
+  }
+  return stand && jetzt - stand.zeit < AGY_MODELLE_VERALTET_MS ? stand.modelle : [];
+}
+
 async function ladeEinstellung(): Promise<{ bedingung: string; aktivMin: number }> {
   const w = await leseRuntimeUeberwachungWerte();
   return { bedingung: w.claude_usage_bedingung[0] ?? 'aktiver_agent', aktivMin: w.claude_usage_aktiv_min };

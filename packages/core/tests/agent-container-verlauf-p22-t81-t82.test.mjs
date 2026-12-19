@@ -4,7 +4,7 @@
  * Bearer agent:identitaet:<id> nur mit eigenem Ausweis.
  * Mit Fake-Container-Daemon (claimt specialist_jobs wie der Daemon im Container). Nur synapse_test:5433, eigenes privates
  * Schema, keine Modelle/Netz/Docker.
- *   node packages/core/tests/agent-container-verlauf-p22-t81-t82.test.mjs
+ *   Nach Core- und REST-API-Build: node packages/core/tests/agent-container-verlauf-p22-t81-t82.test.mjs
  */
 import assert from 'node:assert/strict';
 import {randomUUID,createHash} from 'node:crypto';
@@ -187,11 +187,12 @@ try{
   check(!JSON.stringify(gesehen?.args??{}).includes('sai_'),'kein Ausweis in den Job-Args');
   const i=await pool.query('SELECT agent_id,rolle,status FROM agent_identitaeten WHERE id=$1',[r.identity_id]);
   check(i.rows[0]?.agent_id==='spez-c'&&i.rows[0]?.status==='aktiv'&&i.rows[0]?.rolle==='spezialist','Identitaet spez-c als Spezialist angelegt',i.rows);
-  // P35-T40: echter Kennungs-Onboardingweg plus Claim durch den Container-Testdaemon.
-  const T=await load('packages/core/dist/services/agent-token-tools.js');
+  // P35-T40: REST-MCP-Tool-Handler und dessen Kennungsgrenze bis zum Claim des Container-Testdaemons.
+  const {handleToolCall}=await load('packages/rest-api/dist/routes/mcp.js');
   const R=await load('packages/core/dist/services/specialist-respawn.js');
   const {token}=await C.ausweisFuerStart(P,r.identity_id,USER);
-  const anmelden=()=>T.mitAgentToolAufruf('chat',{action:'anmelden',token},'p35-t40',async k=>k.antwort);
+  const werkzeug=(name,args)=>handleToolCall(name,{...args,agent_kennung:token});
+  const anmelden=()=>werkzeug('chat',{action:'anmelden'});
   const erster=await anmelden();
   if (!erster?.success || erster.principal?.rolle!=='spezialist') throw new Error('T40: Spezialist konnte sich nicht anmelden');
   const korridor=await R.pruefeRespawnKorridor({model:'sonnet',tokens:1});
@@ -199,20 +200,27 @@ try{
   await pool.query('UPDATE agent_identitaet_wrapper_status SET tokens_input=$2,tokens_output=0 WHERE identity_id=$1',[r.identity_id,korridor.schwellen.handoffTokens-1]);
   await C.setzeProfilProduktSchalter({ebene:'projekt',project:P,funktion:'agent_start_ort',aktiv:false,grund:'P35-T40: Container-Ziel aus Spawn belegen'},{system:'user'});
   try {
-   const handoff=()=>T.mitAgentToolAufruf('thought',{action:'add',token,project:P,content:'T40 vor dem Neustart',tags:['auto-handoff','session-uebergabe'],trigger_respawn:true},'p35-t40',async k=>{
-    const stand=await C.addThought(P,k.principal.agent_id,'T40 vor dem Neustart',['auto-handoff','session-uebergabe']);
-    return {stand,respawn:await R.maybeTriggerRespawn(P,k.principal.agent_id,{ueberDaemon:true})};
+   const handoff=()=>werkzeug('thought',{
+    action:'add',content:'T40 vor dem Neustart',tags:['auto-handoff','session-uebergabe'],trigger_respawn:true,
    });
+   const abmelden=()=>werkzeug('chat',{action:'unregister',id:erster.principal.agent_id});
    const zuFrueh=await handoff();
-   assert.equal(zuFrueh.respawn.triggered,false);
+   assert.equal(zuFrueh.success,true);
+   assert.equal(zuFrueh.respawn?.triggered,false);
    const rotationen=()=>pool.query("SELECT id FROM specialist_jobs WHERE project=$1 AND action='rotate' ORDER BY created_at",[P]);
-   assert.equal((await rotationen()).rowCount,0);
+   assert.equal((await abmelden()).success,true);
+   assert.equal((await rotationen()).rowCount,0,'Unterhalb des Korridors erzeugt auch chat(unregister) keinen Auftrag');
+   assert.equal((await anmelden()).principal.identity_id,r.identity_id);
    await pool.query('UPDATE agent_identitaet_wrapper_status SET tokens_input=$2 WHERE identity_id=$1',[r.identity_id,korridor.schwellen.handoffTokens]);
    const start=Date.now();
    const uebergabe=await handoff();
-   assert.equal(uebergabe.stand.source_identity_id,r.identity_id);
-   assert.equal(uebergabe.respawn.triggered,true,uebergabe.respawn.message);
-   const {rows:[rotate]}=await rotationen();
+   assert.equal(uebergabe.success,true);
+   assert.equal(uebergabe.respawn?.triggered,true,uebergabe.respawn?.message);
+   const gespeichert=await pool.query('SELECT source_identity_id FROM thoughts WHERE id=$1 AND project=$2',[uebergabe.id,P]);
+   assert.equal(gespeichert.rows[0]?.source_identity_id,r.identity_id);
+   assert.equal((await abmelden()).success,true);
+   const {rows:[rotate],rowCount}=await rotationen();
+   assert.equal(rowCount,1,'Abmelden nach bestätigtem Handoff erzeugt keinen zweiten Rotate-Auftrag');
    assert.ok(rotate);
    const job=await C.waitForSpecialistJob(rotate.id,10_000);
    assert.equal(job.status,'done');
@@ -222,7 +230,7 @@ try{
    const zweiter=await anmelden();
    assert.equal(zweiter.principal.identity_id,erster.principal.identity_id);
    assert.notEqual(zweiter.principal.lauf_id,erster.principal.lauf_id);
-   assert.equal(zweiter.agentOnboarding?.handoff?.id,uebergabe.stand.id);
+   assert.equal(zweiter.agentOnboarding?.handoff?.id,uebergabe.id);
    check(Date.now()-start<60_000,'P35-T40: gleicher Spezialist, neuer Lauf und Handoff innerhalb einer Minute in der Fixture');
   } finally {
    await C.setzeProfilProduktSchalter({ebene:'projekt',project:P,funktion:'agent_start_ort',aktiv:true,grund:'Fake-Daemon-Ziel'},{system:'user'});

@@ -11,7 +11,7 @@ import {
   type ApiAnbieterAdapter, type ApiAnbieterAnfrage, type ApiAnbieterAntwort, type ApiWerkzeugAusfuehrer, type ApiWerkzeugDef,
   type ApiTextBlock, type ApiBildBlock,
 } from '@synapse/core';
-import { rufeApiTransport, TransportFehler, type TransportKontext } from './api-agent-transport.js';
+import { rufeApiTransport, rufeKostenlosenAboTransport, TransportFehler, type TransportKontext } from './api-agent-transport.js';
 import { apiLaufWerkzeugListe, apiLaufWerkzeugAufruf, apiLaufZugang } from '../routes/mcp.js';
 import { kompaktAktiv, kompakteListe, infoAntwort, WERKZEUG_INFO_NAME, kuerzeAlteErgebnisse } from './api-werkzeug-kompakt.js';
 
@@ -30,7 +30,8 @@ export class AnbieterDirekt implements ApiAnbieterAdapter {
 
   async rufe(a: ApiAnbieterAnfrage): Promise<ApiAnbieterAntwort> {
     try {
-      const e = await (this.o.transport ?? rufeApiTransport)({
+      const transport = this.o.transport ?? (this.o.anbieter === 'free-pool' ? rufeKostenlosenAboTransport : rufeApiTransport);
+      const e = await transport({
         kontext: this.o.kontext, modell: this.o.modell, system: a.system, max_tokens: a.max_tokens,
         verlauf: kuerzeAlteErgebnisse(a.verlauf), werkzeuge: a.werkzeuge, signal: a.signal,
       });

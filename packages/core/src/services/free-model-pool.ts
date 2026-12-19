@@ -117,6 +117,8 @@ export interface PoolModel {
   /** USD je 1 Mio. Token; null wenn der Anbieter keine Preise liefert. */
   priceInPerMTok: number | null;
   priceOutPerMTok: number | null;
+  /** Vollständige Anbieterpreiszeile meldet ausdrücklich null Kosten für sämtliche Posten. */
+  preisbelegNull?: 'anbieter';
   contextLength: number | null;
   maxOutputTokens: number | null;
   /** Erkannte Faehigkeiten: tools | vision | reasoning | structured | audio. */
@@ -495,6 +497,10 @@ export function einordnen(
   return 'paid';
 }
 
+function ausdruecklichNullpreis(wert: unknown): boolean {
+  return wert === 0 || (typeof wert === 'string' && /^0+(?:\.0+)?(?:e[+-]?\d+)?$/i.test(wert.trim()));
+}
+
 function normalisiere(
   provider: ProviderEntry,
   roh: RohModell,
@@ -578,6 +584,9 @@ function normalisiere(
     costClass: kostenklasse,
     priceInPerMTok: preisEinFinal,
     priceOutPerMTok: preisAusFinal,
+    ...(preise && ausdruecklichNullpreis(preise.prompt ?? preise.input)
+      && ausdruecklichNullpreis(preise.completion ?? preise.output)
+      && Object.values(preise).every(ausdruecklichNullpreis) ? { preisbelegNull: 'anbieter' as const } : {}),
     contextLength: kontextFinal,
     maxOutputTokens: maxAusFinal,
     capabilities: [...zusammen].sort(),

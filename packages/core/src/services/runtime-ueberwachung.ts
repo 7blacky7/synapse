@@ -847,9 +847,11 @@ export interface FreeAusfuehrer {
   verfuegbar(): Promise<{ ja: boolean; grund?: string }>;
   uebernehme(e: { identity_id: string; project: string; agent_name: string | null; ist_main: boolean; spawn_args: Record<string, unknown> | null }): Promise<{ job_id?: string | null }>;
   beende(e: { identity_id: string; project: string }): Promise<void>;
+  abo?: (e: { identity_id: string; project: string; modell: string; reset_ms: number }) => Promise<void>;
 }
 let freeAusfuehrer: FreeAusfuehrer | null = null;
 export function registriereFreeAusfuehrer(a: FreeAusfuehrer | null): void { freeAusfuehrer = a; }
+export function leseFreeAboAusfuehrer(): FreeAusfuehrer['abo'] { return freeAusfuehrer?.abo; }
 
 interface ContainerAgent {
   identity_id: string; project: string; agent_name: string | null; model: string | null; wrapper_pid: number | null;
@@ -1289,6 +1291,7 @@ export const RUNTIME_UEBERWACHUNG_MODI = ['status', 'setzen', 'entfernen', 'takt
 export const RUNTIME_UEBERWACHUNG_ADMIN_PARAMETER: Record<string, Record<string, unknown>> = {
   ueberwachung_modus: { type: 'string', enum: [...RUNTIME_UEBERWACHUNG_MODI], description: 'runtime_ueberwachung: status (Standard) | setzen | entfernen | takt_trocken (nur bewerten) | takt_jetzt | cli_update_jetzt' },
   ueberwachung_werte: { type: 'object', additionalProperties: true, description: 'runtime_ueberwachung setzen: Einstellwerte {name: wert}' },
+  abo_cli_reihenfolge: { type: 'array', uniqueItems: true, items: { type: 'string', enum: ['claude', 'codex', 'agy'] }, description: 'abo_api_setzen: Reihenfolge der CLI-Abos im selben Container' },
   abo_api_modell: { type: ['string','null'], description: 'runtime_ueberwachung abo_api_setzen: bestätigter API-Fallback-Alias des Projekts, null entfernt ihn' },
   ueberwachung_namen: { type: 'array', items: { type: 'string', enum: [...RUNTIME_UEBERWACHUNG_EINSTELLUNG_NAMEN] }, description: 'runtime_ueberwachung entfernen: Einstellwerte auf den Code-Standard zuruecksetzen' },
 };
@@ -1345,14 +1348,18 @@ export async function fuehreRuntimeUeberwachungAdminAus(action: string, args: Re
       case 'abo_api_setzen': {
         if (!project) return fehler('project_fehlt');
         await pruefeProfilVerwalter(wer, project);
-        const { leseAboApiFallback, setzeAboApiFallback } = await import('./agent-abo-limit.js');
-        const abo_api = modus === 'abo_api_setzen'
+        const { leseAboApiFallback, setzeAboApiFallback, leseAboKette, setzeAboKetteReihenfolge } = await import('./agent-abo-limit.js');
+        const abo_api = modus === 'abo_api_setzen' && (args.abo_api_modell !== undefined || args.abo_cli_reihenfolge === undefined)
           ? await setzeAboApiFallback(project, args.abo_api_modell, args.grund, wer)
           : await leseAboApiFallback(project);
+        const abo_kette = modus === 'abo_api_setzen' && args.abo_cli_reihenfolge !== undefined
+          ? await setzeAboKetteReihenfolge(project, args.abo_cli_reihenfolge, args.grund, wer) : await leseAboKette(project);
         const stand = await getPool().query(
-          "SELECT agent_id, startrezept->'abo_limit' AS abo_limit FROM agent_identitaeten WHERE project=$1 AND status='aktiv' AND startrezept ? 'abo_limit' ORDER BY agent_id",
+          `SELECT agent_id, startrezept->'abo_limit' AS abo_limit, startrezept->'abo_kette'->'ursprung' AS abo_ursprung,
+            startrezept->'abo_kette_debug' AS abo_kette FROM agent_identitaeten WHERE project=$1 AND status='aktiv'
+            AND (startrezept ? 'abo_limit' OR startrezept ? 'abo_kette' OR startrezept ? 'abo_kette_debug') ORDER BY agent_id`,
           [project]);
-        return { success: true, action, modus, project, abo_api, agenten: stand.rows };
+        return { success: true, action, modus, project, abo_api, abo_kette, agenten: stand.rows };
       }
       case 'status':
         await pruefeProfilVerwalter(wer, project);

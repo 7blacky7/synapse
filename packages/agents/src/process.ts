@@ -50,8 +50,8 @@ interface AgentStatus {
   sessionId: string
 }
 
-/** Antigravity meldet init erst nach der bestätigten ACP-Modellwahl. */
-function warteAufAgyEffort(proc: ChildProcess, stdout: Interface): Promise<void> {
+/** Antigravity meldet init erst nach erfolgreicher ACP-Sitzung und Modellwahl. */
+function warteAufAgyStart(proc: ChildProcess, stdout: Interface, effort?: string): Promise<void> {
   return new Promise((resolve, reject) => {
     let stderr = '';
     const lese = (data: Buffer) => { stderr = (stderr + data.toString()).slice(-1024) }
@@ -69,10 +69,10 @@ function warteAufAgyEffort(proc: ChildProcess, stdout: Interface): Promise<void>
     }
     const geschlossen = () => {
       const grund = /Fataler Fehler:\s+(agy_[a-z_]+)\b/.exec(stderr)?.[1]
-      fehler(grund ?? 'agy_effort_nicht_bestaetigt')
+      fehler(grund ?? (effort ? 'agy_effort_nicht_bestaetigt' : 'agy_acp_start_fehlgeschlagen'))
     }
-    const spawnFehler = () => fehler('agy_effort_nicht_bestaetigt')
-    const timer = setTimeout(() => fehler('agy_effort_zeitlimit'), 22_000)
+    const spawnFehler = () => fehler(effort ? 'agy_effort_nicht_bestaetigt' : 'agy_acp_start_fehlgeschlagen')
+    const timer = setTimeout(() => fehler(effort ? 'agy_effort_zeitlimit' : 'agy_acp_start_zeitlimit'), 22_000)
     function aufraeumen() {
       clearTimeout(timer)
       stdout.off('line', empfangen)
@@ -239,8 +239,8 @@ class ProcessManager extends EventEmitter {
     }
 
     const stdout = createInterface({ input: proc.stdout! })
-    if (modelEntry?.provider === 'antigravity' && opts?.effort && process.env.SYNAPSE_CLI_RECHTE === 'container') {
-      try { await warteAufAgyEffort(proc, stdout) }
+    if (modelEntry?.provider === 'antigravity' && process.env.SYNAPSE_CLI_RECHTE === 'container') {
+      try { await warteAufAgyStart(proc, stdout, opts?.effort) }
       catch (err) {
         stdout.close()
         if (proc.exitCode === null && proc.signalCode === null) proc.kill('SIGKILL')

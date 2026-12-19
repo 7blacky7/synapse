@@ -17,10 +17,15 @@ export function accountPrincipal(request: FastifyRequest): AuthTokenRow | undefi
   return zugangJeAnfrage.get(request);
 }
 
-export function istInteraktiverInstanzAdmin(row: AuthTokenRow): boolean {
-  return row.account_rolle === 'instanz_admin' && row.kind === 'session' &&
-    row.scope === null && row.client_id === null;
+export function istInteraktiveSitzung(row: AuthTokenRow): boolean {
+  return row.kind === 'session' && row.scope === null && row.client_id === null;
 }
+
+export function istInteraktiverInstanzAdmin(row: AuthTokenRow): boolean {
+  return row.account_rolle === 'instanz_admin' && istInteraktiveSitzung(row);
+}
+
+export const RUNTIME_INSTANZEN_PFAD = '/api/anbindungen/container-instanzen';
 
 export function kontoDarfKlasse(row: AuthTokenRow, klasse: Berechtigungsklasse | undefined): boolean {
   if (!accountZugang(row) || !klasse) return false;
@@ -50,6 +55,10 @@ export function istAccountBootstrap(request: FastifyRequest, pathname: string): 
 // an die Werkzeuge und Routen, bevor P31 weitere Funktionen für Konten öffnet.
 const HTTP_KLASSEN = new Map<string, Berechtigungsklasse>([
   ['GET /api/auth/sessions', 'account'],
+  [`GET ${RUNTIME_INSTANZEN_PFAD}`, 'account'],
+  [`GET ${RUNTIME_INSTANZEN_PFAD}/:id/freigaben`, 'account'],
+  [`PUT ${RUNTIME_INSTANZEN_PFAD}/:id/freigaben/:konto`, 'account'],
+  [`DELETE ${RUNTIME_INSTANZEN_PFAD}/:id/freigaben/:konto`, 'account'],
   ['GET /api/auth/lan-adressen', 'account'],
   ['DELETE /api/auth/sessions/:id', 'account'],
   ['GET /api/embedding-nodes/reference', 'gemeinsam'],

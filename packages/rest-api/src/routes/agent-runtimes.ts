@@ -3,7 +3,9 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import {leseCacheWaechterStand,CacheWaechterFehler} from '@synapse/core';
 import { validateToken, type TokenKind } from '../services/auth.js';
 import { accountsErzwungen } from '@synapse/core';
-import { istInteraktiverInstanzAdmin } from '../services/account-autorisation.js';
+import {
+  istInteraktiverInstanzAdmin, istInteraktiveSitzung, speichereAccountPrincipal, RUNTIME_INSTANZEN_PFAD,
+} from '../services/account-autorisation.js';
 import { getAgentRuntimeManager, shutdownAgentRuntimeManager } from '../services/agent-runtime/manager.js';
 import { setzeRuntimeOrt } from '../services/agent-runtime/knoten-zugriff.js';
 import type { MainAgentSession, RuntimeName, RuntimeStreamEvent } from '../services/agent-runtime/types.js';
@@ -217,6 +219,19 @@ async function guardInteractiveRuntimeRequest(request: FastifyRequest, reply: Fa
   const principal = token ? await validateToken(token) : null;
   if (!principal) {
     await reply.code(401).send({ success: false, error: { code: 'unauthorized', message: 'Interaktive Benutzer-Session erforderlich' } });
+    return;
+  }
+  // Die an ein Konto gebundenen Freigaben sind für alle interaktiven Konten zugänglich.
+  const route = request.routeOptions.url;
+  if (route === RUNTIME_INSTANZEN_PFAD || route?.startsWith(RUNTIME_INSTANZEN_PFAD + '/')) {
+    if (!istInteraktiveSitzung(principal) || request.headers['x-synapse-agent-token'] !== undefined ||
+        (accountsErzwungen() && !principal.account_id)) {
+      await reply.code(403).send({ success: false, error: {
+        code: 'recht_fehlt', message: 'Interaktive Konto-Sitzung erforderlich',
+      } });
+      return;
+    }
+    speichereAccountPrincipal(request, principal);
     return;
   }
   // P22-T202: nur diese neuen Verwaltungsrouten erlauben zusaetzlich den geprueften Agenten-Ausweis.

@@ -22,6 +22,8 @@ test('P31-T1: Account-Prüfungen an HTTP, MCP, OAuth und Sitzungsverwaltung', { 
   const { issueAccessToken, issueAuthCode, issueSessionToken, validateToken } = await import('../dist/services/auth.js');
   const { registerAuthHook } = await import('../dist/middleware/auth-hook.js');
   const { authRoutes } = await import('../dist/routes/auth.js');
+  const { agentRuntimeRoutes } = await import('../dist/routes/agent-runtimes.js');
+  const { RUNTIME_INSTANZ_SCHEMA_SQL } = await import('../../core/dist/db/runtime-instanz-schema.js');
   const { oauthRoutes } = await import('../dist/routes/oauth.js');
   const { mcpRoutes } = await import('../dist/routes/mcp.js');
   const { rufeJev } = await import('../../core/dist/services/jev-client.js');
@@ -60,6 +62,7 @@ test('P31-T1: Account-Prüfungen an HTTP, MCP, OAuth und Sitzungsverwaltung', { 
   registerAuthHook(app);
   await authRoutes(app);
   await oauthRoutes(app);
+  await agentRuntimeRoutes(app);
   registerAuthHook(mcpApp);
   await mcpRoutes(mcpApp);
   app.get('/api/unbekannt', async () => ({ success: true }));
@@ -94,6 +97,41 @@ test('P31-T1: Account-Prüfungen an HTTP, MCP, OAuth und Sitzungsverwaltung', { 
     const ohneKonto = 'fixture-unzugeordnet';
     await pool.query("INSERT INTO auth_tokens (token_hash,kind) VALUES ($1,'session')", [hash(ohneKonto)]);
     assert.equal(await validateToken(ohneKonto), null);
+  });
+
+  await t.test('P35-T46: Kontonutzer können Container freigeben; Sicht und Widerruf sind kontogebunden', async () => {
+    const pfad = '/api/anbindungen/container-instanzen';
+    assert.equal((await app.inject({ url: pfad, headers: bearer(b) })).statusCode, 409);
+    assert.equal((await app.inject({ url: pfad })).statusCode, 401);
+    assert.equal((await app.inject({ url: pfad, headers: bearer(oauthB) })).statusCode, 403);
+    const ausweis = { ...bearer(b), 'x-synapse-agent-token': 'fixture-kennung-b' };
+    assert.equal((await app.inject({ url: pfad, headers: ausweis })).statusCode, 403);
+    await pool.query(`CREATE TABLE agent_profil_schalter (
+      ebene text, project text, funktion text, aktiv boolean, gesetzt_von text, grund text, gesetzt_am timestamptz DEFAULT now()
+    );
+    INSERT INTO agent_profil_schalter (ebene, funktion, aktiv) VALUES ('global', 'runtime_container_instanzen', true);
+    CREATE TABLE embedding_knoten (node_id text, service_token_hash text, gesperrt_vom_user boolean, capabilities jsonb);
+    CREATE TABLE compute_node_policy (node_id text, ausfuehrungsfreigabe boolean, modus text, usersperre jsonb, faehigkeit_schalter jsonb);`);
+    await pool.query(RUNTIME_INSTANZ_SCHEMA_SQL);
+    const i = await core.registriereRuntimeInstanz(core.normalisiereInstanz('synapse-runtime-fixture'), zweitkonto, {
+      zustand: 'bereit', clis: { codex: 'bereit' },
+    });
+    const sicht = token => app.inject({ url: pfad, headers: bearer(token) });
+    assert.deepEqual((await sicht(a)).json().instanzen, []);
+    assert.deepEqual((await sicht(b)).json().instanzen.map(x => x.id), [i.id]);
+    const freigaben = pfad + '/' + i.id + '/freigaben';
+    const mut = (method, token, ziel, payload) => app.inject({
+      method, url: freigaben + '/' + ziel, headers: bearer(token), payload,
+    });
+    assert.equal((await mut('PUT', a, zweitkonto, {rechte:['einsehen']})).statusCode, 404);
+    assert.equal((await mut('PUT', b, core.BESTANDS_ACCOUNT_ID, {rechte:['einsehen']})).statusCode, 200);
+    assert.deepEqual((await sicht(a)).json().instanzen.map(x => x.id), [i.id]);
+    assert.equal((await app.inject({ url: freigaben, headers: bearer(a) })).statusCode, 404);
+    assert.deepEqual((await app.inject({ url: freigaben, headers: bearer(b) })).json().freigaben.map(f => f.freigegeben_an),
+      [core.BESTANDS_ACCOUNT_ID]);
+    assert.equal((await mut('DELETE', a, core.BESTANDS_ACCOUNT_ID)).json().widerrufen, false);
+    assert.equal((await mut('DELETE', b, core.BESTANDS_ACCOUNT_ID)).json().widerrufen, true);
+    assert.deepEqual((await sicht(a)).json().instanzen, []);
   });
 
   await t.test('Auch der Instanz-Admin listet und widerruft hier nur eigene Sitzungen', async () => {

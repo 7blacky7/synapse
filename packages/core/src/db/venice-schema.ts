@@ -1,12 +1,12 @@
 /** P29-T10: Spiegel schema-sql/190_venice.sql. Additiv und idempotent; nach api-agent-lauf-schema (164) ausfuehren. */
 export const VENICE_SCHEMA_SQL = `
 -- P29-T10 / 190. Venice.ai als vierter API-Anbieter (venice-api, OpenAI-Format). Additiv und idempotent.
--- Anbieter-CHECK der Laeufe um venice-api erweitern (nur ersetzen, solange er venice-api nicht kennt).
+-- Anbieter-CHECK der Laeufe: Venice (P29-T10) und kostenbelegter Free-Pool (P35-T45).
 DO $$ BEGIN
   IF EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'api_agent_laeufe'::regclass AND conname = 'api_agent_laeufe_anbieter_check'
-               AND pg_get_constraintdef(oid) NOT LIKE '%venice-api%') THEN
+               AND pg_get_constraintdef(oid) NOT LIKE '%free-pool%') THEN
     ALTER TABLE api_agent_laeufe DROP CONSTRAINT api_agent_laeufe_anbieter_check;
-    ALTER TABLE api_agent_laeufe ADD CONSTRAINT api_agent_laeufe_anbieter_check CHECK (anbieter IN ('anthropic-api','openrouter-api','deepseek-api','venice-api'));
+    ALTER TABLE api_agent_laeufe ADD CONSTRAINT api_agent_laeufe_anbieter_check CHECK (anbieter IN ('anthropic-api','openrouter-api','deepseek-api','venice-api','free-pool'));
   END IF;
 END $$;
 -- Startmodelle OHNE Preis: erst der Abgleich (core aktualisiereVenicePreise, GET /models, model_spec.pricing) traegt Preis und Kontext ein;

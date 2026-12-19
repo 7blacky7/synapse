@@ -19,11 +19,12 @@ import { Duplex } from 'node:stream';
 import {
   getPool, createWorkJobService, speichereNutzlast, verknuepfeNutzlast, leseNutzlast, nutzlastPasst, raeumeNutzlastAuf,
   knotenAuftragSchalter, registriereInternQuelle, computeResourceBinding, leseRuntimeUeberwachungWerte,
+  RUNTIME_KNOTEN_CAPABILITY, RUNTIME_KNOTEN_POLICY_SQL,
   type WorkJobHooks, type WorkJob, type WorkJobGrant,
 } from '@synapse/core';
 
 export const RUNTIME_KIND = 'runtime_auftrag';
-export const RUNTIME_CAPABILITY = 'agent_runtime';
+export const RUNTIME_CAPABILITY = RUNTIME_KNOTEN_CAPABILITY;
 const RUNTIME_PROJEKT = 'runtime-knoten';
 export const RUNTIME_SCOPE_PRAEFIX = 'knoten:';
 
@@ -81,9 +82,7 @@ function faehigkeit(caps: unknown): { parameters?: Record<string, unknown> } | n
 }
 
 const policyAktiv = (): boolean => process.env.SYNAPSE_COMPUTE_POLICY_ENABLED === '1';
-const POLICY_SQL = `COALESCE(p.ausfuehrungsfreigabe,false) AND COALESCE((p.usersperre->>'${RUNTIME_CAPABILITY}')::boolean,false)=false
-  AND COALESCE((p.faehigkeit_schalter->>'${RUNTIME_CAPABILITY}')::boolean,true)
-  AND (COALESCE(p.modus,'automatik')<>'manuell' OR COALESCE((p.faehigkeit_schalter->>'${RUNTIME_CAPABILITY}')::boolean,false))`;
+const POLICY_SQL = RUNTIME_KNOTEN_POLICY_SQL;
 
 /** Domain wie in der Claim-Route (routes/work-jobs.ts): Betreiberbindung, sonst 'pruefknoten:<id>'. Muss gleich sein, sonst kein Claim. */
 function knotenDomain(nodeId: string): string {

@@ -28,6 +28,12 @@ function attrappe(id, fall = 'ok') {
       if (m.method === 'initialize') {
         antworte({ id: m.id, result: { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: fall !== 'kein-http' } } } });
       } else if (m.method === 'session/new') {
+        if (fall === 'auth') return antworte({ id: m.id, error: {
+          code: -32000, message: 'Authentication required', data: 'interne Diagnose'
+        } });
+        if (fall === 'anderer-startfehler') return antworte({ id: m.id, error: {
+          code: -32000, message: 'Worker unavailable'
+        } });
         antworte({ id: m.id, result: { sessionId: id } });
       } else if (m.method === 'session/prompt') {
         if (fall === 'ende') return prozess.emit('close', 1);
@@ -82,6 +88,15 @@ for (const [fall, erwartet] of Object.entries({
     assert.equal(a.prozess.beendet, true, ort + ' Sitzungsende A ' + fall);
   });
 }
+
+test('P35-T28 (#48345): nur bestätigtes ACP meldet fehlende Anmeldung', async () => {
+  const auth = attrappe('auth', 'auth');
+  await assert.rejects(auth.bereit, { message: 'agy_anmeldung_fehlt' });
+  assert.equal(auth.prozess.beendet, true);
+  const anderer = attrappe('anderer', 'anderer-startfehler');
+  await assert.rejects(anderer.bereit, { message: 'agy_acp_antwortfehler' });
+  assert.equal(anderer.prozess.beendet, true);
+});
 
 test('P29-T3 container-acp.ts agyUmgebung · keine Provider- oder Wrapper-Zugänge im Kind', () => {
   const env = agyUmgebung({ HOME: '/probe', PATH: '/bin', GOOGLE_API_KEY: 'test', GEMINI_API_KEY: 'test',

@@ -111,9 +111,9 @@ test('Geheimnis: nur einmal abrufbar', () => {
   assert.equal(holeRuntimeGeheimnis('job-unbekannt'), null);
 });
 
-test('Katalog/Einstellwerte: runtime_knoten nur ausdruecklich, Knoten-Grenzen 1536 MB / 4 Kerne', () => {
+test('P35-T33 (#48378): runtime_knoten nur ausdrücklich, Knoten-Standard ohne RAM-Limit und mit 4 Kernen', () => {
   assert.ok(core.NUR_AUSDRUECKLICH.includes('runtime_knoten'));
-  assert.equal(core.RUNTIME_UEBERWACHUNG_EINSTELLUNGEN.knoten_container_memory_mb.standard, 1536);
+  assert.equal(core.RUNTIME_UEBERWACHUNG_EINSTELLUNGEN.knoten_container_memory_mb.standard, 0);
   assert.equal(core.RUNTIME_UEBERWACHUNG_EINSTELLUNGEN.knoten_container_cpu_kerne.standard, 4);
 });
 
