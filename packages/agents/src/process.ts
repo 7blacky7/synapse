@@ -48,6 +48,43 @@ interface AgentStatus {
   sessionId: string
 }
 
+/** Antigravity meldet init erst nach der bestätigten ACP-Modellwahl. */
+function warteAufAgyEffort(proc: ChildProcess, stdout: Interface): Promise<void> {
+  return new Promise((resolve, reject) => {
+    let stderr = '';
+    const lese = (data: Buffer) => { stderr = (stderr + data.toString()).slice(-1024) }
+    const empfangen = (zeile: string) => {
+      try {
+        const event = JSON.parse(zeile) as { type?: string; subtype?: string }
+        if (event.type !== 'system' || event.subtype !== 'init') return
+        aufraeumen()
+        resolve()
+      } catch { /* Andere Ausgabe bestätigt den Start nicht. */ }
+    }
+    const fehler = (grund: string) => {
+      aufraeumen()
+      reject(new Error(grund))
+    }
+    const geschlossen = () => {
+      const grund = /Fataler Fehler:\s+(agy_[a-z_]+)\b/.exec(stderr)?.[1]
+      fehler(grund ?? 'agy_effort_nicht_bestaetigt')
+    }
+    const spawnFehler = () => fehler('agy_effort_nicht_bestaetigt')
+    const timer = setTimeout(() => fehler('agy_effort_zeitlimit'), 22_000)
+    function aufraeumen() {
+      clearTimeout(timer)
+      stdout.off('line', empfangen)
+      proc.stderr?.off('data', lese)
+      proc.off('close', geschlossen)
+      proc.off('error', spawnFehler)
+    }
+    stdout.on('line', empfangen)
+    proc.stderr?.on('data', lese)
+    proc.once('close', geschlossen)
+    proc.once('error', spawnFehler)
+  })
+}
+
 class ProcessManager extends EventEmitter {
   private processes = new Map<string, AgentProcess>()
 
@@ -200,6 +237,14 @@ class ProcessManager extends EventEmitter {
     }
 
     const stdout = createInterface({ input: proc.stdout! })
+    if (modelEntry?.provider === 'antigravity' && opts?.effort && process.env.SYNAPSE_CLI_RECHTE === 'container') {
+      try { await warteAufAgyEffort(proc, stdout) }
+      catch (err) {
+        stdout.close()
+        if (proc.exitCode === null && proc.signalCode === null) proc.kill('SIGKILL')
+        throw err
+      }
+    }
 
     const agent: AgentProcess = {
       agentName,

@@ -10,7 +10,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 
-import { stoppeLokalenWrapper, removeInboxForAgent, removeWrapperStatus, upsertWrapperStatus, setzeHeartbeatBeimSpawn, EFFORT_STUFEN, beginneSitzung, registriereWrapperSkript, leseVeralteteInbox } from '@synapse/core';
+import { stoppeLokalenWrapper, removeInboxForAgent, removeWrapperStatus, upsertWrapperStatus, setzeHeartbeatBeimSpawn, EFFORT_STUFEN, beginneSitzung, registriereWrapperSkript, leseVeralteteInbox, pruefeEffort } from '@synapse/core';
 import type { WrapperStopOptionen } from '@synapse/core';
 
 // P9-T27 Welle 2: PG-Schritte ueber austauschbaren Datenweg (Vorgabe PG; Daemon-API-Weg setzt 'api').
@@ -98,10 +98,11 @@ function jsonResult(data: Record<string, unknown>) {
 export async function spawnSpecialistTool(
   name: string, model: SpecialistConfig['model'] | string, expertise: string, task: string,
   project: string, projectPath: string, cwd?: string, channel?: string, allowedTools?: string[],
-  keepAlive?: boolean, effort?: string,
+  keepAlive?: boolean, effort?: string, optionen?: { agyGesperrteModelle?: readonly string[] },
 ) {
   const { mitAgentLaufUmgebung } = await import('@synapse/agents');
-  const startEnv = { ...spezialistenDatenweg().wrapperUmgebung(), ...await holeAgentStartUmgebung(name, project) };
+  const startEnv = { ...spezialistenDatenweg().wrapperUmgebung(), ...await holeAgentStartUmgebung(name, project),
+    SYNAPSE_AGY_EFFORT_GESPERRTE_MODELLE: JSON.stringify(optionen?.agyGesperrteModelle ?? null) };
   return mitAgentLaufUmgebung(name, project, startEnv, () => spawnSpecialistMitUmgebung(
     name, model, expertise, task, project, projectPath, cwd, channel, allowedTools, keepAlive, effort, startEnv));
 }
@@ -136,9 +137,10 @@ async function spawnSpecialistMitUmgebung(
 
   // 1b. Effort pruefen, bevor irgendetwas angelegt wird. Wirksame Stufe: angefragt
   //     oder default_effort des Modells; undefined = kein Flag (haiku, Gemini).
+  const agyContainer = modelEntry.provider === 'antigravity' && process.env.SYNAPSE_CLI_RECHTE === 'container';
   let effortWirksam: string | undefined;
   try {
-    effortWirksam = effortFuerCli(modelEntry, effort, typeof model === 'string' ? model : undefined);
+    effortWirksam = agyContainer ? pruefeEffort(effort) : effortFuerCli(modelEntry, effort, model);
   } catch (err) {
     return jsonResult({ success: false, message: err instanceof Error ? err.message : String(err) });
   }
@@ -406,9 +408,19 @@ async function spawnSpecialistMitUmgebung(
   //      Startfehler (Rechte als root, Projektordner, Login) beendet ihn; dann den Grund melden statt eines scheinbar
   //      gestarteten Agenten (sonst nur "main_turn_fehlgeschlagen" ohne Ursache beim naechsten Turn).
   if (identityId && wrapperPid) {
-    const grund = await pruefeWrapperStart(projectPath, name, wrapperPid);
+    const agyEffort = agyContainer && effortWirksam;
+    const grund = agyEffort
+      ? await pruefeWrapperStart(projectPath, name, wrapperPid, 30_000, socketPath)
+      : await pruefeWrapperStart(projectPath, name, wrapperPid);
     if (grund) {
       await heartbeatController.disconnectFromWrapper(name).catch(() => undefined);
+      if (agyEffort) {
+        if (wrapper.exitCode === null && wrapper.signalCode === null) wrapper.kill('SIGTERM');
+        const code = /\b(agy_effort_[a-z_]+)\b/.exec(grund)?.[1] ?? 'agy_effort_nicht_bestaetigt';
+        const hinweis = code === 'agy_effort_modell_gesperrt' ? 'Die passende Antigravity-Variante ist in Anbindungen gesperrt.'
+          : `Antigravity hat Effort "${effortWirksam}" nicht bestätigt. Modellvarianten mit agy models prüfen und ggf. als agy/<id> auswählen.`;
+        return jsonResult({ success: false, error: code, message: hinweis });
+      }
       return jsonResult({ success: false, message: `Spawn von "${name}" fehlgeschlagen: ${grund}` });
     }
   }
@@ -528,15 +540,16 @@ async function beendeAltenIdentitaetsWrapper(projectPath: string, name: string):
  * P22-T66: Lebt der Wrapper einige Sekunden nach dem Spawn noch? Stirbt er (Startfehler der CLI, Projektordner fehlt),
  * kommt der Grund aus start-fehler.txt im Laufordner (agents start-fehler.ts). null = laeuft.
  */
-async function pruefeWrapperStart(projectPath: string, name: string, pid: number, fristMs = 8000): Promise<string | null> {
+async function pruefeWrapperStart(projectPath: string, name: string, pid: number, fristMs = 8000, warteAufSocket?: string): Promise<string | null> {
   const ende = Date.now() + fristMs;
   while (Date.now() < ende) {
     if (!prozessLebt(pid)) {
       return (await leseStartFehler(projectPath, name)) ?? 'Wrapper hat sich beim Start beendet (Grund im wrapper.log des Laufordners)';
     }
+    if (warteAufSocket && await heartbeatController.connectToWrapper(name, warteAufSocket).then(() => true, () => false)) return null;
     await new Promise(r => setTimeout(r, 250));
   }
-  return null;
+  return warteAufSocket ? 'agy_effort_zeitlimit' : null;
 }
 
 /** Wartet bis zur Frist auf den Tod des Prozesses. Rueckgabe: ist er tot? */

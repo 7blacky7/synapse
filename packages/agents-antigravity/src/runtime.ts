@@ -174,9 +174,16 @@ async function runWrapperMode(): Promise<void> {
     const { starteContainerAgy } = await import('./container-acp.js');
     // P29-T28 C4: 'agy/<id>' waehlt das agy-Modell per ACP; 'antigravity' (Sammel-Alias) laesst agys Standard.
     const agyModell = env.modelAlias.startsWith('agy/') ? env.modelAlias.slice(4) : null;
-    const sitzung = await starteContainerAgy(env.projectPath, agyModell);
+    const stufe = process.env.SYNAPSE_AGENT_EFFORT?.trim();
+    let effort: import('./container-acp.js').AgyEffort | undefined;
+    if (stufe) {
+      const gesperrte: unknown = JSON.parse(process.env.SYNAPSE_AGY_EFFORT_GESPERRTE_MODELLE ?? 'null');
+      if (!Array.isArray(gesperrte) || !gesperrte.every(z => typeof z === 'string')) throw new Error('agy_effort_startvertrag_fehlt');
+      effort = { stufe, gesperrteModelle: gesperrte };
+    }
+    const sitzung = await starteContainerAgy(env.projectPath, agyModell, effort);
     try {
-      await bedieneWrapper(env, fullId, systemPrompt, sitzung.prompt);
+      await bedieneWrapper(env, sitzung.modellId ?? fullId, systemPrompt, sitzung.prompt);
     } finally {
       sitzung.beenden();
     }

@@ -56,7 +56,27 @@ export function agyUmgebung(env: Record<string, string | undefined>) {
 /** P29-T28 C4: agy-Modell-ID (nackt, Effort im Namen) - nur dieses Format wird an ACP gegeben. */
 const AGY_MODELL_ID = /^[a-z0-9._-]{1,80}$/;
 
-export async function starteContainerAgy(cwd: string, modellId: string | null = null) {
+export interface AgyEffort { stufe: string; gesperrteModelle: readonly string[] }
+
+function effortVariante(neu: Antwort, modellId: string | null, effort: AgyEffort): string {
+  const modelle = neu.models as { currentModelId?: unknown; availableModels?: unknown } | undefined;
+  const aktuell = modellId ?? modelle?.currentModelId ?? neu.currentModelId;
+  if (typeof aktuell !== 'string' || !AGY_MODELL_ID.test(aktuell)) throw new Error('agy_effort_modell_unbekannt');
+  const familie = aktuell.replace(/-(none|low|medium|high|xhigh|max)$/, '');
+  const variante = familie + '-' + effort.stufe;
+  if (!AGY_MODELL_ID.test(variante)) throw new Error('agy_effort_nicht_verfuegbar');
+  if (effort.gesperrteModelle.includes('*') || effort.gesperrteModelle.includes(variante)) {
+    throw new Error('agy_effort_modell_gesperrt');
+  }
+  const katalog: Array<{ modelId?: unknown } | null> = Array.isArray(modelle?.availableModels) ? modelle.availableModels : [];
+  // Einige ACP-Stände melden nur die aktuelle Modell-ID; dort entscheidet der bestätigte set_model-Aufruf.
+  if (katalog.length && variante !== modelle?.currentModelId && !katalog.some(m => m?.modelId === variante)) {
+    throw new Error('agy_effort_nicht_verfuegbar');
+  }
+  return variante;
+}
+
+export async function starteContainerAgy(cwd: string, modellId: string | null = null, effort?: AgyEffort) {
   if (modellId !== null && !AGY_MODELL_ID.test(modellId)) throw new Error('agy_modell_ungueltig');
   const env = process.env;
   if (!env.SYNAPSE_MCP_CONFIG_FILE || env.SYNAPSE_MCP_STRICT !== '1' ||
@@ -76,10 +96,10 @@ export async function starteContainerAgy(cwd: string, modellId: string | null = 
     'acp', '--stdio', '--process-per-session', '--sandbox',
     '--disable-telemetry', '--include-default-customizations=false',
   ], { cwd, env: agyUmgebung(env), stdio: ['pipe', 'pipe', 'ignore'] });
-  return verbindeAgy(prozess, cwd, zugang, modellId);
+  return verbindeAgy(prozess, cwd, zugang, modellId, effort);
 }
 
-export async function verbindeAgy(kind: Kanal, cwd: string, zugang: SynapseZugang, modellId: string | null = null) {
+export async function verbindeAgy(kind: Kanal, cwd: string, zugang: SynapseZugang, modellId: string | null = null, effort?: AgyEffort) {
   let nummer = 0;
   let geschlossen = false;
   let sessionId = '';
@@ -173,6 +193,8 @@ export async function verbindeAgy(kind: Kanal, cwd: string, zugang: SynapseZugan
     } catch { stop('agy_acp_protokoll'); }
   });
 
+  let gewaehltesModell = modellId;
+  const startFrist = effort ? setTimeout(() => stop('agy_effort_zeitlimit'), 15_000) : undefined;
   try {
     const init = await frage('initialize', { protocolVersion: 1, clientCapabilities: {},
       clientInfo: { name: 'synapse', version: '1' } });
@@ -186,8 +208,18 @@ export async function verbindeAgy(kind: Kanal, cwd: string, zugang: SynapseZugan
     sessionId = neu.sessionId;
     // P29-T28 C4 (Beleg Koordinator, agy 1.5.30): session/set_model nimmt die volle ID samt Effort an (result {}), danach meldet agy
     // config_option_update. Ohne Modell bleibt agys Standard (currentModelId aus session/new). Fehler = Start scheitert (kein stiller Rueckfall).
-    if (modellId) await frage('session/set_model', { sessionId, modelId: modellId });
+    if (effort) {
+      gewaehltesModell = effortVariante(neu, modellId, effort);
+      try {
+        await frage('session/set_model', { sessionId, modelId: gewaehltesModell });
+      } catch {
+        throw new Error('agy_effort_nicht_bestaetigt');
+      }
+    } else if (modellId) {
+      await frage('session/set_model', { sessionId, modelId: modellId });
+    }
   } catch (e) { stop(); throw e; }
+  finally { clearTimeout(startFrist); }
 
   async function prompt(text: string, ping: () => void, werkzeug?: (e: WerkzeugEreignis) => void): Promise<string> {
     if (turn) throw new Error('agy_acp_belegt');
@@ -204,5 +236,5 @@ export async function verbindeAgy(kind: Kanal, cwd: string, zugang: SynapseZugan
     } catch (e) { stop(); throw e; }
     finally { turn = undefined; }
   }
-  return { prompt, beenden: ende };
+  return { prompt, beenden: ende, modellId: gewaehltesModell };
 }

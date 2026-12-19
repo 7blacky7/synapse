@@ -10,6 +10,7 @@
 import { readdir, readFile, stat, open } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { leseRuntimePids } from './runtime-pids.js'
 
 const MAX_DATEIEN = 6
 const MAX_PROZESSE = 400
@@ -93,7 +94,7 @@ export async function leseProzessliste(abPid = 0, max = MAX_PROZESSE): Promise<R
   }
   const gekappt = pids.length > grenze
   return { success: true, prozesse, anzahl: prozesse.length, gekappt, naechste_ab_pid: gekappt ? pids[grenze] : null,
-    eigene_pid: process.pid, gelesen_am: new Date().toISOString() }
+    eigene_pid: process.pid, gelesen_am: new Date().toISOString(), pids: await leseRuntimePids() }
 }
 
 /** Pin-Vergleich (rein): derselbe Prozess = gleiche start_ticks UND gleiches Kommando wie in der Vorschau. */

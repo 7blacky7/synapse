@@ -11,7 +11,9 @@
  * Wir importieren via dynamic import um Circular-Dep zu vermeiden.
  */
 
+import type { ExecFileException } from 'node:child_process'
 import { installiereAgentStartQuelle } from './agent-start-api.js'
+import { istRuntimeForkFehler, leseRuntimePids, mitRuntimePidReserve, runtimePidsErschoepft } from './runtime-pids.js'
 import os from 'node:os'
 import { env as workerEnv } from 'node:process'
 import { writeFileSync } from 'node:fs'
@@ -245,9 +247,10 @@ async function dispatchSpecialistActionGebunden(
 ): Promise<Record<string, unknown>> {
   const args = job.args as Record<string, unknown>
   const tools = await import('@synapse/mcp-server/tools')
+  const starte = (lauf: () => Promise<Record<string, unknown>>) => workerEnv.SYNAPSE_RUNTIME_NAME ? mitRuntimePidReserve(lauf) : lauf()
 
   switch (job.action) {
-    case 'spawn': {
+    case 'spawn': return starte(async () => {
       // P29-T3: Ein gemeinsamer Job darf nach einer Migration weder auf
       // einem Einzel-Daemon noch über einen PC-Login laufen.
       // P29-T28 C4: neben dem Sammel-Alias 'antigravity' auch je Modell 'agy/<id>' (gleiche Bindungspruefung).
@@ -267,12 +270,16 @@ async function dispatchSpecialistActionGebunden(
           await new Promise<void>((ok, fehler) => {
             const probe = execFile('/usr/local/bin/agy', ['login', '--status'], {
               env: {HOME, PATH, XDG_CONFIG_HOME, XDG_DATA_HOME, XDG_RUNTIME_DIR, DBUS_SESSION_BUS_ADDRESS},
-              timeout: 10_000, killSignal: 'SIGKILL', maxBuffer: 16 * 1024,
-            }, (error: Error | null) => error ? fehler(error) : ok());
+              timeout: 10_000, killSignal: 'SIGKILL', maxBuffer: 16 * 1024, encoding: 'utf8',
+            }, (error: ExecFileException | null, _stdout: string, stderr: string) => {
+              if (!error) { ok(); return; }
+              fehler({ code: error.code, killed: error.killed, pidLimit: istRuntimeForkFehler(error, stderr) });
+            });
             probe.stdin?.end();
           });
         } catch (e) {
-          const probe = e as {code?: unknown; killed?: boolean};
+          const probe = e as {code?: unknown; killed?: boolean; pidLimit?: boolean};
+          if (probe.pidLimit || probe.code === 'EAGAIN') return runtimePidsErschoepft(await leseRuntimePids());
           if (probe.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') throw new Error('agy_anmeldepruefung_ausgabe_zu_gross');
           if (probe.killed) throw new Error('agy_anmeldepruefung_zeitlimit');
           throw new Error(probe.code === 'ENOENT' ? 'agy_binary_fehlt' : 'agy_anmeldung_fehlt');
@@ -290,8 +297,11 @@ async function dispatchSpecialistActionGebunden(
         Array.isArray(args.allowed_tools) ? (args.allowed_tools as string[]) : undefined,
         typeof args.keep_alive === 'boolean' ? args.keep_alive : undefined,
         args.effort != null ? String(args.effort) : undefined,
+        args.cli_id === 'agy' && Array.isArray(args.agy_effort_gesperrte_modelle)
+          ? { agyGesperrteModelle: args.agy_effort_gesperrte_modelle.filter((z): z is string => typeof z === 'string') }
+          : undefined,
       )) as Record<string, unknown>
-    }
+    })
 
     case 'spawn_batch': {
       const specs = Array.isArray(args.specialists) ? (args.specialists as Array<Record<string, unknown>>) : []
@@ -301,7 +311,7 @@ async function dispatchSpecialistActionGebunden(
       const errors: string[] = []
       for (const s of specs) {
         try {
-          const r = await tools.spawnSpecialistTool(
+          const r = await starte(async () => (await tools.spawnSpecialistTool(
             String(s.name),
             String(s.model),
             String(s.expertise),
@@ -313,8 +323,11 @@ async function dispatchSpecialistActionGebunden(
             Array.isArray(s.allowed_tools) ? (s.allowed_tools as string[]) : undefined,
             typeof s.keep_alive === 'boolean' ? s.keep_alive : undefined,
             s.effort != null ? String(s.effort) : undefined,
-          )
-          results.push(r as Record<string, unknown>)
+          )) as Record<string, unknown>)
+          if (r.success === false && typeof r.error === 'string' && (r.error.startsWith('runtime_pid_') || r.error === 'runtime_pids_erschoepft')) {
+            errors.push(`${s.name}: ${String(r.message)}`)
+          }
+          results.push(r)
         } catch (err) {
           errors.push(`${s.name}: ${err}`)
         }

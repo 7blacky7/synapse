@@ -134,12 +134,14 @@ type LetztePruefung = { stand: string; zeit: string };
 async function letzteAgyPruefung(project: string): Promise<LetztePruefung | null> {
   // Jobabschluss als historischer Beleg, keine Freigabe. Weder Auftrag noch freie Meldungen ausgeben.
   const r = await getPool().query<{ stand: string; completed_at: Date }>(
-    `SELECT completed_at, CASE WHEN status='done' THEN 'anmeldepruefung_ok' ELSE message END AS stand
+    `SELECT completed_at, CASE WHEN status='done' THEN COALESCE(result->>'error', 'anmeldepruefung_ok') ELSE message END AS stand
        FROM specialist_jobs WHERE project=$1 AND action='spawn'
         AND args->>'cli_id'='agy' AND args->>'model'='antigravity'
         AND args->>'target_runtime' IN ('claude','codex') AND target_identity_id IS NOT NULL
         AND completed_at IS NOT NULL
-        AND (status='done' OR (status='failed' AND error='specialist_exception' AND message=ANY($2::text[])))
+        AND ((status='done' AND (result->>'success' IS DISTINCT FROM 'false'
+                    OR result->>'error' IN ('runtime_pids_erschoepft','runtime_pid_reserve_fehlt','runtime_pid_status_unbekannt')))
+             OR (status='failed' AND error='specialist_exception' AND message=ANY($2::text[])))
        ORDER BY created_at DESC LIMIT 1`, [project, AGY_PRUEFCODES]);
   const z = r.rows[0];
   return z ? { stand: z.stand, zeit: z.completed_at.toISOString() } : null;
@@ -328,9 +330,16 @@ async function spawneImContainerMit(e: ContainerSpawnEingabe, system: 'system' |
     const model = String(args.model);
     await pruefeSpawnEffort(args.model, args.effort).catch((err: unknown) => fehler('invalid_effort', { grund: err instanceof Error ? err.message : String(err) }));
     // P29-T28 C4: Sammel-Alias 'antigravity' oder je Modell 'agy/<id>' (Freigabe unter Anbindungen wie bei Claude/Codex).
-    const { AGY_MODELL_SCHLUESSEL, pruefeCliAnbindung } = await import('./anbindung-freigaben.js');
+    const { AGY_MODELL_SCHLUESSEL, pruefeCliAnbindung, leseAnbindungSchalter, leseAnbindungZeilen } = await import('./anbindung-freigaben.js');
     const agy = (model === 'antigravity' || AGY_MODELL_SCHLUESSEL.test(model)) && !system;
-    if (agy && model !== 'antigravity') await pruefeCliAnbindung('agy', model);
+    if (agy && (model !== 'antigravity' || args.effort)) await pruefeCliAnbindung('agy', model);
+    if (agy && args.effort) {
+      const anbindung = await leseAnbindungSchalter();
+      args.agy_effort_gesperrte_modelle = anbindung.aktiv
+        ? (await leseAnbindungZeilen()).filter(z => z.anbieter === 'agy' && !z.frei)
+            .map(z => z.modell === '*' ? z.modell : z.modell.slice(4))
+        : [];
+    }
     const runtime = agy ? await agyTransport(project) : await runtimeFuerModell(model);
     if (erwarteteRuntime && runtime !== erwarteteRuntime) fehler('startziel_geaendert');
     if (!runtime) fehler('runtime_unbekannt', { model, hinweis: 'Container gibt es fuer Claude- (claude) und Codex-Modelle (codex).' });

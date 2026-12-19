@@ -51,6 +51,9 @@ try{
   const module=await load('packages/core/dist/db/'+file+'.js');
   const sql=Object.values(module).find(v=>typeof v==='string');await pool.query(sql);await pool.query(sql);
  }
+ for (const migration of ['149_agent_start_ort.sql','193_auth_accounts.sql','207_cli_sitzungen.sql','209_desktop_cli_start.sql','211_desktop_konto.sql']) {
+  await pool.query(readFileSync(join(repo,'packages/core/src/db/schema-sql',migration),'utf8'));
+ }
  await pool.query("CREATE SEQUENCE IF NOT EXISTS agent_ausweis_nr");
  const C=core,USER={art:'user'},P='p82-'+randomUUID().slice(0,6),LK={art:'legacy_koordinator',agent_id:'koordinator'};
  const alsUser=fn=>C.mitUserHerkunft('web-ui-chat',fn);
@@ -101,11 +104,28 @@ try{
   const sk=await C.baueStartkontext(A);
   check(!!sk&&sk.text.includes('GEDAECHTNIS'),'Startkontext gebaut (gemeinsamer Baustein agent-verlauf)',sk);
   check(!!sk&&sk.text.includes('REGELTEXT T81 Pflicht')&&sk.text.includes('## Regeln deiner Rolle'),'Pflichtregel im Volltext');
+  const n=await pool.query('SELECT startkontext_offen FROM agent_identitaeten WHERE id=$1',[A]);
+  check(!!n.rows[0]?.startkontext_offen&&n.rows[0].startkontext_offen.zuege>=1,'Nachweis startkontext_offen fuer den naechsten Lauf',n.rows);
+  // P35-T11 (#47746): Volltext bleibt erhalten; nur exakt nachgewiesene Regeln werden gekürzt.
+  check(sk.nachweis.zeichen_gesamt === sk.text.length && sk.nachweis.zeichen_regeln > 0
+    && sk.nachweis.zeichen_verlauf > 0,'P35-T11 getrennte Zeichenzahlen');
+  const laufP35=randomUUID();
+  await pool.query("INSERT INTO agent_identitaet_laeufe(id,identity_id,context_epoch,status) VALUES($1,$2,99,'aktiv')",[laufP35,A]);
+  const verlaufP35=await load('packages/core/dist/services/agent-verlauf.js');
+  const rollenP35=await load('packages/core/dist/services/agent-rollen.js');
+  const regelnP35={rules:[{name:'regel-test-t81',content:'REGELTEXT T81 Pflicht',vollstaendig:true},
+    {name:'regel-neu',content:'Bleibt als Volltext',vollstaendig:true}]};
+  check(await verlaufP35.bucheStartkontextAufLauf(A,laufP35),'P35-T11 Startpaket auf eigenen Lauf gebucht');
+  check((await pool.query('SELECT startkontext_offen FROM agent_identitaeten WHERE id=$1',[A])).rows[0]?.startkontext_offen===null,'P35-T11 offener Nachweis einmalig verbraucht');
+  const belegtP35=await verlaufP35.startkontextRegelnDesLaufs(A,laufP35);
+  const kurzP35=rollenP35.kuerzeRegelnAusStartpaket(regelnP35,P,belegtP35,'projekt');
+  check(kurzP35.regeln_im_startpaket===1&&!kurzP35.rules[0].content&&!!kurzP35.rules[1].content,'P35-T11 nur exakt belegter Volltext gekürzt',kurzP35);
+  check((await verlaufP35.startkontextRegelnDesLaufs(A,randomUUID())).length===0,'P35-T11 ein anderer Lauf erbt keinen Nachweis');
+  await pool.query('DELETE FROM agent_identitaet_laeufe WHERE id=$1',[laufP35]);
   check(!!sk&&sk.text.includes('KEIN User anwesend'),'Autonomie-Hinweis (gemeinsam mit T78) fuer Nicht-Main');
   check(!!sk&&sk.text.includes('Bitte lies Thought XYZ')&&sk.text.includes('Fertig: XYZ gelesen')&&sk.text.includes('[Werkzeug mcp__synapse__thought]'),'eigene letzte Zuege voll (Eingabe, Werkzeug, Antwort)');
   check(!!sk&&sk.text.includes('Aufgabe T81 erledigen')&&sk.text.includes('Runtime-Container claude'),'Hinweise: Aufgabe und Ort Container');
-  const n=await pool.query('SELECT startkontext_offen FROM agent_identitaeten WHERE id=$1',[A]);
-  check(!!n.rows[0]?.startkontext_offen&&n.rows[0].startkontext_offen.zuege>=1,'Nachweis startkontext_offen fuer den naechsten Lauf',n.rows);
+
   const route=await C.startkontextFuer(P,'spez-a');
   check(!!route&&route.text.includes('Fertig: XYZ gelesen'),'Prompt-Route: Spezialist mit Identitaet bekommt den Startkontext');
   check((await C.startkontextFuer(P,'legacy-ohne-ausweis'))===null,'Legacy ohne Identitaet: kein Anhang (byte-gleich)');
@@ -143,10 +163,11 @@ try{
   await pool.query('INSERT INTO daemon_restore_host_bindings(token_hash,hostname) VALUES($1,$2)',[h,'synapse-runtime-claude']);
   check(await C.runtimeDaemonAngemeldet('claude')===true,'Fake-Daemon angemeldet');
   // Fake-Container-Daemon: fragt NUR nach synapse-hauptagent (wie im Container) und bekommt den Job aus P trotzdem.
-  let aus=false,gesehen=null;
+  await C.setzeProfilProduktSchalter({ebene:'projekt',project:P,funktion:'agent_start_ort',aktiv:true,grund:'Fake-Daemon-Ziel'}, {system:'user'});
+  let aus=false,gesehen=null,claimFehler=null;
   const lauf=(async()=>{while(!aus){
    const jobs=await C.holeSpecialistJobsFuerDaemon({daemonId:'daemon-synapse-runtime-claude-1',host:'synapse-runtime-claude',projekte:[C.HAUPTAGENT_PROJEKT],
-    warteMs:0,istGeschlossen:()=>false,runtime:'claude'}).catch(()=>[]);
+    warteMs:0,istGeschlossen:()=>false,runtime:'claude'}).catch(error=>{ claimFehler=error; return []; });
    for(const j of jobs){
     gesehen=j;
     await pool.query("INSERT INTO agent_identitaet_wrapper_status(identity_id,project,agent_name,status,busy,last_activity,heartbeat_enabled,model) VALUES($1,$2,$3,'running',false,NOW(),true,'sonnet') ON CONFLICT DO NOTHING",
@@ -155,7 +176,9 @@ try{
    }
    if(!jobs.length)await pause(50);
   }})();
+  try {
   const r=await alsUser(()=>C.spawneImContainer({project:P,name:'spez-c',model:'sonnet',expertise:'Pruefer',task:'Container-Aufgabe'}));
+  if (claimFehler) throw claimFehler;
   check(r.success===true&&r.ort==='container'&&r.runtime==='claude'&&r.identitaet_neu===true&&r.message==='Spezialist gestartet','Spawn im Container erfolgreich',r);
   check(!!gesehen&&gesehen.project===P&&gesehen.lokaler_projektpfad==='/projects/'+P,'Container-Daemon bekam den Job aus fremdem Projekt mit /projects-Pfad',gesehen&&{p:gesehen.project,pfad:gesehen.lokaler_projektpfad});
   check(gesehen?.args?.target_runtime==='claude'&&gesehen?.args?.identity_id===r.identity_id&&gesehen?.args?.keep_alive===true&&gesehen?.target_identity_id===r.identity_id,'Job-Args: target_runtime, identity_id, keep_alive',gesehen?.args);
@@ -174,7 +197,7 @@ try{
   const stop=await C.enqueueSpecialistJob({project:P,action:'stop',args:{name:'spez-c'}});
   const sj=(await pool.query('SELECT args,target_identity_id FROM specialist_jobs WHERE id=$1',[stop.id])).rows[0];
   check(sj.args.target_runtime==='claude'&&sj.args.project_path==='/projects/'+P&&sj.target_identity_id===r.identity_id,'stop per Name geht an den Container (kein PC-Zielhost)',sj);
-  aus=true;await lauf;
+  } finally { aus=true;await lauf; }
  });
 
  await section('T82: Bearer agent:identitaet:<id> nur mit eigenem Ausweis (REST)',async()=>{

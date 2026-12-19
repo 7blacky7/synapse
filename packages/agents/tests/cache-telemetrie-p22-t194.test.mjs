@@ -49,6 +49,30 @@ ok(!(await tr.meldeCacheWaechter(r)).angenommen&&calls.length===1&&!calls[0].opt
 frei=true;calls=[];await tr.meldeCacheWaechter(r);
 ok(calls.length===2&&calls[1].opt.koerper.wrapper_pid===process.pid&&calls[1].opt.koerper.lauf_id===lauf,'transport/api: bestehender Transport traegt PID/Lauf',calls);
 
+// P35-T10 (#47746): Beide Serverstände führen beim Transport nur zu einer fachlichen Ablehnung.
+{
+ const originalFetch=globalThis.fetch, alteUrl=process.env.SYNAPSE_API_URL, alterToken=process.env.SYNAPSE_API_TOKEN;
+ const log=[], grund='cache_wrapper_nicht_gebunden';
+ process.env.SYNAPSE_API_URL='http://127.0.0.1:1';
+ process.env.SYNAPSE_API_TOKEN='p35-t10-test';
+ const transport=new ApiTransport({projekt:'p35-test',agentName:'fixture',log:(...args)=>log.push(args)});
+ let status=403, body={success:false,error:{code:grund}};
+ globalThis.fetch=async()=>Response.json(body,{status});
+ try {
+  ok((await transport.meldeCacheWaechter(r)).grund===grund,'P35-T10 alter Server 403 ohne Tokenalarm');
+  status=409;
+  ok(!(await transport.leseKontingentModFreigabe()).aktiv,'P35-T10 neuer Server 409 ohne Tokenalarm');
+  ok(log.filter(x=>x[0].includes('Telemetrie aus')).length===1 && !log.some(x=>x[0].includes('TOKEN ABGELEHNT')),'P35-T10 ein Telemetriehinweis');
+  status=403;body={success:false,error:'fixture_auth'};
+  await assert.rejects(()=>transport.ruf('konfiguration','/config'),/Token abgelehnt/);
+  ok(log.some(x=>x[0].includes('TOKEN ABGELEHNT')),'P35-T10 echtes 403 behält Alarm');
+ } finally {
+  globalThis.fetch=originalFetch;
+  if(alteUrl===undefined)delete process.env.SYNAPSE_API_URL;else process.env.SYNAPSE_API_URL=alteUrl;
+  if(alterToken===undefined)delete process.env.SYNAPSE_API_TOKEN;else process.env.SYNAPSE_API_TOKEN=alterToken;
+ }
+}
+
 // Native Mod gegen Engine-Grenze; kein neuer Parser, aktuelle Produktfunktionen.
 const compile=(p,imports={})=>{const m={exports:{}};new Function('require','module','exports',ts.transpileModule(readFileSync(new URL(p,import.meta.url),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022,esModuleInterop:true}}).outputText)(n=>{if(!(n in imports))throw Error('unerwarteter Import '+n);return imports[n];},m,m.exports);return m.exports;};
 const M=compile('../../../mods/synapse-inbox/hooks/cache-waechter.ts');
@@ -121,6 +145,17 @@ ok(fehlerVersand===1&&qf.logs.length===1,'wrapper.ts API-Ausfall protokolliert, 
 // t223-Nachbesserung (b371035c): Wrapper-Telemetrie nur mit Startfreigabe; AUS = kein Beobachter, kein /cache-waechter-Abruf.
 const decl=name=>ast.statements.find(n=>ts.isVariableStatement(n)&&n.declarationList.declarations.some(d=>d.name.getText(ast)===name))?.getText(ast);
 ok(/^const CACHE_WAECHTER_START = process\.env\.SYNAPSE_CACHE_WAECHTER_START === '1'$/.test(decl('CACHE_WAECHTER_START')??''),'wrapper.ts Startfreigabe nur ueber SYNAPSE_CACHE_WAECHTER_START=1',decl('CACHE_WAECHTER_START'));
-ok(/^const cacheStream = \(CACHE_WAECHTER_START \|\| CACHE_MOD_START\)/.test(decl('cacheStream')??''),'wrapper.ts ohne Freigabe kein Beobachter',decl('cacheStream'));
+const factory=ast.statements.find(n=>ts.isFunctionDeclaration(n)&&n.name?.text==='neuerCacheStream');
+assert.ok(factory,'P35-T10 wrapper.ts: Factory für Startbeobachter vorhanden');
+const startcode=[decl('CACHE_WAECHTER_START'),decl('cacheModStart'),factory.getText(ast),decl('cacheStream'),'return cacheStream;'].join('\n');
+const baueStartbeobachter=new Function('process','AGENT_MODEL','runtimeModStartStand','providerHatRuntimeMods','resolveModel',
+ 'CacheStreamBeobachter',ts.transpileModule(startcode,{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText);
+const startbeobachter=(env,modAktiv=false)=>baueStartbeobachter({env:{
+ SYNAPSE_CLI_RECHTE:'container',SYNAPSE_AGENT_IDENTITY_ID:id,SYNAPSE_AGENT_TOKEN:token,...env,
+}},'sonnet',()=>({aktiv:modAktiv}),()=>true,()=>({provider:'anthropic'}),CacheStreamBeobachter);
+ok(startbeobachter({})===null,'P35-T10 wrapper.ts (Altassertion aus fd922158): ohne PG-Startfreigabe kein Cache-Telemetriebeobachter');
+ok(startbeobachter({SYNAPSE_RUNTIME_MOD_POLICY:'1'})===null,'P35-T10 wrapper.ts: Mod-fähiges Image ohne Mod-Freigabe bleibt passiv');
+ok(startbeobachter({SYNAPSE_CACHE_WAECHTER_START:'1'}) instanceof CacheStreamBeobachter,'P35-T10 wrapper.ts: freigegebener Cache-Wächter erzeugt Beobachter');
+ok(startbeobachter({SYNAPSE_RUNTIME_MOD_POLICY:'1'},true) instanceof CacheStreamBeobachter,'P35-T10 wrapper.ts: freigegebene Runtime-Mod erzeugt Beobachter');
 ok(wrapperText.includes('if (m && CACHE_WAECHTER_START) void sendeCacheMetadaten(m)'),'wrapper.ts wrapper_stream-Meldung nur bei cache_waechter EIN beim Start');
 console.log('BESTANDEN '+checks+' P22-T194 lokale/Wrapper-Telemetrievertraege; Netzwerk=0, Modell=0');

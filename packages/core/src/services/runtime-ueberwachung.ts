@@ -202,7 +202,8 @@ export const RUNTIME_UEBERWACHUNG_EINSTELLUNGEN = {
   container_memory_mb: { art: 'zahl', standard: 2048, min: 512, max: 65536 },
   // P29-T3: gemeinsames Speicherlimit des Containers synapse-runtime-cli (Schalter cli_container_gemeinsam) statt 2 x container_memory_mb.
   container_memory_mb_cli: { art: 'zahl', standard: 4096, min: 512, max: 65536 },
-  container_pids_limit: { art: 'zahl', standard: 256, min: 64, max: 4096 },
+  // P35-T30: beide CLI-Daemons und ihre Agenten teilen die PID-/Threadgrenze.
+  container_pids_limit: { art: 'zahl', standard: 1024, min: 64, max: 4096 },
   container_tmpfs_mb: { art: 'zahl', standard: 256, min: 64, max: 4096 },
   cli_behalten: { art: 'zahl', standard: 4, min: 0, max: 50 },
   // P24-T23: Agenten-Runtime auf einem Tray-Knoten (rest-api agent-runtime/knoten-zugriff.ts, runtime-knoten-vermittler.ts). Grenzen je

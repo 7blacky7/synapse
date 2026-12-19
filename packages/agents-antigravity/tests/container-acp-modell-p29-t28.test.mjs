@@ -18,7 +18,13 @@ function attrappe(setModelFehler = false) {
     const m = JSON.parse(z); gesehen.push(m); if (!m.method) continue;
     queueMicrotask(() => {
       if (m.method === 'initialize') antworte({ id: m.id, result: { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true } } } });
-      else if (m.method === 'session/new') antworte({ id: m.id, result: { sessionId: 's1' } });
+      else if (m.method === 'session/new') antworte({ id: m.id, result: { sessionId: 's1', models: {
+        currentModelId: 'gemini-4-neon-high',
+        availableModels: [
+          { modelId: 'gemini-4-neon-high' }, { modelId: 'gemini-4-neon-medium' },
+          { modelId: 'gemini-4-carbon-medium' }, { modelId: 'gemini-pro-orchestrator' },
+        ],
+      } } });
       else if (m.method === 'session/set_model') {
         if (setModelFehler) antworte({ id: m.id, error: { code: -32602, message: 'unbekannt' } });
         else { antworte({ id: m.id, result: {} }); antworte({ method: 'session/update', params: { sessionId: 's1', update: { sessionUpdate: 'config_option_update' } } }); }
@@ -50,6 +56,28 @@ test('P29-T28 C set_model abgelehnt: Start scheitert, Prozess beendet, kein stil
   await assert.rejects(() => verbindeAgy(prozess, '/tmp', zugang, 'kaputt-modell'));
   assert.ok(prozess.killAufrufe >= 1, 'kill nach abgelehntem set_model aufgerufen');
   assert.equal(prozess.beendet, true);
+});
+
+test('P35-T29: medium bleibt in der aktuellen oder gewählten Modellfamilie', async () => {
+  for (const [auswahl, erwartet] of [[null, 'gemini-4-neon-medium'], ['gemini-4-carbon-high', 'gemini-4-carbon-medium']]) {
+    const { prozess, gesehen } = attrappe();
+    const s = await verbindeAgy(prozess, '/tmp', zugang, auswahl, { stufe: 'medium', gesperrteModelle: [] });
+    assert.equal(s.modellId, erwartet);
+    assert.deepEqual(gesehen.find(m => m.method === 'session/set_model').params, {sessionId: 's1', modelId: erwartet});
+    s.beenden();
+  }
+});
+
+test('P35-T29: nicht verfügbare oder gesperrte Variante startet keine Sitzung zum Arbeiten', async () => {
+  for (const [modell, gesperrteModelle, erwartet] of [
+    ['gemini-pro-orchestrator', [], 'agy_effort_nicht_verfuegbar'],
+    [null, ['gemini-4-neon-medium'], 'agy_effort_modell_gesperrt'],
+  ]) {
+    const { prozess, gesehen } = attrappe();
+    await assert.rejects(() => verbindeAgy(prozess, '/tmp', zugang, modell, { stufe: 'medium', gesperrteModelle }), { message: erwartet });
+    assert.equal(gesehen.some(m => m.method === 'session/set_model'), false);
+    assert.equal(prozess.beendet, true);
+  }
 });
 
 test('P29-T28 D ungueltige Modell-ID wird vor dem Start abgewiesen', async () => {

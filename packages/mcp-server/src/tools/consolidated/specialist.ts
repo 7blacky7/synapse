@@ -102,7 +102,7 @@ export const specialistTool: ConsolidatedTool = {
           type: 'string',
           enum: [...EFFORT_STUFEN],
           description:
-            'Effort-Stufe fuer claude --effort (optional fuer: spawn; bei spawn_batch je Item). Weglassen = default_effort des Modells (capabilities -> models, Claude-Standard medium) — NICHT mehr die User-Einstellung. Bleibt bei Kontext-Rotation und keep_alive-Neustart gleich. Stufen je Modell: capabilities -> models[].effortStufen. Eine Stufe, die das Modell nicht kann, wird abgelehnt (die CLI wiche sonst STILL aus: xhigh -> high bei opus-4.6/sonnet-4.6); haiku kennt keinen Effort (Fehler). Gemini/antigravity: kein Flag (effortHinweis in der Antwort).',
+            'Effort-Stufe fuer claude --effort (optional fuer: spawn; bei spawn_batch je Item). Weglassen = default_effort des Modells (capabilities -> models, Claude-Standard medium) — NICHT mehr die User-Einstellung. Bleibt bei Kontext-Rotation und keep_alive-Neustart gleich. Stufen je Modell: capabilities -> models[].effortStufen. Eine Stufe, die das Modell nicht kann, wird abgelehnt (die CLI wiche sonst STILL aus: xhigh -> high bei opus-4.6/sonnet-4.6); haiku kennt keinen Effort (Fehler). Antigravity im Container wählt die zur Stufe passende ACP-Modellvariante. Für lokale non-Claude-Runtimes gilt effortHinweis.',
         },
 
         // P22-T116 runtime_* (Schalter runtime_agenten_uebersicht lesend, runtime_agenten_steuerung aendernd; nur Main/Koordinator/User)
