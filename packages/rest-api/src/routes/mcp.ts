@@ -30,7 +30,7 @@ import { haengeAusloeserHinweiseAn, holeAusloeserHinweisMetriken, fuehreHinweisp
 import { haengeFallSkillHinweisAn, type FallSkillOptionen } from '@synapse/core';
 import { fuehreArtefaktAus, fuehreArtefaktDateiAufrufAus, begrenzeArtefaktWerkzeugAntwort } from '../services/agent-runtime/artefakt-tool.js';
 import { ARTEFAKT_DEFINITION, ANMERKUNGEN_DEFINITION, fuehreAnmerkungenAus } from '@synapse/core';
-import { istMcpUserAnfrage, mainToolAccess, mainToolListeMitProfil, mainToolAblehnung, MCP_STREAMABLE_HTTP_PFADE, type MainToolAccess } from '../services/agent-runtime/main-tool-profile.js';
+import { istMcpUserAnfrage, mainToolAccess, mainToolListeMitProfil, mainToolAblehnung, MCP_STREAMABLE_HTTP_PFADE, loggeMcpHttpFehler, type MainToolAccess } from '../services/agent-runtime/main-tool-profile.js';
 import { leseW1bSchalter } from '@synapse/core';
 import { initialisiereW1bAnmeldungHinweise, herkunftsortAusKopf, initialisiereZwangsPinHinweise } from '@synapse/core';
 import { bearbeiterAusAufruf } from './task-bearbeiter.js';
@@ -6788,6 +6788,17 @@ export async function apiLaufWerkzeugAufruf(name: string, args: Record<string, u
 }
 
 export async function mcpRoutes(fastify: FastifyInstance): Promise<void> {
+  fastify.addHook('onError', async (request: FastifyRequest, _reply: FastifyReply, error: import('fastify').FastifyError) => {
+    if (error.statusCode !== 400) return;
+    const code = error.code && /^FST_ERR_[A-Z0-9_]+$/.test(error.code) ? error.code : 'bad_request';
+    loggeMcpHttpFehler(request, 400, 'http_anfrage_ungueltig', code);
+  });
+  // Der Streamable-HTTP-Endpunkt ist zustandslos. Ein Client darf nach einem SSE-Stream fragen.
+  fastify.route({
+    method: ['GET', 'DELETE'],
+    url: '/mcp',
+    handler: async (_request: FastifyRequest, reply: FastifyReply) => reply.header('Allow', 'POST, OPTIONS').code(405).send(),
+  });
   registriereClaudePreToolRoute(fastify);
   initialisiereAssetKonfliktHinweise();
   initialisiereW1bAnmeldungHinweise();
@@ -6849,6 +6860,7 @@ export async function mcpRoutes(fastify: FastifyInstance): Promise<void> {
     reply.header('Pragma', 'no-cache');
 
     if (jsonrpc !== '2.0') {
+      loggeMcpHttpFehler(request, 400, 'jsonrpc_version_ungueltig', -32600);
       return reply.status(400).send({ jsonrpc: '2.0', id, error: { code: -32600, message: 'Invalid JSON-RPC version' } });
     }
 
@@ -6913,6 +6925,7 @@ export async function mcpRoutes(fastify: FastifyInstance): Promise<void> {
           // Verbindungsabbruch — die Tool-Liste kam nie an (04.09.2026).
           // Unbekannte REQUESTS (mit id) bleiben unveraendert bei -32601.
           if (id === undefined || id === null) return reply.status(202).send();
+          loggeMcpHttpFehler(request, 400, 'jsonrpc_methode_unbekannt', -32601);
           return reply.status(400).send({ jsonrpc: '2.0', id, error: { code: -32601, message: `Method not found: ${method}` } });
       }
 
@@ -6940,10 +6953,12 @@ export async function mcpRoutes(fastify: FastifyInstance): Promise<void> {
     reply.header('Pragma', 'no-cache');
 
     if (!jsonrpc) {
+      loggeMcpHttpFehler(request, 400, 'jsonrpc_fehlt', -32600);
       return reply.status(400).send({ error: 'Not a JSON-RPC request' });
     }
 
     if (jsonrpc !== '2.0') {
+      loggeMcpHttpFehler(request, 400, 'jsonrpc_version_ungueltig', -32600);
       return reply.status(400).send({ jsonrpc: '2.0', id, error: { code: -32600, message: 'Invalid JSON-RPC version' } });
     }
 
@@ -7018,6 +7033,7 @@ export async function mcpRoutes(fastify: FastifyInstance): Promise<void> {
           // Verbindungsabbruch — die Tool-Liste kam nie an (04.09.2026).
           // Unbekannte REQUESTS (mit id) bleiben unveraendert bei -32601.
           if (id === undefined || id === null) return reply.status(202).send();
+          loggeMcpHttpFehler(request, 400, 'jsonrpc_methode_unbekannt', -32601);
           return reply.status(400).send({ jsonrpc: '2.0', id, error: { code: -32601, message: `Method not found: ${method}` } });
       }
 
@@ -7038,7 +7054,7 @@ export async function mcpRoutes(fastify: FastifyInstance): Promise<void> {
     return reply.status(204).send();
   });
 
-  for (const pfad of MCP_STREAMABLE_HTTP_PFADE) fastify.options(pfad, async (request, reply) => {
+  for (const pfad of MCP_STREAMABLE_HTTP_PFADE) fastify.options(pfad, async (request: FastifyRequest, reply: FastifyReply) => {
     reply.header('Access-Control-Allow-Origin', '*');
     reply.header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
     reply.header('Access-Control-Allow-Headers', '*');

@@ -64,7 +64,7 @@ export type DaemonPruefer = (
   reply: FastifyReply,
   host: unknown,
   daemonId: unknown,
-) => Promise<{ host: string; daemonId: string; accountId?: string | null } | null>;
+) => Promise<{ host: string; daemonId: string; accountId?: string | null; tokenHash?: string } | null>;
 
 const HOST_CACHE_MS = 10_000;
 const DOKUMENT_TYPEN = ['pdf', 'docx', 'doc', 'xlsx', 'xls'];
@@ -333,8 +333,19 @@ export async function daemonSyncRoutes(fastify: FastifyInstance, pruefeDaemon: D
       const eigenesKonto = d.accountId
         ? (await getPool().query('SELECT 1 FROM agent_identitaeten WHERE id=$1 AND account_id=$2',[identityId,d.accountId])).rows.length > 0
         : false;
-      if (!eigenesKonto || !await liegtAufHost(a.project,d.host)) {
-        return reply.code(403).send({ success:false,error:'desktop_kontext_fremd' });
+      // Projektlose Starts gehören dem Konto-PC, der den letzten Startauftrag geclaimt hat.
+      const projektAufHost = eigenesKonto && await liegtAufHost(a.project,d.host);
+      const kontoDesktop = eigenesKonto && !projektAufHost && d.tokenHash
+        ? (await getPool().query<{passt:boolean}>(
+          `SELECT (desktop_konto_id=$2 AND desktop_claim_token=$3 AND args->>'target_hostname'=$4
+                    AND args->>'startart'='desktop_cli' AND args->>'desktop_launcher'='native-v1'
+                    AND args->>'desktop_ohne_projekt'='true') AS passt
+             FROM specialist_jobs
+            WHERE target_identity_id=$1 AND project=$5 AND action='spawn' AND claimed_at IS NOT NULL
+            ORDER BY claimed_at DESC,id DESC LIMIT 1`,
+          [identityId,d.accountId,d.tokenHash,d.host,a.project])).rows[0]?.passt === true : false;
+      if (!projektAufHost && !kontoDesktop) {
+        return reply.code(403).send({ success:false,error:'desktop_kontext_fremd',endgueltig:true });
       }
     }
     if (freigabe) {

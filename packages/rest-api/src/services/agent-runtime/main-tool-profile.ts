@@ -4,6 +4,7 @@
  * Testoverride: intern/main_synapse (freigegeben), frisch gelesen; Fehler -> Basis.
  * Der Scope ist nur die minimale W2-Sessionbindung; W1 ersetzt ihn durch Run-Principals.
  */
+import { env } from 'node:process';
 import type { FastifyRequest } from 'fastify';
 import { alleSchalter, getPool, entscheideToolListe, entscheideToolAufruf, gateToolListe, type InternSchalterStand } from '@synapse/core';
 import { leseHauptagentSchalter, HAUPTAGENT_PROJEKT, HAUPTAGENT_AGENT_ID, HAUPTAGENT_ROLLE } from '@synapse/core';
@@ -123,6 +124,14 @@ export function mainProfileScope(sessionId: string): string {
 export const CLAUDE_PRE_TOOL_PFAD = '/api/claude/pre-tool-use';
 export const MCP_STREAMABLE_HTTP_PFADE = ['/', '/mcp'] as const;
 
+/** Nur feste Gründe und Fehlercodes, keine Header, Request-Bodies oder Query-Parameter. */
+export function loggeMcpHttpFehler(request: FastifyRequest, status: 400 | 401, grund: string, code: string | number): void {
+  if (env.SYNAPSE_MCP_HTTP_FEHLER_LOG === '0') return;
+  const pfad = request.url.split('?')[0];
+  if (!['/', '/mcp', '/mcp/messages', '/mcp/sse'].includes(pfad)) return;
+  request.log.warn({ statusCode:status, methode:request.method, pfad, grund, code }, 'MCP HTTP Anfrage abgelehnt');
+}
+
 function istMcpPostPfad(method: string, pathname: string): boolean {
   return method === 'POST' && (MCP_STREAMABLE_HTTP_PFADE.some(pfad => pfad === pathname) || pathname === '/mcp/messages');
 }
@@ -150,7 +159,8 @@ export function mainScopePasst(
   }
   // Der native Desktop-Bearer hat ausschließlich Zugriff auf die HTTP-MCP-Endpunkte.
   if (scope?.startsWith(DESKTOP_MCP_IDENTITAET_SCOPE)) {
-    return istMcpPostPfad(method, pathname) &&
+    const stateless = pathname === '/mcp' && (method === 'GET' || method === 'DELETE');
+    return (istMcpPostPfad(method, pathname) || stateless) &&
       typeof headers['x-synapse-agent-token'] === 'string';
   }
   // P22-T82: Spezialisten-Bearer im Container nur fuer den MCP-Weg mit Ausweis (Identitaet prueft agentScopeAusweisPasst).

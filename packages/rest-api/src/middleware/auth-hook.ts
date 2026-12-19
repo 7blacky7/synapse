@@ -27,7 +27,7 @@ import { merkeTrayLanAnfrage } from '../services/tray-lan-routes.js';
 import { accountPrincipal, accountRouteErlaubt, accountZugang, istAccountBootstrap, speichereAccountPrincipal } from '../services/account-autorisation.js';
 import { DAEMON_HOSTBINDUNG_PFAD, daemonHostFuerToken, istPcDaemonScope } from '../services/daemon-host-auth.js';
 import { merkeAuthScope, registriereAuthScopeBeobachtung } from './auth-scope-beobachtung.js';
-import { mainScopePasst, agentScopeAusweisPasst, merkeMcpUserAnfrage } from '../services/agent-runtime/main-tool-profile.js';
+import { mainScopePasst, agentScopeAusweisPasst, merkeMcpUserAnfrage, loggeMcpHttpFehler } from '../services/agent-runtime/main-tool-profile.js';
 import { accountsErzwungen, ausweisPasstZumAccount, istOeffentlicherAnsichtPfad, logToolCall, mitAccountZugang } from '@synapse/core';
 
 /**
@@ -148,12 +148,13 @@ function planeAuthAudit(): void {
   }, Math.max(AUTH_AUDIT_INTERVALL_MS, authAuditZuletzt + AUTH_AUDIT_INTERVALL_MS - Date.now()));
   authAuditTimer.unref();
 }
-function merkeAuthAblehnung(pathname: string, message: string): void {
+function merkeAuthAblehnung(pathname: string, message: string): string {
   const path = pathname === '/' ? '/' : pathname === '/mcp/messages' ? '/mcp/messages' : '/mcp/*';
   const grund = message === 'Bearer-Token fehlt' ? 'bearer_fehlt'
     : message === 'Token ungueltig oder abgelaufen' ? 'bearer_ungueltig'
     : message === 'Token-Typ nicht fuer API/MCP zugelassen' ? 'bearer_typ'
     : message === 'Hauptagenten-Ausweis passt nicht zu MCP-Session und Werkzeugprofil' ? 'bearer_scope'
+    : message === 'Agenten-Bearer passt nicht zum Ausweis' ? 'ausweis_passt_nicht'
     : 'unauthorized';
   const key = path + ':' + grund;
   const gruppe = authAblehnungen.get(key) ?? { path, grund, count: 0 };
@@ -162,6 +163,7 @@ function merkeAuthAblehnung(pathname: string, message: string): void {
   authLetzteZeit = new Date().toISOString();
   authErsteZeit ??= authLetzteZeit;
   planeAuthAudit();
+  return grund;
 }
 async function schreibeAuthAudit(): Promise<void> {
   if (authAuditLauf) return authAuditLauf;
@@ -190,7 +192,8 @@ function send401(
   // MCP-Spec-PFLICHT: /mcp/* braucht WWW-Authenticate mit resource_metadata,
   // sonst findet claude.ai den AuthServer nicht.
   if (pathname.startsWith('/mcp') || pathname === '/') {
-    merkeAuthAblehnung(pathname, message);
+    const grund = merkeAuthAblehnung(pathname, message);
+    loggeMcpHttpFehler(request, 401, grund, 'unauthorized');
     const baseUrl = getBaseUrl(request);
     reply.header(
       'WWW-Authenticate',
