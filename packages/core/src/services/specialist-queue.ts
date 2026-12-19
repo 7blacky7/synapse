@@ -258,6 +258,15 @@ function keineAndereDesktopInstallation(hostSql: string) {
   ))`;
 }
 
+/** Ein Startauftrag kann nach bestätigtem Wrapperstart an der ersten Zustellung scheitern. */
+export function desktopFehlstartMitSitzungSql(alias: 'j' | 'start'): string {
+  return `(${alias}.status='failed' AND ${alias}.args->>'startart'='desktop_cli'
+    AND ${alias}.args->>'desktop_launcher'='native-v1' AND ${alias}.result->>'launcher'='native-v1'
+    AND ${alias}.desktop_claim_token IS NOT NULL
+    AND jsonb_typeof(${alias}.result->'desktop_sitzung')='object'
+    AND (${alias}.result->'desktop_sitzung') ?& ARRAY['sitzungs_id','pid','boot','prozess_start'])`;
+}
+
 /** Authentifizierter Konto-PC ruft nur seine neue, projektunabhängige Desktop-Queue ab. */
 export async function claimDesktopKontoJob(accountId:string, host:string, daemonId:string, tokenHash:string) {
   const client = await getPool().connect();
@@ -277,7 +286,10 @@ export async function claimDesktopKontoJob(accountId:string, host:string, daemon
            AND (j.args->>'desktop_steuerung' IS DISTINCT FROM 'true' OR EXISTS (
              SELECT 1 FROM specialist_jobs start WHERE start.id=(j.args->>'desktop_start_job_id')::uuid
                AND (start.action='spawn' OR (j.action='desktop_debug' AND start.action='spawn_batch'))
-               AND start.status='done' AND start.project=j.project
+               AND (start.status='done' OR (
+                 ${desktopFehlstartMitSitzungSql('start')} AND start.desktop_konto_id=$1 AND start.desktop_claim_token=$4
+                 AND (start.result->'desktop_sitzung') @> (j.args->'desktop_sitzung')
+               )) AND start.project=j.project
                AND start.target_identity_id=j.target_identity_id AND start.args->>'target_hostname'=$2
                AND (start.desktop_konto_id IS NULL OR (start.desktop_konto_id=$1 AND start.desktop_claim_token=$4))
                AND (j.action<>'desktop_debug' OR (

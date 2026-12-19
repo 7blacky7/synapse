@@ -5,7 +5,7 @@ import type { W1bAkteur } from './agent-profil-vertrag.js';
 import { leseProfilProduktSchalter } from './agent-profil-schalter.js';
 import type { CliSitzung } from './cli-sitzungsregister.js';
 import { parseNamen } from './spezialisten-status-filter.js';
-import { waitForSpecialistJob } from './specialist-queue.js';
+import { desktopFehlstartMitSitzungSql, waitForSpecialistJob } from './specialist-queue.js';
 
 type Eingabe = Record<string, unknown>;
 type DesktopStart = {
@@ -22,7 +22,8 @@ async function desktopStartZuName(project: string, name: string, konto?: string)
        WHERE i.project=$1 AND i.status='aktiv' AND i.agent_id=COALESCE($2,i.agent_id) AND i.id=COALESCE($3,i.id)
          AND ($4::uuid IS NULL OR i.account_id=$4)
          AND j.action IN ('spawn','spawn_batch')
-         AND (j.status='running' OR (j.status='done' AND j.result->>'success' IS DISTINCT FROM 'false'))
+         AND (j.status='running' OR (j.status='done' AND j.result->>'success' IS DISTINCT FROM 'false')
+           OR ${desktopFehlstartMitSitzungSql('j')})
        ORDER BY j.created_at DESC,j.id DESC LIMIT 1
      )
      SELECT j.identity_id,j.name,j.account_id,j.id AS start_id,j.args->>'target_hostname' AS hostname,
@@ -148,7 +149,7 @@ export async function fuehreDesktopDebugAus(args: Eingabe, akteur: W1bAkteur | n
     zeilen = Number(wert);
   }
   const ziel = await desktopStartZuName(project, name.trim(), konto);
-  if (!ziel?.hostname || !ziel.sitzung || ziel.status !== 'done') {
+  if (!ziel?.hostname || !ziel.sitzung || (ziel.status !== 'done' && ziel.status !== 'failed')) {
     return { success: false, error: 'desktop_sitzung_unbestaetigt' };
   }
   const { hostname, identity_id, sitzung, start_id } = ziel;
@@ -167,7 +168,11 @@ export async function fuehreDesktopDebugAus(args: Eingabe, akteur: W1bAkteur | n
        SELECT $1,'desktop_debug',$2::jsonb,i.id,i.account_id,$5
        FROM agent_identitaeten i JOIN specialist_jobs start ON start.target_identity_id=i.id
        WHERE i.id=$3 AND i.account_id=$4 AND i.project=$1 AND i.status='aktiv'
-         AND start.id=$6 AND start.status='done' AND start.desktop_claim_token IS NOT NULL
+         AND start.id=$6 AND start.desktop_claim_token IS NOT NULL
+         AND (start.status='done' OR (
+           ${desktopFehlstartMitSitzungSql('start')} AND start.desktop_konto_id=$4
+           AND (start.result->'desktop_sitzung') @> ($2::jsonb->'desktop_sitzung')
+         ))
        RETURNING id,target_identity_id
      ), audit AS (
        INSERT INTO agent_identitaet_audit(identity_id,wer,aktion,neu,grund,actor_identity_id)
