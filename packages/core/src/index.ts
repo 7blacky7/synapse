@@ -7,6 +7,7 @@ export { erstelleEditorAbbild, leseEditorAbbild, leseEditorAbbildDatei } from '.
 export { EDITOR_PLAN_STROM_FUNKTION, EDITOR_PLAN_STROM_GRENZEN, editorPlanZustand, editorStromPlan, leseEditorPlanOffen, leseEditorPlanStrom, leseEditorPlanVerlauf, leseEditorPlanErgebnis, EDITOR_PLAN_LEINWAND_FUNKTION, leseEditorPlanAenderungen } from './services/editor-plan-strom.js';
 
 export * from './services/api-agent-auswahl.js';
+export { istSkillAgentName } from './services/specialist-skill-name.js';
 export { BESTANDS_ACCOUNT_ID, accountsErzwungen, aktuellerAccountZugang, mitAccountZugang, ausweisPasstZumAccount } from './services/auth-account.js';
 export type { AccountRolle, AccountZugang, Berechtigungsklasse } from './services/auth-account.js';
 export { AUTH_ACCOUNT_SCHEMA_SQL } from './db/auth-account-schema.js';
@@ -1895,6 +1896,8 @@ export {
   yamlSkalar,
 } from './services/agent-meta-yaml.js';
 export type { AgentMetaFelder } from './services/agent-meta-yaml.js';
+export { AGENTEN_WISSENSARTEN, skillTextMitEintrag, rendereAgentenWissen, pruefeProjektShareMount,
+  bereiteProjektAgentenWissenVor, aendereProjektAgentenWissen } from './services/projekt-agent-wissen.js';
 export type { WrapperStatusRow, HeartbeatKonfiguration, HeartbeatUebersicht } from './services/wrapper-status.js';
 
 // Skills (EXPERIMENTAL — Qdrant Skill-DB access)

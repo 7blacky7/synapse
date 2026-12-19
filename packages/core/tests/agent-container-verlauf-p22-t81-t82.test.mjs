@@ -141,7 +141,7 @@ try{
   await C.setzeProfilProduktSchalter({ebene:'projekt',project:P,funktion:'spezialisten_container',aktiv:true,grund:'Test EIN'},{system:'user'});
   check((await C.spawneImContainer(e)).error==='recht_fehlt','ohne User/Koordinator -> recht_fehlt');
   const k0=await alsUser(()=>C.spawneImContainer(e));
-  check(k0.error==='kontingent_erreicht'&&k0.details?.container_agenten_max===0&&!!k0.details?.freigabe_weg,'Kontingent Standard 0 -> kontingent_erreicht mit Freigabe-Weg',k0);
+  check(k0.error==='runtime_daemon_nicht_angemeldet','P35-T33 (User-Vorgabe): Standardkontingent 0 sperrt CLI-Abo nicht',k0);
   check((await C.fuehreContainerAdminAus('container_kontingent',{project:P,kontingent_modus:'setzen',container_agenten_max:2,grund:'x'},LK)).error==='recht_fehlt','Koordinator setzt nicht');
   const st=await C.fuehreContainerAdminAus('container_kontingent',{project:P},LK);
   check(st.success===true&&st.kontingent.container_agenten_max===0&&st.schalter.aktiv===true,'status fuer Koordinator',st);
@@ -185,15 +185,22 @@ try{
   check(!JSON.stringify(gesehen?.args??{}).includes('sai_'),'kein Ausweis in den Job-Args');
   const i=await pool.query('SELECT agent_id,rolle,status FROM agent_identitaeten WHERE id=$1',[r.identity_id]);
   check(i.rows[0]?.agent_id==='spez-c'&&i.rows[0]?.status==='aktiv','Identitaet spez-c angelegt',i.rows);
-  const voll=await alsUser(()=>C.spawneImContainer({project:P,name:'spez-d',model:'sonnet',expertise:'x',task:'y'}));
-  check(voll.error==='kontingent_erreicht'&&voll.details?.belegt===1,'zweiter Agent bei Kontingent 1 -> kontingent_erreicht',voll);
+  await C.fuehreContainerAdminAus('container_kontingent',{project:P,kontingent_modus:'setzen',container_agenten_max:5,grund:'P35-T33'},USER);
+  let sechster;
+  for (const n of ['spez-d','spez-e','spez-f','spez-g','spez-h']) {
+   sechster=await alsUser(()=>C.spawneImContainer({project:P,name:n,model:'sonnet',expertise:'x',task:'y'}));
+   if (claimFehler) throw claimFehler;
+   if (!sechster.success) throw new Error(JSON.stringify(sechster));
+  }
+  check(sechster?.kontingent?.begrenzt===false&&sechster.kontingent.belegt_vorher===5,
+   'P35-T33 (User-Vorgabe): sechster CLI-Abo-Agent bei Projektwert 5 startet',sechster);
   const re=await alsUser(()=>C.spawneImContainer({project:P,name:'spez-c',model:'sonnet',expertise:'Pruefer',task:'Container-Aufgabe'}));
   check(re.success===true&&re.identitaet_neu===false&&re.identity_id===r.identity_id,'Respawn derselben Identitaet zaehlt nicht doppelt',re);
   const proj=(await C.listeRuntimeProjekte('claude')).map(x=>x.name);
   check(proj.includes(P),'listeRuntimeProjekte(claude) nennt das Projekt mit Container-Agent',proj);
   check(!(await C.listeRuntimeProjekte('codex')).some(x=>x.name===P),'codex sieht das Projekt nicht');
   const b=await C.belegteContainerAgenten(P);
-  check(b.length===1&&b[0].runtime==='claude','belegteContainerAgenten',b);
+  check(b.length===6&&b.every(a=>a.runtime==='claude'),'belegteContainerAgenten',b);
   const stop=await C.enqueueSpecialistJob({project:P,action:'stop',args:{name:'spez-c'}});
   const sj=(await pool.query('SELECT args,target_identity_id FROM specialist_jobs WHERE id=$1',[stop.id])).rows[0];
   check(sj.args.target_runtime==='claude'&&sj.args.project_path==='/projects/'+P&&sj.target_identity_id===r.identity_id,'stop per Name geht an den Container (kein PC-Zielhost)',sj);

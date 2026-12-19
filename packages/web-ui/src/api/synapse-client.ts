@@ -257,11 +257,11 @@ export interface SpecialistInfo {
   wrapperPid: number;
   socket: string;
   tokens: {
-    input: number;
-    output: number;
-    percent: number;
+    input: number | null;
+    output: number | null;
+    percent: number | null;
   };
-  contextCeiling: number;
+  contextCeiling: number | null;
   lastActivity: string;
   channels: string[];
   currentTask: string | null;

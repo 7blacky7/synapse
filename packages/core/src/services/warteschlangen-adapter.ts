@@ -213,6 +213,8 @@ export interface KohortenDef {
   /** absichtlich wartend (Retry in der Zukunft, kein zustaendiger Verbraucher, gueltiges Warten) */
   zurueck?: string;
   pauseBeiNurZurueckgestellt?: boolean;
+  empfaengerAngehalten?: string;
+  empfaengerId?: string;
   /** laufend mit ueberschrittener verbindlicher Frist/Lease */
   frist?: string;
   wartAb: string;
@@ -229,7 +231,7 @@ export interface KohortenDef {
   stau_text?: string;
 }
 
-interface KohortenAgg { faellig: number; laufend: number; zurueck: number; frist: number; wart_s: number | null; lauf_s: number | null; versuche_max: number | null; teil: number; n: number }
+interface KohortenAgg { angehalten: number; empfaenger_angehalten: number; faellig: number; laufend: number; zurueck: number; frist: number; wart_s: number | null; lauf_s: number | null; versuche_max: number | null; teil: number; n: number }
 
 function kohortePausiert(d: KohortenDef, a: KohortenAgg): boolean {
   return d.pauseBeiNurZurueckgestellt === true && a.n <= ZAEHL_MAX && a.zurueck > 0 && a.zurueck === a.n;
@@ -239,10 +241,13 @@ function aggSql(d: KohortenDef): string {
   const w = (s?: string): string => s ?? 'false';
   return `SELECT count(*) FILTER (WHERE x.f)::int AS faellig, count(*) FILTER (WHERE x.l)::int AS laufend,
       count(*) FILTER (WHERE x.z)::int AS zurueck, count(*) FILTER (WHERE x.fr)::int AS frist,
+      count(*) FILTER (WHERE x.angehalten)::int AS angehalten,
+      count(DISTINCT x.empfaenger) FILTER (WHERE x.angehalten)::int AS empfaenger_angehalten,
       EXTRACT(EPOCH FROM (now() - min(x.wa) FILTER (WHERE x.f)))::int AS wart_s,
       EXTRACT(EPOCH FROM (now() - min(x.la) FILTER (WHERE x.l)))::int AS lauf_s,
       max(x.v)::int AS versuche_max, COALESCE(sum(x.tf) FILTER (WHERE x.l), 0)::float8 AS teil, count(*)::int AS n
     FROM (SELECT (${d.faellig}) AS f, (${w(d.laufend)}) AS l, (${w(d.zurueck)}) AS z, (${w(d.frist)}) AS fr,
+                 (${w(d.empfaengerAngehalten)}) AS angehalten, ${d.empfaengerId ?? 'NULL::text'} AS empfaenger,
                  ${d.wartAb} AS wa, ${d.laufAb ?? 'NULL::timestamptz'} AS la, ${d.versuche ?? 'NULL::int'} AS v,
                  (${d.teil ?? '0'})::float8 AS tf
             FROM ${d.tabelle} t WHERE ${d.offen} LIMIT ${ZAEHL_MAX + 1}) x`;
@@ -285,7 +290,8 @@ export function kohortenZustand(d: KohortenDef): () => Promise<WarteschlangenZus
         fortschritt_zaehler: erfolg + teilZaehler, fehler_zaehler: fehler, wiederholung_zaehler: a.versuche_max,
         betriebsart: d.betriebsart, pipeline: d.pipeline ?? null, ...(d.stau_text ? { stau_text: d.stau_text } : {}),
         ...(kohortePausiert(d, a) ? { aktivierung: 'pausiert' as const } : {}),
-        details: { offen_gesamt: a.n, gekappt: a.n > ZAEHL_MAX },
+        details: { offen_gesamt: a.n, gekappt: a.n > ZAEHL_MAX,
+          ...(d.empfaengerAngehalten ? { empfaenger_angehalten: a.empfaenger_angehalten, zustellungen_angehalten: a.angehalten } : {}) },
       };
     } catch (err) {
       if (tabelleFehlt(err)) return { ...LEER, nicht_zutreffend: 'tabelle_oder_spalte_fehlt' };
@@ -307,6 +313,7 @@ export function kohortenWarteschlange(d: KohortenDef): PgWarteschlange {
         const [a] = await abfrage<KohortenAgg>(agg);
         return { anzahl: a.faellig + a.laufend, faellig: a.faellig, laufend: a.laufend, zurueckgestellt: a.zurueck, frist_ueberschritten: a.frist,
           aeltester_wartend_s: a.wart_s, aeltester_laufend_s: a.lauf_s,
+          ...(d.empfaengerAngehalten ? { empfaenger_angehalten: a.empfaenger_angehalten, zustellungen_angehalten: a.angehalten } : {}),
           ...(kohortePausiert(d, a) ? { aktivierung: 'pausiert' } : {}), ...(project ? { hinweis: 'Zaehlung ueber alle Projekte' } : {}) };
       } catch (err) {
         if (tabelleFehlt(err)) return { anzahl: 0, nicht_zutreffend: 'tabelle_oder_spalte_fehlt' };
@@ -342,6 +349,16 @@ const INBOX_WRAPPER_BEREIT = `(CASE WHEN t.to_identity_id IS NULL THEN EXISTS (
 ) ELSE EXISTS (
   SELECT 1 FROM agent_identitaet_wrapper_status w WHERE w.identity_id=t.to_identity_id AND w.status IN ('running','idle')
 ) END)`;
+
+// P35-T38: Pending bleibt für den regulären Wiederanlauf erhalten. Nur
+// ausdrücklich gestoppte oder entfernte Ziele zählen nicht als fällige Arbeit.
+const ZUSTELL_EMPFAENGER_ANGEHALTEN = `(
+  EXISTS (SELECT 1 FROM agent_identitaet_wrapper_status w
+    WHERE w.identity_id = t.identity_id AND w.status IN ('stopped', 'entfernt'))
+  OR EXISTS (SELECT 1 FROM agent_identitaeten i WHERE i.id = t.identity_id AND i.status = 'deaktiviert')
+  OR EXISTS (SELECT 1 FROM agent_entfernungen e
+    WHERE e.identity_id = t.identity_id AND e.wiederhergestellt_am IS NULL)
+)`;
 
 const ID_PROJEKT = `(SELECT i.project FROM agent_identitaeten i WHERE i.id = t.identity_id)`;
 
@@ -416,9 +433,14 @@ export const STAU_KOHORTEN: readonly KohortenDef[] = [
   {
     name: 'zustellungen', beschreibung: 'Zustellungen an Agenten im Runtime-Container (Ledger)', tabelle: 'agent_zustellungen', idSpalte: 'id', idTyp: 'bigint',
     projektSql: ID_PROJEKT, statusSql: 't.status', offen: "t.status = 'pending'",
-    // Wiederholungen (versuche > 0) bleiben faellige Arbeit - ein Retry ist kein Fortschritt; Erstzustellung in der Zukunft = zurueckgestellt.
-    faellig: "t.status = 'pending' AND (t.naechster_versuch <= now() OR t.versuche > 0)", zurueck: "t.status = 'pending' AND t.versuche = 0 AND t.naechster_versuch > now()",
-    wartAb: 't.erstellt_am', ordnung: 't.erstellt_am, t.id', erfolg: "t.status = 'zugestellt'", fehler: "t.status = 'fehler'", versuche: 't.versuche',
+    // Wiederholungen für laufende Ziele sind fällig. Gestoppte Ziele bleiben
+    // bis zum Wiederanlauf zurückgestellt, unabhängig vom Retry-Termin.
+    empfaengerAngehalten: ZUSTELL_EMPFAENGER_ANGEHALTEN,
+    empfaengerId: 't.identity_id',
+    faellig: `t.status = 'pending' AND NOT ${ZUSTELL_EMPFAENGER_ANGEHALTEN} AND (t.naechster_versuch <= now() OR t.versuche > 0)`,
+    zurueck: `t.status = 'pending' AND (${ZUSTELL_EMPFAENGER_ANGEHALTEN} OR (t.versuche = 0 AND t.naechster_versuch > now()))`,
+    wartAb: 't.erstellt_am', ordnung: 't.erstellt_am, t.id', erfolg: "t.status = 'zugestellt'", fehler: "t.status = 'fehler'",
+    versuche: `CASE WHEN NOT ${ZUSTELL_EMPFAENGER_ANGEHALTEN} THEN t.versuche END`,
     betriebsart: 'periodisch',
   },
   {

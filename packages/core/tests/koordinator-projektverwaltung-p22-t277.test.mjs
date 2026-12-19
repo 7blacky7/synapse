@@ -87,6 +87,7 @@ try{
  const zeile=async(project)=>(await pool.query("SELECT ebene,project,aktiv,gesetzt_von,grund FROM agent_profil_schalter WHERE funktion='verbrauch' AND COALESCE(project,'')=$1",[project??''])).rows[0];
  const weg=r=>JSON.stringify(r?.berechtigung_weg??null).includes('koordinator_projektverwaltung');
 
+ await C.setzeProfilProduktSchalter({ebene:'global',funktion:'synapse_koordinator_global',aktiv:false,grund:'P35-T35: P22-T277 Bestand isolieren'},{system:'user'});
  // A Katalog, Positivliste, Ausnahmen
  check(C.PROFIL_PRODUKT_FUNKTIONEN.includes('koordinator_projektverwaltung')&&C.NUR_AUSDRUECKLICH.includes('koordinator_projektverwaltung'),'A Katalog, nur ausdruecklich');
  check(await KP.koordinatorVerwaltungAktiv()===false,'A Standard AUS (alle schaltet ihn nicht)');
@@ -170,6 +171,19 @@ try{
  await C.setzeProfilProduktSchalter({ebene:'global',funktion:'koordinator_projektverwaltung',aktiv:false,grund:'Test T277 AUS'},{system:'user'});
  {const {k,r}=await setzen(K.token,B,{aktiv:false});
   check(k.antwort?.success===false&&!weg(r)&&(await zeile(B))?.aktiv===true,'G AUS danach: wieder abgewiesen, nichts geaendert',k.antwort);}
+ await C.setzeProfilProduktSchalter({ebene:'global',funktion:'synapse_koordinator_global',aktiv:true,grund:'P35-T35 User-Vorgabe'},{system:'user'});
+ for (const action of ['status','stop']) {
+  const {r}=await aufruf('specialist',{action,project:B,token:K.token},async x=>{
+   const v=await V.pruefeProfilVerwalter(V.aktuellerW1bAkteur(),x.args.project);
+   return {success:x.args.project===B&&v.actor_identity_id===x.principal.identitaet.id};
+  });
+  check(r.success===true&&r.berechtigung_weg==='synapse_koordinator_global','P35-T35 (User-Vorgabe): specialist '+action+' im Fremdprojekt',r);
+ }
+ const vorschau=await aufruf('admin',{action:'warteschlangen_aufraeumen',project:B,aufraeumen_modus:'vorschau',token:K.token},
+  x=>C.fuehreW1bAdminAus('warteschlangen_aufraeumen',x.args));
+ check(vorschau.r.success===true&&vorschau.r.berechtigung_weg==='synapse_koordinator_global','P35-T35 (User-Vorgabe): Warteschlangen-Vorschau im Fremdprojekt',vorschau.r);
+ const fremd=await aufruf('specialist',{action:'stop',project:B,token:KH.token});
+ check(fremd.r.success===false&&!fremd.r.berechtigung_weg,'P35-T35 (User-Vorgabe): anderer Projektkoordinator bleibt eingeschränkt',fremd.r);
  console.log('P22-T277 Koordinator-Projektverwaltung: '+checks+' Pruefungen, '+failures.length+' Fehler');
  if(failures.length)process.exitCode=1;
 }catch(error){console.error(mask(error.stack));process.exitCode=1;}

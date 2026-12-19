@@ -188,12 +188,17 @@ export async function agentWissenRoutes(fastify: FastifyInstance): Promise<void>
    * Prompt braucht und nicht das ganze Wissen ziehen soll.
    */
   const promptLesen = async (
-    request: FastifyRequest<{ Params: { name: string; specName: string } }>,
+    request: FastifyRequest<{ Params: { name: string; specName: string }; Querystring: { nur_startkontext?: string } }>,
     reply: FastifyReply,
   ) => {
       const { name: project, specName: agent } = request.params;
       zaehler.promptLesen += 1;
       try {
+        if (request.query?.nur_startkontext === '1') {
+          const sk = await startkontextFuer(project, agent).catch(() => null);
+          if (sk) zaehler.startkontext += 1;
+          return { success: true, ...(sk ? { startkontext_text: sk.text } : {}) };
+        }
         const sicht = await leseWissensArt(project, agent, 'system_prompt');
         let inhalt = sicht?.block ?? null;
         if (inhalt === null || inhalt.length === 0) {
@@ -279,7 +284,7 @@ export async function agentWissenRoutes(fastify: FastifyInstance): Promise<void>
    * Platzhalter-Route vor (ueber findRoute nachgemessen).
    */
   for (const pfad of [`${BASIS}/system_prompt`, `${BASIS}/system-prompt`]) {
-    fastify.get<{ Params: { name: string; specName: string } }>(pfad, promptLesen);
+    fastify.get<{ Params: { name: string; specName: string }; Querystring: { nur_startkontext?: string } }>(pfad, promptLesen);
     fastify.put<{
       Params: { name: string; specName: string };
       Body: Record<string, unknown>;

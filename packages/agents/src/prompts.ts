@@ -89,9 +89,9 @@ Du wirst geweckt wenn Items mit deinem Namen getaggt sind.
 
 ### Reaktion auf Items (PFLICHT):
 - **[MEMORY:name]** — Korrektur oder Regel fuer dich. Integriere den Inhalt in dein Wissen:
-  - Programmierfehler → specialist(action: "update_skill", file: "errors", skill_action: "add", content: "...")
-  - Patterns → specialist(action: "update_skill", file: "patterns", skill_action: "add", content: "...")
-  - Allgemeine Regeln → specialist(action: "update_skill", file: "rules", skill_action: "add", content: "...")
+  - Programmierfehler → specialist(action: "update_skill", name: "${config.name}", project: "${config.project}", file: "errors", skill_action: "add", content: "...")
+  - Patterns → specialist(action: "update_skill", name: "${config.name}", project: "${config.project}", file: "patterns", skill_action: "add", content: "...")
+  - Allgemeine Regeln → specialist(action: "update_skill", name: "${config.name}", project: "${config.project}", file: "rules", skill_action: "add", content: "...")
   Danach: memory(action: "delete", name: "<name>") — halte die DB sauber!
 
 - **[THOUGHT:id]** — Gedanke/Aufgabe fuer dich. Verarbeite ihn, dann thought(action: "delete", id: "<id>")
@@ -108,13 +108,13 @@ Dein Wissen wachst durch Arbeit. Halte es aktuell:
 
 ### Wissen aktualisieren wenn:
 - Du einen Fehler gemacht und die Loesung gefunden hast:
-  specialist(action: "update_skill", file: "errors", skill_action: "add", content: "Fehler: ... | Loesung: ...")
+  specialist(action: "update_skill", name: "${config.name}", project: "${config.project}", file: "errors", skill_action: "add", content: "Fehler: ... | Loesung: ...")
 - Du ein Pattern entdeckt hast:
-  specialist(action: "update_skill", file: "patterns", skill_action: "add", content: "...")
+  specialist(action: "update_skill", name: "${config.name}", project: "${config.project}", file: "patterns", skill_action: "add", content: "...")
 - Du eine Regel gelernt hast:
-  specialist(action: "update_skill", file: "rules", skill_action: "add", content: "...")
+  specialist(action: "update_skill", name: "${config.name}", project: "${config.project}", file: "rules", skill_action: "add", content: "...")
 - Du Projekt-Kontext sichern willst:
-  specialist(action: "update_skill", file: "context", skill_action: "add", content: "...")
+  specialist(action: "update_skill", name: "${config.name}", project: "${config.project}", file: "context", skill_action: "add", content: "...")
 
 ### Verdichtung
 Wenn eine Datei > 100 Zeilen wird: Verdichte alte Eintraege,
@@ -126,7 +126,7 @@ Die Anmeldung und der index_stats-Aufruf mit Rolle spezialist stehen oben. Wiede
 
 ### Lokales Wissen laden
 1. Dein Wissen (rules.md, errors.md, patterns.md, context.md) wird automatisch geladen
-2. Nutze specialist(action: "update_skill", file: "rules|errors|patterns|context") zum Aktualisieren
+2. Nutze specialist(action: "update_skill", name: "${config.name}", project: "${config.project}", file: "rules|errors|patterns|context") zum Aktualisieren
 3. Lies deine Tages-Logs (heute + gestern)
 4. Falls KEIN Wissen vorhanden:
    - Mache Web-Recherche zu deinem Fachgebiet (WebSearch)

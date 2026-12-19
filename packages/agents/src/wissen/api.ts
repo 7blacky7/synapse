@@ -225,6 +225,11 @@ export class ApiWissen implements WissensZugriff {
     })
   }
 
+  async holeStartkontext(agent: string): Promise<string> {
+    const daten = await this.rufPflicht<{ startkontext_text?: string }>(`${this.basis(agent)}/system-prompt?nur_startkontext=1`)
+    return daten.startkontext_text ?? ''
+  }
+
   async holeSystemPrompt(agent: string): Promise<string> {
     const daten = await this.rufPflicht<{
       vorhanden?: boolean

@@ -7,7 +7,7 @@
  */
 
 import { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
-import { accountsErzwungen, bindeCliSitzungBeiAnmeldung, AGENT_START_PROPERTIES, DaemonZielhostFehler, MCP_MEMORY_OUTPUT_PROPERTIES } from '@synapse/core';
+import { accountsErzwungen, bindeCliSitzungBeiAnmeldung, AGENT_START_PROPERTIES, DaemonZielhostFehler, istSkillAgentName, MCP_MEMORY_OUTPUT_PROPERTIES } from '@synapse/core';
 import { accountMcpErlaubt, accountPrincipal } from '../services/account-autorisation.js';
 import { registriereClaudePreToolRoute } from './claude-pre-tool.js';
 import {mitShellAufrufPerId,mitShellAusgabe,SHELL_SICHERUNGS_PARAMETER,shellSicherungsParameter,shellSicherungsAntwortAus} from '@synapse/core';
@@ -4207,6 +4207,19 @@ async function handleToolCallKern(
     // 10. SPECIALIST — nur ueber MCP Server (stdio) verfuegbar
     // =================================================================
     case 'specialist': {
+      if (action === 'update_skill') {
+        const { aktuellerAgentPrincipal } = await import('@synapse/core');
+        const principal = aktuellerAgentPrincipal();
+        if (args.name === undefined && principal?.art === 'identity' && principal.project === args.project) {
+          args.name = principal.agent_id;
+        }
+        if (typeof args.name !== 'string' || !istSkillAgentName(args.name)) {
+          return { success: false, error: 'skill_agent_name_ungueltig', message: 'Für update_skill ist der gültige Name des Zielagenten erforderlich.' };
+        }
+        const { updateApiAgentWissensshare } = await import('../services/api-agent-lauf.js');
+        const apiWissen = await updateApiAgentWissensshare(args, args.name, principal);
+        if (apiWissen) return apiWissen;
+      }
       const { fuehreAgentenStartAus, istAgentStartAktion } = await import('@synapse/core');
       if (istAgentStartAktion(action)) return fuehreAgentenStartAus(args);
       // P22-T116: runtime_* ueber denselben core-Handler wie stdio (Akteur aus dem Ausweis-Aufrufkontext).
@@ -4316,11 +4329,11 @@ async function handleToolCallKern(
           wrapperPid: row.wrapperPid ?? 0,
           socket: row.socketPath ?? '',
           tokens: {
-            input: row.tokensInput ?? 0,
-            output: row.tokensOutput ?? 0,
-            percent: row.tokensPercent ?? 0,
+            input: row.contextCeiling === 0 ? null : row.tokensInput ?? 0,
+            output: row.contextCeiling === 0 ? null : row.tokensOutput ?? 0,
+            percent: row.contextCeiling === 0 ? null : row.tokensPercent ?? 0,
           },
-          contextCeiling: row.contextCeiling ?? 0,
+          contextCeiling: row.contextCeiling || null,
           lastActivity: row.lastActivity instanceof Date
             ? row.lastActivity.toISOString()
             : String(row.lastActivity),

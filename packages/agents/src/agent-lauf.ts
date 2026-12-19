@@ -19,6 +19,16 @@ export function agentLaufIdentitaet(name?: string): string | null {
   if (!/^[a-f0-9-]{36}$/.test(id)) throw new Error('agent_lauf_identity_ungueltig');
   return id;
 }
+export function projektWissensShareAktiv(): boolean {
+  return agentLaufUmgebung().SYNAPSE_PROJEKT_WISSEN_SHARE === '1' && agentLaufIdentitaet() !== null;
+}
+export function agentWissenPfad(projectPath: string, name: string): string {
+  if (!projektWissensShareAktiv()) return agentLaufPfad(projectPath, name);
+  if (!name || name === '.' || name === '..' || /[\\/\0]/.test(name)) {
+    throw new Error('projekt_wissensshare_agentname_ungueltig');
+  }
+  return join(projectPath, '.synapse', 'agents', name);
+}
 export function agentLaufSchluessel(name: string): string {
   if (/^identity:[a-f0-9-]{36}$/.test(name)) return name;
   const id = agentLaufIdentitaet(name);

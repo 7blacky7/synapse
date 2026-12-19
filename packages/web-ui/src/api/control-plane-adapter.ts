@@ -382,7 +382,7 @@ export async function loadProjectKnowledgeEntries(
     return (data.agents || []).filter((row) => text(row.agent_name)).map((row) => ({
       id: 'agent:' + text(row.agent_name),
       title: text(row.agent_name),
-      detail: [text(row.model) || 'Modell unbekannt', 'Kontext ' + (text(row.tokens_percent) || '0') + ' %', zeit(row.last_activity) ? 'letzte Aktivität ' + zeit(row.last_activity) : ''].filter(Boolean).join(' · '),
+      detail: [text(row.model) || 'Modell unbekannt', text(row.tokens_percent) ? 'Kontext ' + text(row.tokens_percent) + ' %' : 'Kontext unbekannt', zeit(row.last_activity) ? 'letzte Aktivität ' + zeit(row.last_activity) : ''].filter(Boolean).join(' · '),
       status: text(row.status) || 'unbekannt',
       source: 'Wrapper-Status',
     }));
@@ -479,7 +479,7 @@ export async function loadProjectTeamViewModels(project: string): Promise<Projec
       status,
       laufStatus,
       contextPercent: zahl(kontext?.prozent) ?? 0,
-      contextQuelle: kontext ? text(kontext.quelle) : '',
+      contextQuelle: kontext?.stand === 'unbekannt' ? 'unbekannt' : kontext ? text(kontext.quelle) : '',
       tokensIn: zahl(tokens?.input) ?? 0,
       tokensOut: zahl(tokens?.output) ?? 0,
       channels: Array.isArray(wrapper?.channels) ? wrapper.channels.filter((name): name is string => typeof name === 'string') : [],

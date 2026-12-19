@@ -236,9 +236,11 @@ async function bedieneWrapper(
 
     emitStdout({ type: 'assistant', message: { content: [{ type: 'text', text: result.text }] } });
 
-    // Token-Schaetzung (agy liefert keine echten Zahlen — ~4 Zeichen/Token).
-    const estIn = Math.ceil(prompt.length / 4);
-    const estOut = Math.ceil(result.text.length / 4);
+    // P35-T37: Der Container meldet ohne CLI-Messwert keine Token-Usage.
+    const usage = process.env.SYNAPSE_CLI_RECHTE === 'container' ? undefined : {
+      input_tokens: Math.ceil(prompt.length / 4),
+      output_tokens: Math.ceil(result.text.length / 4),
+    };
     // User 14.12.2026: Der Agenten-Verlauf der Web-UI liest diese Datei im Claude-JSONL-Format (verlauf-melden.ts
     // sitzungsEintraegeAus: uuid, type user|assistant, timestamp, message.content). Frueher nur ein usage-Stub -> Antworten
     // von Antigravity erschienen nie. Eingabe ohne Startprompt; usage an der Antwort (syncTokens liest message.usage).
@@ -255,10 +257,10 @@ async function bedieneWrapper(
       + werkzeugZeilen
       + JSON.stringify({ uuid: randomUUID(), type: 'assistant', timestamp: new Date().toISOString(), sessionId: env.sessionId,
         message: { id: 'agy-' + randomUUID(), role: 'assistant', model: fullId, content: [{ type: 'text', text: result.text }],
-          usage: { input_tokens: estIn, output_tokens: estOut, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } } }) + '\n');
+          ...(usage ? { usage: { ...usage, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } } : {}) } }) + '\n');
 
     // Result-Event: Turn-Ende-Signal fuer wrapper.ts.
-    emitStdout({ type: 'result', result: result.text, usage: { input_tokens: estIn, output_tokens: estOut } });
+    emitStdout({ type: 'result', result: result.text, ...(usage ? { usage } : {}) });
   }
 }
 

@@ -27,7 +27,9 @@ import { getPool } from '../db/client.js';
 import { HAUPTAGENT_PROJEKT } from './virtuelle-projekte.js';
 
 export const KOORDINATOR_PROJEKTVERWALTUNG_FUNKTION = 'koordinator_projektverwaltung' as const;
-/** Antwortfeld des Debugs (Wert = KOORDINATOR_PROJEKTVERWALTUNG_FUNKTION). */
+export const SYNAPSE_KOORDINATOR_GLOBAL = 'synapse_koordinator_global' as const;
+
+/** Antwortfeld des Debugs für den tatsächlich verwendeten Rechteweg. */
 export const BERECHTIGUNG_WEG_FELD = 'berechtigung_weg' as const;
 /** Projekte, die dieser Weg nie verwaltet (synapse: Heimat der Plattform; Hauptagent-Bereich: nur der Main). */
 export const KOORDINATOR_VERWALTUNG_AUSGENOMMEN: readonly string[] = ['synapse', HAUPTAGENT_PROJEKT];
@@ -57,6 +59,14 @@ export async function koordinatorVerwaltungAktiv(): Promise<boolean> {
     const s = await leseProfilProduktSchalter(KOORDINATOR_PROJEKTVERWALTUNG_FUNKTION, null);
     return s.aktiv && !s.letzter_fehler;
   } catch { return false; }
+}
+
+/** Nur die bezeugte Koordinatorrolle des Heimatprojekts synapse erhält das globale Recht. */
+export async function synapseKoordinatorGlobalAktiv(principal: { project: string; rolle: string } | null): Promise<boolean> {
+  if (principal?.project !== 'synapse' || principal.rolle !== 'koordinator') return false;
+  const { leseProfilProduktSchalter } = await import('./agent-profil-schalter.js');
+  const stand = await leseProfilProduktSchalter(SYNAPSE_KOORDINATOR_GLOBAL, null);
+  return stand.aktiv && !stand.letzter_fehler;
 }
 
 /** Identitaet, wenn der Ausweis einer aktiven Koordinator-Identitaet (nicht im Hauptagent-Bereich) gehoert; sonst null. Wirft nie. */
@@ -106,6 +116,6 @@ export function pruefeKoordinatorVerwaltungsArgs(tool: string, action: string | 
 }
 
 /** Herkunftsvermerk fuer grund/Audit: wer, Heimat, Ziel-Projekt, Aktion. */
-export function herkunftsVermerk(o: { agent_id: string; identity_id: string; heimat: string; ziel: string; tool: string; action: string | undefined }): string {
-  return `[${KOORDINATOR_PROJEKTVERWALTUNG_FUNKTION}: ${o.agent_id} (${o.identity_id}) aus ${o.heimat} -> ${o.ziel}, ${o.tool}.${o.action ?? ''}]`;
+export function herkunftsVermerk(o: { agent_id: string; identity_id: string; heimat: string; ziel: string; tool: string; action: string | undefined; weg?: string }): string {
+  return `[${o.weg ?? KOORDINATOR_PROJEKTVERWALTUNG_FUNKTION}: ${o.agent_id} (${o.identity_id}) aus ${o.heimat} -> ${o.ziel}, ${o.tool}.${o.action ?? ''}]`;
 }

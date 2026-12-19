@@ -389,7 +389,7 @@ function Dashboard({ project }: DashboardProps) {
             {Object.keys(specialists).length === 0 ? (
               <div style={styles.emptyText}>Keine registrierten Spezialisten vorhanden.</div>
             ) : (
-              Object.values(specialists).map((spec) => (
+              Object.values<SpecialistInfo>(specialists).map((spec) => (
                 <div key={spec.name} style={styles.specCard}>
                   <div style={styles.specHeader}>
                     <div style={styles.specNameRow}>
@@ -417,13 +417,15 @@ function Dashboard({ project }: DashboardProps) {
                       <span>Wrapper PID: {spec.wrapperPid || 'n/a'}</span>
                     </div>
                     <div style={styles.specTokens}>
-                      <strong>Tokens:</strong> In: {spec.tokens.input} | Out: {spec.tokens.output} ({spec.tokens.percent}%)
+                      {spec.tokens.percent == null
+                        ? 'Kontext unbekannt'
+                        : `Kontext: ${(spec.tokens.input ?? 0) + (spec.tokens.output ?? 0)} / ${spec.contextCeiling ?? 'unbekannt'} Tokens (${spec.tokens.percent}%)`}
                     </div>
-                    <div style={styles.progressBarBg}>
+                    <div style={{...styles.progressBarBg, display: spec.tokens.percent == null ? 'none' : undefined}}>
                       <div style={{
                         ...styles.progressBarFill,
-                        width: `${Math.min(100, spec.tokens.percent)}%`,
-                        background: spec.tokens.percent > 90 ? '#e84118' : '#00a8ff'
+                        width: `${Math.min(100, spec.tokens.percent ?? 0)}%`,
+                        background: (spec.tokens.percent ?? 0) > 90 ? '#e84118' : '#00a8ff'
                       }} />
                     </div>
                   </div>

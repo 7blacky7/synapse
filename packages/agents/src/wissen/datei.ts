@@ -9,8 +9,10 @@
  * wird, wuerde ein Fehler hier BEIDE Wege gleichzeitig verfaelschen.
  */
 
-import { readFile, readdir } from 'node:fs/promises'
+import { readFile, readdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { ensureAgentWissenDir } from '../skills.js'
+import { ApiWissen } from './api.js'
 
 import {
   createInitialAgent,
@@ -20,7 +22,6 @@ import {
   writeSkillFile,
   appendToSkillFile,
   purgeAgentDir,
-  ensureAgentDir,
   type SkillFile,
 } from '../skills.js'
 import type {
@@ -33,11 +34,11 @@ import type {
 export class DateiWissen implements WissensZugriff {
   readonly art = 'datei' as const
 
-  constructor(private readonly umgebung: WissensUmgebung) {}
+  constructor(private readonly umgebung: WissensUmgebung, readonly quelle?: 'projekt-share') {}
 
   private promptDatei(agent: string): string {
     return (
-      this.umgebung.promptPfad ??
+      (this.quelle === 'projekt-share' ? undefined : this.umgebung.promptPfad) ??
       join(this.umgebung.projektPfad, '.synapse', 'agents', agent, 'system-prompt.txt')
     )
   }
@@ -130,14 +131,16 @@ export class DateiWissen implements WissensZugriff {
   async legeSystemPromptAb(agent: string, inhalt: string): Promise<void> {
     // Verzeichnis sicherstellen wie bisher (der Spawner tut es vor dem Schreiben
     // ebenfalls), dann die Datei an genau den Platz von heute.
-    await ensureAgentDir(this.umgebung.projektPfad, agent)
-    const { writeFile } = await import('node:fs/promises')
+    await ensureAgentWissenDir(this.umgebung.projektPfad, agent)
     await writeFile(this.promptDatei(agent), inhalt, 'utf-8')
   }
 
   async holeSystemPrompt(agent: string): Promise<string> {
     // Ein Lesefehler wirft hier von selbst — genau wie heute im Wrapper, wo ein
     // fehlgeschlagenes readFile den Start abbricht.
-    return readFile(this.promptDatei(agent), 'utf-8')
+    const inhalt = await readFile(this.promptDatei(agent), 'utf-8')
+    if (this.quelle !== 'projekt-share') return inhalt
+    const kontext = await new ApiWissen(this.umgebung).holeStartkontext(agent)
+    return kontext ? inhalt + '\n\n' + kontext : inhalt
   }
 }

@@ -13,6 +13,7 @@ export function teamSchluessel(agent: ProjectTeamAgentViewModel): string {
 }
 
 export function teamKontextText(agent: ProjectTeamAgentViewModel): string {
+  if (agent.contextQuelle === 'unbekannt') return 'unbekannt';
   return agent.contextQuelle === '' ? '–' : agent.contextPercent + ' %';
 }
 

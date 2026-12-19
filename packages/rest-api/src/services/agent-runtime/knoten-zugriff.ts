@@ -10,8 +10,7 @@
  *   (runtime_knoten_aus), nie stiller Rueckfall auf den Server. Lesefehler (Spalte fehlt) -> lokal (Bestand). 5 s Puffer.
  * Ort setzen nur ausdruecklich (setzeRuntimeOrt, User-Route POST /api/agent-runtimes/:runtime/ort), nie automatisch; die
  *   Runtime-Ueberwachung startet/restartet Knoten-Runtimes nie selbst (manager.ts).
- * GRENZEN: Speicher/CPU der Knoten-Container aus den PG-Einstellwerten knoten_container_memory_mb (1536) und
- *   knoten_container_cpu_kerne (4); der Knoten deckelt zusaetzlich auf sein Tray-Maximum.
+ * GRENZEN: Standard ohne Speicherlimit. Der Knoten deckelt positive Speicherwerte und CPU auf sein Tray-Maximum.
  */
 import type Docker from 'dockerode';
 import { getPool, leseRuntimeUeberwachungWerte, type ContainerBeobachtung } from '@synapse/core';
@@ -84,7 +83,7 @@ export class KnotenZugriff implements RuntimeContainerZugriff {
       op: 'anlegen', name,
       parameter: {
         runtime: this.runtime, name, image: spez.Image, logische_root: labels['synapse.runtime-root'],
-        memory_mb: w.knoten_container_memory_mb, cpu: w.knoten_container_cpu_kerne,
+        memory_mb: w.knoten_container_memory_mb || (spez.HostConfig?.Memory ?? 0) / 1048576, cpu: w.knoten_container_cpu_kerne,
         pids: spez.HostConfig?.PidsLimit ?? w.container_pids_limit, tmpfs_mb: tmpfs || w.container_tmpfs_mb,
         cli_behalten: cliRoh !== undefined && Number.isFinite(Number(cliRoh)) ? Number(cliRoh) : w.cli_behalten,
       },

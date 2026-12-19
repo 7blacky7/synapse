@@ -10,7 +10,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 
-import { stoppeLokalenWrapper, removeInboxForAgent, removeWrapperStatus, upsertWrapperStatus, setzeHeartbeatBeimSpawn, EFFORT_STUFEN, beginneSitzung, registriereWrapperSkript, leseVeralteteInbox, pruefeEffort } from '@synapse/core';
+import { stoppeLokalenWrapper, removeInboxForAgent, removeWrapperStatus, upsertWrapperStatus, setzeHeartbeatBeimSpawn, EFFORT_STUFEN, beginneSitzung, registriereWrapperSkript, leseVeralteteInbox, pruefeEffort, istSkillAgentName } from '@synapse/core';
 import type { WrapperStopOptionen } from '@synapse/core';
 
 // P9-T27 Welle 2: PG-Schritte ueber austauschbaren Datenweg (Vorgabe PG; Daemon-API-Weg setzt 'api').
@@ -944,21 +944,25 @@ export async function wakeSpecialistTool(
 // ---------------------------------------------------------------------------
 
 export async function updateSpecialistSkillTool(
-  name: string,
+  name: unknown,
   projectPath: string,
   section: 'regeln' | 'fehler' | 'patterns' | undefined,
   action: 'add' | 'remove',
   content: string,
   file?: SkillFile,
+  project = '',
 ) {
+  if (!istSkillAgentName(name)) {
+    throw new Error('skill_agent_name_ungueltig: Für update_skill ist der gültige Name des Zielagenten erforderlich.');
+  }
   // Auto-Migration: falls meta.yaml nicht existiert, migrieren.
   // Nur der Dateiweg kennt eine SKILL.md — in der Ablage gibt es sie nie.
   const wissen = erzeugeWissen({
-    projekt: '',
+    projekt: project,
     projektPfad: projectPath,
     log: (msg, ...args) => console.error(`[Synapse][wissen] ${msg}`, ...args),
   });
-  if (wissen.art === 'datei') {
+  if (wissen.art === 'datei' && !wissen.quelle) {
     await migrateSkillMd(projectPath, name);
   }
 
@@ -976,7 +980,7 @@ export async function updateSpecialistSkillTool(
       success: true,
       message: `Eintrag zu "${targetFile}" hinzugefuegt fuer "${name}".`,
       file: targetFile,
-      quelle: wissen.art,
+      quelle: wissen.quelle ?? wissen.art,
     });
   }
 
@@ -990,7 +994,7 @@ export async function updateSpecialistSkillTool(
       return jsonResult({
         success: false,
         message: `Eintrag "${content}" nicht gefunden in "${targetFile}" von "${name}" (oder "${targetFile}" existiert nicht).`,
-        quelle: wissen.art,
+        quelle: wissen.quelle ?? wissen.art,
       });
     }
 
@@ -999,7 +1003,7 @@ export async function updateSpecialistSkillTool(
       message: `Eintrag aus "${targetFile}" entfernt fuer "${name}" (${entfernt} Zeile(n)).`,
       file: targetFile,
       entfernte_zeilen: entfernt,
-      quelle: wissen.art,
+      quelle: wissen.quelle ?? wissen.art,
     });
   }
 

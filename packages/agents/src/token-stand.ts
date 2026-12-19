@@ -55,6 +55,27 @@ export function berechneTokenStand(zeilen: readonly string[]): TokenStand {
   return { kontextInput, letzterOutput, kumulierterOutput, turns };
 }
 
+/** P35-T37: Nur Kontextmesswerte verwenden, die die jeweilige CLI liefert. */
+export function berechneContainerKontext(
+  zeilen: readonly string[], provider: string | undefined, modellFenster?: number | null,
+): { input: number; output: number; fenster: number } | null {
+  if (provider !== 'anthropic' && provider !== 'openai') return null;
+  for (let i = zeilen.length - 1; i >= 0; i--) {
+    let eintrag: { message?: { usage?: { input_tokens?: unknown } }; modell_kontextfenster?: unknown };
+    try { eintrag = JSON.parse(zeilen[i]); } catch { continue; }
+    const usage = eintrag?.message?.usage;
+    if (!usage) continue;
+    const fenster = provider === 'anthropic' ? modellFenster : eintrag.modell_kontextfenster;
+    if (typeof fenster !== 'number' || !Number.isSafeInteger(fenster) || fenster <= 0 ||
+        typeof usage.input_tokens !== 'number' || !Number.isFinite(usage.input_tokens) || usage.input_tokens < 0) return null;
+    const stand = berechneTokenStand([zeilen[i]]);
+    if (!Number.isSafeInteger(stand.kontextInput) || stand.kontextInput < 0 ||
+        !Number.isSafeInteger(stand.letzterOutput) || stand.letzterOutput < 0) return null;
+    return { input: stand.kontextInput, output: stand.letzterOutput, fenster };
+  }
+  return null;
+}
+
 /** P22-T7: Verbrauch je Modellantwort (eine Antwort = eine message.id). */
 export interface AntwortVerbrauch {
   id: string;

@@ -41,7 +41,8 @@ export interface TeamWrapper {
   busy: boolean;
   current_task: string | null;
   channels: string[];
-  tokens: { input: number; output: number; percent: number };
+  tokens: { input: number | null; output: number | null; percent: number | null };
+  kontext_fenster: number | null;
   model: string | null;
   provider: string | null;
   last_activity: string;
@@ -98,7 +99,10 @@ function wrapperAus(row: Awaited<ReturnType<typeof listWrapperStatus>>[number], 
     busy: row.busy ?? false,
     current_task: row.currentTask ?? null,
     channels: row.channels ?? [],
-    tokens: { input: row.tokensInput ?? 0, output: row.tokensOutput ?? 0, percent: row.tokensPercent ?? 0 },
+    tokens: row.contextCeiling === 0
+      ? { input: null, output: null, percent: null }
+      : { input: row.tokensInput ?? 0, output: row.tokensOutput ?? 0, percent: row.tokensPercent ?? 0 },
+    kontext_fenster: row.contextCeiling || null,
     model: row.modelFullId ?? row.model ?? null,
     provider: row.provider ?? null,
     last_activity: row.lastActivity.toISOString(),
@@ -106,7 +110,10 @@ function wrapperAus(row: Awaited<ReturnType<typeof listWrapperStatus>>[number], 
 }
 
 function wrapperKontext(w: TeamWrapper | null): Record<string, unknown> | null {
-  return w ? { quelle: 'wrapper_status', stand: 'aktuell', prozent: w.tokens.percent, tokens: w.tokens.input, modell: w.model } : null;
+  if (!w) return null;
+  if (w.tokens.percent === null) return { quelle: 'wrapper_status', stand: 'unbekannt', prozent: null, tokens: null, decke: null, modell: w.model };
+  return { quelle: 'wrapper_status', stand: 'aktuell', prozent: w.tokens.percent,
+    tokens: (w.tokens.input ?? 0) + (w.tokens.output ?? 0), decke: w.kontext_fenster, modell: w.model };
 }
 
 export async function ladeAgentenTeam(project: string, optionen: { hauptagent?: boolean } = {}): Promise<Record<string, unknown>> {
@@ -115,7 +122,7 @@ export async function ladeAgentenTeam(project: string, optionen: { hauptagent?: 
   const auswahl = waehleSpezialisten(await listWrapperStatus(project), { alle: true });
   const wrapperZeilen = await ohneEntfernte(project, auswahl.sichtbar.filter((z) => !z.row.agentName.startsWith('archiv-')),
     (z) => ({ agent: z.row.agentName }));
-  const wrapper = new Map(wrapperZeilen.map((z) => [z.row.agentName, wrapperAus(z.row, kennzeichnung(z))]));
+  const wrapper = new Map<string, TeamWrapper>(wrapperZeilen.map((z) => [z.row.agentName, wrapperAus(z.row, kennzeichnung(z))]));
 
   const schalter = await leseAnmeldungenSchalter(project);
   const startOrtAn = await startOrtSchalterAktiv(project);
@@ -138,7 +145,9 @@ export async function ladeAgentenTeam(project: string, optionen: { hauptagent?: 
     const w = wrapper.get(i.agent_id) ?? null;
     wrapper.delete(i.agent_id);
     const a = anmeldung.get(i.identity_id);
-    const kontext = a?.kontext && (a.kontext as { quelle?: string }).quelle !== 'nicht_verfuegbar' ? a.kontext as Record<string, unknown> : wrapperKontext(w);
+    const kontext = (i.start_ort === 'container' && w) || w?.tokens.percent === null
+      ? wrapperKontext(w)
+      : a?.kontext && (a.kontext as { quelle?: string }).quelle !== 'nicht_verfuegbar' ? a.kontext as Record<string, unknown> : wrapperKontext(w);
     const h = await ermittleAgentHerkunft(project, { agent: i.agent_id, identity_id: i.identity_id });
     return {
       schluessel: 'identity:' + i.identity_id, art: 'identitaet', name: i.name, agent_id: i.agent_id, identity_id: i.identity_id,

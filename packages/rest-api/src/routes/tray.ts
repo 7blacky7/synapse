@@ -42,7 +42,7 @@ export async function trayRoutes(fastify: FastifyInstance): Promise<void> {
         const agents = zeilen.map(r => ({
           agent_name:r.agentName, identity_id:r.identityId ?? null,
           agent_key:r.identityId ? 'identity:'+r.identityId : 'legacy:'+r.agentName,
-          model:r.model ?? '',status:r.status,tokens_percent:String(r.tokensPercent ?? 0),
+          model:r.model ?? '',status:r.status,tokens_percent:r.contextCeiling === 0 ? null : String(r.tokensPercent ?? 0),
           last_activity:r.lastActivity?.toISOString() ?? '',
         }));
         return { success:true,project:name,count:agents.length,agents };
@@ -51,7 +51,7 @@ export async function trayRoutes(fastify: FastifyInstance): Promise<void> {
         `SELECT agent_name,
                 COALESCE(model, '')                     AS model,
                 status,
-                COALESCE(tokens_percent::text, '0')     AS tokens_percent,
+                CASE WHEN context_ceiling = 0 THEN NULL ELSE COALESCE(tokens_percent::text, '0') END AS tokens_percent,
                 COALESCE(last_activity::text, '')       AS last_activity
            FROM wrapper_status
           WHERE project = $1

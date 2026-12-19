@@ -36,6 +36,8 @@ export interface AgentAufrufKontext {
   /** P22-T277: Projektverwaltung durch einen Koordinator eines anderen Projekts in <wert> (nur Positivliste, Schalter
    * koordinator_projektverwaltung); principal bleibt dessen Heimat-Identitaet. */
   koordinator_verwaltung?: string | null;
+  /** P35-T35: Zielprojekt der geprüften globalen Synapse-Koordinator-Freigabe. */
+  synapse_koordinator_global?: string;
   /** Nur während eines authentifizierten Startaufrufs im eigenen Konto. */
   desktop_verwaltung?: string | null;
 }
@@ -81,6 +83,11 @@ export function mitAgentAufrufKontext<T>(k: AgentAufrufKontext, arbeit: () => T)
 }
 export function aktuellerAgentAufruf(): AgentAufrufKontext | undefined { return aufrufe.getStore(); }
 export function aktuellerAgentPrincipal(): AgentPrincipal | null { return aufrufe.getStore()?.principal ?? null; }
+export function synapseKoordinatorHatProjektzugriff(project?: string | null, identityId?: string): boolean {
+  const { principal, synapse_koordinator_global: ziel } = aufrufe.getStore() ?? {};
+  return !!ziel && principal?.art === 'identity' && principal.project === 'synapse' && principal.rolle === 'koordinator'
+    && (!project || project === ziel) && (!identityId || identityId === principal.identity_id);
+}
 /** Fuer Schreib-/Actorpfade. Fremde Zielnamen werden NICHT auf den Aufrufer umgedeutet. */
 export function agentBezugFuer(project: string, agentId: string): AgentZiel {
   const k = aufrufe.getStore(), p = k?.principal;

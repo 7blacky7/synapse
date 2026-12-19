@@ -86,7 +86,7 @@ export interface RuntimeAgentEintrag {
   wrapper_pid: number | null;
   modell: string | null;
   auftrag: string | null;
-  tokens: { input: number; output: number; prozent: number; decke: number | null };
+  tokens: { input: number | null; output: number | null; prozent: number | null; decke: number | null };
   warnungen: RuntimeWarnung[];
   inbox?: InboxRueckstand;
   /** P22-T125 (nur Schalter wrapper_status_ursache EIN). */
@@ -144,7 +144,9 @@ export function baueRuntimeUebersicht(rows: WrapperStatusRow[], opts: { jetzt?: 
       pid: row.innerPid, wrapper_pid: row.wrapperPid,
       modell: row.modelFullId ?? row.model,
       auftrag: row.currentTask ? row.currentTask.slice(0, 200) : null,
-      tokens: { input: row.tokensInput ?? 0, output: row.tokensOutput ?? 0, prozent: row.tokensPercent ?? 0, decke: row.contextCeiling },
+      tokens: row.contextCeiling === 0
+        ? { input: null, output: null, prozent: null, decke: null }
+        : { input: row.tokensInput ?? 0, output: row.tokensOutput ?? 0, prozent: row.tokensPercent ?? 0, decke: row.contextCeiling },
       warnungen: warnungenFuer(row, jetzt, veraltet),
       inbox: opts.inbox?.get(inboxEmpfaengerSchluessel(row)),
     };

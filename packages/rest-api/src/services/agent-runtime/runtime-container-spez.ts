@@ -80,7 +80,7 @@ export function runtimeContainerSpez(
   c: { containerName: string; image: string; root: string; binds: string[]; memoryMb?: number },
   g: RuntimeContainerGrenzen,
 ): Docker.ContainerCreateOptions {
-  const speicher = (runtime === 'cli' ? (c.memoryMb && c.memoryMb > 0 ? c.memoryMb : (g.container_memory_mb_cli ?? g.container_memory_mb)) : g.container_memory_mb) * 1024 * 1024;
+  const speicher = (runtime === 'cli' ? (c.memoryMb ?? g.container_memory_mb_cli ?? g.container_memory_mb) : g.container_memory_mb) * 1024 * 1024;
   const cliEnv = runtime === 'cli'
     ? ['CLAUDE_CONFIG_DIR=/root/.claude', 'NODE_EXTRA_CA_CERTS=/root/.local/share/ca-certificates.crt', 'CODEX_HOME=/root/.codex',
       'SYNAPSE_RUNTIME_NAMES=' + CLI_CONTAINER_RUNTIMES.join(','), 'SYNAPSE_RUNTIME_HOST=' + c.containerName]
@@ -121,8 +121,7 @@ export function runtimeContainerSpez(
       ReadonlyRootfs: true,
       CapDrop: ['ALL'],
       Binds: c.binds,
-      Memory: speicher,
-      MemorySwap: speicher,
+      ...(speicher > 0 ? { Memory: speicher, MemorySwap: speicher } : {}),
       PidsLimit: g.container_pids_limit,
       SecurityOpt: ['no-new-privileges:true'],
       Tmpfs: { '/tmp': 'size=' + String(g.container_tmpfs_mb) + 'm,exec' },

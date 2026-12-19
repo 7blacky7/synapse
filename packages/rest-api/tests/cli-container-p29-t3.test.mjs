@@ -33,6 +33,13 @@ test('Spez cli: ein Container, beide CLIs, gemeinsames Limit, Host-Override', ()
   assert.deepEqual(s.HostConfig.Binds, BINDS);
 });
 
+test('P35-T33 (User-Vorgabe): frische Runtime-CLI ohne RAM-Limit, PIDs weiter begrenzt', () => {
+  const spez = S.runtimeContainerSpez('cli', c, { ...G, container_memory_mb: 0, container_memory_mb_cli: 0, container_pids_limit: 1024 });
+  assert.equal(spez.HostConfig.Memory ?? 0, 0);
+  assert.equal(spez.HostConfig.MemorySwap ?? 0, 0);
+  assert.equal(spez.HostConfig.PidsLimit, 1024);
+});
+
 test('Spez cli: memoryMb der Anlage schlaegt Einstellwert, Rueckfall auf container_memory_mb', () => {
   assert.equal(S.runtimeContainerSpez('cli', { ...c, memoryMb: 3000 }, G).HostConfig.Memory, 3000 * 1024 * 1024);
   const ohne = { ...G }; delete ohne.container_memory_mb_cli;
@@ -153,5 +160,5 @@ test('Schalter: Env-Notbremse und Katalog', async () => {
   assert.equal(C.CLI_CONTAINER_FUNKTION, 'cli_container_gemeinsam');
   assert.ok(C.PROFIL_PRODUKT_FUNKTIONEN.includes('cli_container_gemeinsam'));
   assert.ok(C.NUR_AUSDRUECKLICH.includes('cli_container_gemeinsam'));
-  assert.equal(C.RUNTIME_UEBERWACHUNG_EINSTELLUNGEN.container_memory_mb_cli.standard, 4096);
+  assert.equal(C.RUNTIME_UEBERWACHUNG_EINSTELLUNGEN.container_memory_mb_cli.standard, 0, 'P35-T33 (User-Vorgabe): Standard ohne RAM-Limit');
 });

@@ -3,7 +3,8 @@
  * versucht loadFromDb eine lokale PG (ECONNREFUSED 127.0.0.1:5432) und rechnet mit STATIC_FALLBACK statt mit der Registry.
  * Weg wie der Daemon (spezialisten-datenweg-api holeModelleApi): POST /api/daemon/specialist/daten, aktion 'modelle', mit dem
  * Daemon-Zugang, den der Spawner dem Wrapper mitgibt (SYNAPSE_API_URL + SYNAPSE_API_TOKEN). host wie der Daemon selbst
- * (daemon-jobs-api daemonHost): synapse-runtime-<SYNAPSE_RUNTIME_NAME> im Container, sonst der Hostname; die API prueft bei
+ * (daemon-jobs-api daemonHost): im Container zuerst SYNAPSE_RUNTIME_HOST, sonst synapse-runtime-<SYNAPSE_RUNTIME_NAME>.
+ * Auf PCs gilt der Rechnername. Die API prueft bei
  * 'modelle' nur die Hostbindung des Zugangs und die Form daemon-<host>-<pid>.
  */
 import os from 'node:os'
@@ -17,7 +18,10 @@ export function modellQuelleUeberApi(env: NodeJS.ProcessEnv = process.env): (() 
   const token = (env.SYNAPSE_API_TOKEN ?? '').trim()
   if (!url || !token) return null
   const runtime = (env.SYNAPSE_RUNTIME_NAME ?? '').trim()
-  const host = runtime ? `synapse-runtime-${runtime}` : os.hostname()
+  const runtimeHost = (env.SYNAPSE_RUNTIME_HOST ?? '').trim()
+  const host = runtime
+    ? (runtimeHost || `synapse-runtime-${runtime}`)
+    : os.hostname()
   return async () => {
     const antwort = await fetch(`${url}/api/daemon/specialist/daten`, {
       method: 'POST',

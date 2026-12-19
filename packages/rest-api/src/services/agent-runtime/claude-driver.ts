@@ -873,6 +873,8 @@ export class ClaudeRuntimeDriver implements AgentRuntimeDriver {
           { containerName: config.containerName, image: config.image, root, binds: persistentRuntimeBinds(root) }, await leseRuntimeContainerGrenzen()));
         return { name: config.containerName, id: neu.id };
       }
+      const grenzen = await leseRuntimeContainerGrenzen();
+      const speicher = grenzen.container_memory_mb * 1024 * 1024;
       const neu = await this.zugriff.legeAn({
         name: config.containerName,
         Image: config.image,
@@ -894,9 +896,8 @@ export class ClaudeRuntimeDriver implements AgentRuntimeDriver {
           ReadonlyRootfs: true,
           CapDrop: ['ALL'],
           Binds: persistentRuntimeBinds(root),
-          Memory: 2 * 1024 * 1024 * 1024,
-          MemorySwap: 2 * 1024 * 1024 * 1024,
-          PidsLimit: (await leseRuntimeContainerGrenzen()).container_pids_limit,
+          ...(speicher > 0 ? { Memory: speicher, MemorySwap: speicher } : {}),
+          PidsLimit: grenzen.container_pids_limit,
           SecurityOpt: ['no-new-privileges:true'],
           Tmpfs: { '/tmp': 'size=256m,exec' },
         },

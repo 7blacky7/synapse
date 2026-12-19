@@ -69,6 +69,7 @@ export interface AnlegeErgebnis {
 
 export interface WissensZugriff {
   readonly art: WissensQuelle
+  readonly quelle?: 'projekt-share'
 
   /**
    * Das ganze Wissen in EINEM Zug.

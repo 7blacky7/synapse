@@ -642,7 +642,7 @@ export async function startServer(): Promise<void> {
   if (process.env.SYNAPSE_API_AGENTEN_LAUF_DISABLED !== '1') {
     const { starteApiAgentLauf } = await import('./services/api-agent-lauf.js');
     const { registriereWorker, workerPausiert, registriereInternQuelle, aktualisiereOpenRouterPreise } = await import('@synapse/core');
-    const apiLauf = starteApiAgentLauf({ pausiert: () => workerPausiert('api_agenten_lauf') !== null });
+    const apiLauf = starteApiAgentLauf({ projektWissensshare: true, pausiert: () => workerPausiert('api_agenten_lauf') !== null });
     registriereWorker({ name: 'api_agenten_lauf', beschreibung: 'P22-T183 API-Agenten-Turns im API-Prozess (Takt 2 s, nur Schalter api_agenten_lauf_intern EIN)', durchlauf: () => apiLauf.takt() });
     registriereInternQuelle('api_agenten_lauf', () => apiLauf.zustand());
     // OpenRouter-Preise aus dem Katalog (Entscheid O2); ein Fehler aendert nichts, Ergebnis im Debug.

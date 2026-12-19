@@ -340,7 +340,8 @@ async function main(): Promise<void> {
       ...(nutzungTurn ? { usage: nutzungTurn.abrechnung } : r.usage ? { usage: jsonlUsageAusCodex(r.usage) } : {}) } });
     // Kontextzeile: ohne uuid (Verlauf ueberspringt sie) und ohne message.id (Abrechnung ueberspringt sie); token-stand.ts nimmt die LETZTE
     // Zeile mit usage = die letzte Anfrage des Turns.
-    if (nutzungTurn) zeilen.push({ type: 'assistant', timestamp: zeit, message: { role: 'assistant', model: m, content: [], usage: nutzungTurn.kontext } });
+    if (nutzungTurn) zeilen.push({ type: 'assistant', timestamp: zeit, modell_kontextfenster: rollout?.fenster ?? null,
+      message: { role: 'assistant', model: m, content: [], usage: nutzungTurn.kontext } });
     await appendFile(jsonlPath, zeilen.map((z) => JSON.stringify(z)).join('\n') + '\n').catch(() => undefined);
     for (const t of r.texte) emit({ type: 'assistant', session_id: sessionId, message: { content: [{ type: 'text', text: t }] } });
     // P22-T58: Kontingent im Claude-Format (rate_limit_event) an den Wrapper; der Wrapper meldet nur Zustandswechsel.

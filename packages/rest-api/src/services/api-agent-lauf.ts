@@ -29,7 +29,10 @@
  *   Preisabgleich beim Start). Notbremse: Env SYNAPSE_API_AGENTEN_LAUF_DISABLED=1 (Worker startet nicht), pausierbar per intern(worker_*).
  */
 import { randomUUID } from 'node:crypto';
+import { error as protokolliereFehler } from 'node:console';
 import {
+  AGENTEN_WISSENSARTEN, aendereProjektAgentenWissen, type AgentPrincipal,
+  bereiteProjektAgentenWissenVor, pruefeProjektShareMount, runtimeProjektPfad, istVirtuellesProjekt, leseRuntimeUeberwachungWerte,
   getPool, eintraegeAusNachricht, fuehreApiNachrichtAus, leseApiEinstellungen, leseApiModelle, ausweisFuerStart, leseApiLaufSchalter, leseApiLaufEinstellungen,
   leseApiLaufWahl, mitApiWahlSperre, schreibeApiLaufWahl, importiereSitzungsEintraege,
   schreibeWechselZeile, setzeGemesseneTokens, leseApiVerlaufHauptverlaufSchalter, baueStartkontext, baueUebergabeText,
@@ -197,6 +200,7 @@ export function anbieterFehlerText(code: string, anbieter: string, meldung?: str
 export interface LaufVerwaltungOptionen {
   db?: Db;
   takt_ms?: number;
+  projektWissensshare?: boolean;
   /** Nur Tests: Ersatz fuer Transport, tools/list, tools/call und den Ausweis. */
   transport?: typeof rufeApiTransport;
   liste?: typeof apiLaufWerkzeugListe;
@@ -538,6 +542,18 @@ export class LaufVerwaltung {
   private async sitzung(l: LaufZeile): Promise<Sitzung> {
     const vorh = this.sitzungen.get(l.identity_id);
     if (vorh && vorh.sitzung === l.sitzung) return vorh;
+    let sharePrompt = '';
+    if (this.o.projektWissensshare && !istVirtuellesProjekt(l.project)
+      && (await leseRuntimeUeberwachungWerte()).container_projekt_wissensshare) {
+      try {
+        await pruefeProjektShareMount();
+        sharePrompt = await bereiteProjektAgentenWissenVor(runtimeProjektPfad(l.project), l.agent_id, l.modell, l.rolle);
+      } catch (error) {
+        protokolliereFehler('[api-agent-lauf] projekt-share %s/%s: %s', l.project, l.agent_id, String(error));
+        throw error;
+      }
+    }
+    const mitShare = (basis: string) => sharePrompt ? basis + '\n\n' + sharePrompt : basis;
     const ausweis = this.o.ausweis ? await this.o.ausweis(l.project, l.identity_id)
       : (await ausweisFuerStart(l.project, l.identity_id, { art: 'daemon' })).token;
     const ausfuehrer = new WerkzeugeDirekt({ identity_id: l.identity_id, main: l.rolle === 'main', ausweis, liste: this.o.liste, aufruf: this.o.aufruf });
@@ -547,7 +563,7 @@ export class LaufVerwaltung {
     if (gespeichert) {
       // P22-T286/K4 (Entscheid Koordinator): Anmeldung laeuft trotzdem (neuer Lauf, lauf_id); ihr Text kommt NICHT in den Prompt.
       try { await ausfuehrer.rufe(WERKZEUG_PRAEFIX + 'chat', { action: 'anmelden', agent_kennung: ausweis }); } catch { /* Prompt bleibt gespeichert */ }
-      const s0: Sitzung = { sitzung: l.sitzung, system: gespeichert, werkzeuge: await ausfuehrer.liste(), ausfuehrer };
+      const s0: Sitzung = { sitzung: l.sitzung, system: mitShare(gespeichert), werkzeuge: await ausfuehrer.liste(), ausfuehrer };
       this.sitzungen.set(l.identity_id, s0);
       return s0;
     }
@@ -569,11 +585,11 @@ export class LaufVerwaltung {
     if (startBlock?.text) system = `${startBlock.text}\n\n${system}`;
     system += `\n\nDu laeufst als API-Agent direkt in der synapse-api (Modell ${l.modell}). Deine Agenten-Kennung: ${ausweis} - bei jedem `
       + 'Synapse-Aufruf als agent_kennung mitgeben. Du arbeitest ausschliesslich mit den angebotenen Synapse-Werkzeugen (kein Bash, kein lokales Dateisystem). ' + WISSENSWEG_KURZ;
-    const s: Sitzung = { sitzung: l.sitzung, system: system.trim(), werkzeuge: await ausfuehrer.liste(), ausfuehrer };
+    const s: Sitzung = { sitzung: l.sitzung, system: mitShare(system.trim()), werkzeuge: await ausfuehrer.liste(), ausfuehrer };
     this.sitzungen.set(l.identity_id, s);
     // P22-T286/K4: den gebauten Prompt an der Sitzung ablegen (einmaliges Onboarding, Wiederverwendung nach Prozessneustart).
     // P22-T286/R4: bei Schalter EIN IMMER speichern (auch ohne startBlock), sonst onboardet ein Neustart wieder voll.
-    if (verlaufAn) await this.speicherePrompt(l, s.system);
+    if (verlaufAn) await this.speicherePrompt(l, system.trim());
     return s;
   }
 
@@ -1003,6 +1019,35 @@ export class LaufVerwaltung {
 }
 
 let instanz: LaufVerwaltung | null = null;
+
+export async function updateApiAgentWissensshare(
+  args: Record<string, unknown>, name: string, principal: AgentPrincipal | null,
+): Promise<Record<string, unknown> | null> {
+  const project = typeof args.project === 'string' ? args.project : '';
+  if (!project || istVirtuellesProjekt(project)) return null;
+  const perId = name.startsWith('identity:') ? name.slice(9) : null;
+  const v = await getPool().query<{ identity_id: string; agent_id: string }>(
+    `SELECT l.identity_id, l.agent_id FROM api_agent_laeufe l
+     JOIN agent_identitaeten i ON i.id = l.identity_id
+     WHERE l.project = $1 AND i.project = $1 AND i.status = 'aktiv' AND l.status IN ('bereit','laeuft','pausiert')
+       AND CASE WHEN $3::text IS NULL THEN l.agent_id = $2 ELSE l.identity_id = $3 END LIMIT 1`, [project, name, perId]);
+  const ziel = v.rows[0];
+  if (!ziel || !(await leseRuntimeUeberwachungWerte()).container_projekt_wissensshare) return null;
+  if (principal?.art !== 'identity' || principal.project !== project || principal.identity_id !== ziel.identity_id) {
+    return { success: false, error: 'skill_agent_eigener_share_erforderlich' };
+  }
+
+  const sektionen = { regeln: 'rules', fehler: 'errors', patterns: 'patterns' } as const;
+  const file = (args.file ?? sektionen[args.section as keyof typeof sektionen] ?? 'rules') as typeof AGENTEN_WISSENSARTEN[number];
+  if (!AGENTEN_WISSENSARTEN.includes(file)
+    || (args.skill_action !== 'add' && args.skill_action !== 'remove') || typeof args.content !== 'string' || !args.content.trim()) {
+    return { success: false, error: 'update_skill_ungueltig' };
+  }
+  await pruefeProjektShareMount();
+  const anzahl = await aendereProjektAgentenWissen(runtimeProjektPfad(project), ziel.agent_id, file, args.skill_action, args.content);
+  return { success: anzahl > 0, name: ziel.agent_id, file, quelle: 'projekt-share',
+    ...(args.skill_action === 'remove' ? { entfernte_zeilen: anzahl } : {}) };
+}
 
 export function apiAgentLauf(): LaufVerwaltung | null { return instanz; }
 

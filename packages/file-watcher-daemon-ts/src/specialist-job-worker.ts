@@ -408,12 +408,13 @@ async function dispatchSpecialistActionGebunden(
 
     case 'update_skill': {
       return (await tools.updateSpecialistSkillTool(
-        String(args.name),
+        args.name,
         String(args.project_path),
         args.section as 'regeln' | 'fehler' | 'patterns' | undefined,
         args.skill_action as 'add' | 'remove',
         String(args.content),
         args.file as 'rules' | 'errors' | 'patterns' | 'context' | undefined,
+        job.project,
       )) as Record<string, unknown>
     }
 

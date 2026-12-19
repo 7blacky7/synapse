@@ -70,6 +70,7 @@ import { HAUPTAGENT_PROJEKT } from './virtuelle-projekte.js';
 import {
   koordinatorVerwaltungErlaubt, istKoordinatorVerwaltungAusgenommen, koordinatorVerwaltungAktiv, koordinatorIdentitaetDesAusweises,
   pruefeKoordinatorVerwaltungsArgs, herkunftsVermerk, KOORDINATOR_PROJEKTVERWALTUNG_FUNKTION, BERECHTIGUNG_WEG_FELD,
+  SYNAPSE_KOORDINATOR_GLOBAL, synapseKoordinatorGlobalAktiv,
 } from './koordinator-projektverwaltung.js';
 // P22-T86: chat(get) mit Ausweis nur eigene Nachrichten (Produkt-Schalter chat_get_eigene, Standard EIN).
 import { leseChatGetEigeneSchalter, chatGetEigeneAntwort } from './chat-ausweis-lesen.js';
@@ -303,6 +304,7 @@ async function internMcpRegel(
 ): Promise<InternRegel> {
   if (!internToolAktiv()) return () => false;
   if (!principal) return () => user;
+  if (await synapseKoordinatorGlobalAktiv(principal)) return () => true;
   const aktuell = zuschnitt === undefined
     ? await loeseToolZuschnitt(agentPrincipalAusAnmeldung(principal)) : zuschnitt;
   if (principal.rolle === 'koordinator') return aktion => !aktuell || aktionRegel('intern', aktion, aktuell) === 'erlaubt';
@@ -356,6 +358,7 @@ export async function gateToolListe<T extends { name: string; inputSchema?: { pr
     if (!durchsetzung && !hatIntern) return basis;
     if (!(await ausweisTokenAktiv(null, e.transportToken))) return ohneIntern;
     const p = await pruefeAgentToken(e.transportToken);
+    if (await synapseKoordinatorGlobalAktiv(p)) return basis;
     const z = await loeseToolZuschnitt(agentPrincipalAusAnmeldung(p));
     const liste = hatIntern ? filtereInternMcpListe(basis, await internMcpRegel(p, false, z)) : basis;
     return durchsetzung && z ? entscheideToolListe(liste, { zuschnitt: z }) : liste;
@@ -679,8 +682,11 @@ async function bereiteAgentToolAufrufVorKern(
     && (desktopKontoRolle === 'main' || ((await leseMainSchalter(MAIN_LESEZUGRIFF_FUNKTION)).aktiv && !!(await mainIdentitaetDesAusweises(token))));
   // P22-T277: ein Koordinator mit persoenlichem Ausweis verwaltet jedes Projekt B (ausser synapse/Hauptagent-Bereich) - nur die
   // Positivliste, Schalter koordinator_projektverwaltung (global, Standard AUS), unabhaengig von mehrprojekt, ohne Visum-Umweg.
+  const globalKandidat = heimatDesAusweises === 'synapse' && heimatDesAusweises !== projektHinweis
+    && await synapseKoordinatorGlobalAktiv(await koordinatorIdentitaetDesAusweises(token).then(
+      p => p && { project: p.project, rolle: 'koordinator' }));
   const koordVerwaltung = !mainLesend && !!heimatDesAusweises && !!projektHinweis && heimatDesAusweises !== projektHinweis
-    && (desktopKontoRolle === 'koordinator' || (koordinatorVerwaltungErlaubt(tool, aktionRoh) && !istKoordinatorVerwaltungAusgenommen(projektHinweis)
+    && (globalKandidat || desktopKontoRolle === 'koordinator' || (koordinatorVerwaltungErlaubt(tool, aktionRoh) && !istKoordinatorVerwaltungAusgenommen(projektHinweis)
     && await koordinatorVerwaltungAktiv() && !!(await koordinatorIdentitaetDesAusweises(token))));
   const fremdProjekt = heimatDesAusweises && heimatDesAusweises !== projektHinweis
     && (mainLesend || koordVerwaltung || (await leseMehrprojektSchalter(heimatDesAusweises)).aktiv) ? projektHinweis : null;
@@ -848,6 +854,15 @@ async function bereiteAgentToolAufrufVorKern(
     const tokenProjekt = fremdProjekt || alleProjekte ? undefined : feld(args, 'project');
     const p = anmeldung ? await meldeAgentMitTokenAn(token, alleProjekte ? undefined : feld(args, 'project'), bezug)
       : await pruefeAgentToken(token, tokenProjekt, bezug);
+    const global = !anmeldung && (fremdProjekt
+      ? globalKandidat && p.project === 'synapse' && p.rolle === 'koordinator'
+      : await synapseKoordinatorGlobalAktiv(p));
+    if (globalKandidat && !global) return { ...basis, antwort: { success: false, error: 'recht_fehlt' } };
+    const aufrufRecht = aktuellerAgentAufruf();
+    if (global && aufrufRecht) {
+      aufrufRecht.synapse_koordinator_global = fremdProjekt ?? p.project;
+      basis.berechtigung_weg = SYNAPSE_KOORDINATOR_GLOBAL;
+    }
     // W12-B (P22-T25, V5): aktiven Lauf + Identitaets-Sitzung sichern (erster Token-Aufruf ohne anmelden -> 'implizit',
     // Legacy-Ursprung -> 'uebernahme' mit Bruecke). Nur bei wirksamem Ausweis-Kern; Fehler lassen den Aufruf unberuehrt.
     await sichereLaufFuerAufruf(p, anmeldung ? 'anmelden' : null);
@@ -861,7 +876,7 @@ async function bereiteAgentToolAufrufVorKern(
       // (wie Legacy heute); der Profilzuschnitt seiner Heimat-Identitaet gilt weiter (Gate unten mit p).
       if ((mainLesend || koordVerwaltung) && !desktopKontoRolle) {
         const projekte = await sichtbareUserProjekte();
-        if (!projekte.includes(fremdProjekt)) {
+        if (!projekte.includes(fremdProjekt) && !(global && fremdProjekt === HAUPTAGENT_PROJEKT)) {
           basis.antwort = mainProjektUnbekannt(fremdProjekt, projekte);
           return basis;
         }
@@ -967,17 +982,17 @@ async function bereiteAgentToolAufrufVorKern(
     // P22-T44: Visum = nur lesende Aktionen + Channels; Schreiben braucht die Arbeitsfreigabe durch den Koordinator von B.
     // P22-T277: Pflichtangaben und Projektgrenze vor dem Handler, Herkunftsvermerk im grund, Audit-Zeile in B, Debugfeld.
     if (koordVerwaltung && fremd) {
-      basis.berechtigung_weg = KOORDINATOR_PROJEKTVERWALTUNG_FUNKTION;
-      const abweisung = desktopKontoRolle ? null : pruefeKoordinatorVerwaltungsArgs(tool, action, args);
+      basis.berechtigung_weg = global ? SYNAPSE_KOORDINATOR_GLOBAL : KOORDINATOR_PROJEKTVERWALTUNG_FUNKTION;
+      const abweisung = global || desktopKontoRolle ? null : pruefeKoordinatorVerwaltungsArgs(tool, action, args);
       if (abweisung) {
         basis.antwort = abweisung;
         return basis;
       }
       if (typeof args.grund === 'string' && args.grund.trim()) {
-        args.grund = args.grund.trim() + ' ' + herkunftsVermerk({ agent_id: p.agent_id, identity_id: p.identitaet.id, heimat: p.project, ziel: fremd.project, tool, action });
+        args.grund = args.grund.trim() + ' ' + herkunftsVermerk({ agent_id: p.agent_id, identity_id: p.identitaet.id, heimat: p.project, ziel: fremd.project, tool, action, weg: basis.berechtigung_weg });
       }
       await logToolCall({
-        project: fremd.project, agentId: p.agent_id, source: 'koordinator-projektverwaltung', tool, action: action ?? '',
+        project: fremd.project, agentId: p.agent_id, source: global ? SYNAPSE_KOORDINATOR_GLOBAL : 'koordinator-projektverwaltung', tool, action: action ?? '',
         argsPreview: JSON.stringify({ heimat: p.project, ziel_project: fremd.project, identity_id: p.identitaet.id,
           grund: typeof args.grund === 'string' ? args.grund : typeof args.anlass === 'string' ? args.anlass : null,
           user_auftrag: typeof args.user_auftrag === 'string' ? args.user_auftrag : null }),
@@ -1051,7 +1066,7 @@ async function bereiteAgentToolAufrufVorKern(
     // (Auflage C1) laufen dann ohne Zuschnitt (= heutiges Verhalten) weiter.
     // P22-T287 S2: Produktquelle profil_antwortanpassung je Identitaet (identitaet > typ > projekt > global > Env); intern-Override hat Vorrang.
     const anpassung = (await leseAntwortanpassungSchalter(p.project, { identity_id: p.identitaet.id })).freigegeben;
-    if (strikt || anpassung) {
+    if (!global && (strikt || anpassung)) {
       try {
         await bereiteZuschnittSnapshotVor(agentPrincipalAusAnmeldung(p), { anpassung });
       } catch {
@@ -1066,7 +1081,7 @@ async function bereiteAgentToolAufrufVorKern(
     // Ermitteln des Zuschnitts lehnt ab statt alte/fremde Freigaben zu verwenden (K16.8).
     // C1: nicht sperrbare Aktionen (tool-gate NICHT_SPERRBARE_AKTIONEN) erreichen das Gate nicht - es kann
     // daher nie nach einer bereits erfolgten Epoch-Erhoehung (anmelden/register/Sitzungssignal) ablehnen.
-    if (strikt && !basis.antwort && !istNichtSperrbareAktion(tool, action)) {
+    if (!global && strikt && !basis.antwort && !istNichtSperrbareAktion(tool, action)) {
       try {
         const zuschnitt = await loeseToolZuschnitt(agentPrincipalAusAnmeldung(p));
         const ablehnung = entscheideToolAufruf(tool, args, { zuschnitt });
@@ -1081,7 +1096,7 @@ async function bereiteAgentToolAufrufVorKern(
     }
     // P22-T13 Paket C (K15.6): Antwortdefault/Obergrenze deklarierter Mengenparameter VOR dem Handler (keine
     // verlustbehaftete Kuerzung danach); nur mit Schalter antwortanpassung und Profil-limits.
-    if (anpassung && !basis.antwort) wendeProfilLimitsAn(tool, action, args, erlaubteParameter);
+    if (!global && anpassung && !basis.antwort) wendeProfilLimitsAn(tool, action, args, erlaubteParameter);
     // P22-T144: chat(quittieren) bzw. chat(get, quittung) mit Ausweis: nur eigene Zustellungen (Schalter inbox_quittung).
     if (!basis.antwort && tool === 'chat' && (action === 'quittieren' || (action === 'get' && args.quittung !== undefined))) {
       basis.antwort = await (await import('./inbox-quittung.js')).quittungsAntwort(action, args.quittung,

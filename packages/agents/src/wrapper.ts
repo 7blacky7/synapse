@@ -20,6 +20,7 @@
  */
 
 import { createServer, type Server, type Socket } from 'node:net'
+import process from 'node:process'
 import { agentLaufSchluessel } from './agent-lauf.js'
 import { setzeDbProzess } from '@synapse/core'
 import { unlinkSync, chmodSync, existsSync } from 'node:fs'
@@ -55,7 +56,7 @@ import {
 import { resolveModel, kontextSchwellen, loadFromDb, setzeModellQuelle } from './models.js'
 import { modellQuelleUeberApi } from './modelle-api.js'
 import { merkeStartFehler } from './start-fehler.js'
-import { berechneTokenStand, verbrauchAusZeilen } from './token-stand.js'
+import { berechneContainerKontext, berechneTokenStand, verbrauchAusZeilen } from './token-stand.js'
 import { sitzungsEintraegeAus } from './verlauf-melden.js'
 import {
   createState as createHeartbeatState,
@@ -148,6 +149,8 @@ const leerlauf = neuerLeerlaufZustand()
 let lastChannelMsgId = 0
 let crashTimestamps: number[] = []
 let lastInboxMsgId = 0
+const containerKontextAktiv = Boolean(process.env.SYNAPSE_RUNTIME_NAME) || process.env.SYNAPSE_CLI_RECHTE === 'container'
+let containerKontext: ReturnType<typeof berechneContainerKontext> = null
 let totalInputTokens = 0
 // P7-T29: output_tokens NUR des letzten Turns (gehoert zur Kontextgroesse). Der Output frueherer
 // Turns steckt schon im Eingabe-Kontext des naechsten Turns; kumuliert gerechnet wurde er doppelt
@@ -471,7 +474,7 @@ function log(msg: string, ...args: unknown[]) {
  * Unbekanntes Modell: Rueckfall aus core fallbackKorridor.
  */
 function getContextCeiling(): number {
-  return kontextSchwellen(AGENT_MODEL).ceiling
+  return containerKontext?.fenster ?? kontextSchwellen(AGENT_MODEL).ceiling
 }
 
 /**
@@ -486,6 +489,23 @@ function getContextPercent(): number {
   const total = totalInputTokens + totalOutputTokens
   const ceiling = getContextCeiling()
   return ceiling > 0 ? Math.round((total / ceiling) * 100) : 0
+}
+
+function kontextStatuswerte() {
+  const bekannt = !containerKontextAktiv || containerKontext !== null
+  return {
+    input: bekannt ? totalInputTokens : null,
+    output: bekannt ? totalOutputTokens : null,
+    percent: bekannt ? getContextPercent() : null,
+    fenster: bekannt ? getContextCeiling() : null,
+  }
+}
+
+function kontextHinweisText(): string {
+  const {input, output, percent} = kontextStatuswerte()
+  return input === null || output === null || percent === null
+    ? '[Context: unbekannt]'
+    : `[Context: ${Math.round((input + output) / 1000)}k tokens, ${percent}%]`
 }
 
 /**
@@ -513,6 +533,16 @@ async function syncTokensFromHistory(): Promise<void> {
     const stand = berechneTokenStand(lines)
     void meldeVerbrauch(lines)
     void meldeVerlauf(lines)
+
+    if (containerKontextAktiv) {
+      const modell = resolveModel(AGENT_MODEL)
+      containerKontext = berechneContainerKontext(lines, modell?.provider, modell?.contextWindow)
+      totalInputTokens = containerKontext?.input ?? 0
+      totalOutputTokens = containerKontext?.output ?? 0
+      cumulativeOutputTokens = stand.kumulierterOutput
+      log('syncTokens: %s', kontextHinweisText())
+      return
+    }
 
     if (stand.kontextInput > 0 || stand.kumulierterOutput > 0) {
       // Kontext = Eingabe des letzten Turns + NUR dessen Output (siehe token-stand.ts, P7-T29)
@@ -782,7 +812,7 @@ Alles was du NICHT speicherst geht verloren.`,
 }
 
 function handleStatus(id?: number): WrapperResponse {
-  const total = totalInputTokens + totalOutputTokens
+  const kontext = kontextStatuswerte()
   return {
     jsonrpc: '2.0',
     result: {
@@ -791,12 +821,12 @@ function handleStatus(id?: number): WrapperResponse {
       busy: agentBusy,
       processAlive,
       tokens: {
-        input: totalInputTokens,
-        output: totalOutputTokens,
-        total,
-        percent: getContextPercent(),
+        input: kontext.input,
+        output: kontext.output,
+        total: kontext.input === null || kontext.output === null ? null : kontext.input + kontext.output,
+        percent: kontext.percent,
       },
-      contextCeiling: getContextCeiling(),
+      contextCeiling: kontext.fenster,
       lastActivity: lastActivityTs,
       pid: process.pid,
     },
@@ -1321,9 +1351,7 @@ Wenn du weiterarbeitest ohne den trigger_respawn Flag, rotiert der Wrapper dich 
         log('Leerlauf-Pause: %d Leer-Antworten in Folge — keine Leer-Weckrufe mehr, bis ein echter Anlass kommt', leerlauf.leerAntworten)
       }
     } else if ((KEEP_ALIVE || fileChangeText) && !hadChannelMessages && !hadInboxMessages && !hadSynapseItems && !agentBusy) {
-      const percent = getContextPercent()
-      const total = totalInputTokens + totalOutputTokens
-      const tokenInfo = `[Context: ${Math.round(total / 1000)}k tokens, ${percent}%]`
+      const tokenInfo = kontextHinweisText()
       let prompt = `${tokenInfo} HEARTBEAT — Keine neuen Nachrichten. Fuehre deinen laufenden Task fort oder poste einen Status-Update in deinen Channel.`
       if (fileChangeText) prompt += `\n\n${fileChangeText}`
       try {
@@ -1403,7 +1431,7 @@ async function pollChannelMessages(newMsgs: ChannelNachricht[]): Promise<boolean
   // Context status
   const total = totalInputTokens + totalOutputTokens
   const percent = getContextPercent()
-  const tokenInfo = `[Context: ${Math.round(total / 1000)}k tokens, ${percent}%]`
+  const tokenInfo = kontextHinweisText()
 
   let prompt = `${tokenInfo} Neue Channel-Nachrichten fuer dich:\n\n${summary}\n\nWenn du fachlich beitragen kannst, antworte im Channel mit mcp__synapse__post_to_channel. Wenn nichts fuer dich dabei ist, antworte nur mit HEARTBEAT_OK.`
 
@@ -1498,9 +1526,7 @@ async function pollSynapseItems(geholt: SynapseItems | null): Promise<boolean> {
 
   if (items.length === 0) return false
 
-  const percent = getContextPercent()
-  const total = totalInputTokens + totalOutputTokens
-  const tokenInfo = `[Context: ${Math.round(total / 1000)}k tokens, ${percent}%]`
+  const tokenInfo = kontextHinweisText()
 
   const prompt = `${tokenInfo} SYNAPSE-ITEMS fuer dich (${items.length} offen):
 
@@ -1569,6 +1595,7 @@ async function buildFullPgStatus(
   // Fix skeptiker-pg #3: channels live lesen (Snapshot falls bereits geholt)
   const channels = channelsSnapshot ?? await fetchCurrentChannels()
   cachedChannels = channels // Cache aktualisieren
+  const kontext = kontextStatuswerte()
 
   return {
     agentName: AGENT_NAME,
@@ -1583,10 +1610,12 @@ async function buildFullPgStatus(
     provider: modelEntry?.provider ?? null,
     status: effectiveStatus,
     busy: effectiveBusy,
-    tokensInput: totalInputTokens,
-    tokensOutput: totalOutputTokens,
-    tokensPercent: getContextPercent(),
-    contextCeiling: getContextCeiling(),
+    // Null bleibt bei einem partiellen Status-Upsert unverändert. Fenster 0
+    // ist hier der explizite Zustand „unbekannt“, auch nach altem Wrapperstand.
+    tokensInput: kontext.input ?? 0,
+    tokensOutput: kontext.output ?? 0,
+    tokensPercent: kontext.percent ?? 0,
+    contextCeiling: kontext.fenster ?? 0,
     connectedMcp: connectedClients.size > 0,
     channels,
     currentTask: null as string | null,
@@ -1621,7 +1650,7 @@ async function updateStatusFile() {
         output: totalOutputTokens,
         percent: getContextPercent(),
       },
-      contextCeiling: getContextCeiling(),
+      contextCeiling: kontextStatuswerte().fenster ?? 0,
       lastActivity: lastActivityTs,
       pid: processManager.isRunning(AGENT_NAME)
         ? (processManager.getStatus().get(agentLaufSchluessel(AGENT_NAME))?.pid ?? 0)
@@ -2120,7 +2149,7 @@ async function main() {
     wrapperPid: process.pid,
     socket: SOCKET_PATH,
     tokens: { input: 0, output: 0, percent: 0 },
-    contextCeiling: getContextCeiling(),
+    contextCeiling: kontextStatuswerte().fenster ?? 0,
     lastActivity: lastActivityTs,
   } as Partial<SpecialistStatus>)
 

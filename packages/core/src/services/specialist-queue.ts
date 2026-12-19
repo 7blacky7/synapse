@@ -137,12 +137,13 @@ async function reiheSpecialistJobEin(args: {
   const bezug = aktuellerAgentAufruf()?.bezug ?? await leseAgentBezugModus();
   // P22-T82: stop eines Spezialisten im Runtime-Container per Name: Ziel ist sein Container (letzter Spawn-Job), nicht ein PC.
   const purgeOhneZiel = args.action === 'purge' && args.hostname === undefined && jobArgs.target_hostname === undefined;
-  if ((args.action === 'stop' || purgeOhneZiel) && jobArgs.target_runtime === undefined && typeof jobArgs.name === 'string' && bezug.modus !== 'alt') {
+  const updateSkillOhneZiel = args.action === 'update_skill' && args.hostname === undefined && jobArgs.target_hostname === undefined;
+  if ((args.action === 'stop' || purgeOhneZiel || updateSkillOhneZiel) && jobArgs.target_runtime === undefined && typeof jobArgs.name === 'string' && bezug.modus !== 'alt') {
     const perId = typeof jobArgs.identity_id === 'string' ? jobArgs.identity_id : jobArgs.name.startsWith('identity:') ? jobArgs.name.slice(9) : null;
     const c = await pool.query<{ identity_id: string; ziel: string | null }>(
       `SELECT w.identity_id, ${WRAPPER_ZIEL_SQL} AS ziel FROM agent_identitaet_wrapper_status w JOIN agent_identitaeten i ON i.id = w.identity_id
         WHERE w.project = $1 AND i.project = $1 AND (CASE WHEN $3::text IS NULL THEN i.agent_id = $2 ELSE i.id = $3 END)
-          AND (w.status IN ('running','idle') OR $4='purge') LIMIT 1`, [args.project, jobArgs.name, perId, args.action]);
+          AND (w.status IN ('running','idle') OR $4 IN ('purge','update_skill')) LIMIT 1`, [args.project, jobArgs.name, perId, args.action]);
     const z = c.rows[0];
     if (z?.ziel && (SPECIALIST_ZIEL_RUNTIMES as readonly string[]).includes(z.ziel)) {
       jobArgs = { ...jobArgs, identity_id: z.identity_id, target_runtime: z.ziel, project_path: runtimeProjektPfad(args.project) };
@@ -172,11 +173,21 @@ async function reiheSpecialistJobEin(args: {
   }
   // P22-T367 (A3): rotate/wake OHNE Ziel fuer eine Identitaet mit Startort container laufen am Container-Daemon (target_runtime = start_ziel),
   // nicht am PC-Daemon (Befund 45c236de). Ausdrueckliche Ziele (target_runtime/target_hostname/hostname) bleiben unangetastet.
-  if ((args.action === 'rotate' || args.action === 'wake') && jobArgs.target_runtime === undefined && jobArgs.target_hostname === undefined
+  if ((args.action === 'rotate' || args.action === 'wake' || updateSkillOhneZiel) && jobArgs.target_runtime === undefined && jobArgs.target_hostname === undefined
     && args.hostname === undefined && bezug.modus !== 'alt') {
     const { leseContainerLenkung } = await import('./agent-start-ort.js');
     const lenkung = await leseContainerLenkung(args.project, targetIdentity, typeof jobArgs.name === 'string' && !jobArgs.name.startsWith('identity:') ? jobArgs.name : null);
-    if (lenkung) jobArgs = { ...jobArgs, target_runtime: lenkung, project_path: runtimeProjektPfad(args.project) };
+    if (lenkung) {
+      if (updateSkillOhneZiel && !targetIdentity) {
+        const identitaet = await pool.query<{ id: string }>(
+          "SELECT id FROM agent_identitaeten WHERE project=$1 AND agent_id=$2 AND status='aktiv'",
+          [args.project, jobArgs.name]);
+        if (identitaet.rows.length !== 1) throw new Error('specialist_update_skill_identitaet_ungueltig');
+        targetIdentity = identitaet.rows[0].id;
+        jobArgs = { ...jobArgs, identity_id: targetIdentity };
+      }
+      jobArgs = { ...jobArgs, target_runtime: lenkung, project_path: runtimeProjektPfad(args.project) };
+    }
   }
   const steuerung = ['stop', 'rotate', 'wake', 'zustellen', 'update_skill', 'purge'].includes(args.action);
   const zielAgent = steuerung ? { identityId: targetIdentity,

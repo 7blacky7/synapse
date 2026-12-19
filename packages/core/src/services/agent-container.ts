@@ -179,7 +179,7 @@ export async function leseCliContainerAgy(project: string, akteur: W1bAkteur) {
   return { schalter: { an: s.aktiv === true, quelle: s.quelle ?? null }, agy: await leseAgyContainerZustand(project) };
 }
 
-/** Nur für autorisierte Verwalter. POST entscheidet nochmals über Kontingent, Modell und Identität. */
+/** Nur für autorisierte Verwalter. POST entscheidet nochmals über Modell und Identität. */
 export async function leseSpawnOptionen(project: string, akteur: W1bAkteur) {
   await pruefeProfilVerwalter(akteur, project);
   const { AGENT_NAMENSREGEL } = await import('./agent-ausweis-dienst.js');
@@ -196,15 +196,15 @@ export async function leseSpawnOptionen(project: string, akteur: W1bAkteur) {
   const { leseCliKatalog, synapseModellId } = await import('./hauptagent-modelle.js');
   const { runtimeDaemonAngemeldet } = await import('./hauptagent-lauf.js');
   const registryLaden = listModels();
-  const [limit, belegt, registry, claude, codex, api, pc] = await Promise.all([
-    leseContainerKontingent(project), belegteContainerAgenten(project), registryLaden,
+  const [registry, claude, codex, api, pc] = await Promise.all([
+    registryLaden,
     runtimeDaemonAngemeldet('claude'), runtimeDaemonAngemeldet('codex'), leseApiLaufSchalter(project),
     registryLaden.then((modelle: readonly { provider:string }[]) => leseDesktopStartRechner(project,modelle)),
   ]);
   const { rechner, kontoRechner, rechnerFuer } = pc;
   const pcStand = (provider: string) => rechnerFuer(provider).length ? zustand(true,null) : zustand(false,'desktop_nur_im_tray_einrichten');
   const apiGrund = istVirtuellesProjekt(project) ? 'projekt_virtuell' : api.aktiv ? null : 'api_start_nicht_verfuegbar';
-  const sperre = grund ?? (belegt.length >= limit.container_agenten_max ? 'kontingent_erreicht' : null);
+  const sperre = grund;
   const eintraege = new Map<string, { id: string; name: string; effort_stufen: string[];
     ort_container: ReturnType<typeof zustand>; ort_pc: ReturnType<typeof zustand>; rechner: string[] }>();
   const daemon = { claude, codex };
@@ -343,23 +343,19 @@ async function spawneImContainerMit(e: ContainerSpawnEingabe, system: 'system' |
     const runtime = agy ? await agyTransport(project) : await runtimeFuerModell(model);
     if (erwarteteRuntime && runtime !== erwarteteRuntime) fehler('startziel_geaendert');
     if (!runtime) fehler('runtime_unbekannt', { model, hinweis: 'Container gibt es fuer Claude- (claude) und Codex-Modelle (codex).' });
-    // Kontingent vor der Daemon-Pruefung: es ist eine Entscheidung des Users, unabhaengig davon, ob der Container gerade laeuft.
+    const { runtimeDaemonAngemeldet } = await import('./hauptagent-lauf.js');
+    if (!(await runtimeDaemonAngemeldet(runtime))) fehler('runtime_daemon_nicht_angemeldet', { runtime });
+    // Belegung bleibt sichtbar. CLI-Abo-Agenten haben keine Anzahlgrenze.
     const vorhanden = await getPool().query<{ id: string }>('SELECT id FROM agent_identitaeten WHERE project = $1 AND agent_id = $2', [project, name]);
     const kontingent = await leseContainerKontingent(project);
     const belegt = await belegteContainerAgenten(project, vorhanden.rows[0]?.id ?? null);
-    if (belegt.length >= kontingent.container_agenten_max) {
-      fehler('kontingent_erreicht', { project, container_agenten_max: kontingent.container_agenten_max, belegt: belegt.length,
-        quelle: kontingent.quelle, freigabe_weg: FREIGABE_WEG });
-    }
-    const { runtimeDaemonAngemeldet } = await import('./hauptagent-lauf.js');
-    if (!(await runtimeDaemonAngemeldet(runtime))) fehler('runtime_daemon_nicht_angemeldet', { runtime });
     const ident = akteur ? await identitaetFuer(project, name, model, akteur) : await vorhandeneIdentitaet(project, name);
     const cliId = agy ? 'agy' : runtime;
     const job = await enqueueSpecialistJob({ project, action: 'spawn',
       args: { ...args, identity_id: ident.identity_id, target_runtime: runtime, ...(erwarteteRuntime ? { startart: 'container_cli' } : {}), cli_id: cliId } });
     const r = await waitForSpecialistJob(job.id, CONTAINER_SPAWN_WARTE_MS);
     const basis = { ort: 'container' as const, runtime, cli_id: cliId, binary: cliId, model, identity_id: ident.identity_id, identitaet_neu: ident.neu, job_id: job.id,
-      kontingent: { container_agenten_max: kontingent.container_agenten_max, belegt_vorher: belegt.length } };
+      kontingent: { begrenzt: false, container_agenten_max: kontingent.container_agenten_max, belegt_vorher: belegt.length } };
     if (r.status === 'done') {
       const { werkzeugErgebnis } = await import('./hauptagent-lauf.js');
       const inhalt = werkzeugErgebnis(r.result ?? {}) ?? r.result ?? {};
@@ -393,7 +389,7 @@ export const CONTAINER_ADMIN_ACTIONS = ['container_kontingent'] as const;
 export const CONTAINER_KONTINGENT_MODI = ['status', 'setzen'] as const;
 export const CONTAINER_ADMIN_PARAMETER: Record<string, Record<string, unknown>> = {
   kontingent_modus: { type: 'string', enum: [...CONTAINER_KONTINGENT_MODI], description: 'container_kontingent: status (Standard; User, Koordinator des Projekts, Main) | setzen (User; mit Schalter kontingent_delegiert auch Koordinator/Main mit user_auftrag; container_agenten_max und grund)' },
-  container_agenten_max: { type: 'number', description: 'container_kontingent setzen: hoechstens so viele Container-Agenten gleichzeitig im Projekt (0..100, Standard 0)' },
+  container_agenten_max: { type: 'number', description: 'container_kontingent setzen: gespeicherter Projektwert (0..100, Standard 0). CLI-Abo-Agenten sind von der Anzahlgrenze ausgenommen.' },
   // user_auftrag ist bereits ein W1b-Parameter (User-Wortlaut); container_kontingent setzen durch Koordinator/Main braucht ihn (P22-T109).
 };
 

@@ -122,7 +122,7 @@ export interface AnlegeParameter {
 
 /** docker create-Argumente; Grenzen hart gedeckelt. */
 export function anlegeArgs(p: AnlegeParameter): string[] {
-  const mem = Math.max(512, Math.min(RUNTIME_KNOTEN_MAX_MB, Math.trunc(p.memory_mb) || RUNTIME_KNOTEN_MAX_MB));
+  const mem = p.memory_mb === 0 ? 0 : Math.max(512, Math.min(RUNTIME_KNOTEN_MAX_MB, Math.trunc(p.memory_mb) || RUNTIME_KNOTEN_MAX_MB));
   const cpu = Math.max(0.5, Math.min(RUNTIME_KNOTEN_MAX_CPU, Number(p.cpu) || RUNTIME_KNOTEN_MAX_CPU));
   const pids = Math.max(64, Math.min(MAX_PIDS, Math.trunc(p.pids) || 256));
   const tmpfs = Math.max(64, Math.min(MAX_TMPFS, Math.trunc(p.tmpfs_mb) || 256));
@@ -136,7 +136,7 @@ export function anlegeArgs(p: AnlegeParameter): string[] {
     'synapse.runtime-root': p.logische_root, 'synapse.runtime-image': 'agent-runtime', [KNOTEN_LABEL]: '1' };
   return ['create', '--name', p.name, '--init', '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges:true',
     '--restart', 'no', '--network', NETZ, '--workdir', '/projects',
-    '--memory', `${mem}m`, '--memory-swap', `${mem}m`, '--cpus', String(cpu), '--pids-limit', String(pids),
+    ...(mem > 0 ? ['--memory', `${mem}m`, '--memory-swap', `${mem}m`] : []), '--cpus', String(cpu), '--pids-limit', String(pids),
     '--tmpfs', `/tmp:size=${tmpfs}m,exec`, '--log-driver', 'json-file', '--log-opt', 'max-size=100m', '--log-opt', 'max-file=3',
     ...lokaleBinds(p.runtime).flatMap((b) => ['-v', b]),
     ...env.flatMap((e) => ['-e', e]),

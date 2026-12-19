@@ -5,7 +5,7 @@
  */
 import type { PoolClient } from 'pg';
 import { getPool } from '../db/client.js';
-import { aktuellerAgentAufruf, aktuellerAgentPrincipal } from './agent-bezug.js';
+import { aktuellerAgentAufruf, aktuellerAgentPrincipal, synapseKoordinatorHatProjektzugriff } from './agent-bezug.js';
 import { HAUPTAGENT_PROJEKT } from './virtuelle-projekte.js';
 import { aktuelleUserHerkunft } from './user-herkunft.js';
 import type { W1bAkteur, AusweisAkteur } from './agent-profil-vertrag.js';
@@ -52,6 +52,7 @@ export async function mainVerwaltetProjekt(akteur: AusweisAkteur, project: strin
 export async function koordinatorVerwaltetProjekt(akteur: AusweisAkteur, project: string | null, db?: ProfilDb): Promise<{ wer: string; actor_identity_id: string } | null> {
   if (!project || akteur.art !== 'identitaet') return null;
   const p = akteur.principal;
+  if (synapseKoordinatorHatProjektzugriff(project, p.identity_id)) return { wer: p.identity_id, actor_identity_id: p.identity_id };
   if (p.rolle !== 'koordinator' || p.project === project || (istKoordinatorVerwaltungAusgenommen(project) && aktuellerAgentAufruf()?.desktop_verwaltung !== project)
     || aktuellerAgentAufruf()?.koordinator_verwaltung !== project) return null;
   const r = await (db ?? getPool()).query(
@@ -67,6 +68,9 @@ export async function pruefeProfilVerwalter(
   akteur: AusweisAkteur, project: string | null, opt: { nurUser?: boolean; db?: ProfilDb } = {},
 ): Promise<{ wer: string; actor_identity_id: string | null }> {
   if (akteur.art === 'user') return { wer: 'user', actor_identity_id: null };
+  if (akteur.art === 'identitaet' && synapseKoordinatorHatProjektzugriff(project, akteur.principal.identity_id)) {
+    return { wer: akteur.principal.identity_id, actor_identity_id: akteur.principal.identity_id };
+  }
   if (opt.nurUser || !project) throw new ProfilVerwaltungFehler('recht_fehlt');
   if (akteur.art === 'legacy_koordinator') {
     // P22-T34 (User 19.10., memory entscheidung-agenten-ausweis-2026-10-19 Punkt 3a): ein Legacy-Koordinator ohne eigenen Ausweis

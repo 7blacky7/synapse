@@ -13,15 +13,20 @@
 
 import { ApiWissen } from './api.js'
 import { DateiWissen } from './datei.js'
-import { agentLaufIdentitaet } from '../agent-lauf.js'
+import { agentLaufIdentitaet, projektWissensShareAktiv } from '../agent-lauf.js'
 import type { WissensQuelle, WissensUmgebung, WissensZugriff } from './typen.js'
 
 /** Was der Schalter gerade sagt — ohne dass dafuer schon etwas gebaut werden muss. */
 export function gewaehlteWissensQuelle(): WissensQuelle {
+  if (projektWissensShareAktiv()) return 'datei'
   return (process.env.SYNAPSE_WISSEN_QUELLE ?? '').trim().toLowerCase() === 'api' ? 'api' : 'datei'
 }
 
 export function erzeugeWissen(umgebung: WissensUmgebung): WissensZugriff {
+  if (projektWissensShareAktiv()) {
+    umgebung.log('Wissen Quelle=projekt-share (%s)', umgebung.projekt)
+    return new DateiWissen(umgebung, 'projekt-share')
+  }
   const roh = (process.env.SYNAPSE_WISSEN_QUELLE ?? '').trim().toLowerCase()
 
   if (agentLaufIdentitaet() || roh === 'api') return new ApiWissen(umgebung)

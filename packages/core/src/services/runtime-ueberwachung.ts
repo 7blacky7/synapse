@@ -199,16 +199,17 @@ export const RUNTIME_UEBERWACHUNG_EINSTELLUNGEN = {
   // Fencing (F4) haelt den Container an; ohne Wiederbelebung wuerde das Abo nie wieder verfuegbar (0 = nie).
   wiederbelebung_minuten: { art: 'zahl', standard: 10, min: 0, max: 1440 },
   ereignisse_tage: { art: 'zahl', standard: 30, min: 1, max: 365 },
-  container_memory_mb: { art: 'zahl', standard: 2048, min: 512, max: 65536 },
+  container_memory_mb: { art: 'zahl', standard: 0, min: 0, max: 65536 },
   // P29-T3: gemeinsames Speicherlimit des Containers synapse-runtime-cli (Schalter cli_container_gemeinsam) statt 2 x container_memory_mb.
-  container_memory_mb_cli: { art: 'zahl', standard: 4096, min: 512, max: 65536 },
+  container_memory_mb_cli: { art: 'zahl', standard: 0, min: 0, max: 65536 },
   // P35-T30: beide CLI-Daemons und ihre Agenten teilen die PID-/Threadgrenze.
+  container_projekt_wissensshare: { art: 'bool', standard: true },
   container_pids_limit: { art: 'zahl', standard: 1024, min: 64, max: 4096 },
   container_tmpfs_mb: { art: 'zahl', standard: 256, min: 64, max: 4096 },
   cli_behalten: { art: 'zahl', standard: 4, min: 0, max: 50 },
   // P24-T23: Agenten-Runtime auf einem Tray-Knoten (rest-api agent-runtime/knoten-zugriff.ts, runtime-knoten-vermittler.ts). Grenzen je
   // Container (der Knoten deckelt zusaetzlich auf sein Tray-Maximum) und Fristen der work_jobs-Auftraege runtime_auftrag.
-  knoten_container_memory_mb: { art: 'zahl', standard: 1536, min: 512, max: 65536 },
+  knoten_container_memory_mb: { art: 'zahl', standard: 0, min: 0, max: 65536 },
   knoten_container_cpu_kerne: { art: 'zahl', standard: 4, min: 1, max: 64 },
   knoten_claim_ms: { art: 'zahl', standard: 15000, min: 1000, max: 120000 },
   knoten_op_frist_ms: { art: 'zahl', standard: 120000, min: 5000, max: 1800000 },

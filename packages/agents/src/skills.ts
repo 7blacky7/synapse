@@ -1,7 +1,7 @@
 import { readFile, writeFile, mkdir, readdir, rename, access, rm } from 'node:fs/promises'
 import { join } from 'node:path'
-import { agentLaufPfad } from './agent-lauf.js'
-import { serialisiereAgentMeta, leseAgentMetaYaml } from '@synapse/core'
+import { agentLaufPfad, agentWissenPfad, projektWissensShareAktiv } from './agent-lauf.js'
+import { serialisiereAgentMeta, leseAgentMetaYaml, istSkillAgentName, skillTextMitEintrag, rendereAgentenWissen } from '@synapse/core'
 
 // ---------------------------------------------------------------------------
 // Types
@@ -27,6 +27,14 @@ function agentDir(projectPath: string, agentName: string): string {
 export async function ensureAgentDir(projectPath: string, agentName: string): Promise<string> {
   const dir = agentDir(projectPath, agentName)
   await mkdir(join(dir, 'logs'), { recursive: true })
+  return dir
+}
+
+export async function ensureAgentWissenDir(projectPath: string, agentName: string): Promise<string> {
+  if (!istSkillAgentName(agentName)) throw new Error('skill_agent_name_ungueltig')
+  if (!projektWissensShareAktiv()) return ensureAgentDir(projectPath, agentName)
+  const dir = agentWissenPfad(projectPath, agentName)
+  await mkdir(dir, { recursive: true })
   return dir
 }
 
@@ -66,7 +74,7 @@ function skillFileName(file: SkillFile): string {
 // ---------------------------------------------------------------------------
 
 export async function readMeta(projectPath: string, agentName: string): Promise<AgentMeta | null> {
-  const path = join(agentDir(projectPath, agentName), 'meta.yaml')
+  const path = join(agentWissenPfad(projectPath, agentName), 'meta.yaml')
   try {
     const raw = await readFile(path, 'utf-8')
     // Tolerant: Bestand 'expertise: X: Y' (ungequotet, P15-T39) wird zeilenweise
@@ -85,7 +93,7 @@ export async function readMeta(projectPath: string, agentName: string): Promise<
 }
 
 export async function writeMeta(projectPath: string, agentName: string, meta: AgentMeta): Promise<void> {
-  const dir = await ensureAgentDir(projectPath, agentName)
+  const dir = await ensureAgentWissenDir(projectPath, agentName)
   // Gueltiges YAML: Werte mit ':', ' #', Anfuehrungszeichen, Zeilenumbruch usw.
   // werden gequotet (P15-T39). Vorher entstand 'expertise: X: Y' = ungueltiges YAML.
   const content = serialisiereAgentMeta(meta)
@@ -97,7 +105,7 @@ export async function writeMeta(projectPath: string, agentName: string, meta: Ag
 // ---------------------------------------------------------------------------
 
 export async function readSkillFile(projectPath: string, agentName: string, file: SkillFile): Promise<string | null> {
-  const path = join(agentDir(projectPath, agentName), skillFileName(file))
+  const path = join(agentWissenPfad(projectPath, agentName), skillFileName(file))
   try {
     return await readFile(path, 'utf-8')
   } catch {
@@ -106,32 +114,20 @@ export async function readSkillFile(projectPath: string, agentName: string, file
 }
 
 export async function writeSkillFile(projectPath: string, agentName: string, file: SkillFile, content: string): Promise<void> {
-  const dir = await ensureAgentDir(projectPath, agentName)
+  const dir = await ensureAgentWissenDir(projectPath, agentName)
   await writeFile(join(dir, skillFileName(file)), content, 'utf-8')
 }
 
 export async function appendToSkillFile(projectPath: string, agentName: string, file: SkillFile, entry: string): Promise<void> {
-  const dir = await ensureAgentDir(projectPath, agentName)
+  const dir = await ensureAgentWissenDir(projectPath, agentName)
   const path = join(dir, skillFileName(file))
-  const today = todayDate()
-  const header = `## ${today}`
-
   let existing = ''
   try {
     existing = await readFile(path, 'utf-8')
   } catch {
     // File does not exist yet
   }
-
-  if (existing.includes(header)) {
-    // Append bullet under existing date header
-    const updated = existing.replace(header, `${header}\n- ${entry}`)
-    await writeFile(path, updated, 'utf-8')
-  } else {
-    // Add new date header + bullet
-    const block = `${existing ? existing.trimEnd() + '\n\n' : ''}${header}\n- ${entry}\n`
-    await writeFile(path, block, 'utf-8')
-  }
+  await writeFile(path, skillTextMitEintrag(existing, entry, todayDate()), 'utf-8')
 }
 
 // ---------------------------------------------------------------------------
@@ -145,24 +141,7 @@ export async function readAllSkillFiles(projectPath: string, agentName: string):
   const patterns = await readSkillFile(projectPath, agentName, 'patterns') ?? ''
   const context = await readSkillFile(projectPath, agentName, 'context') ?? ''
 
-  const header = meta
-    ? `# Agent: ${meta.name} (${meta.model})\nExpertise: ${meta.expertise}`
-    : `# Agent: ${agentName}`
-
-  return `${header}
-
-## Regeln
-${rules.trim() || '(Keine)'}
-
-## Fehler → Loesung
-${errors.trim() || '(Keine)'}
-
-## Patterns
-${patterns.trim() || '(Keine)'}
-
-## Kontext
-${context.trim() || '(Kein Kontext)'}
-`
+  return rendereAgentenWissen(agentName, meta, { rules, errors, patterns, context })
 }
 
 // ---------------------------------------------------------------------------
@@ -170,7 +149,7 @@ ${context.trim() || '(Kein Kontext)'}
 // ---------------------------------------------------------------------------
 
 export async function migrateSkillMd(projectPath: string, agentName: string): Promise<boolean> {
-  const dir = agentDir(projectPath, agentName)
+  const dir = agentWissenPfad(projectPath, agentName)
   const metaPath = join(dir, 'meta.yaml')
   const skillPath = join(dir, 'SKILL.md')
   const memoryPath = join(dir, 'MEMORY.md')
@@ -290,12 +269,12 @@ export async function createInitialAgent(
 // ---------------------------------------------------------------------------
 
 export async function readSkill(projectPath: string, agentName: string): Promise<string | null> {
-  const metaPath = join(agentDir(projectPath, agentName), 'meta.yaml')
+  const metaPath = join(agentWissenPfad(projectPath, agentName), 'meta.yaml')
   if (await fileExists(metaPath)) {
     return readAllSkillFiles(projectPath, agentName)
   }
   // Fallback: alte SKILL.md
-  const path = join(agentDir(projectPath, agentName), 'SKILL.md')
+  const path = join(agentWissenPfad(projectPath, agentName), 'SKILL.md')
   try {
     return await readFile(path, 'utf-8')
   } catch {
@@ -308,12 +287,12 @@ export async function writeSkill(projectPath: string, agentName: string, content
 }
 
 export async function readMemory(projectPath: string, agentName: string): Promise<string | null> {
-  const contextPath = join(agentDir(projectPath, agentName), 'context.md')
+  const contextPath = join(agentWissenPfad(projectPath, agentName), 'context.md')
   if (await fileExists(contextPath)) {
     return readSkillFile(projectPath, agentName, 'context')
   }
   // Fallback: alte MEMORY.md
-  const path = join(agentDir(projectPath, agentName), 'MEMORY.md')
+  const path = join(agentWissenPfad(projectPath, agentName), 'MEMORY.md')
   try {
     return await readFile(path, 'utf-8')
   } catch {
