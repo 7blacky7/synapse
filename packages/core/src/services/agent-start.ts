@@ -189,10 +189,11 @@ async function starte(s: Start, akteur: W1bAkteur, grund: string): Promise<Roh> 
   if (r.status === 'done') {
     return { ...r.result, success:r.result?.success === true, job_id:job.id, identity_id:id, kontext_gesichert:id ? (await leseDesktopKontext(id)).aktiv : false };
   }
-  const message = desktop?.pruefung.cli === 'agy' && r.error?.startsWith('desktop_agy_') &&
+  const schritt = typeof r.result?.naechster_schritt === 'string' ? r.result.naechster_schritt : undefined;
+  const message = schritt && typeof r.message === 'string' ? r.message : desktop?.pruefung.cli === 'agy' && r.error?.startsWith('desktop_agy_') &&
     typeof r.result?.message === 'string' ? r.result.message : undefined;
   return { success:false, error:r.error ?? 'desktop_start_unbestaetigt', job_id:job.id, status:r.status,
-    ...(message ? { message } : {}) };
+    ...(message ? { message } : {}), ...(schritt ? { naechster_schritt: schritt } : {}) };
 }
 
 function fachfehler(error: unknown): Roh {

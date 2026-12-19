@@ -590,21 +590,34 @@ export async function getDocsForFile(
 ): Promise<{
   warnings: Array<{ framework: string; version: string; docs: Array<{ section: string; type: string; content: string }> }>;
   agentCutoff: string | null;
+  context7_bibliotheken?: string[];
 }> {
+  const rustBibliotheken: string[] = [];
+  if (/\.rs$/i.test(filePath) && opts?.frameworkWarnings !== false) {
+    const { erkenneTechnologienAusPg } = await import('./context7-automatik.js');
+    for (const t of await erkenneTechnologienAusPg(project)) {
+      if (t.type === 'library' && t.confidence !== 'low' && /(?:^|[/\\])Cargo\.toml$/.test(t.source)) {
+        const name = t.name.toLowerCase();
+        if (!opts?.frameworks?.length || opts.frameworks.some((f) => f.toLowerCase() === name)) rustBibliotheken.push(name);
+      }
+    }
+  }
+  const context7 = rustBibliotheken.length ? { context7_bibliotheken: rustBibliotheken } : {};
   // 1. Agent-Cutoff ermitteln
   const session = await getAgentSession(agentId);
   const agentCutoff = session?.cutoffDate || null;
 
   if (!agentCutoff) {
-    return { warnings: [], agentCutoff: null };
+    return { warnings: [], agentCutoff: null, ...context7 };
   }
   if (opts?.frameworkWarnings === false) {
-    return { warnings: [], agentCutoff };
+    return { warnings: [], agentCutoff, ...context7 };
   }
 
   // 2. Datei -> Sprach-Parser (Registry, Single Source of Truth) -> Sprach-Hints.
   //    Framework-Docs (react, fastify, ...) laufen NICHT hier, sondern via context7 + docs(search).
   let frameworkHints = getLanguagesForFile(filePath);
+  frameworkHints = [...new Set([...frameworkHints, ...rustBibliotheken])];
   // DX-Befund 7: optionaler expliziter Framework-Filter (z.B. nur 'fastify')
   const requested = opts?.frameworks?.map((f) => f.toLowerCase()).filter(Boolean);
   if (requested && requested.length > 0) {
@@ -612,7 +625,7 @@ export async function getDocsForFile(
   }
 
   if (frameworkHints.length === 0) {
-    return { warnings: [], agentCutoff };
+    return { warnings: [], agentCutoff, ...context7 };
   }
 
   // 3. Relevante Docs aus PostgreSQL holen (nur research, neuer als Cutoff).
@@ -635,11 +648,11 @@ export async function getDocsForFile(
     );
   } catch (error) {
     console.error('[Synapse TechDocs] PostgreSQL SELECT fehlgeschlagen:', error);
-    return { warnings: [], agentCutoff };
+    return { warnings: [], agentCutoff, ...context7 };
   }
 
   if (result.rows.length === 0) {
-    return { warnings: [], agentCutoff };
+    return { warnings: [], agentCutoff, ...context7 };
   }
 
   // 4. Nach Framework gruppieren — DX-Befund 7: Dedupe (Section + Content-
@@ -677,7 +690,7 @@ export async function getDocsForFile(
       docs: data.docs,
     }));
 
-  return { warnings, agentCutoff };
+  return { warnings, agentCutoff, ...context7 };
 }
 
 /**

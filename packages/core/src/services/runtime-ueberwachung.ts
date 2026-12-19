@@ -177,6 +177,9 @@ export const RUNTIME_UEBERWACHUNG_EINSTELLUNGEN = {
   // P22-T113 (Abnahme R6): Takt und Menge der Zustellung ueber den Startort-Daemon (agent-startort-zustellung.ts).
   startort_zustell_takt_sekunden: { art: 'zahl', standard: 5, min: 1, max: 300 },
   startort_zustell_je_takt: { art: 'zahl', standard: 3, min: 1, max: 20 },
+  startort_inbox_fifo: { art: 'bool', standard: false },
+  startort_inbox_neustart_buendeln: { art: 'bool', standard: false },
+  startort_inbox_neustart_alter_sekunden: { art: 'zahl', standard: 0, min: 0, max: 604800 },
   // P22-T212: Vorpruefung der Mod-Inbox (Schalter mod_inbox_vorpruefung, mod-inbox.ts): Ruhezeit nach dem Turnende, bevor die Mod
   // einreicht, und Verfallsfrist fuer Nachrichten, die in der Mod auf eine freie Sitzung warten.
   mod_inbox_ruhe_ms: { art: 'zahl', standard: 1500, min: 200, max: 30000 },

@@ -135,6 +135,16 @@ ALTER TABLE ONLY public.context7_bibliotheken
 
 CREATE INDEX idx_context7_bibliotheken_check ON public.context7_bibliotheken USING btree (naechster_check);
 
+ALTER TABLE context7_automatik_stand ADD COLUMN IF NOT EXISTS einstellungen JSONB NOT NULL DEFAULT '{}';
+ALTER TABLE context7_bibliotheken ADD COLUMN IF NOT EXISTS versionswechsel BOOLEAN NOT NULL DEFAULT FALSE;
+
+CREATE TABLE IF NOT EXISTS context7_projekt_stand (
+  project TEXT PRIMARY KEY,
+  bibliotheken JSONB NOT NULL DEFAULT '[]',
+  erkannt_am TIMESTAMPTZ,
+  fehler TEXT
+);
+
 --
 -- Name: thoughts; Type: TABLE; Schema: public
 --

@@ -1692,6 +1692,7 @@ export {
   // P22-T210: Empfaengerpruefung am Tool-Eingang (Schalter inbox_empfaenger_pruefen).
   InboxEmpfaengerFehler, INBOX_EMPFAENGER_FUNKTION, inboxEmpfaengerBekannt,
   checkInbox,
+  leseVeralteteInbox, leseInboxRueckstaende, inboxEmpfaengerSchluessel,
   getNewInboxMessages,
   getInboxHistory,
   removeInboxForAgent,
@@ -1785,6 +1786,7 @@ export {
   getWrapperStatus,
   listWrapperStatus,
   removeWrapperStatus,
+  markiereWrapperPurge,
 } from './services/wrapper-status.js';
 export { setzeHeartbeatKonfiguration, setzeHeartbeatBeimSpawn, steuereHeartbeat } from './services/wrapper-status.js';
 // P22-T188: Heartbeat im Chatfenster (Koordinator ueber koordinator_heartbeat, Unteragent ueber den laufenden Wrapper; nur User).
@@ -2234,12 +2236,13 @@ export {
   context7AutomatikTick,
   stosseContext7An,
   erkenneTechnologienAusPg,
+  leseProjektTechnologienAusPg,
   merkeContext7Abfrage,
 } from './services/context7-automatik.js';
 export { context7Kontingent, kontingentKonfig, reserviereContext7Aufruf } from './services/context7-kontingent.js';
 export type { Context7Kontingent, Context7Stufe, Context7Aufrufart } from './services/context7-kontingent.js';
-export { detectTechnologiesAusInhalten, ERKENNUNGS_DATEINAMEN, MANIFEST_DATEINAMEN } from './services/tech-detection.js';
-export type { ManifestInhalt, ImportQuelle } from './services/tech-detection.js';
+export { detectTechnologiesAusInhalten, leseLokaleTechnologien, TechProjektpfadFehlt, ERKENNUNGS_DATEINAMEN, MANIFEST_DATEINAMEN } from './services/tech-detection.js';
+export type { ManifestInhalt, ImportQuelle, TechnologieErkennung } from './services/tech-detection.js';
 export { Context7Fehler } from './services/context7.js';
 export type { Context7Bibliothek } from './services/context7.js';
 export type { ExtractedDocument, DocumentSearchResult } from './services/documents.js';

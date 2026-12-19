@@ -74,6 +74,7 @@ export class ApiTransport implements WrapperTransport {
   private streamAbbruch: AbortController | null = null
   private beendet = false
   private angemeldet = false
+  private cacheFreigabeGemeldet = false
   /** Gerade verbunden? Steuert die Uebergangsmeldungen. */
   private warVerbunden = false
   /**
@@ -137,6 +138,19 @@ export class ApiTransport implements WrapperTransport {
         signal: AbortSignal.timeout(ZEITLIMIT_MS),
       })
 
+      if ((antwort.status === 403 || antwort.status === 409)
+          && /^\/(?:cache-waechter|kontingent-messung)(?:\/|\?|$)/.test(pfad)) {
+        const d = await antwort.json().catch(() => null) as { error?: { code?: unknown } } | null
+        const code = d?.error?.code
+        if (typeof code === 'string' && /^[a-z_]{1,80}$/.test(code)) {
+          if (!this.cacheFreigabeGemeldet) {
+            this.cacheFreigabeGemeldet = true
+            this.umgebung.log('cache-waechter: nicht freigegeben (%s), Telemetrie aus, Agent arbeitet weiter', code)
+          }
+          return { aktiv: false, angenommen: false, grund: code } as T
+        }
+      }
+
       if (antwort.status === 401 || antwort.status === 403) {
         this.buch.zaehleAblehnung()
         this.umgebung.log(
@@ -151,12 +165,6 @@ export class ApiTransport implements WrapperTransport {
       if (antwort.status === 404 && optionen.leerBei404) return null
 
       if (!antwort.ok) {
-        // P22-T194: bounded error code only, never raw response/credentials/transcript.
-        if (pfad === '/cache-waechter') {
-          const d = await antwort.json().catch(() => null) as { error?: { code?: unknown } } | null
-          const code = d?.error?.code
-          if (typeof code === 'string' && /^[a-z_]{1,80}$/.test(code)) throw new Error(`HTTP ${antwort.status} bei ${pfad}: ${code}`)
-        }
         throw new Error(`HTTP ${antwort.status} bei ${pfad}`)
       }
 
@@ -595,8 +603,8 @@ export class ApiTransport implements WrapperTransport {
 
   /** P22-T194: same authenticated transport; flag OFF never posts a measurement. */
   async meldeCacheWaechter(meldung: import('../cache-waechter-stream.js').CacheStreamMeldung): Promise<{ angenommen: boolean; grund: string | null }> {
-    const frei = await this.rufPflicht<{ aktiv?: boolean }>('cache-waechter', '/cache-waechter')
-    if (frei.aktiv !== true) return { angenommen: false, grund: 'schalter_aus' }
+    const frei = await this.rufPflicht<{ aktiv?: boolean; grund?: string }>('cache-waechter', '/cache-waechter')
+    if (frei.aktiv !== true) return { angenommen: false, grund: frei.grund ?? 'schalter_aus' }
     const r = await this.rufPflicht<{ angenommen?: boolean; grund?: string | null }>('cache-waechter', '/cache-waechter', {
       methode: 'POST', koerper: { ...meldung, wrapper_pid: process.pid },
     })

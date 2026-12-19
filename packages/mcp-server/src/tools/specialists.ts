@@ -10,7 +10,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 
-import { stoppeLokalenWrapper, removeInboxForAgent, removeWrapperStatus, upsertWrapperStatus, setzeHeartbeatBeimSpawn, EFFORT_STUFEN, beginneSitzung, registriereWrapperSkript } from '@synapse/core';
+import { stoppeLokalenWrapper, removeInboxForAgent, removeWrapperStatus, upsertWrapperStatus, setzeHeartbeatBeimSpawn, EFFORT_STUFEN, beginneSitzung, registriereWrapperSkript, leseVeralteteInbox } from '@synapse/core';
 import type { WrapperStopOptionen } from '@synapse/core';
 
 // P9-T27 Welle 2: PG-Schritte ueber austauschbaren Datenweg (Vorgabe PG; Daemon-API-Weg setzt 'api').
@@ -615,6 +615,9 @@ export async function purgeSpecialistTool(
   project?: string,
 ) {
   const steps: Record<string, unknown> = {};
+  if (!name || name.includes('/') || name.includes('\\') || name.includes('..') || name === '.') {
+    return jsonResult({ success: false, error: 'agent_ungueltig', steps });
+  }
 
   // 1. Wrapper-PID merken VOR dem Stop (fuer PID-Wait-Loop)
   let wrapperPid: number | null = null;
@@ -734,23 +737,17 @@ export async function purgeSpecialistTool(
     steps.socket_removed = `Fehler: ${err}`;
   }
 
-  // 5. Specialist aus status.json entfernen (zuletzt — nachdem Wrapper sicher tot)
+  // Ein Container ohne lokalen Status soll durch purge keine status.json bekommen.
   try {
-    await removeSpecialist(projectPath, name);
-    steps.status_removed = 'ok';
+    const status = await readStatus(projectPath);
+    if (Object.hasOwn(status.specialists, agentLaufSchluessel(name))) {
+      await removeSpecialist(projectPath, name);
+      steps.status_removed = 'ok';
+    } else {
+      steps.status_removed = 'uebersprungen';
+    }
   } catch (err) {
     steps.status_removed = `Fehler: ${err}`;
-  }
-
-  // 6. Wrapper-Status aus PG entfernen (zusaetzlich zu status.json)
-  if (project) {
-    try {
-      await spezialistenDatenweg().wrapperStatusEntfernen(name, project);
-      steps.pg_status_removed = 'ok';
-    } catch (err) {
-      // Kein Hard-Fail — PG-Row fehlt z.B. bei alten Spezialisten ohne PG-Eintrag
-      steps.pg_status_removed = `Fehler (non-fatal): ${err}`;
-    }
   }
 
   // 7. Inbox-Zeilen dieses Agenten entfernen.
@@ -787,11 +784,17 @@ export async function purgeSpecialistTool(
   // in steps ein Fehler protokolliert war. Genau daran war der Ausfall vom 02.08.2026
   // von aussen nicht zu erkennen.
   //
-  // Nicht gewertet werden:
-  //   stop — ein Timeout ist hier folgenlos, weil der Prozesstod oben verbindlich
-  //          geprueft (und notfalls erzwungen) wurde.
-  //   pg_status_removed — ausdruecklich als "Fehler (non-fatal)" markiert; alte
-  //          Spezialisten haben gar keine PG-Zeile. Der Filter trifft nur "Fehler:".
+  // Erst nach erfolgreichem Aufräumen in PG als entfernt anzeigen.
+  steps.pg_status_removed = 'uebersprungen';
+  const dateifehler = Object.entries(steps).some(([schritt, wert]) =>
+    schritt !== 'stop' && typeof wert === 'string' && wert.startsWith('Fehler:'));
+  if (project && !dateifehler) {
+    try {
+      steps.pg_status_removed = await spezialistenDatenweg().wrapperStatusEntfernen(name, project) ?? 'ok';
+    } catch (err) {
+      steps.pg_status_removed = `Fehler: ${err}`;
+    }
+  }
   const fehlgeschlagen = Object.entries(steps)
     .filter(([schritt, wert]) => schritt !== 'stop' && typeof wert === 'string' && wert.startsWith('Fehler:'))
     .map(([schritt]) => schritt);
@@ -1119,9 +1122,12 @@ export async function postToInboxTool(
 export async function checkInboxTool(
   agentName: string,
   project: string,
+  veraltet = false,
+  limit?: number,
+  vorId?: number,
 ) {
   try {
-    const messages = await checkInbox(agentName, project);
+    const messages = veraltet ? await leseVeralteteInbox(agentName, project, limit, vorId) : await checkInbox(agentName, project);
     return jsonResult({
       success: true,
       agent: agentName,

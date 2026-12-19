@@ -358,7 +358,7 @@ export async function leseRuntimeProzesse(e: { project: unknown; runtimes?: unkn
       job: { job_id: null, status: 'failed', result: null, error: String((err as Error)?.message ?? err).slice(0, 200), message: null } as JobErgebnis }));
     const erreicht = r.seiten > 0 && (jobErfolgreich(r.job) || r.prozesse.length > 0);
     if (erreicht && !r.gekappt) warnungen.push(...gleicheProzesseAb(rt, rows, r.prozesse));
-    container[rt] = { erreicht, vollstaendig: erreicht && !r.gekappt, prozesse: r.prozesse,
+    container[rt] = { erreicht, vollstaendig: erreicht && !r.gekappt, prozesse: r.prozesse, pids: r.job.result?.pids ?? null,
       debug: { job_id: r.job.job_id, job_status: r.job.status, error: r.job.error, seiten: r.seiten, dauer_ms: Date.now() - t0 } };
   }));
   return { success: true, project, container, warnungen, debug: { schalter: RUNTIME_UEBERSICHT_FUNKTION, runtimes, pg_zeilen: rows.length,

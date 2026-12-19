@@ -107,14 +107,15 @@ const ZUSTELLUNG_DAEMON = process.env.SYNAPSE_ZUSTELLUNG_DAEMON === '1'
 const CACHE_WAECHTER_START = process.env.SYNAPSE_CACHE_WAECHTER_START === '1'
 // P29-T20: der Mod-Stand wird vor jedem CLI-Start frisch gelesen (aktualisiereRuntimeModStand); deshalb hier eine Funktion statt
 // eines festen Werts beim Modulstart, und cacheStream darf spaeter entstehen, wenn runtime_synapse_mods erst danach EIN wird.
-const cacheModStart = (): boolean => process.env.SYNAPSE_RUNTIME_MOD_POLICY === '1' && runtimeModStartStand(process.env).aktiv
-function neuerCacheStream(): CacheStreamBeobachter | null {
-  return (CACHE_WAECHTER_START || cacheModStart())
+const cacheModStart = (nurAnmeldung = false): boolean => process.env.SYNAPSE_RUNTIME_MOD_POLICY === '1' && (nurAnmeldung || runtimeModStartStand(process.env).aktiv)
+function neuerCacheStream(nurAnmeldung = false): CacheStreamBeobachter | null {
+  return (CACHE_WAECHTER_START || cacheModStart(nurAnmeldung))
     && process.env.SYNAPSE_CLI_RECHTE === 'container' && providerHatRuntimeMods(resolveModel(AGENT_MODEL)?.provider)
     && process.env.SYNAPSE_AGENT_IDENTITY_ID && process.env.SYNAPSE_AGENT_TOKEN
     ? new CacheStreamBeobachter(process.env.SYNAPSE_AGENT_IDENTITY_ID, process.env.SYNAPSE_AGENT_TOKEN) : null
 }
 let cacheStream: CacheStreamBeobachter | null = neuerCacheStream()
+const cacheAnmeldung = cacheStream ?? neuerCacheStream(true)
 let offeneCacheMeldung: CacheStreamMeldung | null = null
 let cacheSendend = false
 let cacheModBruecke: Awaited<ReturnType<typeof starteCacheModBruecke>> | null = null
@@ -206,6 +207,7 @@ async function aktualisiereBekannteAgenten(): Promise<void> {
 
 /** Wake-Nachrichten aus NOTIFY synapse_specialist_wake_<name> — naechster Heartbeat verarbeitet sie */
 const pendingNotifyWakes: string[] = []
+let startAufgabeEingereiht = false
 
 /**
  * Stand der vom Server gemeldeten Loecher im Live-Kanal beim letzten Takt.
@@ -706,7 +708,7 @@ async function handleWake(message: string | undefined, id?: number): Promise<Wra
     }
   }
 
-  if (agentBusy) {
+  if (!startAufgabeEingereiht || agentBusy) {
     return {
       jsonrpc: '2.0',
       error: { code: -32001, message: 'Agent is busy' },
@@ -714,6 +716,8 @@ async function handleWake(message: string | undefined, id?: number): Promise<Wra
     }
   }
 
+  const startHinweis = message.match(/\[Inbox-Neustart\] (\d+) ältere Nachrichten\.[^\n]*?Mindestabstand zum Start: (\d+) s/)
+  if (startHinweis) log('Inbox-Neustart: gebündelt=%s, Mindestabstand=%s s, Startaufgabe bereits eingereiht', startHinweis[1], startHinweis[2])
   const result = await wakeAgent(message)
   // P22-T70: result.inputTokens ist die CLI-usage ohne Cache (Kontext sonst ~0 %); der Kontext kommt aus syncTokensFromHistory.
   const kontextTokens = totalInputTokens > 0 ? totalInputTokens + totalOutputTokens : 0
@@ -917,12 +921,15 @@ function startSocketServer(): Promise<void> {
  * Nur API-Transport und nur im verwalteten Image; ein Lesefehler laesst den bisherigen Stand stehen (nie ein Startabbruch).
  */
 async function aktualisiereRuntimeModStand(): Promise<void> {
+  // Beim ersten Start ist nur der Startstand aus agent_start verfügbar.
+  // Der Leseweg der Telemetrie verlangt bereits eine laufende und angemeldete CLI.
+  if (!pgStatusInitialisiert || !cacheAnmeldung?.bindungsStand().lauf_id) return
   const lese = transport.leseCacheModFreigabe ? () => transport.leseCacheModFreigabe!() : undefined
   // Befund t107 (14.12.): Mods und /cache-waechter gibt es nur fuer Claude-Wrapper (Route prueft provider 'anthropic' -> sonst 403,
   // im Log faelschlich als 'TOKEN ABGELEHNT'). Andere Provider (antigravity, codex) lesen den Stand nicht.
   if (!providerHatRuntimeMods(resolveModel(AGENT_MODEL)?.provider)) return
   await uebernimmFrischenRuntimeModStand({ env: process.env, apiTransport: transport.art === 'api', lese, log: s => log('%s', s) })
-  if (!cacheStream) cacheStream = neuerCacheStream()
+  if (!cacheStream && cacheModStart()) cacheStream = cacheAnmeldung
 }
 
 async function startAgentProcess(systemPrompt: string): Promise<void> {
@@ -952,7 +959,7 @@ async function startAgentProcess(systemPrompt: string): Promise<void> {
     effort: AGENT_EFFORT,
   })
   processAlive = true
-  log('Claude CLI subprocess started')
+  log('CLI subprocess started')
   // P7-T32: neue innere PID sofort nach PG (sonst steht bis zum naechsten 90-s-Write die alte).
   if (pgStatusInitialisiert) await updateStatusPg('running')
 }
@@ -1809,6 +1816,10 @@ function setupProcessManagerEvents() {
     void meldeAblehnung(info)
   })
 
+  processManager.on('modell-startfehler', (agentName: string, grund: string) => {
+    if (agentName === AGENT_NAME) void beendeWegenStartfehler(grund)
+  })
+
   processManager.on('error', (agentName: string, err: Error) => {
     if (agentName !== AGENT_NAME) return
     log('Claude CLI process error: %s', err.message)
@@ -1840,15 +1851,15 @@ function setupProcessManagerEvents() {
 
   // P22-T194: Sitzungsbindung vor Mod-session.start, auch vor dem ersten Prompt.
   processManager.on('sitzung-start', (name: string, sitzung: string) => {
-    if (name === AGENT_NAME) cacheStream?.begin(sitzung, Date.now())
+    if (name === AGENT_NAME) cacheAnmeldung?.begin(sitzung, Date.now())
   })
   // P22-T194: passive stream metadata bleibt zusaetzliche Quelle; Zustellung beim Daemon.
   processManager.on('turn-beginn', (name: string, sitzung: string, at: number) => {
-    if (name === AGENT_NAME) cacheStream?.begin(sitzung, at)
+    if (name === AGENT_NAME) cacheAnmeldung?.begin(sitzung, at)
   })
   processManager.on('cli-stream', (name: string, event: unknown, sitzung: string, at: number) => {
-    if (name !== AGENT_NAME || !cacheStream || transport.art !== 'api') return
-    const m = cacheStream.event(event, sitzung, at)
+    if (name !== AGENT_NAME || !cacheAnmeldung || transport.art !== 'api') return
+    const m = cacheAnmeldung.event(event, sitzung, at)
     if (m && CACHE_WAECHTER_START) void sendeCacheMetadaten(m)
   })
 
@@ -2080,6 +2091,15 @@ async function main() {
   const STARTUP_DELAY_MS = 30_000
   log('Heartbeat startet in %ds (MCP-Server Startup-Delay)', STARTUP_DELAY_MS / 1000)
   setTimeout(() => {
+    if (shuttingDown) return
+    // Der erste Turn setzt agentBusy synchron, bevor Live-Kanal und Socket-Wakes an den Zug kommen.
+    startAufgabeEingereiht = true
+    log('Initial Wake: Starte Agent mit Aufgabe')
+    wakeAgent(process.env.SYNAPSE_AGENT_TOKEN
+      ? 'Melde dich mit dem Token bei Synapse an: chat(action: "anmelden"). Danach arbeite deinen Task ab.'
+      : 'Starte jetzt mit deiner Aufgabe. Fuehre zuerst das Onboarding durch, dann arbeite deinen Task ab.')
+      .catch((err) => log('Initial Wake fehlgeschlagen: %s', err))
+
     // Initialize adaptive heartbeat state
     heartbeatState = createHeartbeatState({ agentName: AGENT_NAME })
     // Die Planung selbst steht auf Modul-Ebene (siehe scheduleNextHeartbeat).
@@ -2091,12 +2111,6 @@ async function main() {
     // Faellt er aus, bleibt der Poll-Takt das Fundament.
     void verbindeLiveKanal()
 
-    // Initial Wake: Agent mit seiner Aufgabe starten (Task steht im System-Prompt)
-    log('Initial Wake: Starte Agent mit Aufgabe')
-    wakeAgent(process.env.SYNAPSE_AGENT_TOKEN
-      ? 'Melde dich mit dem Token bei Synapse an: chat(action: "anmelden"). Danach arbeite deinen Task ab.'
-      : 'Starte jetzt mit deiner Aufgabe. Fuehre zuerst das Onboarding durch, dann arbeite deinen Task ab.')
-      .catch((err) => log('Initial Wake fehlgeschlagen: %s', err))
   }, STARTUP_DELAY_MS)
 
   // 8. Update status file: running (Backward-Compat status.json)

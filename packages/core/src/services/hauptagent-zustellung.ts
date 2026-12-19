@@ -21,7 +21,7 @@
 import { getPool } from '../db/client.js';
 import { HAUPTAGENT_PROJEKT } from './virtuelle-projekte.js';
 import { HAUPTAGENT_AGENT_ID } from './hauptagent-dienst.js';
-import { enqueueDesktopKontoZustellung, enqueueSpecialistJob, waitForSpecialistJob, type SpecialistZielRuntime } from './specialist-queue.js';
+import { enqueueDesktopKontoZustellung, enqueueSpecialistJob, waitForSpecialistJob, istDaemonStartidentitaetFehler, type SpecialistZielRuntime } from './specialist-queue.js';
 import { leseMainLauf, werkzeugErgebnis } from './hauptagent-lauf.js';
 import { schreibeZustellVerlauf } from './hauptagent-verlauf.js';
 import { schliesseEinwurfAb } from './hauptagent-warteschlange.js';
@@ -48,7 +48,7 @@ export function bewerteZustellFehler(a: { grund: string | null; meldung?: string
   { grund: string; versuche: number; endgueltig: boolean; wartet_ms: number } {
   const grund = String(a.grund ?? 'fehler');
   const meldung = String(a.meldung ?? '');
-  if (/daemon_auftrag_startidentitaet_falsch/.test(meldung) || /daemon_auftrag_startidentitaet_falsch/.test(grund)) {
+  if (istDaemonStartidentitaetFehler(meldung, grund)) {
     return { grund: 'pc_daemon_ohne_wrapper', versuche: a.versuche + 1, endgueltig: true, wartet_ms: 0 };
   }
   if (grund === 'beschaeftigt') {
@@ -110,6 +110,8 @@ export interface ZustellOptionen {
   channel_modus: 'alle' | 'erwaehnung';
   nur_adressiert?: boolean;
   turn_warte_ms: number;
+  inbox_fifo?: boolean;
+  inbox_neustart_alter_sekunden?: number;
 }
 
 export function leseZustellOptionen(env: NodeJS.ProcessEnv = process.env): ZustellOptionen {
@@ -388,7 +390,8 @@ async function quittiere(identityId: string, z: Zustellung): Promise<void> {
  * unklar (P22-T144): Job eines abgeloesten Daemons, Uebergabe unbekannt -> mit Quittung als zugestellt gebucht (nur Erinnerung).
  * wartet (P22-T151): von der Mod angenommen, Turnstart steht aus (kein Versuch gezaehlt).
  */
-export interface ZustellErgebnis { gesammelt: number; zugestellt: number; verschoben: number; fehler: number; unklar?: number; wartet?: number;
+export interface ZustellErgebnis {
+  inbox_veraltet?: number; gesammelt: number; zugestellt: number; verschoben: number; fehler: number; unklar?: number; wartet?: number;
   /** P22-T328: Wiederholung uebersprungen, weil die Nachricht schon im Verlauf stand (Schalter zustellung_verlauf_beleg). */
   verlauf_belegt?: number }
 
@@ -488,6 +491,11 @@ export async function fuehreIdentitaetsZustellungAus(o: IdentitaetsZustellauftra
 async function stelleIdentitaetZu(o: IdentitaetsZustellauftrag, native?: CliSitzung): Promise<ZustellErgebnis> {
   const opt = o.optionen ?? leseZustellOptionen();
   const erg: ZustellErgebnis = { gesammelt: 0, zugestellt: 0, verschoben: 0, fehler: 0 };
+  if (opt.inbox_neustart_alter_sekunden !== undefined) {
+    const { bereiteInboxNachNeustartVor } = await import('./inbox.js');
+    const anzahl = await bereiteInboxNachNeustartVor(o.identity_id, o.agent_id, o.project, opt.inbox_neustart_alter_sekunden);
+    if (anzahl) erg.inbox_veraltet = anzahl;
+  }
   erg.gesammelt = await sammleZustellungen(o.identity_id, opt, o.agent_id, true);
   // User 14.12.2026: Channel-Nachrichten wecken den Agenten NICHT einzeln. Nur wer ihn mit @Name anspricht, bekommt einen eigenen Turn;
   // alle anderen sieht er ueber die Hinweise in seinen Werkzeug-Antworten (bzw. channel feed). Nicht adressierte offene Channel-
@@ -498,9 +506,9 @@ async function stelleIdentitaetZu(o: IdentitaetsZustellauftrag, native?: CliSitz
     [o.identity_id, erwaehnungsMuster(o.agent_id)]);
   const mitQuittung = await inboxQuittungAktiv(o.project);
   const belegAn = await verlaufBelegAktiv(o.project);
-  const faellig = await getPool().query<{ id: string; zustellung: Zustellung; versuche: number; erstellt_am: Date }>(
-    `SELECT z.id, z.zustellung, z.versuche, z.erstellt_am FROM agent_zustellungen z
-      WHERE z.identity_id=$1 AND z.status='pending' AND z.naechster_versuch<=NOW()
+  const faellig = await getPool().query<{ id: string; zustellung: Zustellung; versuche: number; erstellt_am: Date; faellig: boolean }>(
+    `SELECT z.id, z.zustellung, z.versuche, z.erstellt_am, z.naechster_versuch<=NOW() AS faellig FROM agent_zustellungen z
+      WHERE z.identity_id=$1 AND z.status='pending' AND ($6::boolean OR z.naechster_versuch<=NOW())
         AND (NOT $3::boolean OR z.weg IN ('inbox','chat')
           OR (z.weg='event' AND z.zustellung->>'event_typ'=ANY($5::text[]))
           OR (z.weg='channel' AND z.zustellung->>'inhalt' ~* $4))
@@ -509,9 +517,11 @@ async function stelleIdentitaetZu(o: IdentitaetsZustellauftrag, native?: CliSitz
           WHERE z.weg='event' AND z.zustellung->>'event_typ'='SHELL_JOB_DONE'
             AND a.event_id=z.message_id AND a.identity_id=z.identity_id
         )
-      ORDER BY z.erstellt_am, z.id LIMIT $2`,
-    [o.identity_id, Math.max(1, Math.min(20, o.max ?? 5)), opt.nur_adressiert === true, erwaehnungsMuster(o.agent_id), MOD_INBOX_EVENT_TYPEN]);
+      ORDER BY CASE WHEN $6::boolean THEN COALESCE((z.zustellung->>'gesendet_am')::timestamptz,z.erstellt_am)
+                    ELSE z.erstellt_am END, z.id LIMIT $2`,
+    [o.identity_id, Math.max(1, Math.min(20, o.max ?? 5)), opt.nur_adressiert === true, erwaehnungsMuster(o.agent_id), MOD_INBOX_EVENT_TYPEN, opt.inbox_fifo === true]);
   for (const z of faellig.rows) {
+    if (opt.inbox_fifo && !z.faellig) break;
     let grund: string | null = null;
     let jobId: string | null = null;
     let jobMeldung: string | null = null; // P22-T367: Fehlertext des Jobs (z. B. daemon_auftrag_startidentitaet_falsch)
@@ -594,6 +604,7 @@ async function stelleIdentitaetZu(o: IdentitaetsZustellauftrag, native?: CliSitz
         await getPool().query(`UPDATE agent_zustellungen SET letzter_grund='uebergeben_wartet', job_id=$2,
           naechster_versuch=NOW() + ($3::integer * interval '1 millisecond') WHERE id=$1`, [z.id, jobId, UEBERGEBEN_NACHFRAGE_MS]);
         erg.wartet = (erg.wartet ?? 0) + 1;
+        if (opt.inbox_fifo) break;
         continue;
       }
     } catch (err) {
@@ -618,7 +629,7 @@ async function stelleIdentitaetZu(o: IdentitaetsZustellauftrag, native?: CliSitz
          naechster_versuch=NOW() + ($6::integer * interval '1 millisecond') WHERE id=$1`,
       [z.id, versuche, String(grund).slice(0, 200), jobId, endgueltig ? 'fehler' : 'pending', f.wartet_ms]);
     if (endgueltig) erg.fehler++; else erg.verschoben++;
-    if (grund === 'beschaeftigt' || grund === 'nicht_verbunden') break;
+    if ((!endgueltig && opt.inbox_fifo) || grund === 'beschaeftigt' || grund === 'nicht_verbunden') break;
   }
   return erg;
 }

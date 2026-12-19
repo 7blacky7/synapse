@@ -684,6 +684,16 @@ CREATE TABLE IF NOT EXISTS context7_automatik_stand (
 );
 INSERT INTO context7_automatik_stand (id) VALUES (1) ON CONFLICT (id) DO NOTHING;
 
+ALTER TABLE context7_automatik_stand ADD COLUMN IF NOT EXISTS einstellungen JSONB NOT NULL DEFAULT '{}';
+ALTER TABLE context7_bibliotheken ADD COLUMN IF NOT EXISTS versionswechsel BOOLEAN NOT NULL DEFAULT FALSE;
+
+CREATE TABLE IF NOT EXISTS context7_projekt_stand (
+  project TEXT PRIMARY KEY,
+  bibliotheken JSONB NOT NULL DEFAULT '[]',
+  erkannt_am TIMESTAMPTZ,
+  fehler TEXT
+);
+
 CREATE TABLE IF NOT EXISTS code_files (
   id TEXT PRIMARY KEY,
   project TEXT NOT NULL,
@@ -3369,6 +3379,12 @@ ${AGENTEN_START_SCHEMA_SQL}
 ${DESKTOP_CLI_START_SCHEMA_SQL}
 ${TEILPROJEKT_FREIGABE_SCHEMA_SQL}
 ${AGENT_BEZUG_SCHEMA_SQL}
+-- P35-T31: Einmalige Inbox-Aufbereitung je logischem Lauf, Alttexte bleiben lesbar.
+ALTER TABLE agent_identitaet_laeufe ADD COLUMN IF NOT EXISTS inbox_neustart_geprueft_am TIMESTAMPTZ;
+ALTER TABLE specialist_inbox ADD COLUMN IF NOT EXISTS neustart_veraltet_lauf_id TEXT;
+ALTER TABLE specialist_inbox ADD COLUMN IF NOT EXISTS neustart_hinweis_lauf_id TEXT;
+CREATE INDEX IF NOT EXISTS idx_specialist_inbox_neustart_veraltet
+  ON specialist_inbox(to_identity_id,id DESC) WHERE neustart_veraltet_lauf_id IS NOT NULL AND neustart_hinweis_lauf_id IS NULL;
 ${AGENT_PROFIL_SCHEMA_SQL}
 ${AGENT_AUSWEIS_SCHEMA_SQL}
 ${AGENT_AUSWEIS_NR_SCHEMA_SQL}

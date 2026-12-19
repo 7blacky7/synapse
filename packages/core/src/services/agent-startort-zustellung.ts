@@ -15,7 +15,7 @@
  *   Ergebnis/Fehler) samt Werten und deren Quelle.
  */
 import { getPool } from '../db/client.js';
-import { startOrtSchalterAktiv } from './agent-start-ort.js';
+import { leseStartOrt, startOrtSchalterAktiv } from './agent-start-ort.js';
 import { fuehreIdentitaetsZustellungAus, leseZustellOptionen, type ZustellErgebnis } from './hauptagent-zustellung.js';
 import { SPECIALIST_ZIEL_RUNTIMES, type SpecialistZielRuntime } from './specialist-queue.js';
 import { HAUPTAGENT_PROJEKT } from './virtuelle-projekte.js';
@@ -23,15 +23,22 @@ import { leseGebundeneCliSitzungen } from './cli-sitzungsregister.js';
 
 const laufend = new Set<string>();
 let letzterStart = 0;
-let werteCache: { am: number; takt_ms: number; je_takt: number; quelle: 'pg' | 'env' | 'standard' } | null = null;
+interface StartortWerte {
+  takt_ms: number; je_takt: number; quelle: 'pg' | 'env' | 'standard';
+  inbox_fifo?: boolean; inbox_neustart_alter_sekunden?: number;
+}
+let werteCache: (StartortWerte & { am: number }) | null = null;
 
 /** Abstand/Menge aus PG (runtime_ueberwachung-Einstellungen), 30 s gecacht; ENV nur als Rueckfall bei Lesefehler. */
-export async function leseStartOrtZustellWerte(jetzt = Date.now(), frisch = false): Promise<{ takt_ms: number; je_takt: number; quelle: 'pg' | 'env' | 'standard' }> {
+export async function leseStartOrtZustellWerte(jetzt = Date.now(), frisch = false): Promise<StartortWerte> {
   if (!frisch && werteCache && jetzt - werteCache.am < 30_000) return werteCache;
   try {
     const { leseRuntimeUeberwachungWerte } = await import('./runtime-ueberwachung.js');
     const w = await leseRuntimeUeberwachungWerte() as unknown as Record<string, unknown>;
-    werteCache = { am: jetzt, takt_ms: Number(w.startort_zustell_takt_sekunden ?? 5) * 1000, je_takt: Number(w.startort_zustell_je_takt ?? 3), quelle: 'pg' };
+    werteCache = { am: jetzt, takt_ms: Number(w.startort_zustell_takt_sekunden ?? 5) * 1000,
+      je_takt: Number(w.startort_zustell_je_takt ?? 3), quelle: 'pg',
+      inbox_fifo: w.startort_inbox_fifo === true,
+      ...(w.startort_inbox_neustart_buendeln === true ? { inbox_neustart_alter_sekunden: Number(w.startort_inbox_neustart_alter_sekunden ?? 0) } : {}) };
   } catch {
     const env = Number(process.env.SYNAPSE_STARTORT_ZUSTELL_MS);
     const ok = Number.isFinite(env) && env >= 1000;
@@ -40,12 +47,20 @@ export async function leseStartOrtZustellWerte(jetzt = Date.now(), frisch = fals
   return werteCache;
 }
 
+/** Ein verwalteter Wake geht ausschließlich über die persistente Inbox und den FIFO-Zusteller. */
+export async function geordneterWakeWeg(project: string, identityId: string): Promise<boolean> {
+  const { inbox_fifo } = await leseStartOrtZustellWerte();
+  if (!inbox_fifo || !await startOrtSchalterAktiv(project)) return false;
+  const stand = await leseStartOrt(identityId);
+  return !!stand && !!zielFuer(stand.start_ort, stand.start_ziel);
+}
+
 export interface StartOrtZustellAgent {
   identity_id: string; agent_id: string; project: string;
   weg: 'container_daemon' | 'pc_daemon' | 'bisheriger_weg' | 'laeuft_noch' | 'schalter_aus';
   ergebnis?: ZustellErgebnis; fehler?: string;
 }
-export interface StartOrtZustellStand { am: string; werte: { takt_ms: number; je_takt: number; quelle: string }; kandidaten: number; agenten: StartOrtZustellAgent[] }
+export interface StartOrtZustellStand { am: string; werte: StartortWerte; kandidaten: number; agenten: StartOrtZustellAgent[] }
 let letzter: StartOrtZustellStand | null = null;
 
 export function letzterStartOrtZustellStand(): StartOrtZustellStand | null { return letzter; }
@@ -78,7 +93,8 @@ export async function fuehreStartOrtZustellungenAus(jetzt = Date.now()): Promise
             OR i.id=ANY($2::text[]))`, [HAUPTAGENT_PROJEKT, [...native.keys()]]);
     const schalter = new Map<string, Promise<boolean>>();
     const an = (p: string) => { if (!schalter.has(p)) schalter.set(p, startOrtSchalterAktiv(p)); return schalter.get(p)!; };
-    const opt = { ...leseZustellOptionen(), aktiv: true };
+    const opt = { ...leseZustellOptionen(), aktiv: true, inbox_fifo: werte.inbox_fifo,
+      inbox_neustart_alter_sekunden: werte.inbox_neustart_alter_sekunden };
     const agenten = await Promise.all(r.rows.map(async (z): Promise<StartOrtZustellAgent> => {
       const basis = { identity_id: z.id, agent_id: z.agent_id, project: z.project };
       if (!(await an(z.project))) return { ...basis, weg: 'schalter_aus' };

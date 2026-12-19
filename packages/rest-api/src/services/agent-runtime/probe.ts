@@ -49,7 +49,7 @@ export class RuntimeProbeError extends Error {
 export function runtimeProbeDiagnostic(error: unknown): { code: 'pid_limit' | 'probe_timeout' | 'probe_error'; message: string } {
   const message = error instanceof Error ? error.message : String(error);
   if (error instanceof RuntimeProbeError) return { code: error.code, message };
-  if (/cannot fork|can't fork|resource temporarily unavailable|pids? limit|unable to spawn|pthread_create.*failed/i.test(message)) {
+  if (/cannot fork|can't fork|resource temporarily unavailable|pids? limit|unable to spawn|pthread_create.*failed|uv_thread_create/i.test(message)) {
     return { code: 'pid_limit', message: 'Container kann keine Prozesse starten (PID-/Thread-Limit). Laufende Prozesse durch den Betrieb prüfen lassen; Installation nicht erneut starten.' };
   }
   return { code: 'probe_error', message };

@@ -101,8 +101,11 @@ export type SprachArt = 'kotlinc' | 'javac' | 'rustcheck' | 'gobuild' | 'pyright
 
 interface RustCacheSchalter { aktiv: boolean; quelle: string; bis: string | null }
 
-async function rustSchalter(funktion: 'rust_abhaengigkeitscache' | 'rust_pruefung_buildcode', project: string): Promise<RustCacheSchalter> {
+async function rustSchalter(funktion: 'rust_abhaengigkeitscache' | 'rust_pruefung_buildcode' | 'rust_buildcode_ohne_landlock', project: string): Promise<RustCacheSchalter> {
   const basis = await leseProfilProduktSchalterGepuffert(funktion, project);
+  if (funktion === 'rust_buildcode_ohne_landlock') {
+    return { aktiv: basis.aktiv && !basis.letzter_fehler, quelle: basis.wert_quelle ?? basis.quelle, bis: null };
+  }
   if (process.env.SYNAPSE_INTERN_TOOL === '1') {
     const s = await leseSchalter(funktion);
     if (s.gesetzt_am && s.modus === 'freigegeben' && (s.dauerhaft || (s.bis && Date.parse(s.bis) > Date.now()))) {
@@ -113,8 +116,13 @@ async function rustSchalter(funktion: 'rust_abhaengigkeitscache' | 'rust_pruefun
 }
 
 export interface BuildAuftrag {
+  project?: string;
+  pruefknoten_erforderlich?: boolean;
   rust_abhaengigkeitscache?: RustCacheSchalter;
   rust_pruefung_buildcode?: RustCacheSchalter;
+  rust_buildcode_ohne_landlock?: RustCacheSchalter;
+  /** Nur die Server-Vorbereitungsphase: Cache füllen, kein Cargo check. */
+  rust_cache_vorbereiten?: boolean;
   dateien: BuildDatei[];
   /** Zu pruefende tsconfig-Dateien (die erzeugten tsconfig.synapse-build.json), projekt-relativ. */
   projekte: string[];
@@ -156,6 +164,8 @@ export interface BuildProjektLauf {
   grund?: string;
   abhaengigkeitscache?: { zustand: string; abruf_ms?: number };
   buildcode?: Array<{ crate: string; arten: string[] }>;
+  sperre?: 'landlock' | 'container_ohne_landlock';
+  landlock_abi?: number;
   betroffene_crates?: string[];
   /** E2 Pyright: 'unvollstaendig' = Importe nicht aufgeloest (Lauf trotzdem fertig). */
   abdeckung?: string;
@@ -167,8 +177,11 @@ export interface BuildProjektLauf {
 }
 
 export interface BuildLaufErgebnis {
+  ausgefuehrt_auf?: string;
+  grund?: string;
   abhaengigkeitscache?: { aktiv: boolean; quelle: string; proxy_bereit: boolean };
   rust_pruefung_buildcode?: { aktiv: boolean; quelle: string };
+  rust_buildcode_ohne_landlock?: { aktiv: boolean; quelle: string };
   status: 'fertig' | 'teilweise' | 'nicht_verfuegbar';
   dauer_ms: number;
   projekte: BuildProjektLauf[];
@@ -194,6 +207,8 @@ export interface BuildPrueferAnbindung {
 
 /** Stand der Build-Stufe an einem Plan (PlanPruefung.build, plan/plan_status/commit). */
 export interface BuildStand {
+  ausgefuehrt_auf?: string;
+  grund?: string;
   status: 'fertig' | 'teilweise' | 'laeuft' | 'nicht_verfuegbar';
   /** Schalter wirksam (sonst gibt es keinen Stand). */
   tor: boolean;
@@ -771,14 +786,19 @@ function fortschrittAnzeige(project: string): Array<Record<string, unknown>> {
 function ergebnisKurz(e: BuildLaufErgebnis, fehler: number): Record<string, unknown> {
   return {
     status: e.status === 'nicht_verfuegbar' ? 'abgebrochen' : e.status, fehler, dauer_ms: e.dauer_ms,
-    ...(e.status !== 'fertig' && e.hinweis ? { grund: e.hinweis } : {}),
+    ...(e.ausgefuehrt_auf ? { ausgefuehrt_auf: e.ausgefuehrt_auf } : {}),
+    ...(e.grund ? { grund: e.grund } : {}),
+    ...(e.status !== 'fertig' && e.hinweis ? { hinweis: e.hinweis, ...(!e.grund ? { grund: e.hinweis } : {}) } : {}),
     ...(e.abhaengigkeitscache ? { abhaengigkeitscache: e.abhaengigkeitscache } : {}),
     ...(e.rust_pruefung_buildcode ? { rust_pruefung_buildcode: e.rust_pruefung_buildcode } : {}),
+    ...(e.rust_buildcode_ohne_landlock ? { rust_buildcode_ohne_landlock: e.rust_buildcode_ohne_landlock } : {}),
     ...(e.typen ? { typen: e.typen } : {}),
   };
 }
 
 interface ProjektBasis {
+  ausgefuehrt_auf?: string;
+  grund?: string;
   status: BuildLaufErgebnis['status'];
   fehler: number;
   projekte: string[];
@@ -789,9 +809,10 @@ interface ProjektBasis {
   hinweis?: string;
   erste_fehler: Array<Pick<BuildDiagnose, 'datei' | 'zeile' | 'code' | 'meldung'>>;
   /** P16-T22: Messwerte je Projekt/Schritt (Dauer, hoechster RSS), Speicher des Containers, Typen-Bestand. */
-  laeufe?: Array<{ projekt: string; schritt?: string; status: string; ms: number; rss_mb?: number; abhaengigkeitscache?: BuildProjektLauf['abhaengigkeitscache']; buildcode?: BuildProjektLauf['buildcode'] }>;
+  laeufe?: Array<{ projekt: string; schritt?: string; status: string; ms: number; rss_mb?: number; abhaengigkeitscache?: BuildProjektLauf['abhaengigkeitscache']; buildcode?: BuildProjektLauf['buildcode']; sperre?: BuildProjektLauf['sperre']; landlock_abi?: number }>;
   abhaengigkeitscache?: BuildLaufErgebnis['abhaengigkeitscache'];
   rust_pruefung_buildcode?: BuildLaufErgebnis['rust_pruefung_buildcode'];
+  rust_buildcode_ohne_landlock?: BuildLaufErgebnis['rust_buildcode_ohne_landlock'];
   speicher?: BuildLaufErgebnis['speicher'];
   typen?: TypenInfo;
 }
@@ -823,14 +844,19 @@ function merkeBasis(project: string, e: BuildLaufErgebnis, projekte: string[], v
   const diagnosen = art ? e.diagnosen.filter(istFehlerDiag) : e.diagnosen;
   const eintrag: ProjektBasis = {
     status: e.status, fehler: diagnosen.length, projekte, vollstaendig, geprueft_am: new Date().toISOString(), dauer_ms: e.dauer_ms,
+    ...(e.ausgefuehrt_auf ? { ausgefuehrt_auf: e.ausgefuehrt_auf } : {}),
+    ...(e.grund ? { grund: e.grund } : {}),
     ...(e.werkzeug ? { werkzeug: e.werkzeug } : {}), ...(e.hinweis ? { hinweis: e.hinweis } : {}),
     erste_fehler: diagnosen.slice(0, 5).map((d) => ({ datei: d.datei, zeile: d.zeile, code: d.code, meldung: d.meldung.slice(0, 300) })),
     laeufe: e.projekte.map((p) => ({ projekt: p.projekt, ...(p.schritt ? { schritt: p.schritt } : {}), status: p.status, ms: p.ms,
       ...(typeof p.rss_mb === 'number' ? { rss_mb: p.rss_mb } : {}),
       ...(p.abhaengigkeitscache ? { abhaengigkeitscache: p.abhaengigkeitscache } : {}),
-      ...(p.buildcode ? { buildcode: p.buildcode } : {}) })),
+      ...(p.buildcode ? { buildcode: p.buildcode } : {}),
+      ...(p.sperre ? { sperre: p.sperre } : {}),
+      ...(p.landlock_abi !== undefined ? { landlock_abi: p.landlock_abi } : {}) })),
     ...(e.abhaengigkeitscache ? { abhaengigkeitscache: e.abhaengigkeitscache } : {}),
     ...(e.rust_pruefung_buildcode ? { rust_pruefung_buildcode: e.rust_pruefung_buildcode } : {}),
+    ...(e.rust_buildcode_ohne_landlock ? { rust_buildcode_ohne_landlock: e.rust_buildcode_ohne_landlock } : {}),
     ...(e.speicher ? { speicher: e.speicher } : {}),
     ...(e.typen ? { typen: e.typen } : {}),
   };
@@ -865,7 +891,7 @@ function starteLauf(project: string, v: Vorbereitet, basis?: { projekte: string[
       await synchronisiereBuildBudget();
       if (!anbindung) return leer('nicht_verfuegbar', KEIN_PRUEFER);
       if (v.auftrag.projekte.length === 0) return { status: 'fertig', dauer_ms: 0, projekte: [], diagnosen: [] };
-      const e = await anbindung.pruefe(v.auftrag);
+      const e = await anbindung.pruefe({ ...v.auftrag, project });
       return { ...e, dauer_ms: e.dauer_ms || Date.now() - t0, ...(v.typen ? { typen: v.typen } : {}) };
     } catch (err) {
       return { ...leer('nicht_verfuegbar', `Pruefcontainer: ${(err as Error).message}`), dauer_ms: Date.now() - t0 };
@@ -1014,7 +1040,8 @@ async function pruefeTsBuildFuerPlan(project: string, dateien: PruefDatei[], o: 
       [basis, schatten] = await Promise.all([pa, pb]);
     }
     if (basis.status === 'nicht_verfuegbar' || schatten.status === 'nicht_verfuegbar') {
-      return { stand: stand({ status: 'nicht_verfuegbar', projekte, hinweis: schatten.hinweis ?? basis.hinweis ?? KEIN_PRUEFER }), befunde: [] };
+      return { stand: stand({ status: 'nicht_verfuegbar', projekte, hinweis: schatten.hinweis ?? basis.hinweis ?? KEIN_PRUEFER,
+        ausgefuehrt_auf: schatten.ausgefuehrt_auf, grund: schatten.grund ?? basis.grund }), befunde: [] };
     }
     const fertig = (e: BuildLaufErgebnis, w: string) => e.projekte.find((p) => p.projekt === w)?.status === 'fertig';
     const neu: BuildDiagnose[] = [];
@@ -1247,7 +1274,7 @@ function alleSprachWurzeln(s: SprachDef, quellen: Map<string, string>): string[]
  * lokales replace; Python: alles unter der Wurzel) plus Cache-Schluessel. Nichts wird erzeugt oder umgeschrieben.
  */
 function bereiteSpracheVor(s: SprachDef, quellen: Map<string, string>, wurzeln: string[], budget: BuildBudget,
-  rustCache?: RustCacheSchalter, rustBuildcode?: RustCacheSchalter): Vorbereitet {
+  rustCache?: RustCacheSchalter, rustBuildcode?: RustCacheSchalter, rustOhneLandlock?: RustCacheSchalter): Vorbereitet {
   const alle = sprachWurzeln(s, quellen);
   // Rust: geschlossener PG-Snapshot inklusive path-/Workspace-/Vendor-Graph und Elternkonfigurationen.
   const pfade = new Set<string>(s.art === 'rustcheck' ? [...quellen.keys()] : []);
@@ -1283,9 +1310,10 @@ function bereiteSpracheVor(s: SprachDef, quellen: Map<string, string>, wurzeln: 
     art: s.art, dateien, projekte, zeitlimit_ms: budget.zeitlimit_s * 1000, heap_mb: budget.heap_mb,
     ...(rustCache ? { rust_abhaengigkeitscache: rustCache } : {}),
     ...(rustBuildcode ? { rust_pruefung_buildcode: rustBuildcode } : {}),
+    ...(rustOhneLandlock ? { rust_buildcode_ohne_landlock: rustOhneLandlock } : {}),
     ...(python_version ? { python_version } : {}),
   };
-  const schluessel = sha(JSON.stringify(['e2', s.art, budget.heap_mb, budget.zeitlimit_s, projekte, python_version ?? null, rustCache ?? null, rustBuildcode ?? null, dateien.map((d) => [d.pfad, sha(d.inhalt)])]));
+  const schluessel = sha(JSON.stringify(['e2', s.art, budget.heap_mb, budget.zeitlimit_s, projekte, python_version ?? null, rustCache ?? null, rustBuildcode ?? null, rustOhneLandlock ?? null, dateien.map((d) => [d.pfad, sha(d.inhalt)])]));
   return { auftrag, schluessel, bytes, sprache: s.sprache };
 }
 
@@ -1366,11 +1394,12 @@ async function pruefeSpracheFuerPlan(project: string, s: SprachDef, dateien: Pru
     }
     const projekte = wurzeln.map(projektName);
     const basisWurzeln = wurzeln.filter((w) => hatWurzel(s, basisQuellen, w));
-    const [rustCache, rustBuildcode] = s.art === 'rustcheck' ? await Promise.all([
+    const [rustCache, rustBuildcode, rustOhneLandlock] = s.art === 'rustcheck' ? await Promise.all([
       rustSchalter('rust_abhaengigkeitscache', project), rustSchalter('rust_pruefung_buildcode', project),
+      rustSchalter('rust_buildcode_ohne_landlock', project),
     ]) : [];
-    const a = bereiteSpracheVor(s, basisQuellen, basisWurzeln, budget, rustCache, rustBuildcode);
-    const b = bereiteSpracheVor(s, schattenQuellen, wurzeln, budget, rustCache, rustBuildcode);
+    const a = bereiteSpracheVor(s, basisQuellen, basisWurzeln, budget, rustCache, rustBuildcode, rustOhneLandlock);
+    const b = bereiteSpracheVor(s, schattenQuellen, wurzeln, budget, rustCache, rustBuildcode, rustOhneLandlock);
     const groesste = Math.max(a.bytes, b.bytes);
     if (groesste > budget.max_mb * 1024 * 1024) {
       return {
@@ -1392,7 +1421,8 @@ async function pruefeSpracheFuerPlan(project: string, s: SprachDef, dateien: Pru
       [basis, schatten] = await Promise.all([pa, pb]);
     }
     if (basis.status === 'nicht_verfuegbar' || schatten.status === 'nicht_verfuegbar') {
-      return { stand: stand({ status: 'nicht_verfuegbar', projekte, hinweis: schatten.hinweis ?? basis.hinweis ?? KEIN_PRUEFER }), befunde: [] };
+      return { stand: stand({ status: 'nicht_verfuegbar', projekte, hinweis: schatten.hinweis ?? basis.hinweis ?? KEIN_PRUEFER,
+        ausgefuehrt_auf: schatten.ausgefuehrt_auf, grund: schatten.grund ?? basis.grund }), befunde: [] };
     }
     const neu: BuildDiagnose[] = [];
     const unvollstaendig: string[] = [];
@@ -1436,6 +1466,7 @@ async function pruefeSpracheFuerPlan(project: string, s: SprachDef, dateien: Pru
       stand: stand({
         status: unvollstaendig.length > 0 ? 'teilweise' : 'fertig', neue_fehler: fehler, ...(warnungen > 0 ? { neue_warnungen: warnungen } : {}),
         basis_fehler: basis.diagnosen.filter(istFehlerDiag).length, projekte, dauer_ms: basis.dauer_ms + schatten.dauer_ms, werkzeug,
+        ausgefuehrt_auf: schatten.ausgefuehrt_auf, grund: schatten.grund,
         ...(hinweise.length > 0 ? { hinweis: hinweise.join(' ') } : {}),
       }),
       befunde,
@@ -1496,10 +1527,11 @@ async function pruefeSpracheBasis(project: string, s: SprachDef, wartenMs: numbe
   const wurzeln = alleSprachWurzeln(s, quellen);
   if (wurzeln.length === 0) return null;
   const projekte = wurzeln.map(projektName);
-  const [rustCache, rustBuildcode] = s.art === 'rustcheck' ? await Promise.all([
+  const [rustCache, rustBuildcode, rustOhneLandlock] = s.art === 'rustcheck' ? await Promise.all([
     rustSchalter('rust_abhaengigkeitscache', project), rustSchalter('rust_pruefung_buildcode', project),
+      rustSchalter('rust_buildcode_ohne_landlock', project),
   ]) : [];
-  const v = bereiteSpracheVor(s, quellen, wurzeln, budget, rustCache, rustBuildcode);
+  const v = bereiteSpracheVor(s, quellen, wurzeln, budget, rustCache, rustBuildcode, rustOhneLandlock);
   if (v.bytes > budget.max_mb * 1024 * 1024) {
     return { gestartet: false, status: 'teilweise', projekte, hinweis: `Schnappschuss ${(v.bytes / 1048576).toFixed(1)} MB > ${budget.max_mb} MB - tmpfs_mb erhoehen.` };
   }

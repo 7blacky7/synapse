@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os'
 import { loeseRuntimePfad } from './runtime-pfad.js'
 import { detectClaudeCli } from './detect.js'
 import type { StreamEvent, SendMessageResult } from './types.js'
-import { resolveModel, cliModelArgFuer, effortFuerCli } from './models.js'
+import { resolveModel, cliModelArgFuer, effortFuerCli, istCodexEintrag, cliMeldetUnbekanntesModell } from './models.js'
 import { claudeToolAusgabe, pruefeToolAusgabeClaudeVersion, runtimeModStartStand } from '@synapse/core'
 import { runtimeModPolicyAusUmgebung } from './runtime-mod-policy.js'
 
@@ -64,9 +64,12 @@ class ProcessManager extends EventEmitter {
     const sessionId = randomUUID()
     this.emit('sitzung-start', agentName, sessionId)
 
-    // Provider-Strategy: Claude CLI vs node-Runtime (Gemini etc.)
     const modelEntry = resolveModel(model)
-    const useNodeRuntime = modelEntry?.binary === 'node'
+    if (!modelEntry && process.env.SYNAPSE_CLI_RECHTE === 'container') {
+      throw new Error(`Unbekanntes CLI-Modell: ${model}`)
+    }
+    const codex = istCodexEintrag(modelEntry)
+    const useNodeRuntime = codex || modelEntry?.binary === 'node'
 
     let proc: ChildProcess
 
@@ -84,7 +87,7 @@ class ProcessManager extends EventEmitter {
       let runtimePath: string
       try {
         runtimePath = loeseRuntimePfad(
-          modelEntry.runtimePath ?? '@synapse/agents-gemini/runtime',
+          codex ? '@synapse/agents/codex-runtime' : (modelEntry.runtimePath ?? '@synapse/agents-gemini/runtime'),
           dirname(fileURLToPath(import.meta.url)),
           { resolve: (s) => requireFn.resolve(s), existsSync },
         )
@@ -92,9 +95,8 @@ class ProcessManager extends EventEmitter {
         throw new Error(`Provider "${modelEntry.provider}": ${err instanceof Error ? err.message : String(err)}`)
       }
 
-      // opts.effort bewusst nicht: die node-Runtimes (Gemini, agy) kennen kein --effort.
       proc = spawn(
-        'node',
+        process.execPath,
         [runtimePath],
         {
           env: {
@@ -102,6 +104,10 @@ class ProcessManager extends EventEmitter {
             SYNAPSE_WRAPPER_MODE: '1',
             SYNAPSE_AGENT_NAME: agentName,
             SYNAPSE_AGENT_MODEL: model,
+            ...(codex ? {
+              SYNAPSE_CODEX_MODELL_ID: modelEntry.fullId,
+              SYNAPSE_AGENT_EFFORT: effortFuerCli(modelEntry, opts?.effort ?? process.env.SYNAPSE_AGENT_EFFORT, model) ?? '',
+            } : {}),
             SYNAPSE_PROJECT_PATH: opts?.projectPath ?? opts?.cwd ?? process.cwd(),
             SYNAPSE_PROJECT_NAME: opts?.projectName ?? '',
             SYNAPSE_SYSTEM_PROMPT_FILE: promptFile,
@@ -389,6 +395,14 @@ class ProcessManager extends EventEmitter {
         }
 
         if (event.type === 'result') {
+          const ergebnis = event as StreamEvent & { is_error?: boolean; errors?: unknown[] }
+          if (ergebnis.is_error && [ergebnis.result, ...(Array.isArray(ergebnis.errors) ? ergebnis.errors : [])].some(cliMeldetUnbekanntesModell)) {
+            const grund = `CLI erkennt das konfigurierte Modell "${agent.model}" nicht (unrecognized_model)`
+            cleanup()
+            this.emit('modell-startfehler', agent.agentName, grund)
+            reject(new Error(grund))
+            return
+          }
           inputTokens = event.usage?.input_tokens ?? 0
           outputTokens = event.usage?.output_tokens ?? 0
           cleanup()

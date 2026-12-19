@@ -640,7 +640,7 @@ export class CodexRuntimeDriver implements AgentRuntimeDriver {
           Binds: persistentRuntimeBinds(root),
           Memory: 2 * 1024 * 1024 * 1024,
           MemorySwap: 2 * 1024 * 1024 * 1024,
-          PidsLimit: 256,
+          PidsLimit: (await leseRuntimeContainerGrenzen()).container_pids_limit,
           SecurityOpt: ['no-new-privileges:true'],
           Tmpfs: { '/tmp': 'size=256m,exec' },
         },

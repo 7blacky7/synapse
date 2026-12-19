@@ -48,9 +48,10 @@ export function pruefknotenZustand(): Record<string, unknown> {
   return { ...zaehler, letzter, hooks: !!hooksAbmelden, freie_knoten: knotenCache.ids, letzte_phasen: letztePhasen, quellen_cache: quellenCacheZustand() };
 }
 
-interface KnotenZeile { node_id: string; capabilities: unknown; cpu_cores: number | null; system_memory_mb: number | null }
+interface KnotenZeile { node_id: string; host: string; capabilities: unknown; cpu_cores: number | null; system_memory_mb: number | null }
 
 let alleKnotenMitHash = false;
+let knotenHosts = new Map<string, string>();
 function kannQuellenHash(caps: unknown): boolean {
   return Array.isArray(caps) && caps.some((c) => !!c && typeof c === 'object' && (c as { id?: unknown }).id === PRUEFJOB_CAPABILITY
     && ((c as { parameters?: { quellen_hash?: unknown } }).parameters?.quellen_hash === true));
@@ -68,12 +69,13 @@ const POLICY_SQL = `COALESCE(p.ausfuehrungsfreigabe,false) AND COALESCE((p.users
 async function freieKnoten(): Promise<string[]> {
   try {
     const r = await getPool().query<KnotenZeile>(
-      `SELECT k.node_id, k.capabilities FROM embedding_knoten k LEFT JOIN compute_node_policy p ON p.node_id=k.node_id
+      `SELECT k.node_id, k.host, k.capabilities FROM embedding_knoten k LEFT JOIN compute_node_policy p ON p.node_id=k.node_id
         WHERE NOT k.gesperrt_vom_user AND k.status IN ('ready','busy')
           AND k.letzter_kontakt > now() - make_interval(secs => $1) ${policyAktiv() ? `AND ${POLICY_SQL}` : ''}`,
       [envZahl('SYNAPSE_WORK_NODE_FRESHNESS_SECONDS', 120)]);
     const passend = r.rows.filter((z) => hatFaehigkeit(z.capabilities));
     const ids = passend.map((z) => z.node_id);
+    knotenHosts = new Map(passend.map((z: KnotenZeile) => [z.node_id, z.host]));
     knotenCache = { zeit: Date.now(), ids };
     // P24-T22: Hash-Weg nur, wenn JEDER freie Knoten quellen_hash meldet (ein alter Helfer bekaeme sonst Luecken).
     alleKnotenMitHash = passend.length > 0 && passend.every((z) => kannQuellenHash(z.capabilities));
@@ -229,7 +231,7 @@ let weiterlaufend: string | null = null;
 let letztePhasen: Record<string, unknown> | null = null;
 
 /** Allgemein: Auftrag auf einem Pruefknoten; null = nicht uebernommen bzw. gescheitert (Rueckfall). */
-async function aufKnoten(l: KnotenLauf): Promise<{ antwort: Record<string, unknown>; knoten: string } | null> {
+async function aufKnoten(l: KnotenLauf): Promise<{ antwort: Record<string, unknown>; knoten: string; host?: string } | null> {
   weiterlaufend = null;
   const t0 = Date.now();
   const ph: Record<string, unknown> = {};
@@ -283,7 +285,7 @@ async function aufKnoten(l: KnotenLauf): Promise<{ antwort: Record<string, unkno
       mark('ergebnis_ms');
       if (!aus?.antwort) { zaehler.knoten_fehler++; letzter = { job: job.id, knoten: j.ownerNode, fehler: 'Ausgabe ohne antwort' }; knotenGrund = `Pruefknoten ${j.ownerNode ?? '?'} lieferte keine Antwort.`; return null; }
       letzter = { job: job.id, scope: l.scope, knoten: j.ownerNode, ms: Date.now() - t0 };
-      return { antwort: aus.antwort, knoten: j.ownerNode ?? '?' };
+      return { antwort: aus.antwort, knoten: j.ownerNode ?? '?', host: j.ownerNode ? knotenHosts.get(j.ownerNode) : undefined };
     }
     if (['failed', 'cancelled', 'expired'].includes(j.state)) {
       zaehler.knoten_fehler++; letzter = { job: job.id, state: j.state, fehler: j.errorCode };
@@ -317,43 +319,83 @@ function baueNachricht(a: BuildAuftrag): Record<string, unknown> {
   const inhalt = { dateien: a.dateien, projekte: a.projekte, zeitlimit_s, heap_mb: a.heap_mb,
     ...(a.rust_abhaengigkeitscache ? { rust_abhaengigkeitscache: a.rust_abhaengigkeitscache } : {}),
     ...(a.rust_pruefung_buildcode ? { rust_pruefung_buildcode: a.rust_pruefung_buildcode } : {}),
+    ...(a.rust_buildcode_ohne_landlock ? { rust_buildcode_ohne_landlock: a.rust_buildcode_ohne_landlock } : {}),
     ...(a.python_version ? { python_version: a.python_version } : {}) };
   return a.art ? { [a.art]: inhalt } : { build: inhalt };
 }
 
-/** Build-Pruefung vermitteln: Pruefknoten zuerst, Server nur Rueckfall (abschaltbar). */
-export async function vermittleBuildPruefung(a: BuildAuftrag, server: ((a: BuildAuftrag) => Promise<BuildLaufErgebnis>) | null): Promise<BuildLaufErgebnis> {
+/** PG-Ortswahl, dieselbe für kleine und große Builds. Explizites Server-Aus bleibt wirksam. */
+async function buildOrtswahl(a: BuildAuftrag): Promise<{ pcBevorzugt: boolean; serverAus: boolean }> {
+  const [pc, serverAus] = await Promise.all([
+    leseProfilProduktSchalterGepuffert('pruefknoten_bevorzugt', a.project ?? null),
+    knotenAuftragSchalter('pruefcontainer_server_aus'),
+  ]);
+  return { pcBevorzugt: pc.letzter_fehler ? true : pc.aktiv, serverAus };
+}
+
+export async function vermittleBuildPruefung(
+  a: BuildAuftrag, server: ((a: BuildAuftrag) => Promise<BuildLaufErgebnis>) | null,
+  dienste: { ortswahl: typeof buildOrtswahl; knoten: typeof aufKnoten } = { ortswahl: buildOrtswahl, knoten: aufKnoten },
+): Promise<BuildLaufErgebnis> {
   zaehler.auftraege++;
   knotenGrund = '';
   const t0 = Date.now();
   const art = a.art ?? 'build';
+  const wahl = await dienste.ortswahl(a);
+  const nurKnoten = a.pruefknoten_erforderlich === true || wahl.serverAus;
+  const serverLauf = async (grund: string): Promise<BuildLaufErgebnis | null> => {
+    if (!server || nurKnoten) return null;
+    zaehler.server++;
+    try {
+      const r = await server(a);
+      return { ...r, ausgefuehrt_auf: 'unraid', grund };
+    } catch (error) {
+      return {
+        status: 'nicht_verfuegbar', dauer_ms: Date.now() - t0, projekte: [], diagnosen: [],
+        grund: 'unraid_start_fehlgeschlagen', hinweis: `Unraid-Prüfcontainer: ${(error as Error).message}`,
+      };
+    }
+  };
+
+  let zuerstUnraid: BuildLaufErgebnis | null = null;
+  if (!wahl.pcBevorzugt && !nurKnoten) {
+    zuerstUnraid = await serverLauf('unraid_bevorzugt');
+    if (zuerstUnraid && zuerstUnraid.status !== 'nicht_verfuegbar') return zuerstUnraid;
+  }
+
   try {
-    const k = await aufKnoten({ scope: art, priority: 'hintergrund', nachricht: baueNachricht(a), laufMs: a.zeitlimit_ms + 30_000,
+    const k = await dienste.knoten({ scope: art, priority: 'hintergrund', nachricht: baueNachricht(a), laufMs: a.zeitlimit_ms + 30_000,
       claimMs: envZahl('SYNAPSE_PRUEFKNOTEN_CLAIM_MS', 15_000), gesamtMs: a.zeitlimit_ms + 120_000, pollMs: 1000,
       ramMb: Math.max(512, Math.round(a.heap_mb) + 512) });
     const roh = k?.antwort[art] as BuildLaufErgebnis | undefined;
     if (k && ((a.rust_abhaengigkeitscache?.aktiv && !roh?.abhaengigkeitscache) ||
-        (a.rust_pruefung_buildcode?.aktiv && !roh?.rust_pruefung_buildcode))) {
+        (a.rust_pruefung_buildcode?.aktiv && !roh?.rust_pruefung_buildcode) ||
+        (a.rust_pruefung_buildcode?.aktiv && a.rust_buildcode_ohne_landlock?.aktiv
+          && (!roh?.rust_buildcode_ohne_landlock || roh.projekte.some((p: BuildLaufErgebnis['projekte'][number]) => p.status === 'konfiguration' && !p.sperre))))) {
+      zaehler.knoten_fehler++;
       knotenGrund = 'Pruefknoten verwendet noch ein Image ohne den angeforderten Rust-Pruefmodus.';
     } else if (k && roh) {
       zaehler.knoten++;
-      const ort = `geprueft auf Pruefknoten ${k.knoten}`;
-      return { ...roh, dauer_ms: roh.dauer_ms || Date.now() - t0, hinweis: roh.hinweis ? `${roh.hinweis} (${ort})` : ort };
+      const host = k.host ?? k.knoten;
+      return { ...roh, dauer_ms: roh.dauer_ms || Date.now() - t0, ausgefuehrt_auf: host,
+        grund: nurKnoten ? 'pc_knoten_erforderlich' : wahl.pcBevorzugt ? 'pc_knoten_bevorzugt' : 'unraid_nicht_verfuegbar' };
+    } else if (k) {
+      zaehler.knoten_fehler++;
+      letzter = { knoten: k.knoten, fehler: `Antwort ohne ${art}` };
+      knotenGrund = `Pruefknoten ${k.knoten}: Antwort ohne ${art}.`;
     }
-    if (k) { zaehler.knoten_fehler++; letzter = { knoten: k.knoten, fehler: `Antwort ohne ${art}` }; knotenGrund = `Pruefknoten ${k.knoten}: Antwort ohne ${art}.`; }
   } catch (err) {
     zaehler.knoten_fehler++;
     letzter = { fehler: err instanceof Error ? err.message.slice(0, 200) : String(err).slice(0, 200) };
   }
-  if (!server || await knotenAuftragSchalter('pruefcontainer_server_aus')) {
-    zaehler.server_aus++;
-    return { status: 'nicht_verfuegbar', dauer_ms: Date.now() - t0, projekte: [], diagnosen: [],
-      hinweis: `${knotenGrund || 'Pruefknoten nicht genutzt.'} ${server ? 'Server-Pruefcontainer abgeschaltet (Schalter pruefcontainer_server_aus).' : 'Kein Server-Pruefcontainer in diesem Prozess.'}` };
-  }
-  zaehler.server++;
-  const r = await server(a);
-  const ort = `Server-Pruefcontainer${knotenGrund ? `; Pruefknoten: ${knotenGrund}` : ''}`;
-  return { ...r, hinweis: r.hinweis ? `${r.hinweis} (${ort})` : ort };
+
+  const rueckfall = zuerstUnraid ?? await serverLauf('pc_knoten_nicht_verfuegbar');
+  if (rueckfall) return rueckfall;
+  zaehler.server_aus++;
+  return { status: 'nicht_verfuegbar', dauer_ms: Date.now() - t0, projekte: [], diagnosen: [],
+    grund: nurKnoten ? 'pc_knoten_erforderlich' : 'unraid_nicht_verfuegbar',
+    hinweis: nurKnoten ? knotenGrund || 'Der ausdrücklich verlangte PC-Prüfknoten ist nicht verfügbar.'
+      : 'Der Unraid-Prüfcontainer ist in diesem Prozess ausgeschaltet.' };
 }
 
 /**

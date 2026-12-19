@@ -33,7 +33,7 @@ export interface WrapperStatusRow {
   model: string | null
   modelFullId: string | null
   provider: string | null
-  status: 'running' | 'idle' | 'crashed' | 'stopped'
+  status: 'running' | 'idle' | 'crashed' | 'stopped' | 'entfernt'
   busy: boolean
   currentTask: string | null
   contextCeiling: number | null
@@ -157,7 +157,9 @@ export function baueWrapperStatusUpsert(row: WrapperStatusEingabe, ziel?: AgentZ
         channels        = COALESCE($16::TEXT[],   wrapper_status.channels),
         connected_mcp   = COALESCE($17::BOOLEAN,  wrapper_status.connected_mcp),
         effort          = COALESCE($18,           wrapper_status.effort),
-        last_activity   = NOW()`
+        last_activity   = NOW()
+      WHERE wrapper_status.status <> 'entfernt'
+         OR ($9 IN ('running','idle') AND $19::boolean AND $3 > 1)`
   // $19 = true: inner_pid wird auf $4 gesetzt, auch auf NULL (Reset); sonst bleibt COALESCE.
   const values = [
       row.agentName,
@@ -212,6 +214,7 @@ export async function upsertWrapperStatus(row: WrapperStatusEingabe, ziel?: Agen
 export async function getWrapperStatus(
   agentName: string | AgentZiel,
   project: string,
+  alle = false,
 ): Promise<WrapperStatusRow | null> {
   if (typeof agentName === 'string' && agentName.startsWith('identity:') && (aktuellerAgentAufruf()?.bezug ?? await leseAgentBezugModus()).modus === 'alt') throw new Error('wrapper_identity_im_altmodus')
   const eingabe = typeof agentName === 'string' && agentName.startsWith('identity:')
@@ -222,7 +225,7 @@ export async function getWrapperStatus(
     `SELECT *, last_activity::text AS last_activity_exakt FROM ${z.art === 'identity' ? 'agent_identitaet_wrapper_status' : 'wrapper_status'} WHERE ${z.art === 'identity' ? 'identity_id' : 'agent_name'} = $1 AND project = $2`,
     [z.art === 'identity' ? z.identity_id : z.agent_id, project],
   )
-  return rows.length > 0 ? mapRow(rows[0]) : null
+  return rows.length > 0 && (alle || rows[0].status !== 'entfernt') ? mapRow(rows[0]) : null
 }
 
 /**
@@ -240,14 +243,14 @@ export async function listWrapperStatusFuerAgent(agentName: string): Promise<Wra
     `SELECT *, last_activity::text AS last_activity_exakt FROM wrapper_status WHERE agent_name = $1 ORDER BY last_activity DESC`,
     [agentName],
   )
-  return rows.map(mapRow)
+  return rows.filter((row: Record<string, unknown>) => row.status !== 'entfernt').map(mapRow)
 }
 
 /**
  * Listet alle Spezialisten eines Projekts.
  * Sortiert nach last_activity DESC (aktive zuerst).
  */
-export async function listWrapperStatus(project: string): Promise<WrapperStatusRow[]> {
+export async function listWrapperStatus(project: string, mitEntfernten = false): Promise<WrapperStatusRow[]> {
   const pool = getPool()
   const { rows } = await pool.query(
     `SELECT *, last_activity::text AS last_activity_exakt FROM wrapper_status WHERE project = $1 ORDER BY last_activity DESC`,
@@ -256,9 +259,10 @@ export async function listWrapperStatus(project: string): Promise<WrapperStatusR
   if ((aktuellerAgentAufruf()?.bezug ?? await leseAgentBezugModus()).modus !== 'alt') {
     const identities = await pool.query('SELECT *, last_activity::text AS last_activity_exakt FROM agent_identitaet_wrapper_status WHERE project=$1 ORDER BY last_activity DESC', [project])
     const alle = [...rows, ...identities.rows].map(mapRow).sort((a,b) => b.lastActivity.getTime() - a.lastActivity.getTime())
-    return ohneEntfernte(project, alle, (z) => ({ agent: z.agentName, identity: z.identityId }))
+    return ohneEntfernte(project, alle.filter(z => mitEntfernten || z.status !== 'entfernt'), (z) => ({ agent: z.agentName, identity: z.identityId }))
   }
-  return ohneEntfernte(project, rows.map(mapRow), (z) => ({ agent: z.agentName }))
+  const sichtbar = rows.filter((row: Record<string, unknown>) => mitEntfernten || row.status !== 'entfernt').map(mapRow)
+  return ohneEntfernte(project, sichtbar, (z) => ({ agent: z.agentName }))
 }
 
 /** Was an der Heartbeat-Konfiguration geaendert werden soll. */
@@ -416,10 +420,40 @@ export async function steuereHeartbeat(
   }
 }
 
-/**
- * Loescht den Status-Eintrag eines Spezialisten.
- * Wird bei purge/removeSpecialist aufgerufen.
- */
+/** Markiert nur beendete Wrapper. Identität und Verlauf behalten ihre bisherigen Referenzen. */
+export async function markiereWrapperPurge(agentName: string | AgentZiel, project: string): Promise<'ok' | 'uebersprungen'> {
+  const z = wrapperZiel(agentName, project)
+  const zielId = z.art === 'identity' ? z.identity_id : null
+  const markierung = `status='entfernt', busy=false, connected_mcp=false, current_task=NULL,
+       wrapper_pid=NULL, inner_pid=NULL, socket_path=NULL, last_activity=NOW(),
+       beendet_ursache='specialist_purge', beendet_erkannt_am=NOW(), beendet_details=NULL`
+  const { rows } = await getPool().query<{ markiert: boolean; aktiv: boolean }>(
+    `WITH aktive_wrapper AS (
+         SELECT 1 FROM agent_identitaet_wrapper_status
+         WHERE project=$1 AND (($3::text IS NULL AND agent_name=$2) OR identity_id=$3) AND status IN ('running','idle')
+         UNION ALL SELECT 1 FROM wrapper_status
+         WHERE project=$1 AND $3::text IS NULL AND agent_name=$2 AND status IN ('running','idle')
+       ), identitaet AS (
+         UPDATE agent_identitaet_wrapper_status SET ${markierung}
+         WHERE project=$1 AND (($3::text IS NULL AND agent_name=$2) OR identity_id=$3)
+           AND status IN ('stopped','crashed') AND NOT EXISTS (SELECT 1 FROM aktive_wrapper) RETURNING 1
+       ), legacy AS (
+         UPDATE wrapper_status SET ${markierung}
+         WHERE project=$1 AND agent_name=$2 AND status IN ('stopped','crashed') AND NOT EXISTS (SELECT 1 FROM aktive_wrapper) RETURNING 1
+       )
+       SELECT EXISTS(SELECT 1 FROM identitaet UNION ALL SELECT 1 FROM legacy
+         UNION ALL SELECT 1 FROM agent_identitaet_wrapper_status
+           WHERE project=$1 AND (($3::text IS NULL AND agent_name=$2) OR identity_id=$3) AND status='entfernt'
+         UNION ALL SELECT 1 FROM wrapper_status WHERE project=$1 AND agent_name=$2 AND status='entfernt'
+       ) AS markiert,
+       EXISTS(SELECT 1 FROM aktive_wrapper) AS aktiv`,
+    [project, z.agent_id, zielId],
+  )
+  if (rows[0]?.aktiv) throw new Error('purge_wrapper_noch_aktiv')
+  return rows[0]?.markiert ? 'ok' : 'uebersprungen'
+}
+
+/** Loescht einen Status-Eintrag für bestehende technische Aufräumaufrufe. */
 export async function removeWrapperStatus(agentName: string | AgentZiel, project: string): Promise<void> {
   if (typeof agentName === 'string' && agentName.startsWith('identity:') && (aktuellerAgentAufruf()?.bezug ?? await leseAgentBezugModus()).modus === 'alt') throw new Error('wrapper_identity_im_altmodus')
   const eingabe = typeof agentName === 'string' && agentName.startsWith('identity:')

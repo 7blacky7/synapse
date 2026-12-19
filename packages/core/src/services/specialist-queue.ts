@@ -87,13 +87,31 @@ function doneChannelForJob(id: string): string {
   return `specialist_job_done_${id.replace(/-/g, '_')}`;
 }
 
+export const DAEMON_STARTIDENTITAET_FALSCH = 'daemon_auftrag_startidentitaet_falsch';
+
+export function istDaemonStartidentitaetFehler(...texte: unknown[]): boolean {
+  return texte.some((text) => typeof text === 'string' && text.includes(DAEMON_STARTIDENTITAET_FALSCH));
+}
+
+export function desktopStartFehler(job: Pick<SpecialistJobRow, 'action' | 'args' | 'result' | 'error' | 'message'>) {
+  if (job.action !== 'spawn' || job.args.startart !== 'desktop_cli'
+      || !istDaemonStartidentitaetFehler(job.error, job.message, job.result?.error, job.result?.grund, job.result?.message)) return null;
+  const host = job.args.target_hostname;
+  const ziel = typeof host === 'string' && /^[a-zA-Z0-9._-]{1,100}$/.test(host) ? ` auf ${host}` : '';
+  return { error: DAEMON_STARTIDENTITAET_FALSCH,
+    message: 'Der PC-Daemon hat den Auftrag für diese Identität abgelehnt.',
+    naechster_schritt: `Daemon-Stand${ziel} prüfen.` };
+}
+
 function formatResult(row: SpecialistJobRow): SpecialistJobResult {
+  const fehler = row.status === 'failed' || (row.status === 'done' && row.result?.success === false)
+    ? desktopStartFehler(row) : null;
   return {
     id: row.id,
     status: row.status,
-    result: row.result ?? undefined,
-    error: row.error ?? undefined,
-    message: row.message ?? undefined,
+    result: fehler ? { ...row.result, success: false, ...fehler } : row.result ?? undefined,
+    error: fehler?.error ?? row.error ?? undefined,
+    message: fehler?.message ?? row.message ?? undefined,
   };
 }
 
@@ -115,15 +133,16 @@ async function reiheSpecialistJobEin(args: {
   startActorIdentityId?: string | null;
 }): Promise<{ id: string; hostname?: string }> {
   const pool = getPool();
-  let jobArgs = args.args;
+  let jobArgs = args.action === 'purge' ? { ...args.args, project: args.project } : args.args;
   const bezug = aktuellerAgentAufruf()?.bezug ?? await leseAgentBezugModus();
   // P22-T82: stop eines Spezialisten im Runtime-Container per Name: Ziel ist sein Container (letzter Spawn-Job), nicht ein PC.
-  if (args.action === 'stop' && jobArgs.target_runtime === undefined && typeof jobArgs.name === 'string' && bezug.modus !== 'alt') {
+  const purgeOhneZiel = args.action === 'purge' && args.hostname === undefined && jobArgs.target_hostname === undefined;
+  if ((args.action === 'stop' || purgeOhneZiel) && jobArgs.target_runtime === undefined && typeof jobArgs.name === 'string' && bezug.modus !== 'alt') {
     const perId = typeof jobArgs.identity_id === 'string' ? jobArgs.identity_id : jobArgs.name.startsWith('identity:') ? jobArgs.name.slice(9) : null;
     const c = await pool.query<{ identity_id: string; ziel: string | null }>(
       `SELECT w.identity_id, ${WRAPPER_ZIEL_SQL} AS ziel FROM agent_identitaet_wrapper_status w JOIN agent_identitaeten i ON i.id = w.identity_id
         WHERE w.project = $1 AND i.project = $1 AND (CASE WHEN $3::text IS NULL THEN i.agent_id = $2 ELSE i.id = $3 END)
-          AND w.status IN ('running','idle') LIMIT 1`, [args.project, jobArgs.name, perId]);
+          AND (w.status IN ('running','idle') OR $4='purge') LIMIT 1`, [args.project, jobArgs.name, perId, args.action]);
     const z = c.rows[0];
     if (z?.ziel && (SPECIALIST_ZIEL_RUNTIMES as readonly string[]).includes(z.ziel)) {
       jobArgs = { ...jobArgs, identity_id: z.identity_id, target_runtime: z.ziel, project_path: runtimeProjektPfad(args.project) };

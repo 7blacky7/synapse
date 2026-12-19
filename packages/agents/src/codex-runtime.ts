@@ -27,7 +27,7 @@ import { createInterface } from 'node:readline';
 import { readFile, mkdir, appendFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
-import { resolveModel } from './models.js';
+import { cliMeldetUnbekanntesModell, resolveModel } from './models.js';
 import { leseCodexTokenInfo, turnNutzung, type CodexNutzung } from './codex-rollout.js';
 
 const STANDARD_DEAKTIVIERT = ['shell_tool', 'computer_use', 'browser_use', 'browser_use_external', 'in_app_browser',
@@ -200,7 +200,7 @@ export function leseCodexZeile(line: string): CodexEreignis {
   }
   if (type === 'turn.failed' || type === 'error') {
     const e = (v.error ?? {}) as Record<string, unknown>;
-    return { fehler: String(e.message ?? v.message ?? type) };
+    return { fehler: String(cliMeldetUnbekanntesModell(e.code) ? e.code : (e.message ?? v.message ?? type)) };
   }
   return {};
 }
@@ -249,8 +249,11 @@ async function main(): Promise<void> {
   const alias = process.env.SYNAPSE_AGENT_MODEL ?? '';
   const projectPath = process.env.SYNAPSE_PROJECT_PATH ?? process.cwd();
   const sessionId = process.env.SYNAPSE_SESSION_ID ?? String(Date.now());
-  const eintrag = resolveModel(alias);
-  const modell = eintrag && eintrag.fullId !== CODEX_STANDARD_MODELL ? eintrag.fullId : null;
+  // Der Eltern-Wrapper hat die Registry geladen. Ein frischer Node-Prozess erbt deren Cache nicht.
+  const modellId = process.env.SYNAPSE_CODEX_MODELL_ID;
+  const eintrag = resolveModel(alias) ?? (modellId ? resolveModel('codex/' + modellId) : null);
+  const fullId = modellId ?? eintrag?.fullId;
+  const modell = fullId && fullId !== CODEX_STANDARD_MODELL ? fullId : null;
   // P22-T65: Stufe vom Spawn (spawnSpecialistTool -> Wrapper-Env SYNAPSE_AGENT_EFFORT); leer = Standard der CLI.
   const effort = process.env.SYNAPSE_AGENT_EFFORT?.trim() || null;
   const autonomie = codexAutonomie();
@@ -287,6 +290,10 @@ async function main(): Promise<void> {
       approval: autonomie.approval, sandbox: autonomie.sandbox, toolOutputTokens: toolAusgabe.tokens });
     const r = await fuehreTurnAus(args, prompt, { ...process.env, ...mcp.env });
     if (r.threadId) threadId = r.threadId;
+    if (cliMeldetUnbekanntesModell(r.fehler)) {
+      emit({ type: 'result', session_id: sessionId, is_error: true, result: 'unrecognized_model' });
+      continue;
+    }
     // P22-T72/T82: wartet die Antwort auf den User, denselben Thread im selben Zug anstossen (hoechstens anstossMax).
     const anstoesse: Array<{ prompt: string; ab: number }> = [];
     while (threadId && !r.fehler && anstoesse.length < autonomie.anstossMax && wartetAufUser(r.texte[r.texte.length - 1] ?? '')) {

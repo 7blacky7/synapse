@@ -182,6 +182,78 @@ export async function getInboxHistory(agentName: string | AgentZiel, project: st
   return result.rows.map(mapRow)
 }
 
+/** P35-T31: Lauf und betroffene Zeilen in EINER Anweisung quittieren. Ein Parallelaufruf gewinnt das UPDATE am Lauf. */
+export async function bereiteInboxNachNeustartVor(identityId: string, agentName: string, project: string, alterSekunden: number): Promise<number> {
+  const r = await getPool().query<{ anzahl: number }>(
+    `WITH lauf AS (
+        UPDATE agent_identitaet_laeufe SET inbox_neustart_geprueft_am=NOW()
+         WHERE identity_id=$1 AND status='aktiv' AND inbox_neustart_geprueft_am IS NULL
+         RETURNING id, erstellt_am
+      ), alt AS (
+        UPDATE specialist_inbox i SET processed=true, neustart_veraltet_lauf_id=l.id
+          FROM lauf l
+         WHERE i.to_identity_id=$1 AND i.processed=false
+           AND i.created_at < l.erstellt_am - ($4::int * interval '1 second')
+         RETURNING i.id, i.neustart_hinweis_lauf_id
+      ), ledger AS (
+        UPDATE agent_zustellungen z SET status='ausgeblendet', letzter_grund='inbox_neustart_veraltet'
+          FROM alt a WHERE z.identity_id=$1 AND z.weg='inbox' AND z.message_id=a.id AND z.status='pending'
+      ), zahl AS (
+        SELECT count(*)::int AS anzahl FROM alt WHERE neustart_hinweis_lauf_id IS NULL
+      ), hinweis AS (
+        INSERT INTO specialist_inbox (from_agent,to_agent,content,project,to_identity_id,neustart_hinweis_lauf_id)
+        SELECT 'synapse',$2,'[Inbox-Neustart] ' || z.anzahl || ' ältere Nachrichten. Abruf: chat(action:"inbox_check", inbox_veraltet:true). '
+               || '(Mindestabstand zum Start: ' || $4::int || ' s)', $3,$1,l.id
+          FROM zahl z CROSS JOIN lauf l WHERE z.anzahl>0
+      )
+      SELECT anzahl FROM zahl`, [identityId, agentName, project, alterSekunden]);
+  return r.rows[0]?.anzahl ?? 0;
+}
+
+/** Nur für das eigene Inbox-Ziel, mit denselben Projekt-/Identitätsgrenzen wie inbox_check. */
+export async function leseVeralteteInbox(agentName: string | AgentZiel, project: string, limit = 50, vorId?: number): Promise<InboxMessage[]> {
+  const z = await aufgeloestesKommunikationsZiel(project, agentName, true);
+  const p = aktuellerAgentPrincipal();
+  if (!agentBezugAktiv() || z.art !== 'identity' || p?.art !== 'identity' || p.identity_id !== z.identity_id) return [];
+  const frei = await identitaetProjektfrei(z, project);
+  const anzahl = Number.isSafeInteger(limit) ? Math.min(100, Math.max(1, limit)) : 50;
+  const grenze = typeof vorId === 'number' && Number.isSafeInteger(vorId) && vorId > 0 && vorId <= 2147483647 ? vorId : null;
+  const r = await getPool().query(
+    `SELECT * FROM specialist_inbox WHERE to_identity_id=$1 AND ($3::boolean OR project=$2)
+       AND neustart_veraltet_lauf_id IS NOT NULL AND neustart_hinweis_lauf_id IS NULL
+       AND ($5::int IS NULL OR id<$5) ORDER BY id DESC LIMIT $4`,
+    [z.identity_id, project, frei, anzahl, grenze]);
+  return r.rows.map(mapRow);
+}
+
+type InboxEmpfaengerZeile = { project: string; agentName: string; identityId?: string | null };
+export type InboxRueckstand = { wartend: number; aeltester_eingang: string | null; aeltester_eintrag_sekunden: number | null };
+
+export function inboxEmpfaengerSchluessel(z: InboxEmpfaengerZeile): string {
+  return JSON.stringify([z.project, z.identityId ?? null, z.agentName]);
+}
+
+/** Ein PG-Aufruf für eine Statusliste. Status bleibt lesbar, wenn die Inbox-Abfrage ausfällt. */
+export async function leseInboxRueckstaende(zeilen: InboxEmpfaengerZeile[]): Promise<Map<string, InboxRueckstand>> {
+  if (!zeilen.length) return new Map();
+  const ziele = [...new Map(zeilen.map(z => [inboxEmpfaengerSchluessel(z),
+    { schluessel: inboxEmpfaengerSchluessel(z), project: z.project, agent: z.agentName, identity_id: z.identityId ?? null }])).values()];
+  try {
+    const r = await getPool().query<{ schluessel: string; wartend: number; aeltester: Date | null; sekunden: number | null }>(
+      `SELECT k.schluessel, s.wartend, s.aeltester,
+               GREATEST(0, FLOOR(EXTRACT(epoch FROM NOW()-s.aeltester)))::float8 AS sekunden
+         FROM jsonb_to_recordset($1::jsonb) AS k(schluessel text, project text, agent text, identity_id text)
+         CROSS JOIN LATERAL (
+           SELECT count(*)::int AS wartend, MIN(i.created_at) AS aeltester FROM specialist_inbox i
+            WHERE i.processed=false AND (
+              (k.identity_id IS NOT NULL AND i.to_identity_id=k.identity_id) OR
+              (k.identity_id IS NULL AND i.to_identity_id IS NULL AND i.project=k.project AND i.to_agent=k.agent))
+         ) s`, [JSON.stringify(ziele)]);
+    return new Map(r.rows.map(z => [z.schluessel, { wartend: z.wartend, aeltester_eingang: z.aeltester?.toISOString() ?? null,
+      aeltester_eintrag_sekunden: z.aeltester ? z.sekunden : null }]));
+  } catch { return new Map(); }
+}
+
 export async function removeInboxForAgent(agentName: string | AgentZiel, project: string): Promise<number> {
 
   const z = await aufgeloestesKommunikationsZiel(project, agentName, true)

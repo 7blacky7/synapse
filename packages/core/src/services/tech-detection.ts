@@ -35,6 +35,16 @@ import * as path from 'path';
 import { DOMParser } from '@xmldom/xmldom';
 import { parse as parseToml } from 'smol-toml';
 
+export interface TechnologieErkennung {
+  technologies: DetectedTechnology[];
+  quelle: 'pg' | 'dateisystem';
+  manifestpfade: string[];
+}
+
+export class TechProjektpfadFehlt extends Error {
+  constructor() { super('Projekt angeben oder einen lesbaren lokalen Projektpfad verwenden.'); }
+}
+
 export interface DetectedTechnology {
   name: string;
   version?: string;
@@ -203,6 +213,22 @@ const PYTHON_ENDUNGEN = new Set(['py', 'pyi']);
  * Liest die Manifeste von der Platte und reicht sie an detectTechnologiesAusInhalten weiter.
  */
 export async function detectTechnologies(projectPath: string): Promise<DetectedTechnology[]> {
+  try {
+    return (await leseLokaleTechnologien(projectPath)).technologies;
+  } catch (error) {
+    if (error instanceof TechProjektpfadFehlt) return [];
+    throw error;
+  }
+}
+
+export async function leseLokaleTechnologien(projectPath?: string): Promise<TechnologieErkennung> {
+  if (!projectPath) throw new TechProjektpfadFehlt();
+  try {
+    if (!fs.statSync(projectPath).isDirectory()) throw new TechProjektpfadFehlt();
+    fs.accessSync(projectPath, fs.constants.R_OK | fs.constants.X_OK);
+  } catch {
+    throw new TechProjektpfadFehlt();
+  }
   const manifeste: ManifestInhalt[] = [];
   const lies = (relativ: string): void => {
     const voll = path.join(projectPath, relativ);
@@ -257,7 +283,8 @@ export async function detectTechnologies(projectPath: string): Promise<DetectedT
     }
   }
 
-  return detectTechnologiesAusInhalten(manifeste);
+  return { technologies: detectTechnologiesAusInhalten(manifeste), quelle: 'dateisystem',
+    manifestpfade: [...new Set(manifeste.map((m) => m.pfad))].sort() };
 }
 
 /**

@@ -3,7 +3,8 @@ import { getPool } from '../db/client.js';
 import { mitAgentAufrufKontext, aktuellerAgentAufruf, leseAgentBezugModus, loeseAgentZiel, type AgentZiel } from './agent-bezug.js';
 import { enqueueSpecialistJob, waitForSpecialistJob, type SpecialistAction } from './specialist-queue.js';
 import { getWrapperStatus, listWrapperStatus, steuereHeartbeat } from './wrapper-status.js';
-import { postToInbox } from './inbox.js';
+import { inboxEmpfaengerSchluessel, leseInboxRueckstaende, postToInbox } from './inbox.js';
+import { geordneterWakeWeg } from './agent-startort-zustellung.js';
 
 async function fuehreSpecialistHeartbeat(args: Record<string, unknown>): Promise<Record<string, unknown>> {
   const project = typeof args.project === 'string' ? args.project.trim() : '';
@@ -67,6 +68,17 @@ export async function fuehreSpecialistIdentitaetsAktion(
   args: Record<string, unknown>,
 ): Promise<Record<string, unknown> | null> {
   if (args.action === 'heartbeat') return fuehreSpecialistHeartbeat(args);
+  if (args.action === 'wake' && typeof args.project === 'string' && typeof args.name === 'string' && !args.name.startsWith('identity:')) {
+    const project = args.project;
+    const bezug = aktuellerAgentAufruf()?.bezug ?? await leseAgentBezugModus();
+    const ziel = bezug.modus !== 'alt' ? await loeseAgentZiel(project, { agent_id: args.name }).catch(() => null) : null;
+    if (ziel?.art === 'identity' && await geordneterWakeWeg(project, ziel.identity_id)) {
+      if (typeof args.message !== 'string' || !args.message) throw new Error('specialist_wake_nachricht_fehlt');
+      const inbox = await mitAgentAufrufKontext({ principal: aktuellerAgentAufruf()?.principal ?? null, bezug }, () =>
+        postToInbox(aktuellerAgentAufruf()?.principal?.agent_id ?? 'specialist-wake', ziel, String(args.message), project));
+      return { success: true, queued: true, name: ziel.agent_id, inboxId: inbox.id, notified: false };
+    }
+  }
   const specs = args.action === 'spawn_batch' && Array.isArray(args.specialists) ? args.specialists : null;
   const namen = Array.isArray(args.name) ? args.name : null;
   const hatId = typeof args.name === 'string' && args.name.startsWith('identity:')
@@ -103,13 +115,17 @@ export async function fuehreSpecialistIdentitaetsAktion(
   if (ziel.art !== 'identity') throw new Error('specialist_ziel_ungueltig');
   const action = String(args.action ?? '');
   if (action === 'status') {
-    const status = await getWrapperStatus(ziel, project);
-    return { success: !!status, specialist: status, identity_id: ziel.identity_id };
+    const status = await getWrapperStatus(ziel, project, args.alle === true || args.alle === 'true');
+    const inbox = status ? (await leseInboxRueckstaende([status])).get(inboxEmpfaengerSchluessel(status)) : undefined;
+    return { success: !!status, specialist: status ? { ...status, inbox } : status, identity_id: ziel.identity_id };
   }
   if (action === 'wake') {
     if (typeof args.message !== 'string' || !args.message) throw new Error('specialist_wake_nachricht_fehlt');
     // Durable Inbox ist Grundlage, NOTIFY nur Beschleuniger. Keine Namenszustellung.
     const inbox = await postToInbox(aktuellerAgentAufruf()?.principal?.agent_id ?? 'specialist-wake',ziel,args.message,project);
+    if (await geordneterWakeWeg(project, ziel.identity_id)) {
+      return { success: true, queued: true, name: ziel.agent_id, identity_id: ziel.identity_id, inboxId: inbox.id, notified: false };
+    }
     let notified = false;
     try {
       await getPool().query('SELECT pg_notify($1,$2)',[

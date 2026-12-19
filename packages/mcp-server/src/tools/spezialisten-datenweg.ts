@@ -15,7 +15,7 @@ import {
   beginneSitzung,
   upsertWrapperStatus,
   setzeHeartbeatBeimSpawn,
-  removeWrapperStatus,
+  markiereWrapperPurge,
   removeInboxForAgent,
   stoppeLokalenWrapper,
   entferneAgentAusProjektChannels,
@@ -46,7 +46,7 @@ export interface SpezialistenDatenweg {
   stoppeWrapper(name: string, projectPath: string, project?: string, opt?: WrapperStopOptionen): Promise<Record<string, unknown>>;
   ausAllenChannels(name: string, project?: string): Promise<number>;
   chatAbmelden(name: string, project?: string): Promise<void>;
-  wrapperStatusEntfernen(name: string, project: string): Promise<void>;
+  wrapperStatusEntfernen(name: string, project: string): Promise<void | 'ok' | 'uebersprungen'>;
   inboxEntfernen(name: string, project?: string): Promise<number>;
   inboxPost(fromAgent: string, toAgent: string, content: string, project?: string): Promise<{ id: number }>;
   /** Zusatzvariablen fuer neu gestartete Wrapper (api: Transport + Zugang). pg: keine. */
@@ -71,7 +71,7 @@ export const pgSpezialistenDatenweg: SpezialistenDatenweg = {
   // ohne Projekt bleibt das bisherige globale Verhalten (Aufrufer ohne project-Angabe).
   ausAllenChannels: (name, project) => project ? entferneAgentAusProjektChannels(name, project) : removeAgentFromAllChannels(name),
   chatAbmelden: async (name, project) => { if (project) await meldeAgentImProjektAb(name, project); else await unregisterAgent(name); },
-  wrapperStatusEntfernen: (name, project) => removeWrapperStatus(name, project),
+  wrapperStatusEntfernen: (name, project) => markiereWrapperPurge(name, project),
   inboxEntfernen: async (name, project) => {
     if (!project) throw new Error('project ist fuer Inbox-Entfernung erforderlich');
     return (await entferneInboxImProjekt(name, project)).anzahl;

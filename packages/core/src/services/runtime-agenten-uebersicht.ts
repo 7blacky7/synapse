@@ -13,6 +13,7 @@ import { leseProfilProduktSchalter } from './agent-profil-schalter.js';
 import { listWrapperStatus, type WrapperStatusRow } from './wrapper-status.js';
 import { leseRuntimeAgentenGrenzen, runtimeAgentenGrenzenJetzt } from './runtime-agenten-grenzen.js';
 import { aktuellerAgentPrincipal } from './agent-bezug.js';
+import { inboxEmpfaengerSchluessel, leseInboxRueckstaende, type InboxRueckstand } from './inbox.js';
 
 /**
  * P22-T125 (User 24.10.2026): Schalter wrapper_status_ursache (Produkt-Schalter, Std AUS). EIN:
@@ -24,7 +25,7 @@ import { aktuellerAgentPrincipal } from './agent-bezug.js';
  * DEBUG: debug.wrapper_status_ursache, debug.selbst_identity_id, je Zeile beendet.veraltet_verworfen.
  */
 export const WRAPPER_STATUS_URSACHE_FUNKTION = 'wrapper_status_ursache' as const;
-export type WrapperAnzeigeStatus = 'running' | 'idle' | 'stopped' | 'crashed' | 'beendet_durch_neustart';
+export type WrapperAnzeigeStatus = WrapperStatusRow['status'] | 'beendet_durch_neustart';
 export interface WrapperEndeAnzeige {
   anzeige_status: WrapperAnzeigeStatus;
   beendet: { ursache: string; erkannt_am: string | null; ereignis_id: string | null } | null;
@@ -87,6 +88,7 @@ export interface RuntimeAgentEintrag {
   auftrag: string | null;
   tokens: { input: number; output: number; prozent: number; decke: number | null };
   warnungen: RuntimeWarnung[];
+  inbox?: InboxRueckstand;
   /** P22-T125 (nur Schalter wrapper_status_ursache EIN). */
   anzeige_status?: WrapperAnzeigeStatus;
   beendet?: (WrapperEndeAnzeige['beendet'] & { veraltet_verworfen?: boolean }) | { veraltet_verworfen: true } | null;
@@ -122,7 +124,7 @@ export function warnungenFuer(row: WrapperStatusRow, jetzt: number, veraltetMs: 
 
 /** Baut die Uebersicht je Ort/Runtime (rein, testbar). Schluessel: 'container:claude', 'pc', 'unbekannt' ... */
 export function baueRuntimeUebersicht(rows: WrapperStatusRow[], opts: { jetzt?: number; veraltetMs?: number; startOrte?: Map<string, { start_ort: string | null; start_ziel: string | null }>;
-  /** P22-T125: Schalter wrapper_status_ursache. */ ursache?: boolean; selbst_identity_id?: string | null } = {}): RuntimeUebersicht {
+  /** P22-T125: Schalter wrapper_status_ursache. */ ursache?: boolean; selbst_identity_id?: string | null; inbox?: Map<string, InboxRueckstand> } = {}): RuntimeUebersicht {
   const jetzt = opts.jetzt ?? Date.now();
   const veraltet = opts.veraltetMs ?? runtimeVeraltetMs();
   const orte: Record<string, RuntimeAgentEintrag[]> = {};
@@ -144,6 +146,7 @@ export function baueRuntimeUebersicht(rows: WrapperStatusRow[], opts: { jetzt?: 
       auftrag: row.currentTask ? row.currentTask.slice(0, 200) : null,
       tokens: { input: row.tokensInput ?? 0, output: row.tokensOutput ?? 0, prozent: row.tokensPercent ?? 0, decke: row.contextCeiling },
       warnungen: warnungenFuer(row, jetzt, veraltet),
+      inbox: opts.inbox?.get(inboxEmpfaengerSchluessel(row)),
     };
     if (opts.ursache) {
       const a = wrapperEndeAnzeige(row);
@@ -209,7 +212,7 @@ export async function leseRuntimeUebersicht(project: string, rows?: WrapperStatu
         for (const [k, v] of so) startOrte.set(k, v);
       }
     }
-    const u = baueRuntimeUebersicht(zeilen, { startOrte, ursache, selbst_identity_id: selbst });
+    const u = baueRuntimeUebersicht(zeilen, { startOrte, ursache, selbst_identity_id: selbst, inbox: await leseInboxRueckstaende(zeilen) });
     return { ...u, debug: { schalter: RUNTIME_UEBERSICHT_FUNKTION, wrapper_status_ursache: ursache, selbst_identity_id: ursache ? selbst : null, selbst_nachgeladen: selbstNachgeladen,
       zeilen_identitaet: ids.length, zeilen_legacy: alle.length - ids.length,
       start_orte_bekannt: [...startOrte.values()].filter(s => s.start_ort).length, veraltet_ms: grenzen.veraltet_ms, grenzen_quelle: grenzen.quelle } };
@@ -221,10 +224,11 @@ export async function leseRuntimeUebersicht(project: string, rows?: WrapperStatu
 /**
  * Namenssuche ueber BEIDE Tabellen (Legacy-Fehltreffer). Schalter AUS -> null. Bei mehreren Treffern gewinnt die juengste Aktivitaet.
  */
-export async function findeWrapperStatusPerName(name: string, project: string): Promise<{ row: WrapperStatusRow; debug: Record<string, unknown> } | null> {
-  if (!(await runtimeUebersichtAktiv(project))) return null;
+export async function findeWrapperStatusPerName(name: string, project: string, alle = false): Promise<{ row: WrapperStatusRow; debug: Record<string, unknown> } | null> {
+  const runtimeSicht = await runtimeUebersichtAktiv(project);
+  if (!runtimeSicht && !alle) return null;
   try {
-    const treffer = (await listWrapperStatus(project)).filter(r => r.agentName === name);
+    const treffer = (await listWrapperStatus(project, alle)).filter(r => r.agentName === name && (runtimeSicht || r.status === 'entfernt'));
     if (!treffer.length) return null;
     return { row: treffer[0], debug: { suchweg: 'name_ueber_identitaet_und_legacy', treffer: treffer.length, schalter: RUNTIME_UEBERSICHT_FUNKTION } };
   } catch { return null; }

@@ -21,12 +21,13 @@ import {
 import { registerAgent } from './chat.js';
 import { getPool } from '../db/client.js';
 import { accountsErzwungen, ausweisPasstZumAccount } from './auth-account.js';
+import { kuerzeRegelnAusStartpaket } from './agent-rollen.js';
 import { holeAgentOnboarding } from './agent-onboarding.js';
 import { pruefeUnbekannteParameter } from './unbekannte-parameter.js';
 import { logToolCall } from './tool-call-log.js';
 import { gleichesRegistriertesModell } from './model-registry.js';
 import {
-  leseW1bSchalter, leseAntwortanpassungSchalter, leseAusweisKern, ausweisTokenAktiv, ausweisAnmeldungAktiv, leseAusweisKernFuerToken, ausweisProjekt, ausweisIrgendwoAktiv,
+  leseW1bSchalter, leseProfilProduktSchalterGepuffert, leseAntwortanpassungSchalter, leseAusweisKern, ausweisTokenAktiv, ausweisAnmeldungAktiv, leseAusweisKernFuerToken, ausweisProjekt, ausweisIrgendwoAktiv,
   type AusweisKernStand,
 } from './agent-profil-schalter.js';
 // P22-T131: Schalter agent_kennung_werbung + Textersatz fuer Hinweise.
@@ -1008,12 +1009,23 @@ async function bereiteAgentToolAufrufVorKern(
       } else {
         // P22-T50 (User 19.10.): jede Anmeldung mit Ausweis ist eine Neuanmeldung -> kein fortsetzung-Block. Profilblock,
         // Profil-Channels und gebundene Tasks liefert das Onboarding (einmal je Lauf); Abloesung hoechstens als eine Zeile.
-        const agentOnboarding = await holeAgentOnboarding({ project: p.project, agentId: p.agent_id,
+        let agentOnboarding = await holeAgentOnboarding({ project: p.project, agentId: p.agent_id,
           role: p.rolle, serverInstanceId, explizit: true, koordinatorKurz: true, anmeldung: true });
         const abloesung = await abloesungsZeile(p);
         const eigenePlaene = await eigenePlaeneZeile(p);
         // P22-T78: Startkontext, den der neue Prozess mit seinem System-Prompt bekam, genau einmal auf diesen (neuen) Lauf buchen.
-        await (await import('./agent-verlauf.js')).bucheStartkontextAufLauf(p.identitaet.id, p.lauf_id).catch(() => false);
+        const startkontext = await import('./agent-verlauf.js');
+        const gebucht = await startkontext.bucheStartkontextAufLauf(p.identitaet.id, p.lauf_id).catch(() => false);
+        if (gebucht && p.lauf_id && agentOnboarding) {
+          const schalter = await leseProfilProduktSchalterGepuffert('anmeldung_regeln_kompakt', p.project);
+          if (schalter.aktiv && !schalter.letzter_fehler) {
+            const regeln = await startkontext.startkontextRegelnDesLaufs(p.identitaet.id, p.lauf_id).catch(() => []);
+            if (regeln.length) agentOnboarding = {
+              ...agentOnboarding,
+              ...kuerzeRegelnAusStartpaket(agentOnboarding, p.project, regeln, schalter.wert_quelle ?? schalter.quelle),
+            };
+          }
+        }
         // P22-T117: hinterlegtes Modell/CLI-Anbieter/Startort bzw. Hinweis (Schalter plattform_agent_modellwechsel; AUS -> unveraendert).
         const ausweisModell = await (await import('./plattform-agent-modellwechsel.js')).ausweisModellFuerAnmeldung(p.identitaet.id, p.project,
           optionen ? optionen.plattformLauf : process.env.SYNAPSE_PLATTFORM_LAUF);

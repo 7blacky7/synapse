@@ -5,24 +5,27 @@
 
 import {
   detectTechnologies as coreDetectTechnologies,
+  leseLokaleTechnologien, leseProjektTechnologienAusPg, TechProjektpfadFehlt,
   indexProjectTechnologies,
   isFrameworkCached,
   indexFrameworkDocs,
 } from '@synapse/core';
-import type { DetectedTechnology } from '@synapse/core';
+import type { DetectedTechnology, TechnologieErkennung } from '@synapse/core';
 
 /**
  * Erkennt verwendete Technologien in einem Projekt
  */
 export async function detectProjectTechnologies(
-  projectPath: string
-): Promise<{
-  success: boolean;
-  technologies: DetectedTechnology[];
-  summary: string;
-}> {
+  projectPath?: string,
+  project?: string,
+): Promise<{ success: boolean; technologies: DetectedTechnology[]; summary: string; error?: string }
+    & Partial<Pick<TechnologieErkennung, 'quelle' | 'manifestpfade'>>> {
   try {
-    const technologies = await coreDetectTechnologies(projectPath);
+    const daten = await leseLokaleTechnologien(projectPath).catch((error: unknown) => {
+      if (!(error instanceof TechProjektpfadFehlt) || !project) throw error;
+      return leseProjektTechnologienAusPg(project);
+    });
+    const { technologies } = daten;
 
     const summary = technologies.length > 0
       ? `${technologies.length} Technologien erkannt:\n` +
@@ -31,14 +34,15 @@ export async function detectProjectTechnologies(
 
     return {
       success: true,
-      technologies,
+      ...daten,
       summary,
     };
   } catch (error) {
     return {
       success: false,
       technologies: [],
-      summary: `Fehler: ${error}`,
+      summary: error instanceof TechProjektpfadFehlt ? error.message : `Fehler: ${error}`,
+      ...(error instanceof TechProjektpfadFehlt ? { error: 'projektpfad_nicht_lesbar' } : {}),
     };
   }
 }

@@ -48,7 +48,9 @@ import {
   scrollVectors,
   COLLECTIONS,
   // Projekt
-  detectTechnologies,
+  leseLokaleTechnologien,
+  leseProjektTechnologienAusPg,
+  TechProjektpfadFehlt,
   erkenneTechnologienAusPg,
   stosseContext7An,
   getProjectStats,
@@ -221,7 +223,7 @@ import {
   claimOpenPlanHints,
   // Inbox
   postToInbox,
-  checkInbox,
+  checkInbox, leseVeralteteInbox, leseInboxRueckstaende, inboxEmpfaengerSchluessel,
   // Shell-Queue
   enqueueShellJob, bereiteTeilprojektVor, TeilprojektFreigabeFehler,
   waitForShellJob,
@@ -2707,10 +2709,12 @@ async function handleToolCallKern(
         }
         case 'detect_tech': {
           const projekt = str(args, 'project');
-          const techs = projekt
-            ? await erkenneTechnologienAusPg(projekt)
-            : await detectTechnologies(reqStr(args, 'path'));
-          return { technologies: techs };
+          try {
+            return projekt ? await leseProjektTechnologienAusPg(projekt) : await leseLokaleTechnologien(str(args, 'path'));
+          } catch (error) {
+            if (!(error instanceof TechProjektpfadFehlt)) throw error;
+            return { success: false, error: 'projektpfad_nicht_lesbar', message: error.message };
+          }
         }
         case 'cleanup':
           return { success: false, error: 'Action "cleanup" ist nur ueber MCP Server (stdio) verfuegbar — FileWatcher benoetigt' };
@@ -3805,7 +3809,11 @@ async function handleToolCallKern(
         }
         case 'inbox_check': {
           const inboxAgent = reqStr(args, 'agent_name');
-          const inboxMessages = await checkInbox(inboxAgent, reqStr(args, 'project'));
+          const project = reqStr(args, 'project');
+          const inboxMessages = args.inbox_veraltet === true
+            ? await leseVeralteteInbox(inboxAgent, project, typeof args.limit === 'number' ? args.limit : undefined,
+              typeof args.message_id === 'number' ? args.message_id : undefined)
+            : await checkInbox(inboxAgent, project);
           return { success: true, messages: inboxMessages, count: inboxMessages.length, action: 'inbox_check' };
         }
         default:
@@ -4295,13 +4303,15 @@ async function handleToolCallKern(
       if (action === 'status') {
         // name: Array, JSON-String oder Komma-String (P7-T10) — leere Eintraege verworfen
         const namenListe = parseSpezNamen(args.name);
+        const alle = args.alle === true || args.alle === 'true';
         const name = namenListe.length === 1 ? namenListe[0] : undefined;
         const THREE_MIN_MS = 3 * 60 * 1000;
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        const toSpecialist = (row: any) => ({
+        const toSpecialist = (row: NonNullable<Awaited<ReturnType<typeof getWrapperStatus>>>, inbox?: Awaited<ReturnType<typeof leseInboxRueckstaende>>) => ({
+          inbox: inbox?.get(inboxEmpfaengerSchluessel(row)),
           name: row.agentName,
           model: row.model ?? '',
           status: row.status,
+          ...(row.status === 'entfernt' ? { entfernt_am: row.beendetErkanntAm?.toISOString(), ausloeser: row.beendetUrsache } : {}),
           pid: row.innerPid ?? 0,
           wrapperPid: row.wrapperPid ?? 0,
           socket: row.socketPath ?? '',
@@ -4325,23 +4335,23 @@ async function handleToolCallKern(
 
         if (name) {
           // Einzelner Spezialist
-          const row = await getWrapperStatus(name, project).catch(() => null);
+          const row = await getWrapperStatus(name, project, alle).catch(() => null);
           if (!row) {
             // P22-T116 (Schalter runtime_agenten_uebersicht): Identitaets-Agenten per Name finden, wie stdio.
-            const perName = await findeWrapperStatusPerName(name, project);
+            const perName = await findeWrapperStatusPerName(name, project, alle);
             if (perName) {
               const r2 = perName.row;
-              const connected2 = Date.now() - r2.lastActivity.getTime() < THREE_MIN_MS && r2.status !== 'crashed' && r2.status !== 'stopped';
-              return { success: true, specialist: { ...toSpecialist(r2), identity_id: r2.identityId ?? null }, connected: connected2,
+              const connected2 = Date.now() - r2.lastActivity.getTime() < THREE_MIN_MS && (r2.status === 'running' || r2.status === 'idle');
+              return { success: true, specialist: { ...toSpecialist(r2, await leseInboxRueckstaende([r2])), identity_id: r2.identityId ?? null }, connected: connected2,
                 wrapperStatus: { via: 'pg_identitaet', lastActivity: r2.lastActivity.toISOString() }, debug: perName.debug };
             }
             return { success: false, message: `Spezialist "${name}" nicht gefunden.` };
           }
           const connected = Date.now() - row.lastActivity.getTime() < THREE_MIN_MS
-            && row.status !== 'crashed' && row.status !== 'stopped';
+            && (row.status === 'running' || row.status === 'idle');
           return {
             success: true,
-            specialist: toSpecialist(row),
+            specialist: toSpecialist(row, await leseInboxRueckstaende([row])),
             connected,
             wrapperStatus: { via: 'pg', lastActivity: row.lastActivity.toISOString() },
             skill: '(Skill-Daten nur via lokalen MCP-Server verfuegbar)',
@@ -4350,15 +4360,16 @@ async function handleToolCallKern(
 
         // Alle Spezialisten des Projekts
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        const rows = await listWrapperStatus(project).catch(() => [] as any[]);
+        const rows = await listWrapperStatus(project, alle).catch(() => []);
         // mehrere Namen: nur diese (auch veraltet); ohne Namen: Leichen ausblenden, ausser alle:true
         const auswahl = waehleSpezialisten(rows, {
           namen: namenListe,
-          alle: args.alle === true || args.alle === 'true',
+          alle,
         });
         const specialists: Record<string, unknown> = {};
+        const inbox = await leseInboxRueckstaende(auswahl.sichtbar.map(z => z.row));
         for (const z of auswahl.sichtbar) {
-          specialists[z.row.agentName] = toSpecialist(z.row);
+          specialists[z.row.agentName] = toSpecialist(z.row, inbox);
         }
         return {
           success: true,
@@ -6763,6 +6774,14 @@ export async function apiLaufWerkzeugAufruf(name: string, args: Record<string, u
   return fuehreToolsCallAus(name, { ...args }, undefined, null, access, ausweis, herkunftsortAusKopf(API_LAUF_KOPF));
 }
 
+const MCP_STANDARD_RESULTATE = new Map<string, Record<string, unknown>>([
+  ['ping', {}],
+  ['resources/list', { resources: [] }],
+  ['resources/templates/list', { resourceTemplates: [] }],
+  ['prompts/list', { prompts: [] }],
+  ['logging/setLevel', {}],
+]);
+
 export async function mcpRoutes(fastify: FastifyInstance): Promise<void> {
   fastify.addHook('onError', async (request: FastifyRequest, _reply: FastifyReply, error: import('fastify').FastifyError) => {
     if (error.statusCode !== 400) return;
@@ -6823,7 +6842,7 @@ export async function mcpRoutes(fastify: FastifyInstance): Promise<void> {
     Querystring: { sessionId?: string };
     Body: { jsonrpc: string; id?: string | number; method: string; params?: Record<string, unknown> };
   }>('/mcp/messages', async (request, reply) => {
-    const { jsonrpc, id, method, params } = request.body;
+    const { jsonrpc, id, method, params } = request.body || {};
     const sessionId = request.query.sessionId;
     const sse = sessionId ? sseConnections.get(sessionId) : undefined;
     if (accountsErzwungen() && sessionId && (!sse?.tokenHash || sse.tokenHash !== accountPrincipal(request)?.token_hash)) {
@@ -6836,16 +6855,29 @@ export async function mcpRoutes(fastify: FastifyInstance): Promise<void> {
     reply.header('Pragma', 'no-cache');
 
     if (jsonrpc !== '2.0') {
-      loggeMcpHttpFehler(request, 400, 'jsonrpc_version_ungueltig', -32600);
+      loggeMcpHttpFehler(request, 400, 'jsonrpc_version_ungueltig', -32600, method);
       return reply.status(400).send({ jsonrpc: '2.0', id, error: { code: -32600, message: 'Invalid JSON-RPC version' } });
     }
 
-    if (!(await accountMcpErlaubt(request, method, params))) {
+    if (typeof method !== 'string' || method.length === 0) {
+      loggeMcpHttpFehler(request, 400, 'jsonrpc_methode_ungueltig', -32600, method);
+      return reply.status(400).send({ jsonrpc: '2.0', id: id ?? null, error: { code: -32600, message: 'Invalid JSON-RPC method' } });
+    }
+    // Protokollantworten leisten keine Fachaktion. Für sie gilt dasselbe Konto-Gate wie für ping.
+    const kontoMethode = method === 'tools/call' ? method : 'ping';
+    if (!(await accountMcpErlaubt(request, kontoMethode, params))) {
       return reply.code(403).send({ jsonrpc: '2.0', id, error: {
         code: -32003, message: 'Der Account ist für diese MCP-Aktion nicht berechtigt.',
       } });
     }
 
+    const standard = MCP_STANDARD_RESULTATE.get(method);
+    if (standard) {
+      if (id === undefined || id === null) return reply.status(202).send();
+      const antwort = { jsonrpc: '2.0', id, result: standard };
+      if (sse) sendSSEMessage(sse.reply, antwort);
+      return antwort;
+    }
     const derivedAgentId = leiteAgentIdAusHeaders(request.headers as Record<string, unknown>);
     // Hauptagenten-Kontext — identisch zum POST-/-Handler (die Doppelung der
     // beiden Handler ist Bestand; Aenderungen hier IMMER in beiden pflegen).
@@ -6901,8 +6933,8 @@ export async function mcpRoutes(fastify: FastifyInstance): Promise<void> {
           // Verbindungsabbruch — die Tool-Liste kam nie an (04.09.2026).
           // Unbekannte REQUESTS (mit id) bleiben unveraendert bei -32601.
           if (id === undefined || id === null) return reply.status(202).send();
-          loggeMcpHttpFehler(request, 400, 'jsonrpc_methode_unbekannt', -32601);
-          return reply.status(400).send({ jsonrpc: '2.0', id, error: { code: -32601, message: `Method not found: ${method}` } });
+          loggeMcpHttpFehler(request, 200, 'jsonrpc_methode_unbekannt', -32601, method);
+          return { jsonrpc: '2.0', id, error: { code: -32601, message: 'Method not found' } };
       }
 
       const response = { jsonrpc: '2.0', id, result };
@@ -6934,16 +6966,27 @@ export async function mcpRoutes(fastify: FastifyInstance): Promise<void> {
     }
 
     if (jsonrpc !== '2.0') {
-      loggeMcpHttpFehler(request, 400, 'jsonrpc_version_ungueltig', -32600);
+      loggeMcpHttpFehler(request, 400, 'jsonrpc_version_ungueltig', -32600, method);
       return reply.status(400).send({ jsonrpc: '2.0', id, error: { code: -32600, message: 'Invalid JSON-RPC version' } });
     }
 
-    if (!(await accountMcpErlaubt(request, method, params))) {
+    if (typeof method !== 'string' || method.length === 0) {
+      loggeMcpHttpFehler(request, 400, 'jsonrpc_methode_ungueltig', -32600, method);
+      return reply.status(400).send({ jsonrpc: '2.0', id: id ?? null, error: { code: -32600, message: 'Invalid JSON-RPC method' } });
+    }
+    // Protokollantworten leisten keine Fachaktion. Für sie gilt dasselbe Konto-Gate wie für ping.
+    const kontoMethode = method === 'tools/call' ? method : 'ping';
+    if (!(await accountMcpErlaubt(request, kontoMethode, params))) {
       return reply.code(403).send({ jsonrpc: '2.0', id, error: {
         code: -32003, message: 'Der Account ist für diese MCP-Aktion nicht berechtigt.',
       } });
     }
 
+    const standard = MCP_STANDARD_RESULTATE.get(method);
+    if (standard) {
+      if (id === undefined || id === null) return reply.status(202).send();
+      return { jsonrpc: '2.0', id, result: standard };
+    }
     const derivedAgentId = leiteAgentIdAusHeaders(request.headers as Record<string, unknown>);
     // Hauptagenten-Kontext: der Runtime-Container schickt seine Session-ID im
     // Header mit (buildHauptagentMcpConfig im claude-driver). Nur der SERVER
@@ -6996,10 +7039,6 @@ export async function mcpRoutes(fastify: FastifyInstance): Promise<void> {
         case 'notifications/initialized':
           return reply.status(202).send();
 
-        case 'ping':
-          result = {};
-          break;
-
         default:
           // JSON-RPC 2.0: eine Notification (kein id-Feld) darf NIE eine Antwort
           // bekommen — unbekannte Notifications sind still zu verwerfen. Vorher
@@ -7009,8 +7048,8 @@ export async function mcpRoutes(fastify: FastifyInstance): Promise<void> {
           // Verbindungsabbruch — die Tool-Liste kam nie an (04.09.2026).
           // Unbekannte REQUESTS (mit id) bleiben unveraendert bei -32601.
           if (id === undefined || id === null) return reply.status(202).send();
-          loggeMcpHttpFehler(request, 400, 'jsonrpc_methode_unbekannt', -32601);
-          return reply.status(400).send({ jsonrpc: '2.0', id, error: { code: -32601, message: `Method not found: ${method}` } });
+          loggeMcpHttpFehler(request, 200, 'jsonrpc_methode_unbekannt', -32601, method);
+          return { jsonrpc: '2.0', id, error: { code: -32601, message: 'Method not found' } };
       }
 
       return { jsonrpc: '2.0', id, result };

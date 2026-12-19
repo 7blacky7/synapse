@@ -202,15 +202,17 @@ async function sitzungsZuege(identity_id: string, nurApi = false): Promise<Array
  * P22-T81: Startpaket-Teile jeder Identitaet ausser dem Main: Pflichtregeln der Rolle im Volltext (Typ-Regeln, wenn der Typkatalog
  * greift; derselbe Satz wie im Onboarding) und eigene Hinweise aus dem letzten Spawn (Aufgabe, Fachgebiet, Channel, Ort Container).
  */
-async function rolleUndAuftrag(identity_id: string, stand: IdentitaetsStand): Promise<{ regeln: string[]; hinweise: string[] }> {
+async function rolleUndAuftrag(identity_id: string, stand: IdentitaetsStand): Promise<{ regeln: string[]; hinweise: string[]; fingerabdruecke: string[] }> {
   const { getOnboardingMemories } = await import('./memory.js');
-  const { baueOnboardingRegelwerk, rolleFuerAgent, wendeTypRegelnAn } = await import('./agent-rollen.js');
+  const { baueOnboardingRegelwerk, rolleFuerAgent, wendeTypRegelnAn, regelFingerabdruck } = await import('./agent-rollen.js');
   const { typRegelnFuer } = await import('./agent-lauf.js');
   const memories = await getOnboardingMemories(stand.project);
   let regelwerk = baueOnboardingRegelwerk(memories, stand.project, rolleFuerAgent(stand.agent_id, stand.rolle).rolle);
   const typ = await typRegelnFuer(identity_id, stand.project).catch(() => null);
   if (typ) regelwerk = wendeTypRegelnAn(regelwerk, memories, typ);
-  const regeln = regelwerk.rules.filter((x) => x.vollstaendig && typeof x.content === 'string' && x.content.trim()).map((x) => `### ${x.name}\n${x.content}`);
+  const volltext = regelwerk.rules.flatMap((x) => x.vollstaendig && typeof x.content === 'string' && x.content.trim()
+    ? [{ name: x.name, content: x.content }] : []);
+  const regeln = volltext.map((x) => `### ${x.name}\n${x.content}`);
   const spawn = (await getPool().query<{ args: Record<string, unknown> | null }>(
     `SELECT args FROM specialist_jobs WHERE target_identity_id = $1 AND project = $2 AND action = 'spawn' ORDER BY created_at DESC LIMIT 1`,
     [identity_id, stand.project]).catch(() => ({ rows: [] as Array<{ args: Record<string, unknown> | null }> }))).rows[0]?.args ?? null;
@@ -224,10 +226,12 @@ async function rolleUndAuftrag(identity_id: string, stand: IdentitaetsStand): Pr
         + 'ausfuehren ueber shell (laeuft auf dem PC des Projekts oder, wenn keiner online ist, im Workspace-Container).']
       : []),
   ];
-  return { regeln, hinweise };
+  const fingerabdruecke = typeof spawn?.target_runtime === 'string' && spawn.startart !== 'desktop_cli'
+    ? volltext.map(({ name, content }) => regelFingerabdruck(name, content)) : [];
+  return { regeln, hinweise, fingerabdruecke };
 }
 
-export interface StartkontextNachweis { am: string; zuege: number; tokens: number; runtime: string | null; modell: string; uebergabe_thought_id: string | null }
+export interface StartkontextNachweis { am: string; zuege: number; tokens: number; runtime: string | null; modell: string; uebergabe_thought_id: string | null; zeichen_gesamt: number; zeichen_regeln: number; zeichen_verlauf: number }
 let letzterStartkontext: (StartkontextNachweis & { identity_id: string }) | null = null;
 /** Debug: zuletzt in diesem Prozess gebauter Startkontext. */
 export function letzterStartkontextStand(): (StartkontextNachweis & { identity_id: string }) | null { return letzterStartkontext; }
@@ -247,6 +251,7 @@ export async function baueStartkontext(identity_id: string): Promise<{ text: str
     const t = await baueUebergabeText(identity_id, { runtime: stand.runtime, modell: stand.modell }, 'neuer_lauf');
     const hinweise = ['## Eigene Hinweise', autonomieHinweis(stand.rolle)];
     let regeln: string[] = [];
+    let fingerabdruecke: string[] = [];
     if (stand.rolle === 'main') {
       const projekte = await sichtbareUserProjekte();
       hinweise.push('Du bist der Main: du siehst ALLE Projekte des Users lesend ein (project:"<name>" angeben) und arbeitest nicht darin. '
@@ -259,23 +264,29 @@ export async function baueStartkontext(identity_id: string): Promise<{ text: str
       const ra = await rolleUndAuftrag(identity_id, stand);
       hinweise.push(...ra.hinweise);
       regeln = ra.regeln;
+      fingerabdruecke = ra.fingerabdruecke;
     }
     const wechsel = (await pool.query<{ id: string; thought_id: string | null }>(
       `SELECT id::text AS id, meta->>'thought_id' AS thought_id FROM hauptagent_verlauf WHERE identity_id = $1 AND weg = 'wechsel'
         ORDER BY id DESC LIMIT 1`, [identity_id])).rows[0] ?? null;
+    const regelAbschnitt = regeln.length ? [`## Regeln deiner Rolle (${regeln.length})`, ...regeln] : [];
+    const verlaufAbschnitt = [
+      t.kurz, `## Letzte ${t.bloecke.length} Zuege (voll, ~${t.summe} Tokens, ${t.familie})`, ...t.bloecke,
+      ...(t.verwiesen.length ? [`## Weitere Zuege im Verlauf (nicht mitgegeben, Verlaufs-IDs): ${t.verwiesen.join(', ')}`] : []),
+    ];
     const text = [
       '## GEDAECHTNIS (von Synapse aus deinem vollstaendigen Verlauf eingespielt)',
       'Du bist dieselbe Persona wie in den Zuegen unten - nur Modell/Runtime koennen gewechselt haben. Das ist DEIN bisheriges Gespraech '
         + 'mit dem User (und den Agenten). Nutze es direkt (z. B. wie der User heisst, was er wollte), ohne es nachzuschlagen. '
         + 'Ein Uebergabe-Thought, den dir die Anmeldung nennt, enthaelt dasselbe.',
       hinweise.join('\n'),
-      ...(regeln.length ? [`## Regeln deiner Rolle (${regeln.length})`, ...regeln] : []),
-      t.kurz, `## Letzte ${t.bloecke.length} Zuege (voll, ~${t.summe} Tokens, ${t.familie})`, ...t.bloecke,
-      ...(t.verwiesen.length ? [`## Weitere Zuege im Verlauf (nicht mitgegeben, Verlaufs-IDs): ${t.verwiesen.join(', ')}`] : []),
+      ...regelAbschnitt, ...verlaufAbschnitt,
     ].join('\n\n');
     const nachweis: StartkontextNachweis = { am: new Date().toISOString(), zuege: t.bloecke.length, tokens: t.summe, runtime: stand.runtime,
-      modell: t.zielModell, uebergabe_thought_id: wechsel?.thought_id ?? null };
-    await pool.query('UPDATE agent_identitaeten SET startkontext_offen = $2::jsonb WHERE id = $1', [identity_id, JSON.stringify(nachweis)])
+      modell: t.zielModell, uebergabe_thought_id: wechsel?.thought_id ?? null,
+      zeichen_gesamt: text.length, zeichen_regeln: regelAbschnitt.join('\n\n').length,
+      zeichen_verlauf: verlaufAbschnitt.join('\n\n').length };
+    await pool.query('UPDATE agent_identitaeten SET startkontext_offen = $2::jsonb WHERE id = $1', [identity_id, JSON.stringify({ ...nachweis, regel_fingerabdruecke: fingerabdruecke })])
       .catch((e) => console.error(`[agent-verlauf] startkontext_offen nicht gesetzt: ${(e as Error).message}`));
     if (wechsel) {
       await pool.query(
@@ -305,6 +316,16 @@ export async function startkontextFuer(project: string, agent: string): Promise<
   if (!r.rows[0]) return null;
   const sk = await baueStartkontext(r.rows[0].id);
   return sk ? { text: sk.text, zuege: sk.zuege, tokens: sk.tokens } : null;
+}
+
+export async function startkontextRegelnDesLaufs(identity_id: string, lauf_id: string): Promise<string[]> {
+  const r = await getPool().query<{ regeln: unknown }>(
+    `SELECT startkontext_meta->'regel_fingerabdruecke' AS regeln
+     FROM agent_identitaet_laeufe WHERE id=$1 AND identity_id=$2 AND startkontext_am IS NOT NULL`,
+    [lauf_id, identity_id],
+  );
+  const regeln = r.rows[0]?.regeln;
+  return Array.isArray(regeln) ? regeln.filter((regel): regel is string => typeof regel === 'string') : [];
 }
 
 /** Bei der Anmeldung (neuer Lauf): offenen Startkontext GENAU EINMAL auf den Lauf buchen. Wirft nie. */

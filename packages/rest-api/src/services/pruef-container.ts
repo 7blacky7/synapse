@@ -348,7 +348,10 @@ export class PruefContainer {
   /** Wird nach jedem erfolgreichen Start mit den Werkzeugversionen aufgerufen. */
   onInfo?: (info: PruefContainerInfo) => void;
 
-  constructor(private readonly docker: Docker, readonly cfg: PruefContainerConfig, private readonly rustIsoliert = false) {}
+  constructor(
+    private readonly docker: Docker, readonly cfg: PruefContainerConfig,
+    private readonly rustIsoliert = false, private readonly rustCacheNurLesen = false,
+  ) {}
 
   /** Idle-Stop-Takt starten (als Worker 'pruefcontainer_idle_stop' pausier- und einzeln ausloesbar). */
   starteTakt(): void {
@@ -597,7 +600,7 @@ export class PruefContainer {
         ...CARGO_REGISTRY_ENV, ...(this.rustIsoliert ? ['PRUEF_RUST_ISOLIERT=1'] : [])],
       HostConfig: {
         NetworkMode: 'none',
-        Mounts: [CARGO_CACHE_VOLUME],
+        Mounts: [{ ...CARGO_CACHE_VOLUME, ReadOnly: this.rustCacheNurLesen }],
         ReadonlyRootfs: true,
         Tmpfs: { '/tmp': `size=${this.cfg.tmpfsMb}m,${this.rustIsoliert ? 'exec' : 'noexec'},nosuid,nodev,mode=1777` },
         // P16-T26: memMb 0 = keine Speichergrenze (Memory 0; MemorySwap 0 = nicht gesetzt). CPU, PIDs, Sicherheit bleiben.
@@ -910,19 +913,42 @@ export class PruefContainer {
     }
   }
 
-  private buildZ = { auftraege: 0, fehler: 0, letzte_ms: null as number | null, letzter_status: null as string | null, budget_neustarts: 0 };
+  private buildZ = { auftraege: 0, fehler: 0, letzte_ms: null as number | null, letzter_status: null as string | null, budget_neustarts: 0,
+    letzte_rust_sperren: [] as Array<Pick<BuildLaufErgebnis['projekte'][number], 'projekt' | 'sperre' | 'landlock_abi'>> };
 
   /**
    * P16-T16 E1: projektweite TS-Build-Pruefung im selben Container (pruefer_tsbuild.py). Kein Ergebnis-Cache hier
    * (der liegt in core). Wirft PruefContainerNichtVerfuegbar, wenn der Container nicht pruefen kann.
    */
   async pruefeBuild(auftrag: BuildAuftrag): Promise<BuildLaufErgebnis> {
-    if (auftrag.art === 'rustcheck' && auftrag.rust_pruefung_buildcode?.aktiv && !this.rustIsoliert) {
+    if (auftrag.art === 'rustcheck' && auftrag.rust_pruefung_buildcode?.aktiv && !this.rustIsoliert && !auftrag.rust_cache_vorbereiten) {
+      const start = Date.now();
+      const cacheNurLesen = auftrag.rust_buildcode_ohne_landlock?.aktiv === true;
+      let cacheVorbereitung: BuildLaufErgebnis | null = null;
+      if (cacheNurLesen && auftrag.rust_abhaengigkeitscache?.aktiv) {
+        cacheVorbereitung = await this.pruefeBuild({ ...auftrag, rust_cache_vorbereiten: true });
+        if (cacheVorbereitung.status !== 'fertig') return cacheVorbereitung;
+        if (cacheVorbereitung.projekte.some((p: BuildLaufErgebnis['projekte'][number]) => p.schritt !== 'cargo-cache')) {
+          throw new PruefContainerNichtVerfuegbar('Image unterstützt die isolierte Rust-Cache-Vorbereitung nicht.');
+        }
+      }
+      const restMs = auftrag.zeitlimit_ms - (Date.now() - start);
+      if (restMs < 1000) {
+        return { status: 'teilweise', projekte: [], diagnosen: [], dauer_ms: Date.now() - start,
+          hinweis: 'Zeitlimit nach Vorbereitung des Rust-Abhängigkeitscaches.' };
+      }
       const memMb = this.cfg.memMb || auftrag.heap_mb + 512;
       const name = this.cfg.name + '-rust-' + createHash('sha256').update(String(Date.now()) + String(Math.random())).digest('hex').slice(0, 12);
-      const isoliert = new PruefContainer(this.docker, { ...this.cfg, name, memMb, parallel: 1 }, true);
+      const isoliert = new PruefContainer(this.docker, { ...this.cfg, name, memMb, parallel: 1 }, true, cacheNurLesen);
       try {
-        return await isoliert.pruefeBuild(auftrag);
+        const ergebnis = await isoliert.pruefeBuild({ ...auftrag, zeitlimit_ms: restMs });
+        const cache = new Map(cacheVorbereitung?.projekte.map((p: BuildLaufErgebnis['projekte'][number]) => [p.projekt, p.abhaengigkeitscache] as const));
+        for (const p of ergebnis.projekte) {
+          const abruf = cache.get(p.projekt);
+          if (abruf && p.abhaengigkeitscache) p.abhaengigkeitscache = abruf;
+        }
+        this.buildZ.letzte_rust_sperren = ergebnis.projekte.map(({ projekt, sperre, landlock_abi }: BuildLaufErgebnis['projekte'][number]) => ({ projekt, sperre, landlock_abi }));
+        return { ...ergebnis, dauer_ms: Date.now() - start };
       } finally {
         await isoliert.stoppen('Rust-Prüfung abgeschlossen');
       }
@@ -935,7 +961,7 @@ export class PruefContainer {
       await this.bereitMachen();
       // Zeitlimit des Laufs plus Reserve fuer Dateien schreiben/aufraeumen; ohne timeoutInfo (kein Neustart-Zaehler).
       // P16-T16 E2: Go/Python ueber eigene Nachrichtenschluessel (pruefer_projekt.py); TypeScript unveraendert 'build'.
-      if (auftrag.art === 'rustcheck' && auftrag.rust_abhaengigkeitscache?.aktiv) {
+      if (auftrag.art === 'rustcheck' && auftrag.rust_abhaengigkeitscache?.aktiv && !this.rustCacheNurLesen) {
         this.cargoProxyStart ??= this.starteCargoProxy().finally(() => { this.cargoProxyStart = null; });
         await this.cargoProxyStart;
       }
@@ -944,6 +970,8 @@ export class PruefContainer {
         ? { [auftrag.art]: { dateien: auftrag.dateien, projekte: auftrag.projekte, zeitlimit_s, heap_mb: auftrag.heap_mb,
             ...(auftrag.rust_abhaengigkeitscache ? { rust_abhaengigkeitscache: auftrag.rust_abhaengigkeitscache } : {}),
             ...(auftrag.rust_pruefung_buildcode ? { rust_pruefung_buildcode: auftrag.rust_pruefung_buildcode } : {}),
+            ...(auftrag.rust_buildcode_ohne_landlock ? { rust_buildcode_ohne_landlock: auftrag.rust_buildcode_ohne_landlock } : {}),
+            ...(auftrag.rust_cache_vorbereiten ? { rust_cache_vorbereiten: true } : {}),
             ...(auftrag.python_version ? { python_version: auftrag.python_version } : {}) } }
         : { build: { dateien: auftrag.dateien, projekte: auftrag.projekte, zeitlimit_s, heap_mb: auftrag.heap_mb } };
       this.buildLaeuft = { art: auftrag.art ?? 'build', seit: new Date().toISOString(), dateien: auftrag.dateien.length, projekte: auftrag.projekte.length };
@@ -1092,25 +1120,16 @@ export async function registriereContainerSyntaxPruefer(opt: { docker?: Docker; 
   }
   const cfg = { ...pruefContainerConfigAusEnv(), ...opt.cfg };
   const docker = opt.docker ?? new Docker({ socketPath: cfg.socketPath });
+  anmeldeGrund = null;
   try {
     await docker.ping();
-  } catch (err) {
-    anmeldeGrund = `Docker nicht erreichbar: ${(err as Error).message}`;
-    console.error(`[pruefcontainer] Docker nicht erreichbar (${(err as Error).message}) - keine Container-Pruefer (${CONTAINER_SPRACHEN.map((s) => s.sprache).join(', ')})`);
-    registriereNurKnotenPruefer();
-    registriereNurKnotenTypPruefer();
-    return [];
-  }
-  try {
     await docker.getImage(cfg.image).inspect();
-  } catch {
-    anmeldeGrund = `Image ${cfg.image} fehlt`;
-    console.error(`[pruefcontainer] Image ${cfg.image} fehlt - keine Container-Pruefer. Bauen: docker build -t ${cfg.image} docker/synapse-pruefcontainer, danach API neu starten`);
-    registriereNurKnotenPruefer();
-    registriereNurKnotenTypPruefer();
-    return [];
+  } catch (err) {
+    // Ein beim API-Start fehlendes Image oder Docker ist kein dauerhafter Knoten-only-Modus.
+    // Der vorhandene Singleton versucht den Start bei einem späteren Auftrag erneut.
+    anmeldeGrund = (err as Error).message;
+    console.error(`[pruefcontainer] Beim API-Start noch nicht verfügbar: ${anmeldeGrund}`);
   }
-  anmeldeGrund = null;
   if (instanz) await instanz.beenden().catch(() => {});
   // Rest eines frueheren API-Prozesses (kein SIGTERM-Abbau): weg damit, sonst liefe er ohne Idle-Stop weiter.
   await docker.getContainer(cfg.name).remove({ force: true }).catch(() => {});
@@ -1145,7 +1164,7 @@ export async function registriereContainerSyntaxPruefer(opt: { docker?: Docker; 
   if (opt.takt !== false) pc.starteTakt();
   instanz = pc;
   // P16-T22: ausdrueckliches vorwaermen:true waermt auch die JVM; der Standardweg (API-Start) nur den Container.
-  if (opt.vorwaermen ?? process.env.PRUEFCONTAINER_VORWAERMEN !== '0') pc.vorwaermen(opt.vorwaermen === true ? true : undefined);
+  if (!anmeldeGrund && (opt.vorwaermen ?? process.env.PRUEFCONTAINER_VORWAERMEN !== '0')) pc.vorwaermen(opt.vorwaermen === true ? true : undefined);
   return CONTAINER_SPRACHEN.map((s) => s.sprache);
 }
 

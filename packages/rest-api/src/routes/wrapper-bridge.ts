@@ -276,7 +276,7 @@ export async function wrapperBridgeRoutes(fastify: FastifyInstance): Promise<voi
   }
   fastify.get(`${BASIS}/cache-waechter`,async(request,reply)=>{
     try {const {p}=await cacheWrapperKontext(request);return {success:true,...await cacheWaechterSchalter(p.project),runtime_synapse_mods:await leseRuntimeSynapseMods(p.project)};}
-    catch(e){return reply.code(e instanceof CacheWaechterFehler?403:500).send({success:false,error:{code:e instanceof CacheWaechterFehler?e.code:'cache_meldung_fehler'}});}
+    catch(e){return reply.code(e instanceof CacheWaechterFehler?409:500).send({success:false,error:{code:e instanceof CacheWaechterFehler?e.code:'cache_meldung_fehler'}});}
   });
   fastify.post<{Body:{lauf_id?:unknown;sitzung?:unknown;wrapper_pid?:unknown;messung?:unknown}}>(
     `${BASIS}/cache-waechter`,async(request,reply)=>{
@@ -297,7 +297,7 @@ export async function wrapperBridgeRoutes(fastify: FastifyInstance): Promise<voi
   // Der Pfad ist getrennt von POST .../kontingent (Sperrmeldung der Runtime-Ueberwachung). Die Runtime ist immer claude (aus der Bindung), nie aus dem Body.
   fastify.get(`${BASIS}/kontingent-messung`,async(request,reply)=>{
     try {const {p}=await cacheWrapperKontext(request);const s=await leseCliKontingentSchalter(p.project);return {success:true,aktiv:s.aktiv,quelle:s.quelle,runtime_synapse_mods:await leseRuntimeSynapseMods(p.project)};}
-    catch(e){return reply.code(e instanceof CacheWaechterFehler?403:500).send({success:false,error:{code:e instanceof CacheWaechterFehler?e.code:'kontingent_meldung_fehler'}});}
+    catch(e){return reply.code(e instanceof CacheWaechterFehler?409:500).send({success:false,error:{code:e instanceof CacheWaechterFehler?e.code:'kontingent_meldung_fehler'}});}
   });
   fastify.post<{Body:{lauf_id?:unknown;sitzung?:unknown;wrapper_pid?:unknown;messung?:unknown}}>(
     `${BASIS}/kontingent-messung`,async(request,reply)=>{

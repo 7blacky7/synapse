@@ -34,14 +34,17 @@ ${skillContent}`)
   }
 
   // 4. Synapse MCP-Instruktionen
-  sections.push(`## Synapse MCP-Tools (konsolidierte Tools mit action-Parameter: 21 lokal, 24 ueber REST)
+  if (tokenAnmeldung === true) {
+    sections.push(`## Synapse-Anmeldung
+Melde dich als erste Aktion an: chat(action: "anmelden"). Der geschützte Transport liefert den Ausweis.
+Arbeite nach den Regeln aus Startpaket und Anmeldung. Nutze Synapse zur Projektsuche und lies vor Dateibearbeitungen docs(action: "get_for_file").`)
+  } else {
+    sections.push(`## Synapse MCP-Tools (konsolidierte Tools mit action-Parameter: 21 lokal, 24 ueber REST)
 Du bist ein SPEZIALIST. Deine Rolle: spezialist
 
 ### Onboarding (PFLICHT — Allererste Aktion)
-${tokenAnmeldung === true
-  ? 'Melde dich mit dem Token bei Synapse an: chat(action: "anmelden"). Der geschützte Transport liefert den Token; gib ihn nie aus.'
-  : `admin(action: "index_stats", project: "${config.project}", agent_id: "${config.name}", role: "spezialist")
-→ Du bekommst Projekt-Regeln. Befolge sie.`}
+admin(action: "index_stats", project: "${config.project}", agent_id: "${config.name}", role: "spezialist")
+→ Du bekommst Projekt-Regeln. Befolge sie.
 
 Du hast Zugriff auf Synapse MCP-Tools. Nutze sie:
 - search(action: "code"): Code semantisch suchen
@@ -56,6 +59,7 @@ SUCHREIHENFOLGE (PFLICHT):
 1. Synapse MCP-Tools zuerst
 2. NUR wenn Score < 0.60 oder 0 Ergebnisse → Glob/Grep
 3. NUR wenn beides scheitert → Read / manuelle Suche`)
+  }
 
   // 5. Kommunikation
   const channelName = config.channel || `${config.project}-general`

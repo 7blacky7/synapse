@@ -345,10 +345,11 @@ async function spawneImContainerMit(e: ContainerSpawnEingabe, system: 'system' |
     const { runtimeDaemonAngemeldet } = await import('./hauptagent-lauf.js');
     if (!(await runtimeDaemonAngemeldet(runtime))) fehler('runtime_daemon_nicht_angemeldet', { runtime });
     const ident = akteur ? await identitaetFuer(project, name, model, akteur) : await vorhandeneIdentitaet(project, name);
+    const cliId = agy ? 'agy' : runtime;
     const job = await enqueueSpecialistJob({ project, action: 'spawn',
-      args: { ...args, identity_id: ident.identity_id, target_runtime: runtime, ...(erwarteteRuntime ? { startart: 'container_cli' } : {}), ...(agy ? {cli_id: 'agy'} : {}) } });
+      args: { ...args, identity_id: ident.identity_id, target_runtime: runtime, ...(erwarteteRuntime ? { startart: 'container_cli' } : {}), cli_id: cliId } });
     const r = await waitForSpecialistJob(job.id, CONTAINER_SPAWN_WARTE_MS);
-    const basis = { ort: 'container' as const, runtime, ...(agy ? {cli_id: 'agy', model} : {}), identity_id: ident.identity_id, identitaet_neu: ident.neu, job_id: job.id,
+    const basis = { ort: 'container' as const, runtime, cli_id: cliId, binary: cliId, model, identity_id: ident.identity_id, identitaet_neu: ident.neu, job_id: job.id,
       kontingent: { container_agenten_max: kontingent.container_agenten_max, belegt_vorher: belegt.length } };
     if (r.status === 'done') {
       const { werkzeugErgebnis } = await import('./hauptagent-lauf.js');

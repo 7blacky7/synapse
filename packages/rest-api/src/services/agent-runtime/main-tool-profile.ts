@@ -125,11 +125,13 @@ export const CLAUDE_PRE_TOOL_PFAD = '/api/claude/pre-tool-use';
 export const MCP_STREAMABLE_HTTP_PFADE = ['/', '/mcp'] as const;
 
 /** Nur feste Gründe und Fehlercodes, keine Header, Request-Bodies oder Query-Parameter. */
-export function loggeMcpHttpFehler(request: FastifyRequest, status: 400 | 401, grund: string, code: string | number): void {
+export function loggeMcpHttpFehler(request: FastifyRequest, status: 200 | 400 | 401, grund: string, code: string | number, rpcMethode?: unknown): void {
   if (env.SYNAPSE_MCP_HTTP_FEHLER_LOG === '0') return;
   const pfad = request.url.split('?')[0];
   if (!['/', '/mcp', '/mcp/messages', '/mcp/sse'].includes(pfad)) return;
-  request.log.warn({ statusCode:status, methode:request.method, pfad, grund, code }, 'MCP HTTP Anfrage abgelehnt');
+  const rpc_methode = rpcMethode === undefined ? undefined
+    : typeof rpcMethode === 'string' && /^[a-zA-Z/_]{1,60}$/.test(rpcMethode) ? rpcMethode : 'unzulaessig';
+  request.log.warn({ statusCode:status, methode:request.method, pfad, grund, code, rpc_methode }, 'MCP HTTP Anfrage abgelehnt');
 }
 
 function istMcpPostPfad(method: string, pathname: string): boolean {

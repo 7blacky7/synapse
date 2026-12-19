@@ -323,10 +323,8 @@ const projectTool: ConsolidatedTool = {
         }
 
         case 'detect_tech': {
-          const path = reqStr(args, 'path');
           const { detectProjectTechnologies } = await import('../index.js');
-          const result = await detectProjectTechnologies(path);
-          return result;
+          return detectProjectTechnologies(str(args, 'path'), str(args, 'project'));
         }
 
         case 'cleanup': {

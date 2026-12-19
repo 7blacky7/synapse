@@ -99,6 +99,7 @@ export const chatTool: ConsolidatedTool = {
           description: 'Empfaenger Agent-Name. Array erlaubt fuer: inbox_send (Multicast)',
         },
         agent_name: { type: 'string', description: 'Agent-Name (fuer inbox_check). NICHT agent_id verwenden — das ist eine andere Aktion-Param.' },
+        inbox_veraltet: { type: 'boolean', description: 'Bei inbox_check ältere Nachrichten nach einem Neustart lesend abrufen. message_id ist die exklusive obere ID für die nächste Seite.' },
       },
       required: ['action'],
     },
@@ -245,7 +246,8 @@ export const chatTool: ConsolidatedTool = {
         // ===== inbox_check =====
         case 'inbox_check': {
           const checkAgentName = reqStr(args, 'agent_name');
-          const result = await checkInboxTool(checkAgentName, reqStr(args, 'project'));
+          const result = await checkInboxTool(checkAgentName, reqStr(args, 'project'), args.inbox_veraltet === true,
+            typeof args.limit === 'number' ? args.limit : undefined, typeof args.message_id === 'number' ? args.message_id : undefined);
           return {
             success: true,
             action: 'inbox_check',

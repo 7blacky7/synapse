@@ -90,7 +90,7 @@ import {
   beginneSitzung,
   upsertWrapperStatus,
   setzeHeartbeatBeimSpawn,
-  removeWrapperStatus,
+  markiereWrapperPurge,
   postToInbox,
   // P9-T27 Nachbesserung (291473c2 Nr. 1): nur Daten des geprueften Projekts
   entferneAgentAusProjektChannels,
@@ -691,8 +691,21 @@ export async function daemonJobsRoutes(fastify: FastifyInstance, optionen: Daemo
     }
     if (aktion === 'modelle') return { success: true, aktion, modelle: await listModels() };
     const project = aktion === 'wrapper_status' ? body.zeile?.project : body.project;
+    const istStart = aktion === 'agent_start';
+    if (istStart) reply.header('Cache-Control', 'no-store');
+    const auftragId = body.auftrag_id;
+    const sauber = (wert: unknown): string | null => typeof wert === 'string'
+      ? wert.slice(0, 100).replace(/[^a-zA-Z0-9._-]/g, '_') : null;
+    const startAblehnung = (status: 200 | 400 | 403 | 409, error: string, grund = error, extra = {}) => {
+      if (!istStart) return reply.code(status).send({ success: false, error, ...extra });
+      const job = typeof auftragId === 'string' && /^[a-f0-9]{8}(?:-|$)/i.test(auftragId) ? auftragId.slice(0, 8) : null;
+      request.log.warn({ job, project: sauber(project), host: sauber(d.host), grund }, 'Daemon-Agentenstart abgelehnt');
+      return reply.code(status).send(status === 200
+        ? { success: true, aktion, freigegeben: false, grund, ...extra }
+        : { success: false, error, freigegeben: false, grund, ...extra });
+    };
     if (typeof project !== 'string' || leseProjektListe(project).length !== 1) {
-      return reply.code(400).send({ success: false, error: 'project_fehlt' });
+      return startAblehnung(400, 'project_fehlt');
     }
     // P22-T5: Container-Daemon: jedes bestehende aktive Projekt ohne Eintrag je Projekt (projekteDerRuntime), PC: projekteDesHosts.
     const projektDesDaemons = async (): Promise<boolean> => d.runtime
@@ -704,10 +717,8 @@ export async function daemonJobsRoutes(fastify: FastifyInstance, optionen: Daemo
       return { success: true, aktion, pfad: await lokalerProjektpfadFuerHost(project, d.host) };
     }
     const agent = aktion === 'wrapper_status' ? body.zeile?.agentName : aktion === 'inbox_post' ? body.to : body.agent;
-    if (!istAgentName(agent)) return reply.code(400).send({ success: false, error: 'agent_ungueltig' });
-    const pcStart = aktion === 'agent_start' && !d.runtime;
-    if (aktion === 'agent_start') reply.header('Cache-Control', 'no-store');
-    const auftragId = body.auftrag_id;
+    if (!istAgentName(agent)) return startAblehnung(400, 'agent_ungueltig');
+    const pcStart = istStart && !d.runtime;
     const desktopJob = pcStart && d.accountId && d.tokenHash && body.identity_id && typeof auftragId === 'string'
       && new RegExp(cliUuidSchema.pattern,'i').test(auftragId)
       ? (await getPool().query<{ cli: string; ohne_projekt: boolean }>(
@@ -721,23 +732,23 @@ export async function daemonJobsRoutes(fastify: FastifyInstance, optionen: Daemo
               OR (j.desktop_konto_id IS NULL AND j.args->>'desktop_ohne_projekt' IS DISTINCT FROM 'true'))
             AND i.project=j.project AND i.account_id=$5 AND i.status='aktiv' AND i.agent_id=$8`,
         [auftragId,project,body.identity_id,d.daemonId,d.accountId,d.tokenHash,d.host,agent])).rows[0] : undefined;
-    if (desktopJob?.cli === 'gemini') return reply.code(409).send({ success:false, error:'desktop_cli_entfernt' });
+    if (desktopJob?.cli === 'gemini') return startAblehnung(409, 'desktop_cli_entfernt');
     if (!desktopJob?.ohne_projekt && !(await projektDesDaemons())) {
       if (pcStart && (body.auftrag_id !== undefined || body.identity_id !== undefined)) {
-        return reply.code(403).send({ success: false, error: 'daemon_identity_auftrag_falsch' });
+        return startAblehnung(403, 'daemon_identity_auftrag_falsch', 'projekt_nicht_auf_host');
       }
-      return reply.code(409).send({ success: false, error: 'projekt_nicht_auf_diesem_host' });
+      return startAblehnung(409, 'projekt_nicht_auf_diesem_host', 'projekt_nicht_auf_host');
     }
     const bezug = await leseAgentBezugModus();
     return mitAgentAufrufKontext({ principal:null, bezug }, async () => {
     let ziel: AgentZiel = { art: 'legacy', project, agent_id: agent };
     let actor: AgentZiel | null = null;
     if (body.identity_id !== undefined) {
-      if (bezug.modus === 'alt') return reply.code(409).send({ success: false, error: 'daemon_identity_im_altmodus' });
+      if (bezug.modus === 'alt') return startAblehnung(409, 'daemon_identity_im_altmodus');
       try { ziel = await loeseAgentZiel(project, { identity_id: body.identity_id, agent_id: agent }); }
-      catch { return reply.code(403).send({ success: false, error: 'daemon_identity_ziel_ungueltig' }); }
+      catch { return startAblehnung(403, 'daemon_identity_ziel_ungueltig', 'identitaet_nicht_gebunden'); }
       // Nur der ausführende Daemon eines laufenden ID-Auftrags darf dessen Zustand ändern.
-      if (!body.auftrag_id) return reply.code(403).send({ success: false, error: 'daemon_identity_auftrag_fehlt' });
+      if (!body.auftrag_id) return startAblehnung(403, 'daemon_identity_auftrag_fehlt', 'identitaet_nicht_gebunden');
       const bindung = await getPool().query(
         "SELECT j.actor_identity_id,i.agent_id AS actor_name FROM specialist_jobs j LEFT JOIN agent_identitaeten i ON i.id=j.actor_identity_id AND i.project=j.project WHERE j.id=$1 AND j.project=$2 AND j.target_identity_id=$3 AND j.claimed_by=$4 AND j.status='running' AND (j.desktop_konto_id IS NULL OR (j.desktop_konto_id=$5 AND j.desktop_claim_token=$6))",
         [body.auftrag_id, project, body.identity_id, d.daemonId, d.accountId ?? null, d.tokenHash ?? null]);
@@ -749,7 +760,7 @@ export async function daemonJobsRoutes(fastify: FastifyInstance, optionen: Daemo
           [body.auftrag_id, body.identity_id, project]);
         if (ra.rows.length) bindung.rows.push({ actor_identity_id: null, actor_name: null });
       }
-      if (!bindung.rows.length) return reply.code(403).send({ success: false, error: 'daemon_identity_auftrag_falsch' });
+      if (!bindung.rows.length) return startAblehnung(403, 'daemon_identity_auftrag_falsch', 'identitaet_nicht_gebunden');
       const a = bindung.rows[0];
       if (a.actor_identity_id && a.actor_name) actor = { art:'identity',project,agent_id:a.actor_name,identity_id:a.actor_identity_id };
     }
@@ -760,8 +771,8 @@ export async function daemonJobsRoutes(fastify: FastifyInstance, optionen: Daemo
         const kern = await leseAusweisKern(project);
         const schalter = { freigegeben: await ausweisTokenAktiv(project), quelle: kern.quelle, bis: null as string | null, letzter_fehler: kern.letzter_fehler };
         if (!schalter.freigegeben) {
-          if (desktopJob) return reply.code(409).send({ success:false, error:'desktop_start_ausweisfreigabe_fehlt', schalter });
-          return { success:true, aktion, freigegeben:false, schalter };
+          if (desktopJob) return startAblehnung(409, 'desktop_start_ausweisfreigabe_fehlt', 'desktop_start_ausweisfreigabe_fehlt', { schalter });
+          return startAblehnung(200, 'ausweisfreigabe_fehlt', 'ausweisfreigabe_fehlt', { schalter });
         }
         try {
           if (bezug.modus !== 'alt' && ziel.art === 'legacy') return { success: true, aktion, freigegeben: true, legacy_start: true, schalter };
@@ -770,13 +781,13 @@ export async function daemonJobsRoutes(fastify: FastifyInstance, optionen: Daemo
             [project, agent, ziel.art === 'identity' ? ziel.identity_id : null]);
           const i = r.rows[0];
           if (!i) {
-            if (desktopJob) return reply.code(403).send({ success:false, error:'daemon_identity_ziel_ungueltig' });
+            if (desktopJob) return startAblehnung(403, 'daemon_identity_ziel_ungueltig', 'identitaet_nicht_gebunden');
             return { success:true, aktion, freigegeben:true, legacy_start:true, schalter };
           }
-          if (i.status !== 'aktiv') return reply.code(403).send({ success: false, error: 'identitaet_nicht_aktiv' });
+          if (i.status !== 'aktiv') return startAblehnung(403, 'identitaet_nicht_aktiv');
           // W12 (P22-T24, V2): bestehende Identitaet -> deren Ausweis, keine Start-Rotation; ohne gueltigen neu mit Erstnutzungsfrist.
           const ausweis = await W12_DIENSTE.ausweis.ausweisFuerStart(project, i.id, { art: 'daemon' });
-          if (desktopJob && !ausweis.token) return reply.code(409).send({ success:false, error:'desktop_start_ausweis_fehlt' });
+          if (desktopJob && !ausweis.token) return startAblehnung(409, 'desktop_start_ausweis_fehlt');
           // Klartext nur in dieser TLS-/LAN-Antwort an den geprüften Daemon,
           // nie im Queue-Job, Completion, Wrapperstatus oder Projektordner.
           const { leseRuntimeToolAusgabe, toolAusgabeUmgebung, leseRuntimeSynapseMods, runtimeModsUmgebung, cacheWaechterSchalter } = await import('@synapse/core');
@@ -796,8 +807,8 @@ export async function daemonJobsRoutes(fastify: FastifyInstance, optionen: Daemo
             ...(desktopMcp ? { desktop_mcp_bearer:desktopMcp.token } : {}),
             ...(bezug.modus !== 'alt' ? { identity_id: i.id, agent_bezug_modus: bezug.modus } : {}) };
         } catch (err) {
-          return reply.code(409).send({ success: false,
-            error: err instanceof AgentIdentitaetFehler || err instanceof ProfilVerwaltungFehler ? err.code : 'agent_start_fehlgeschlagen' });
+          const code = err instanceof AgentIdentitaetFehler || err instanceof ProfilVerwaltungFehler ? err.code : 'agent_start_fehlgeschlagen';
+          return startAblehnung(409, code, /^[a-z_]{1,80}$/.test(code) ? code : 'agent_start_fehlgeschlagen');
         }
       }
       case 'hauptagent_mcp': {
@@ -877,8 +888,12 @@ export async function daemonJobsRoutes(fastify: FastifyInstance, optionen: Daemo
         if (ziel.art === 'identity') { await beendeIdentitaetsSitzung(project,ziel.identity_id); return { success: true, aktion }; }
         return { success: true, aktion, anzahl: await meldeAgentImProjektAb(agent, project) };
       case 'wrapper_status_entfernen':
-        await removeWrapperStatus(ziel, project);
-        return { success: true, aktion };
+        try {
+          return { success: true, aktion, schritt: await markiereWrapperPurge(ziel, project) };
+        } catch (error) {
+          if (!(error instanceof Error) || error.message !== 'purge_wrapper_noch_aktiv') throw error;
+          return reply.code(409).send({ success: false, error: 'purge_wrapper_noch_aktiv' });
+        }
       case 'inbox_entfernen': {
         if (ziel.art === 'identity') {
           const r = await getPool().query('DELETE FROM specialist_inbox WHERE project=$1 AND to_identity_id=$2',[project,ziel.identity_id]);

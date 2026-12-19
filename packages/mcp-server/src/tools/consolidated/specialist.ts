@@ -24,7 +24,7 @@ import {
 } from '../index.js';
 import { getWrapperStatus, listWrapperStatus, EFFORT_STUFEN, selbstAuskunft, waehleSpezialisten, kennzeichnung, ausblendHinweis, beschrifteZeile, veraltetSchwelleMs } from '@synapse/core';
 import type { WrapperStatusRow } from '@synapse/core';
-import { findeWrapperStatusPerName, leseRuntimeUebersicht, DESKTOP_DEBUG_PROPERTIES, RUNTIME_TOOL_AKTIONEN, RUNTIME_TOOL_PROPERTIES } from '@synapse/core';
+import { findeWrapperStatusPerName, leseRuntimeUebersicht, leseInboxRueckstaende, inboxEmpfaengerSchluessel, DESKTOP_DEBUG_PROPERTIES, RUNTIME_TOOL_AKTIONEN, RUNTIME_TOOL_PROPERTIES } from '@synapse/core';
 
 export const specialistTool: ConsolidatedTool = {
   definition: {
@@ -280,15 +280,18 @@ export const specialistTool: ConsolidatedTool = {
       case 'status': {
         const project = str(args, 'project');
         const projectPath = str(args, 'project_path');
+        const alle = args.alle === true || args.alle === 'true';
         const names = strArray(args, 'name');
         const name = names && names.length === 1 ? names[0] : str(args, 'name');
         const THREE_MIN_MS = 3 * 60 * 1000;
 
         // Helper: PG-Row → Specialist-Record (Response-Struktur unveraendert)
-        const pgRowToSpec = (row: WrapperStatusRow): Record<string, unknown> => ({
+        const pgRowToSpec = (row: WrapperStatusRow, inbox: Awaited<ReturnType<typeof leseInboxRueckstaende>>): Record<string, unknown> => ({
+          inbox: inbox.get(inboxEmpfaengerSchluessel(row)),
           name: row.agentName,
           model: row.model ?? '',
           status: row.status,
+          ...(row.status === 'entfernt' ? { entfernt_am: row.beendetErkanntAm?.toISOString(), ausloeser: row.beendetUrsache } : {}),
           pid: row.innerPid ?? 0,
           wrapperPid: row.wrapperPid ?? 0,
           socket: row.socketPath ?? '',
@@ -311,14 +314,17 @@ export const specialistTool: ConsolidatedTool = {
         // Array-Support: Mehrere Spezialisten-Status in einem Call
         if (names && names.length > 1) {
           if (project) {
-            const settled = await Promise.allSettled(names.map(n => getWrapperStatus(n, project)));
+            const settled = await Promise.allSettled(names.map(async n => (await getWrapperStatus(n, project, alle))
+              ?? (await findeWrapperStatusPerName(n, project, alle))?.row));
+            const inbox = await leseInboxRueckstaende(settled.flatMap(r => r.status === 'fulfilled' && r.value ? [r.value] : []));
             const results: Array<Record<string, unknown>> = [];
             const errors: string[] = [];
             for (let i = 0; i < settled.length; i++) {
               const r = settled[i];
               if (r.status === 'fulfilled' && r.value) {
-                const connected = Date.now() - r.value.lastActivity.getTime() < THREE_MIN_MS;
-                results.push({ success: true, specialist: pgRowToSpec(r.value), connected });
+                const verbunden = r.value.status === 'running' || r.value.status === 'idle';
+                const connected = verbunden && Date.now() - r.value.lastActivity.getTime() < THREE_MIN_MS;
+                results.push({ success: true, specialist: pgRowToSpec(r.value, inbox), connected });
               } else if (r.status === 'fulfilled') {
                 results.push({ success: false, message: `Spezialist "${names[i]}" nicht gefunden.` });
               } else {
@@ -343,24 +349,24 @@ export const specialistTool: ConsolidatedTool = {
         if (project) {
           if (name) {
             // Einzelner Spezialist aus PG
-            const row = await getWrapperStatus(name, project).catch(() => null);
+            const row = await getWrapperStatus(name, project, alle).catch(() => null);
             if (row) {
               const connected = Date.now() - row.lastActivity.getTime() < THREE_MIN_MS
-                && row.status !== 'crashed' && row.status !== 'stopped';
+                && (row.status === 'running' || row.status === 'idle');
               return {
                 success: true,
-                specialist: pgRowToSpec(row),
+                specialist: pgRowToSpec(row, await leseInboxRueckstaende([row])),
                 connected,
                 wrapperStatus: { via: 'pg', lastActivity: row.lastActivity.toISOString() },
                 skill: '(Skill-Daten nur via project_path verfuegbar)',
               };
             }
             // P22-T116 (Schalter runtime_agenten_uebersicht): Identitaets-Agenten per Name finden (z. B. vom Main gestartete Koordinatoren).
-            const perName = await findeWrapperStatusPerName(name, project);
+            const perName = await findeWrapperStatusPerName(name, project, alle);
             if (perName) {
               const r2 = perName.row;
-              const connected = Date.now() - r2.lastActivity.getTime() < THREE_MIN_MS && r2.status !== 'crashed' && r2.status !== 'stopped';
-              return { success: true, specialist: { ...pgRowToSpec(r2), identity_id: r2.identityId ?? null }, connected,
+              const connected = Date.now() - r2.lastActivity.getTime() < THREE_MIN_MS && (r2.status === 'running' || r2.status === 'idle');
+              return { success: true, specialist: { ...pgRowToSpec(r2, await leseInboxRueckstaende([r2])), identity_id: r2.identityId ?? null }, connected,
                 wrapperStatus: { via: 'pg_identitaet', lastActivity: r2.lastActivity.toISOString() }, debug: perName.debug };
             }
             // PG leer → Fallback auf specialistStatusTool
@@ -369,11 +375,12 @@ export const specialistTool: ConsolidatedTool = {
           }
 
           // Alle Spezialisten des Projekts aus PG
-          const rows = await listWrapperStatus(project).catch(() => [] as WrapperStatusRow[]);
+          const rows = await listWrapperStatus(project, alle).catch(() => [] as WrapperStatusRow[]);
           if (rows.length > 0) {
-            const auswahl = waehleSpezialisten(rows, { alle: args.alle === true || args.alle === 'true' });
+            const auswahl = waehleSpezialisten(rows, { alle });
             const specialists: Record<string, unknown> = {};
-            for (const z of auswahl.sichtbar) specialists[z.row.agentName] = pgRowToSpec(z.row);
+            const inbox = await leseInboxRueckstaende(auswahl.sichtbar.map(z => z.row));
+            for (const z of auswahl.sichtbar) specialists[z.row.agentName] = pgRowToSpec(z.row, inbox);
             return {
               success: true,
               specialists,

@@ -11,6 +11,7 @@
  * unveraendert (kontextprofil-admin.ts).
  */
 import { getPool } from '../db/client.js';
+import { context7ProjektStand, setzeContext7Einstellungen } from './context7-automatik.js';
 import { NETZWERK_ADMIN_PARAMETER, fuehreNetzwerkAdminAus } from './agentennetzwerk.js';
 import {REVERSE_ADMIN_ACTIONS,REVERSE_ADMIN_PARAMETER,fuehreReverseAdminAus} from './reverse-einstellungen.js';
 import {ARTEFAKT_ADMIN_PARAMETER,fuehreArtefaktAdminAus} from './artefakt-dateien-admin.js';
@@ -137,6 +138,7 @@ export const W1B_ADMIN_PARAMETER: Record<string, Record<string, unknown>> = {
   ziel_ebene: { type: 'string', enum: ['identitaet', 'agent', 'typ'], description: 'profil_schalter_setzen/status, shell_ausgabe_einstellungen, runtime_ueberwachung, ausweis_fristen je Agent: identitaet (ziel_identity_id) | agent (ziel = agent_id oder Muster luna-*, ohne Kennung) | typ (typ_id); modus entfernen = erben' },
   befehlsmuster: { type: ['array', 'null'], items: { type: 'string' }, description: 'profil_schalter_setzen shell_build_sperre je Identität: einschließlich * als Platzhalter; null stellt die Standardliste wieder her' },
   freigabe_bis: { type: ['string', 'null'], description: 'profil_schalter_setzen shell_build_sperre je Identität: zeitlich begrenzte Testfreigabe bis ISO-Zeit mit Zeitzone; null hebt die Ausnahme auf' },
+  context7_werte: { type: 'object', additionalProperties: { type: ['integer', 'null'] }, description: 'profil_schalter_setzen, context7_manifest_sync: globale Werte intervall_min, max_je_lauf, pause_ms, check_tage, fehler_pause_h, tokens. null setzt den Wert zurück.' },
   ...NETZWERK_ADMIN_PARAMETER,
   ...API_VERLAUF_NACHZUG_ADMIN_PARAMETER,
   ...BLENDER_DIENST_ADMIN_PARAMETER,
@@ -451,12 +453,27 @@ async function ausfuehren(action: Exclude<W1bAdminAction, AusweisAktion>, projec
       const sicht = await zielSicht(project, a);
       return { project, schalter: await Promise.all([...PROFIL_PRODUKT_FUNKTIONEN, ...ALT_AUSWEIS_FUNKTIONEN].map(f => leseUiProduktSchalter(f, project, sicht.ziel))),
         ausweis_kern: await leseAusweisKern(project), ...sicht.antwort,
+        ...(s(a, 'profil_funktion') === 'context7_manifest_sync' ? { context7: await context7ProjektStand(project) } : {}),
         // P22-T311 (fuer die Web-UI-Historie): Katalog freigegeben/Standard aktive Projekte und die letzten Aenderungen projekt+global.
         schalter_katalog: schalterKatalog(), schalter_verlauf: await leseSchalterVerlauf(project, 50) };
     }
     case 'profil_schalter_setzen': {
       // P22-T287: Ebene je Agent (Rechte wie Profilverwaltung, Schalter schalter_identitaet, Audit in setzeZielSchalter).
       const zielEbene = s(a, 'ziel_ebene');
+      if (a.context7_werte !== undefined) {
+        if (akteurRoh.art !== 'user') throw new ProfilVerwaltungFehler('recht_fehlt');
+        if (s(a, 'profil_funktion') !== 'context7_manifest_sync' || zielEbene !== undefined
+            || s(a, 'ebene') !== 'global' || a.aktiv !== undefined || !s(a, 'grund')) {
+          throw new ProfilVerwaltungFehler('context7_globale_einstellungen_ungueltig');
+        }
+        try {
+          await setzeContext7Einstellungen(pflicht(o(a, 'context7_werte'), 'context7_werte_ungueltig'));
+        } catch (err) {
+          if (err instanceof Error && /^context7_einstellung_/.test(err.message)) throw new ProfilVerwaltungFehler(err.message);
+          throw err;
+        }
+        return { project, context7: await context7ProjektStand(project) };
+      }
       if (zielEbene !== undefined) return zielSetzenAntwort(project, a, akteurRoh);
       const ebene = (s(a, 'ebene') ?? 'projekt') as 'global' | 'projekt';
       const funktion = pflicht(s(a, 'profil_funktion'), 'profil_funktion_fehlt') as ProfilProduktFunktion | 'alle';

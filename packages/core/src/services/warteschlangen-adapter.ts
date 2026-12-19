@@ -337,6 +337,12 @@ const HB_PROJEKT = (spalte: string): string =>
   `EXISTS (SELECT 1 FROM daemon_heartbeats h WHERE h.project = ${spalte} AND h.last_seen > now() - interval '60 seconds')`;
 const HB_HOST = (spalte: string): string =>
   `EXISTS (SELECT 1 FROM daemon_heartbeats h WHERE (${spalte} IS NULL OR h.hostname = ${spalte}) AND h.last_seen > now() - interval '60 seconds')`;
+const INBOX_WRAPPER_BEREIT = `(CASE WHEN t.to_identity_id IS NULL THEN EXISTS (
+  SELECT 1 FROM wrapper_status w WHERE w.agent_name=t.to_agent AND w.project=t.project AND w.status IN ('running','idle')
+) ELSE EXISTS (
+  SELECT 1 FROM agent_identitaet_wrapper_status w WHERE w.identity_id=t.to_identity_id AND w.status IN ('running','idle')
+) END)`;
+
 const ID_PROJEKT = `(SELECT i.project FROM agent_identitaeten i WHERE i.id = t.identity_id)`;
 
 /** Statusmapping je Tabelle (verbindlich, Review 3345014e T5 a; Belege im Inventar 675edb08). */
@@ -416,10 +422,10 @@ export const STAU_KOHORTEN: readonly KohortenDef[] = [
     betriebsart: 'periodisch',
   },
   {
-    name: 'specialist_inbox', beschreibung: 'Spezialisten-Inbox (unverarbeitet, Empfaenger mit Wrapper)', tabelle: 'specialist_inbox', idSpalte: 'id', idTyp: 'int',
+    name: 'specialist_inbox', beschreibung: 'Spezialisten-Inbox (unverarbeitet, ohne eigenen Claim-Zustand)', tabelle: 'specialist_inbox', idSpalte: 'id', idTyp: 'int',
     projektSql: 't.project', statusSql: "CASE WHEN t.processed IS TRUE THEN 'erledigt' ELSE 'offen' END", offen: 't.processed IS NOT TRUE',
-    faellig: "t.processed IS NOT TRUE AND EXISTS (SELECT 1 FROM wrapper_status w WHERE w.agent_name = t.to_agent AND w.status NOT IN ('stopped','gestoppt','exited','beendet','dead','offline'))",
-    zurueck: "t.processed IS NOT TRUE AND NOT EXISTS (SELECT 1 FROM wrapper_status w WHERE w.agent_name = t.to_agent AND w.status NOT IN ('stopped','gestoppt','exited','beendet','dead','offline'))",
+    faellig: `t.processed IS NOT TRUE AND ${INBOX_WRAPPER_BEREIT}`,
+    zurueck: `t.processed IS NOT TRUE AND NOT ${INBOX_WRAPPER_BEREIT}`,
     wartAb: 't.created_at', ordnung: 't.id', erfolg: 't.processed IS TRUE', betriebsart: 'ereignisgetrieben',
   },
   {

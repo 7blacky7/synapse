@@ -314,7 +314,13 @@ const KATALOG_STUFE = /^[a-z]{2,16}$/;
 
 /** P22-T65: laeuft dieser Eintrag ueber die Codex-Runtime (codex exec)? */
 export function istCodexEintrag(entry: ModelEntry | null): boolean {
-  return !!entry && entry.runtimePath === '@synapse/agents/codex-runtime';
+  return !!entry && (entry.provider === 'openai' || entry.runtimePath === '@synapse/agents/codex-runtime');
+}
+
+/** Modellfehler aus fehlerhaften CLI-Ergebnissen, ohne Antworttexte als Fehler zu deuten. */
+export function cliMeldetUnbekanntesModell(fehler: unknown): boolean {
+  return typeof fehler === 'string' &&
+    /\b(?:unrecognized_model|model_not_found|unknown_model|invalid_model)\b|\b(?:unknown|unrecognized|unsupported) model\b|\bmodel\b[^\n]{0,180}\b(?:does not exist|not found|not supported)\b/i.test(fehler);
 }
 
 /**

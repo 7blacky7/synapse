@@ -27,6 +27,8 @@
  * Beides ist hier behoben: eine Quelle, und die Erkennung ist tolerant.
  */
 
+import { createHash } from 'node:crypto';
+
 /** Rollen, fuer die Regeln reserviert werden koennen. */
 export type AgentRolle = 'koordinator' | 'spezialist' | 'subagent' | 'channelverwalter';
 
@@ -383,9 +385,40 @@ function kuerzeRegel(content: string): string {
  * Der Hinweis, wie ein Agent an den Volltext einer gekuerzten Regel kommt.
  * Ohne diesen Satz ist die Kuerzung eine Unterschlagung.
  */
-export function baueRegelAbrufHinweis(project: string, gekuerzt: number): string | undefined {
+export function regelFingerabdruck(name: string, content: string): string {
+  return createHash('sha256').update(JSON.stringify([name, content])).digest('hex');
+}
+
+/** Kürzt ausschließlich Regeln, deren exakter Text für diesen Lauf im Startpaket belegt ist. */
+export function kuerzeRegelnAusStartpaket(
+  onboarding: Record<string, unknown>, project: string, belegt: readonly string[], quelle: string,
+): Record<string, unknown> {
+  const bekannt = new Set(belegt);
+  const gekuerzt = new Set<string>();
+  const kuerze = (regeln: unknown[]): unknown[] => regeln.map((regel) => {
+    if (typeof regel !== 'object' || regel === null || !('name' in regel) || !('content' in regel)
+        || typeof regel.name !== 'string' || typeof regel.content !== 'string'
+        || !bekannt.has(regelFingerabdruck(regel.name, regel.content))) return regel;
+    gekuerzt.add(regel.name);
+    return { name: regel.name };
+  });
+  const result = { ...onboarding };
+  if (Array.isArray(result.rules)) result.rules = kuerze(result.rules);
+  const koordinator = result.regeln;
+  if (koordinator && typeof koordinator === 'object' && 'voll' in koordinator && Array.isArray(koordinator.voll)) {
+    result.regeln = { ...koordinator, voll: kuerze(koordinator.voll) };
+  }
+  return {
+    ...result,
+    regeln_im_startpaket: gekuerzt.size,
+    regeln_kompakt_quelle: quelle,
+    ...(gekuerzt.size ? { volltext_hinweis: baueRegelAbrufHinweis(project, gekuerzt.size, true) } : {}),
+  };
+}
+
+export function baueRegelAbrufHinweis(project: string, gekuerzt: number, imStartpaket = false): string | undefined {
   if (gekuerzt <= 0) return undefined;
   return `${gekuerzt} Regel(n) sind gekuerzt. Volltext einzeln abrufen mit `
     + `memory(action:"read", project:"${project}", name:"<regel-name>"). `
-    + `Regeln mit dem Tag "pflicht" stehen vollstaendig oben.`;
+    + (imStartpaket ? 'Die bereits mitgelieferten Volltexte stehen im Startpaket.' : 'Regeln mit dem Tag "pflicht" stehen vollstaendig oben.');
 }
