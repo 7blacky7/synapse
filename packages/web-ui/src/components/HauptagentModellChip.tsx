@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { apiFetch } from '../api/auth';
-import { laufstartMitBestaetigung } from '../api/laufstart';
+import { laufstartMitBestaetigung, wechsleHauptagentCli } from '../api/laufstart';
 import { getMainAgentModelle, wechsleAgentModellUi, type MainAgentModelle, type MainAgentModellRuntime } from '../api/agent-runtime';
 import { useCliModelle } from './CliModellAuswahl';
 import { useLaufHerkunft } from './LaufHerkunftMarke';
@@ -239,7 +239,7 @@ export function HauptagentModellChip({ kompakt = true, status: anzeige, identity
       // Endpunkt beendet sie (api_lauf_beenden), erst nachdem Rezept, Schalter und Modell serverseitig geprueft sind.
       const apiBeenden = !!(apiAktuell || wahlFehler);
       if (istMain) {
-        if (!await laufstartMitBestaetigung('/api/main-agent/wechsel', { startart:'container_cli', runtime, modell, effort, api_beenden:apiBeenden })) return;
+        await wechsleHauptagentCli({ runtime, modell, effort, api_beenden: apiBeenden }, AUTO_GRUND);
       } else {
         // P22-T326 F4: externer Lauf -> Rueckfrage, danach mit uebernahme_bestaetigt; fachlicher Fehler (auch Rueckfall) als Meldung.
         let r = await wechsleAgentModellUi(identityId, runtime as 'claude' | 'codex' | 'agy', modell, AUTO_GRUND, false, apiBeenden);

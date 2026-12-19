@@ -4,12 +4,12 @@ import { apiFetch } from '../api/auth';
 /**
  * P22-T109: Regler fuer das Container-Kontingent je Projekt (container_agenten_max 0..100).
  * Echt angeschlossen: GET/PUT /api/projects/:project/agent-profile/container-kontingent (derselbe Core-Dispatcher wie
- * admin container_kontingent). Setzen: User; Koordinator/Main nur mit Produkt-Schalter kontingent_delegiert und User-Auftrag.
+ * admin container_kontingent). Die Web-UI speichert als interaktive User-Sitzung.
  */
-interface Kontingent { container_agenten_max: number; quelle: 'standard' | 'gesetzt'; gesetzt_von: string | null; gesetzt_am: string | null; grund: string | null }
+interface Kontingent { container_agenten_max: number; unbegrenzt?: boolean }
 interface Stand {
   schalter: { aktiv: boolean; quelle: string };
-  kontingent_delegiert?: { aktiv: boolean; quelle: string; wer_setzt: string };
+  darf_setzen?: boolean;
   kontingent: Kontingent;
   belegt: number;
   runtime_daemon: { claude: boolean; codex: boolean };
@@ -18,7 +18,9 @@ interface Stand {
 function fehlerText(daten: unknown, status: number): string {
   const e = (daten as { error?: { code?: string } | string } | null)?.error;
   const code = typeof e === 'string' ? e : e?.code;
-  return (code ?? 'fehler') + ' (HTTP ' + status + ')';
+  if (status === 401) return 'Bitte erneut anmelden, um das Kontingent zu bearbeiten.';
+  if (status === 403 || code === 'recht_fehlt' || code === 'nur_user') return 'Nur der angemeldete User darf das Projektkontingent speichern.';
+  return (code ?? 'Anfrage fehlgeschlagen') + ' (HTTP ' + status + ')';
 }
 
 export function ContainerKontingentPanel({ project }: { project: string }) {
@@ -29,8 +31,7 @@ export function ContainerKontingentPanel({ project }: { project: string }) {
 function ContainerKontingentProjekt({ project }: { project: string }) {
   const basis = '/api/projects/' + encodeURIComponent(project) + '/agent-profile/container-kontingent';
   const [stand, setStand] = useState<Stand | null>(null);
-  const [wert, setWert] = useState<number | null>(null);
-  const [grund, setGrund] = useState('');
+  const [entwurf, setEntwurf] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
@@ -43,14 +44,13 @@ function ContainerKontingentProjekt({ project }: { project: string }) {
     const id = ++anfrage.current;
     const gueltig = () => aktiv.current && anfrage.current === id;
     setLaedt(true);
-    setStand(null);
-    setWert(null);
     setError('');
+    setNotice('');
     try {
       const r = await apiFetch(basis);
       const d = await r.json().catch(() => null);
       if (!gueltig()) return;
-      if (!r.ok) throw new Error(fehlerText(d, r.status));
+      if (!r.ok || d?.success !== true) throw new Error(fehlerText(d, r.status));
       setStand(d as Stand);
     } catch (reason) {
       if (gueltig()) setError(reason instanceof Error ? reason.message : String(reason));
@@ -65,10 +65,13 @@ function ContainerKontingentProjekt({ project }: { project: string }) {
     return () => { aktiv.current = false; anfrage.current += 1; };
   }, [laden]);
 
-  const aktuell = stand?.kontingent.container_agenten_max ?? 0;
-  const anzeige = wert ?? aktuell;
-  const grundOk = grund.trim().length >= 5;
-  const speicherbar = !!stand && !laedt && !busy && grundOk && anzeige !== aktuell;
+  const aktuell = stand?.kontingent.container_agenten_max;
+  const unbegrenzt = stand?.kontingent.unbegrenzt === true;
+  const anzeige = entwurf ?? (aktuell === undefined || unbegrenzt ? '' : String(aktuell));
+  const wert = anzeige.trim() === '' ? NaN : Number(anzeige);
+  const gueltigerWert = Number.isInteger(wert) && wert >= 0 && wert <= 100;
+  const editierbar = !!stand && stand.darf_setzen !== false && !laedt && !busy;
+  const speicherbar = editierbar && gueltigerWert && (unbegrenzt || wert !== aktuell);
 
   const speichern = async () => {
     if (!aktiv.current || !speicherbar) return;
@@ -78,13 +81,19 @@ function ContainerKontingentProjekt({ project }: { project: string }) {
     setError('');
     setNotice('');
     try {
-      const r = await apiFetch(basis, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ container_agenten_max: anzeige, grund }) });
+      const r = await apiFetch(basis, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ container_agenten_max: wert, grund: 'Kontingent in den Projekteinstellungen geändert.' }),
+      });
       const d = await r.json().catch(() => null);
       if (!gueltig()) return;
-      if (!r.ok) throw new Error(fehlerText(d, r.status));
+      if (!r.ok || d?.success !== true) throw new Error(fehlerText(d, r.status));
+      const gespeichert = d.kontingent?.container_agenten_max;
+      if (gespeichert !== wert || d.kontingent.unbegrenzt === true) throw new Error('Der Server hat den eingegebenen Wert nicht bestätigt.');
       setStand(d as Stand);
-      setWert(null);
-      setNotice('Gespeichert: höchstens ' + anzeige + ' Container-Agenten in ' + project + '.');
+      setEntwurf(null);
+      setNotice('Gespeichert. Höchstens ' + gespeichert + ' Container-Agenten gleichzeitig.');
     } catch (reason) {
       if (gueltig()) setError(reason instanceof Error ? reason.message : String(reason));
     } finally {
@@ -92,34 +101,24 @@ function ContainerKontingentProjekt({ project }: { project: string }) {
     }
   };
 
-  const k = stand?.kontingent;
-  return <div className="cp-fields">
+  return <form className="cp-fields" onSubmit={(event) => { event.preventDefault(); void speichern(); }}>
     <div className="cp-setting-field wide">
-      <span>
-        <b>Container-Agenten gleichzeitig: {stand ? anzeige : '…'}{wert !== null && wert !== aktuell ? ' (bisher ' + aktuell + ')' : ''}</b>
-        <small>{stand ? 'Belegt: ' + stand.belegt + ' · Quelle: ' + (k?.quelle === 'gesetzt' ? 'gesetzt von ' + (k.gesetzt_von ?? '?') + (k.gesetzt_am ? ' am ' + new Date(k.gesetzt_am).toLocaleString() : '') : 'Standard 0') + (k?.grund ? ' · Grund: ' + k.grund : '') : 'wird geladen'}</small>
-      </span>
-      <div className="split-field">
-        <input type="range" min={0} max={100} step={1} value={anzeige} disabled={!stand || busy} onChange={(event) => setWert(Number(event.target.value))} aria-label={'Container-Kontingent ' + project} />
-        <input type="number" min={0} max={100} value={anzeige} disabled={!stand || busy} onChange={(event) => setWert(Math.max(0, Math.min(100, Math.round(Number(event.target.value) || 0))))} aria-label={'Container-Kontingent Zahl ' + project} />
-      </div>
+      <label htmlFor="container-kontingent-wert">
+        <b>Maximale Container-Agenten im Projekt {project}</b>
+        <small>{stand ? 'Gespeichert: ' + (unbegrenzt ? 'unbegrenzt' : aktuell) + ' · Belegt: ' + stand.belegt : laedt ? 'Wird geladen …' : 'Kontingent nicht verfügbar'}</small>
+      </label>
+      <input id="container-kontingent-wert" type="number" min={0} max={100} step={1} value={anzeige}
+        placeholder={unbegrenzt ? 'Unbegrenzt' : undefined} disabled={!editierbar}
+        onChange={(event) => { setEntwurf(event.target.value); setError(''); setNotice(''); }} />
     </div>
-    <div className="cp-setting-field">
-      <span>
-        <b>Spezialisten im Container: {stand ? (stand.schalter.aktiv ? 'EIN' : 'AUS') : '…'}</b>
-        <small>Produkt-Schalter spezialisten_container (Quelle {stand?.schalter.quelle ?? '…'}). Container-Daemon claude: {stand ? (stand.runtime_daemon.claude ? 'angemeldet' : 'fehlt') : '…'}, codex: {stand ? (stand.runtime_daemon.codex ? 'angemeldet' : 'fehlt') : '…'}.</small>
-      </span>
+    <div className="wide">
+      <button type="submit" className="primary" disabled={!speicherbar}>{busy ? 'Speichert …' : 'Kontingent speichern'}</button>{' '}
+      <button type="button" disabled={busy || laedt} onClick={() => void laden()}>Neu laden</button>
     </div>
-    <div className="cp-setting-field">
-      <span>
-        <b>Wer darf setzen: {stand?.kontingent_delegiert?.wer_setzt ?? 'nur user'}</b>
-        <small>Produkt-Schalter kontingent_delegiert (Quelle {stand?.kontingent_delegiert?.quelle ?? 'standard'}): EIN erlaubt Koordinator und Main das Setzen nach User-Entscheidung, mit User-Zitat im Audit.</small>
-      </span>
-    </div>
-    <div className="cp-setting-field wide"><span><b>Grund</b><small>Pflicht, mindestens 5 Zeichen; wird mit dem Wert gespeichert.</small></span>
-      <input value={grund} onChange={(event) => setGrund(event.target.value)} placeholder="z. B. mehr Spezialisten parallel" />
-    </div>
-    <div className="scope-warning wide"><b>Projekt {project}</b><span>{error ? 'Fehler: ' + error : notice || 'Wirkt sofort auf neue Spawns im Container.'}</span></div>
-    <div className="wide"><button type="button" className="primary" disabled={!speicherbar} onClick={() => void speichern()}>Kontingent speichern</button> <button type="button" disabled={busy || laedt} onClick={() => void laden()}>Neu laden</button></div>
-  </div>;
+    {error ? <div className="scope-warning wide" role="alert">{error}</div>
+      : <div className="wide" role="status">{notice || (stand?.darf_setzen === false
+        ? 'Nur der angemeldete User darf das Kontingent ändern.'
+        : stand && !stand.schalter.aktiv ? 'Container-Starts sind für dieses Projekt ausgeschaltet.'
+          : entwurf !== null && !gueltigerWert ? 'Eine ganze Zahl zwischen 0 und 100 eingeben.' : '')}</div>}
+  </form>;
 }

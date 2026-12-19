@@ -9,11 +9,26 @@ async function senden(pfad: string, body: Record<string, unknown>) {
   return d;
 }
 
-export async function laufstartMitBestaetigung(pfad: string, auftrag: Record<string, unknown>, vorgegebenerGrund?: string) {
+async function laufstartVorschau(pfad: string, auftrag: Record<string, unknown>) {
   const antwort = await senden(pfad, auftrag);
   if (antwort.stufe !== 'rueckfrage' || typeof antwort.bestaetigung_id !== 'string' || !antwort.vorschau) {
     throw new Error('Bestätigungsvorschau fehlt.');
   }
+  return antwort;
+}
+
+export async function wechsleHauptagentCli(auftrag: { runtime: string; modell?: string; effort?: string; api_beenden?: boolean }, grund: string) {
+  // Der ausdrückliche Klick im Modell-Chip oder auf „Wechseln“ bestätigt den Wechsel.
+  const pfad = '/api/main-agent/wechsel';
+  const antwort = await laufstartVorschau(pfad, { ...auftrag, startart: 'container_cli' });
+  const ergebnis = await senden(pfad, { action: 'bestaetigen', id: antwort.bestaetigung_id, grund });
+  if (ergebnis.success !== true || (ergebnis.weg !== 'auftrag' && ergebnis.weg !== 'zuweisung')) {
+    throw new Error('Der Server hat den Hauptagent-Wechsel nicht bestätigt.');
+  }
+}
+
+export async function laufstartMitBestaetigung(pfad: string, auftrag: Record<string, unknown>, vorgegebenerGrund?: string) {
+  const antwort = await laufstartVorschau(pfad, auftrag);
   const v = antwort.vorschau;
   const beschreibung = [v.name, v.startart === 'api_agent' ? 'API-Agent' : 'CLI im Container', v.ort, v.modell, v.effort]
     .filter(Boolean).join(' · ');

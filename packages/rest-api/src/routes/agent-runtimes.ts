@@ -1,3 +1,4 @@
+import { env } from 'node:process';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import {leseCacheWaechterStand,CacheWaechterFehler} from '@synapse/core';
 import { validateToken, type TokenKind } from '../services/auth.js';
@@ -1289,7 +1290,22 @@ export async function agentRuntimeRoutes(fastify: FastifyInstance): Promise<void
    * Wechsel jederzeit (User 88f80455 Punkt 3). Schalter hauptagent EIN + Identitaet: Auftrag runtime_wechsel bzw. modellwechsel
    * an die Identitaet (Ausweis bleibt, Ausfuehrung durch den Runtime-Daemon, P22-T6). Sonst Altweg: Zuweisung assigned_to_main.
    */
-  fastify.post<{ Body: Record<string, unknown> }>('/api/main-agent/wechsel', async (request, reply) => {
+  fastify.post<{ Body: Record<string, unknown> }>('/api/main-agent/wechsel', {
+    onSend: async (request: FastifyRequest<{ Body: Record<string, unknown> }>, reply: FastifyReply, payload: unknown) => {
+      if (env.SYNAPSE_MAIN_WECHSEL_ANTWORT_LOG !== '1' || reply.statusCode !== 200 || typeof payload !== 'string') return;
+      const d = JSON.parse(payload);
+      // Fachlicher Antwortkörper ohne Bestätigungstoken, Auftragstext, Auditgrund oder Nutzereingaben.
+      request.log.info({
+        phase: request.body?.action === 'bestaetigen' ? 'bestaetigung' : 'vorschau',
+        antwort: {
+          success: d.success, gestartet: d.gestartet, stufe: d.stufe, startart: d.startart, weg: d.weg,
+          bestaetigung_vorhanden: typeof d.bestaetigung_id === 'string',
+          vorschau: d.vorschau && { startart: d.vorschau.startart, ort: d.vorschau.ort, modell_vorhanden: !!d.vorschau.modell },
+          auftrag: d.auftrag && { art: d.auftrag.art, status: d.auftrag.status },
+        },
+      }, 'Hauptagent-Wechsel HTTP 200');
+    },
+  }, async (request, reply) => {
     const eingabe = request.body ?? {};
     const bestaetigt = eingabe.action === 'bestaetigen';
     let b = eingabe;

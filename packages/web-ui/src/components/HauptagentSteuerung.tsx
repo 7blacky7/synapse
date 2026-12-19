@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { apiFetch } from '../api/auth';
-import { laufstartMitBestaetigung } from '../api/laufstart';
+import { laufstartMitBestaetigung, wechsleHauptagentCli } from '../api/laufstart';
 import { getMainAgentModelle, type MainAgentModelle } from '../api/agent-runtime';
 import { HauptagentModellChip } from './HauptagentModellChip';
 import '../hauptagent-steuerung.css';
@@ -112,18 +112,19 @@ export function HauptagentSteuerung() {
   };
   const grundOk = grund.trim().length >= 5;
   const wechsel = async (runtime: string, modell?: string) => {
-    if (grund.trim().length < 10) return;
     const ziel = runtimes.find(r => r.runtime === runtime);
-    await ausfuehren('', async () => {
-      if (ziel?.art === 'api') {
+    const wechselGrund = grund.trim().length >= 10 ? grund.trim() : 'Wechsel über die Hauptagent-Steuerung.';
+    if (ziel?.art === 'api') {
+      await ausfuehren('', async () => {
         if (!ziel.modell) throw new Error('Bitte das API-Modell im Modell-Chip wählen.');
         return laufstartMitBestaetigung('/api/main-agent/api/laeufe/starten', {
           startart:'api_agent', identity_id:'main', modell:ziel.modell,
           auftrag:'Laufwechsel über die Hauptagent-Steuerung. Setze deine offenen Aufgaben fort.',
-        },grund);
-      }
-      return laufstartMitBestaetigung('/api/main-agent/wechsel', { startart:'container_cli',runtime,modell },grund);
-    });
+        },wechselGrund);
+      });
+      return;
+    }
+    await ausfuehren('Hauptagent-Wechsel beauftragt.', () => wechsleHauptagentCli({ runtime, modell }, wechselGrund));
   };
   const s = status?.schalter;
   const i = status?.identitaet ?? null;
@@ -146,7 +147,7 @@ export function HauptagentSteuerung() {
           {runtimes.filter(r => r.art === art).map(r => <option key={r.runtime} value={r.runtime} disabled={!r.bereit}>{r.label}{r.bereit ? '' : ' (nicht bereit)'}</option>)}
         </optgroup>)}
       </select>
-        <button type="button" disabled={busy || !grundOk || !ziel} title="Ohne Modell: Standard der Runtime" onClick={() => void wechsel(ziel)}>Wechseln</button></span></div>
+        <button type="button" disabled={busy || !ziel} title="Ohne Modell: Standard der Runtime" onClick={() => void wechsel(ziel)}>Wechseln</button></span></div>
     <div><span>Modell <b>{i?.modell_gewuenscht ?? '–'}</b>{i?.modell_tatsaechlich && <>tatsächlich {i.modell_tatsaechlich}</>}
       {modelle && !modelle.schalter.aktiv && <>· Modellwahl aus den CLI-Listen AUS (Altverhalten)</>}</span>
       <span><select value={modellWahl} disabled={!modelle} onChange={(event) => setModellWahl(event.target.value)}>
@@ -157,7 +158,7 @@ export function HauptagentSteuerung() {
             {m.name}{m.name !== m.id ? ' (' + m.id + ')' : ''}{m.modell === r.standard.modell ? ' · Standard' : ''}{m.modell === r.user_wahl ? ' · deine Wahl' : ''}</option>)}
         </optgroup>)}
       </select>
-        <button type="button" disabled={busy || !grundOk || !modellWahl} onClick={() => {
+        <button type="button" disabled={busy || !modellWahl} onClick={() => {
           const [rt, ...rest] = modellWahl.split('|');
           const m = rest.join('|');
           void wechsel(rt, m);

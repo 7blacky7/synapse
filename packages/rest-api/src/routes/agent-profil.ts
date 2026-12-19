@@ -169,6 +169,7 @@ export async function registerAgentProfilRoutes(f: FastifyInstance, o: AgentProf
       const project = params(req).project;
       if (!project) throw new RouteFehler('project_fehlt', 400);
       const wer = await akteur(req, project);
+      if (def.action === 'container_kontingent' && def.methode === 'PUT' && !wer.user) throw new RouteFehler('nur_user', 403);
       const args = { ...def.quelle(req), project };
       const lauf = () => fuehreW1bAdminAus(def.action, args, { akteur: wer.akteur });
       const antwort = wer.user ? await mitUserHerkunft('web-ui-chat', lauf) : await lauf();
@@ -176,7 +177,7 @@ export async function registerAgentProfilRoutes(f: FastifyInstance, o: AgentProf
         const code = typeof antwort.error === 'string' ? antwort.error : 'w1b_admin_fehler';
         return reply.code(w1bFehlerStatus(code)).send({ ...antwort, error: { code, ...(antwort.details ? { details: antwort.details } : {}) }, success: false });
       }
-      return antwort;
+      return def.action === 'container_kontingent' ? { ...antwort, darf_setzen: wer.user } : antwort;
     } catch (e) {
       if (e instanceof RouteFehler) return reply.code(e.status).send({ success: false, error: { code: e.code } });
       throw e;
