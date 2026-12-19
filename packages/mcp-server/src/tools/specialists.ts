@@ -29,7 +29,6 @@ import {
 import {
   detectClaudeCli,
   canSpawn,
-  ApiWissen,
   ensureAgentDir,
   erzeugeWissen,
   readSkill,
@@ -717,30 +716,29 @@ export async function purgeSpecialistTool(
     steps.fs_purged = `Fehler: ${err}`;
   }
 
+  const containerPurge = projektShare && agentLaufIdentitaet(name) !== null;
+
   // 4c. Wissens-Ablage entfernen, wenn sie nicht auf der Platte liegt.
   // Im Vorgabe-Weg ist das mit Schritt 4 bereits erledigt — dort waere ein
   // zweiter Aufruf nur ein zweites rm auf dasselbe Verzeichnis. Im api-Weg
   // bliebe das Wissen sonst in der Datenbank stehen: der Spezialist ist weg,
   // sein Wissen nicht, und beim naechsten Spawn desselben Namens erbt ein
   // fremder Agent die alten Regeln. Das waere kein Fehler, den man sieht.
-  if (project) {
+  if (project && !containerPurge) {
     try {
       const wissen = erzeugeWissen({
         projekt: project,
         projektPfad: projectPath,
         log: (msg, ...args) => console.error(`[Synapse][wissen] ${msg}`, ...args),
       });
-      if (wissen.art !== 'datei' || (projektShare && agentLaufIdentitaet(name))) {
+      if (wissen.art !== 'datei') {
         // ⚠️ ZAHL UND WEG, nicht nur der Weg. Vorher stand hier allein wissen.art
         // ('api') — das sagt WO geloescht wurde, aber nicht OB etwas da war. Ein
         // purge, der ins Leere greift, sah damit aus wie einer, der aufgeraeumt
         // hat, und ein still wachsender Bestand zu entfernten Agenten waere
         // niemandem aufgefallen. Die Einheit steht dabei, weil sie am Weg haengt.
-        const dbWissen = wissen.art === 'datei'
-          ? new ApiWissen({ projekt: project, projektPfad: projectPath, log: () => {} })
-          : wissen;
-        const anzahl = await dbWissen.loescheAlles(name);
-        steps.wissen_geloescht = { weg: dbWissen.art, anzahl, einheit: 'zeilen' };
+        const anzahl = await wissen.loescheAlles(name);
+        steps.wissen_geloescht = { weg: wissen.art, anzahl, einheit: 'zeilen' };
       }
     } catch (err) {
       steps.wissen_geloescht = `Fehler: ${err}`;
@@ -808,10 +806,18 @@ export async function purgeSpecialistTool(
   const dateifehler = Object.entries(steps).some(([schritt, wert]) =>
     schritt !== 'stop' && typeof wert === 'string' && wert.startsWith('Fehler:'));
   if (project && !dateifehler) {
+    const datenweg = spezialistenDatenweg();
     try {
-      steps.pg_status_removed = await spezialistenDatenweg().wrapperStatusEntfernen(name, project) ?? 'ok';
+      if (containerPurge) {
+        if (!datenweg.containerPurgeAbschliessen) throw new Error('container_purge_datenweg_fehlt');
+        const { schritt, geloeschteZeilen } = await datenweg.containerPurgeAbschliessen(name, project);
+        steps.pg_status_removed = schritt;
+        steps.wissen_geloescht = { weg: 'api', anzahl: geloeschteZeilen, einheit: 'zeilen' };
+      } else {
+        steps.pg_status_removed = await datenweg.wrapperStatusEntfernen(name, project) ?? 'ok';
+      }
     } catch (err) {
-      steps.pg_status_removed = `Fehler: ${err}`;
+      steps[containerPurge ? 'wissen_geloescht' : 'pg_status_removed'] = `Fehler: ${err}`;
     }
   }
   const fehlgeschlagen = Object.entries(steps)

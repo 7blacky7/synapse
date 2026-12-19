@@ -91,6 +91,7 @@ import {
   upsertWrapperStatus,
   setzeHeartbeatBeimSpawn,
   markiereWrapperPurge,
+  schliesseContainerPurgeAb,
   postToInbox,
   // P9-T27 Nachbesserung (291473c2 Nr. 1): nur Daten des geprueften Projekts
   entferneAgentAusProjektChannels,
@@ -674,7 +675,7 @@ export async function daemonJobsRoutes(fastify: FastifyInstance, optionen: Daemo
   // Jede Aktion ausser 'modelle' verlangt ein Projekt, das eindeutig auf dem Token-Host liegt.
   const SPEZIALISTEN_DATEN = ['modelle', 'projektpfad', 'general_channel', 'channel_beitreten', 'sitzung_neu', 'wrapper_status',
     'heartbeat_beim_spawn', 'wrapper_pid', 'wrapper_gestoppt', 'aus_channels', 'chat_abmelden', 'wrapper_status_entfernen',
-    'inbox_entfernen', 'inbox_post', 'agent_start', 'hauptagent_mcp'] as const;
+    'inbox_entfernen', 'inbox_post', 'agent_start', 'hauptagent_mcp', 'container_purge_abschliessen'] as const;
   fastify.post<{
     Body: {
       host?: string; daemon_id?: string; aktion?: string; project?: string; agent?: string; channel?: string;
@@ -744,6 +745,7 @@ export async function daemonJobsRoutes(fastify: FastifyInstance, optionen: Daemo
     let ziel: AgentZiel = { art: 'legacy', project, agent_id: agent };
     let actor: AgentZiel | null = null;
     let spawnArgs: Record<string, unknown> | null = null;
+    let containerPurgeGebunden = false;
     if (body.identity_id !== undefined) {
       if (bezug.modus === 'alt') return startAblehnung(409, 'daemon_identity_im_altmodus');
       try { ziel = await loeseAgentZiel(project, { identity_id: body.identity_id, agent_id: agent }); }
@@ -751,8 +753,8 @@ export async function daemonJobsRoutes(fastify: FastifyInstance, optionen: Daemo
       // Nur der ausführende Daemon eines laufenden ID-Auftrags darf dessen Zustand ändern.
       if (!body.auftrag_id) return startAblehnung(403, 'daemon_identity_auftrag_fehlt', 'identitaet_nicht_gebunden');
       const bindung = await getPool().query(
-        "SELECT j.actor_identity_id,i.agent_id AS actor_name,CASE WHEN j.action='spawn' THEN j.args END AS spawn_args FROM specialist_jobs j LEFT JOIN agent_identitaeten i ON i.id=j.actor_identity_id AND i.project=j.project WHERE j.id=$1 AND j.project=$2 AND j.target_identity_id=$3 AND j.claimed_by=$4 AND j.status='running' AND (j.desktop_konto_id IS NULL OR (j.desktop_konto_id=$5 AND j.desktop_claim_token=$6))",
-        [body.auftrag_id, project, body.identity_id, d.daemonId, d.accountId ?? null, d.tokenHash ?? null]);
+        "SELECT j.actor_identity_id,i.agent_id AS actor_name,CASE WHEN j.action='spawn' THEN j.args END AS spawn_args, (j.action='purge' AND j.args->>'target_runtime'=$7 AND j.args->>'name'=$8) AS container_purge FROM specialist_jobs j LEFT JOIN agent_identitaeten i ON i.id=j.actor_identity_id AND i.project=j.project WHERE j.id=$1 AND j.project=$2 AND j.target_identity_id=$3 AND j.claimed_by=$4 AND j.status='running' AND (j.desktop_konto_id IS NULL OR (j.desktop_konto_id=$5 AND j.desktop_claim_token=$6))",
+        [body.auftrag_id, project, body.identity_id, d.daemonId, d.accountId ?? null, d.tokenHash ?? null, d.runtime?.runtime ?? null, agent]);
       // P22-T6: der Runtime-Daemon fuehrt auch Runtime-Auftraege (Neustart/Modellwechsel/Stop) ueber dieselben Tools aus;
       // gebunden ist dann der von ihm geclaimte Auftrag mit gueltiger Lease (Projekt der Runtime ist oben geprueft).
       if (!bindung.rows.length && d.runtime) {
@@ -764,6 +766,7 @@ export async function daemonJobsRoutes(fastify: FastifyInstance, optionen: Daemo
       if (!bindung.rows.length) return startAblehnung(403, 'daemon_identity_auftrag_falsch', 'identitaet_nicht_gebunden');
       const a = bindung.rows[0];
       spawnArgs = a.spawn_args ?? null;
+      containerPurgeGebunden = a.container_purge === true;
       if (a.actor_identity_id && a.actor_name) actor = { art:'identity',project,agent_id:a.actor_name,identity_id:a.actor_identity_id };
     }
     switch (aktion) {
@@ -893,6 +896,17 @@ export async function daemonJobsRoutes(fastify: FastifyInstance, optionen: Daemo
       case 'chat_abmelden':
         if (ziel.art === 'identity') { await beendeIdentitaetsSitzung(project,ziel.identity_id); return { success: true, aktion }; }
         return { success: true, aktion, anzahl: await meldeAgentImProjektAb(agent, project) };
+      case 'container_purge_abschliessen': {
+        if (ziel.art !== 'identity' || !containerPurgeGebunden) {
+          return reply.code(403).send({ success: false, error: 'container_purge_auftrag_fehlt' });
+        }
+        try {
+          return { success: true, aktion, ...await schliesseContainerPurgeAb(ziel) };
+        } catch (error) {
+          if (!(error instanceof Error) || error.message !== 'purge_wrapper_noch_aktiv') throw error;
+          return reply.code(409).send({ success: false, error: 'purge_wrapper_noch_aktiv' });
+        }
+      }
       case 'wrapper_status_entfernen':
         try {
           return { success: true, aktion, schritt: await markiereWrapperPurge(ziel, project) };

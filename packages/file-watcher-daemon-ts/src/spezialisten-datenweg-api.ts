@@ -53,6 +53,15 @@ export const apiSpezialistenDatenweg: SpezialistenDatenweg = {
     await spezialistenDatenApi('chat_abmelden', { project: mitProjekt(project, 'chat_abmelden'), agent: name });
   },
   wrapperStatusEntfernen: async (name, project) => { await spezialistenDatenApi('wrapper_status_entfernen', { project, agent: name }); },
+  containerPurgeAbschliessen: async (name, project) => {
+    const a = await spezialistenDatenApi<{ schritt?: string; geloeschteZeilen?: number }>(
+      'container_purge_abschliessen', { project, agent: name });
+    if ((a.schritt !== 'ok' && a.schritt !== 'uebersprungen') ||
+      typeof a.geloeschteZeilen !== 'number' || !Number.isSafeInteger(a.geloeschteZeilen) || a.geloeschteZeilen < 0) {
+      throw new Error('container_purge_abschluss_ungueltig');
+    }
+    return { schritt: a.schritt, geloeschteZeilen: a.geloeschteZeilen };
+  },
   inboxEntfernen: async (name, project) =>
     Number((await spezialistenDatenApi<{ anzahl?: number }>('inbox_entfernen', { project: mitProjekt(project, 'inbox_entfernen'), agent: name })).anzahl ?? 0),
   inboxPost: async (fromAgent, toAgent, content, project) => {

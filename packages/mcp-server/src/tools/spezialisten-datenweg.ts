@@ -48,6 +48,7 @@ export interface SpezialistenDatenweg {
   ausAllenChannels(name: string, project?: string): Promise<number>;
   chatAbmelden(name: string, project?: string): Promise<void>;
   wrapperStatusEntfernen(name: string, project: string): Promise<void | 'ok' | 'uebersprungen'>;
+  containerPurgeAbschliessen?(name: string, project: string): Promise<{ schritt: 'ok' | 'uebersprungen'; geloeschteZeilen: number }>;
   inboxEntfernen(name: string, project?: string): Promise<number>;
   inboxPost(fromAgent: string, toAgent: string, content: string, project?: string): Promise<{ id: number }>;
   /** Zusatzvariablen fuer neu gestartete Wrapper (api: Transport + Zugang). pg: keine. */

@@ -1877,6 +1877,7 @@ export {
   entferneWissenZeilen,
   legeAgentWissenAn,
   loescheAgentWissen,
+  schliesseContainerPurgeAb,
   listeWissensAgenten,
   normalisiereArt,
   erlaubteArten,

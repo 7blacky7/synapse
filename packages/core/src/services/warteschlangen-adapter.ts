@@ -374,8 +374,19 @@ const CONTAINER_STOP_BELEGT = `EXISTS (
         AND j.status IN ('running','done') AND j.created_at > s.completed_at)
 )`;
 
-// P35-T38: Pending bleibt für den regulären Wiederanlauf erhalten. Nur
-// ausdrücklich gestoppte oder entfernte Ziele zählen nicht als fällige Arbeit.
+// P35-T44 (#48273): Ein erfasstes Wrapper-Ende schließt beim Container
+// auch crashed aus der fälligen Zustellung aus. Ein späterer Lauf hat Vorrang.
+const CONTAINER_CRASH_BELEGT = `EXISTS (
+  SELECT 1 FROM agent_identitaeten i
+  JOIN agent_identitaet_wrapper_status w ON w.identity_id = i.id AND w.project = i.project
+  WHERE i.id = t.identity_id AND i.start_ort = 'container' AND w.status = 'crashed'
+    AND w.beendet_erkannt_am >= w.last_activity
+    AND w.beendet_details->'wrapper_pid' = to_jsonb(w.wrapper_pid)
+    AND NOT EXISTS (SELECT 1 FROM agent_identitaet_laeufe l
+      WHERE l.identity_id = i.id AND l.status = 'aktiv' AND l.erstellt_am > w.beendet_erkannt_am)
+)`;
+
+// P35-T38: Pending bleibt für den regulären Wiederanlauf erhalten.
 const ZUSTELL_EMPFAENGER_ANGEHALTEN = `(
   EXISTS (SELECT 1 FROM agent_identitaet_wrapper_status w
     WHERE w.identity_id = t.identity_id AND w.status IN ('stopped', 'entfernt'))
@@ -383,6 +394,7 @@ const ZUSTELL_EMPFAENGER_ANGEHALTEN = `(
   OR EXISTS (SELECT 1 FROM agent_entfernungen e
     WHERE e.identity_id = t.identity_id AND e.wiederhergestellt_am IS NULL)
   OR ${CONTAINER_STOP_BELEGT}
+  OR ${CONTAINER_CRASH_BELEGT}
 )`;
 
 const ID_PROJEKT = `(SELECT i.project FROM agent_identitaeten i WHERE i.id = t.identity_id)`;

@@ -13,6 +13,7 @@
  */
 
 import { getPool } from '../db/client.js'
+import type { PoolClient } from 'pg'
 import { ohneEntfernte } from './agent-entfernung.js'
 import { agentBezugFuer, aktuellerAgentAufruf, leseAgentBezugModus, loeseAgentZiel, type AgentZiel } from './agent-bezug.js'
 
@@ -436,13 +437,14 @@ export async function steuereHeartbeat(
 }
 
 /** Markiert nur beendete Wrapper. Identität und Verlauf behalten ihre bisherigen Referenzen. */
-export async function markiereWrapperPurge(agentName: string | AgentZiel, project: string): Promise<'ok' | 'uebersprungen'> {
+export async function markiereWrapperPurge(agentName: string | AgentZiel, project: string,
+  db: Pick<PoolClient, 'query'> = getPool()): Promise<'ok' | 'uebersprungen'> {
   const z = wrapperZiel(agentName, project)
   const zielId = z.art === 'identity' ? z.identity_id : null
   const markierung = `status='entfernt', busy=false, connected_mcp=false, current_task=NULL,
        wrapper_pid=NULL, inner_pid=NULL, socket_path=NULL, last_activity=NOW(),
        beendet_ursache='specialist_purge', beendet_erkannt_am=NOW(), beendet_details=NULL`
-  const { rows } = await getPool().query<{ markiert: boolean; aktiv: boolean }>(
+  const { rows } = await db.query<{ markiert: boolean; aktiv: boolean }>(
     `WITH aktive_wrapper AS (
          SELECT 1 FROM agent_identitaet_wrapper_status
          WHERE project=$1 AND (($3::text IS NULL AND agent_name=$2) OR identity_id=$3) AND status IN ('running','idle')

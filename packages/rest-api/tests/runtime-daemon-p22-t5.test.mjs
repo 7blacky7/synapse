@@ -17,7 +17,7 @@ import {createRequire} from 'node:module';
 import {dirname,resolve,join} from 'node:path';
 import {fileURLToPath,pathToFileURL} from 'node:url';
 import {spawnSync} from 'node:child_process';
-import {mkdtempSync,writeFileSync,readFileSync,statSync,rmSync,existsSync} from 'node:fs';
+import {mkdirSync,mkdtempSync,writeFileSync,readFileSync,statSync,rmSync,existsSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 
 const repo=resolve(dirname(fileURLToPath(import.meta.url)),'../../..');
@@ -31,7 +31,7 @@ Object.assign(process.env,{SYNAPSE_SKIP_EMBEDDINGS:'1',PARSER_LOOP_DISABLED:'1',
  QDRANT_URL:'http://127.0.0.1:1',OLLAMA_URL:'http://127.0.0.1:1',EMBEDDING_BASE_URL:'http://127.0.0.1:1'});
 const {Pool}=createRequire(join(root,'packages/core/package.json'))('pg'),admin=new Pool({connectionString:url.href});
 const schema='p22_t5_'+process.pid+'_'+randomUUID().slice(0,8);
-const failures=[];let checks=0,pool;
+const failures=[];let checks=0,pool,app;
 const mask=s=>String(s).replace(/[a-f0-9]{64}/g,'[TOKEN]').replace(/postgres(?:ql)?:\/\/[^\s]+/g,'[DB]');
 function check(ok,label){checks++;if(!ok){failures.push(label);console.error('FAIL '+label);}}
 async function section(name,fn){try{await fn();console.log('ABSCHNITT '+name+' durchlaufen');}catch(e){failures.push(name+': '+mask(e.message));console.error('FAIL Abschnitt '+name+': '+mask(e.stack));}}
@@ -42,22 +42,19 @@ const PC='p22-t5-pc',API='p22-t5-api',AUS='p22-t5-aus',PCHOST='p22t5-pc-host';
 const CN='synapse-runtime-claude',XN='synapse-runtime-codex';
 
 try{
- await admin.query('CREATE SCHEMA '+schema);
- for(const {tablename}of(await admin.query("SELECT tablename FROM pg_tables WHERE schemaname='public' ORDER BY tablename")).rows){
-  const q='"'+tablename.replaceAll('"','""')+'"';
-  await admin.query('CREATE TABLE '+schema+'.'+q+' (LIKE public.'+q+' INCLUDING ALL)');
- }
- const serials=await admin.query("SELECT table_name,column_name FROM information_schema.columns WHERE table_schema=$1 AND column_default LIKE 'nextval(%' ORDER BY table_name,column_name",[schema]);
- for(const [i,r]of serials.rows.entries()){
-  const quote=s=>'"'+s.replaceAll('"','""')+'"',sequence=schema+'.private_serial_'+i;
-  await admin.query('CREATE SEQUENCE '+sequence);
-  await admin.query('ALTER TABLE '+schema+'.'+quote(r.table_name)+' ALTER COLUMN '+quote(r.column_name)+" SET DEFAULT nextval('"+sequence+"'::regclass)");
- }
- url.searchParams.set('options','-c search_path='+schema+',public');process.env.DATABASE_URL=url.href;
+ const K=await load('scripts','lib','test-schema-klon.mjs'); // P22-T380: gemeinsamer Helfer (Klon + Seed des Kontos Bestand), Vorlage fuer kuenftige Tests
+ await K.klonePublicTabellen(admin,schema);
+ K.privaterSuchpfad(url,schema);process.env.DATABASE_URL=url.href;
  const C=await load('packages/core/dist/index.js');pool=C.getPool();
+ // P29-T16 (claude-deploy, Diagnose thought 26f5387e): auth_accounts kommt aus dem LIKE-Klon leer; ausgestellte Tokens tragen den Bestands-Account
+ //   (00000000-0000-4000-8000-000000000001), validateToken braucht dessen Rolle -> Seed zuerst, sonst 401 (jetzt ueber den Helfer, P22-T380).
+ await K.seedeAuthAccounts(pool,(await load('packages/core/dist/db/auth-account-schema.js')).AUTH_ACCOUNT_SCHEMA_SQL);
  for(const file of ['agent-identitaet-schema','agent-bezug-schema','agent-profil-schema','agent-ausweis-schema','agent-ausweis-nr-schema','agent-runtime-auftraege-schema','hauptagent-verlauf-schema','main-warteschlange-schema','project-restore-schema']){
   const module=await load('packages/core/dist/db/'+file+'.js');
   const sql=Object.values(module).find(v=>typeof v==='string');await pool.query(sql);
+ }
+ for (const migration of ['207_cli_sitzungen.sql','209_desktop_cli_start.sql','211_desktop_konto.sql']) {
+  await pool.query(readFileSync(join(repo,'packages/core/src/db/schema-sql',migration),'utf8'));
  }
  const auth=await load('packages/rest-api/dist/services/auth.js');
  const Z=await load('packages/rest-api/dist/services/agent-runtime/daemon-zugang.js');
@@ -139,7 +136,7 @@ try{
 
  // ---------------- Routen ----------------
  const fastify=require('fastify');
- const app=fastify();
+ app=fastify();
  await app.register(async f=>daemonJobsRoutes(f));
  await app.ready();
  const PCT=(await auth.issueServiceToken('daemon:p22t5-pc','p22t5-pc')).token;
@@ -210,6 +207,95 @@ try{
   check(r.statusCode===401,'unbekannter Token -> 401');
  });
 
+ await section('P35-T48 (#48335) Container-Purge über Runtime-Daemon ohne Wrapper-API-Umgebung',async()=>{
+  const basis=mkdtempSync(join(repo,'.p35-t48-'));
+  const config={
+   SYNAPSE_RUNTIME_NAME:'claude', SYNAPSE_RUNTIME_HOST:CN, SYNAPSE_DAEMON_CONFIG_DIR:basis,
+   SYNAPSE_API_ZUGANG_CACHE:'0', SYNAPSE_INSTALLATIONS_ID:undefined,
+   SYNAPSE_API_URL:undefined, SYNAPSE_API_TOKEN:undefined,
+  };
+  const vorher=Object.fromEntries(Object.keys(config).map(k=>[k,process.env[k]]));
+  const envAnwenden=werte=>{
+   for(const [k,v] of Object.entries(werte)) {
+    if(v===undefined) delete process.env[k];
+    else process.env[k]=v;
+   }
+  };
+  const fetchVorher=globalThis.fetch;
+  const auftrag=randomUUID();
+  try {
+   envAnwenden(config);
+   const basisUrl='http://container-fixture.invalid:3456';
+   writeFileSync(join(basis,'config.json'),JSON.stringify({
+    synapse_api_url:basisUrl,synapse_api_token:TOK2,projekte:[],
+   }),{mode:0o600});
+   const {DAEMON_API_ID}=await load('packages/file-watcher-daemon-ts/dist/daemon-jobs-api.js');
+   const {mitDaemonAuftrag}=await load('packages/file-watcher-daemon-ts/dist/daemon-auftrag.js');
+   const {apiSpezialistenDatenweg}=await load('packages/file-watcher-daemon-ts/dist/spezialisten-datenweg-api.js');
+   const {mitAgentLaufUmgebung}=await load('packages/agents/dist/agent-lauf.js');
+   const {mitSpezialistenDatenweg,purgeSpecialistTool}=await load('packages/mcp-server/dist/tools/specialists.js');
+   const name='t48-container', id=randomUUID(), nachbar=randomUUID();
+   await pool.query(`
+    INSERT INTO agent_identitaeten(id,project,name,agent_id,rolle,status,erstellt_von)
+    VALUES($1,$2,$3,$3,'spezialist','aktiv','test'),($4,$2,'nachbar','nachbar','spezialist','aktiv','test')
+   `,[id,PC,name,nachbar]);
+   const ziel={art:'identity',project:PC,agent_id:name,identity_id:id};
+   await C.setzeWissen(PC,ziel,'regeln','P35-T48 Altbestand');
+   await C.setzeWissen(PC,{...ziel,agent_id:'nachbar',identity_id:nachbar},'regeln','Bleibt erhalten');
+   const zeilen=async identity=>(await pool.query('SELECT 1 FROM agent_identitaet_wissen WHERE identity_id=$1',[identity])).rowCount;
+   await pool.query(`
+    INSERT INTO specialist_jobs(id,project,action,args,status,claimed_by,claimed_at,target_identity_id)
+    VALUES($1,$2,'stop',$3,'running',$4,NOW(),$5)
+   `,[auftrag,PC,{name,target_runtime:'claude'},DAEMON_API_ID,id]);
+   const purgeDaten=(felder={})=>req('POST','/api/daemon/specialist/daten',TOK2,{
+    host:CN,daemon_id:DAEMON_API_ID,aktion:'container_purge_abschliessen',project:PC,agent:name,
+    identity_id:id,auftrag_id:auftrag,...felder,
+   });
+   assert.equal((await purgeDaten({auftrag_id:undefined,identity_id:undefined})).statusCode,403);
+   const stopAuftrag=await purgeDaten();
+   assert.equal(stopAuftrag.statusCode,403,'Stop-Job darf Wissen nicht löschen: '+mask(stopAuftrag.body));
+   await pool.query("UPDATE specialist_jobs SET action='purge', args=jsonb_set(args,'{target_runtime}','\"codex\"') WHERE id=$1",[auftrag]);
+   assert.equal((await purgeDaten()).statusCode,403,'Fremde Runtime darf Wissen nicht löschen');
+   await pool.query("UPDATE specialist_jobs SET args=jsonb_set(args,'{target_runtime}','\"claude\"') WHERE id=$1",[auftrag]);
+   await C.upsertWrapperStatus({project:PC,agentName:name,status:'running'},ziel);
+   assert.equal((await purgeDaten()).statusCode,409,'Aktiver Wrapper verhindert Wissenslöschung');
+   assert.equal(await zeilen(id),1);
+   await C.upsertWrapperStatus({project:PC,agentName:name,status:'stopped'},ziel);
+
+   const projektPfad=join(basis,'projekt'), share=join(projektPfad,'.synapse','agents',name);
+   mkdirSync(share,{recursive:true});
+   writeFileSync(join(share,'rules.md'),'Test-Share');
+   globalThis.fetch=async (url,init)=>{
+    const zielUrl=new URL(url);
+    assert.equal(zielUrl.origin,basisUrl);
+    const antwort=await app.inject({method:init.method,url:zielUrl.pathname+zielUrl.search,headers:init.headers,payload:init.body});
+    return new Response(antwort.body,{status:antwort.statusCode});
+   };
+   const job={id:auftrag,target_identity_id:id};
+   const ergebnis=await mitDaemonAuftrag(job,()=>mitAgentLaufUmgebung(name,PC,
+    {SYNAPSE_WISSEN_QUELLE:'api',SYNAPSE_AGENT_IDENTITY_ID:id},
+    ()=>mitSpezialistenDatenweg(apiSpezialistenDatenweg,()=>purgeSpecialistTool(name,projektPfad,PC,true))));
+   const r=JSON.parse(ergebnis.content[0].text);
+   assert.equal(r.success,true,JSON.stringify(r.steps));
+   assert.deepEqual(r.steps.wissen_geloescht,{weg:'api',anzahl:1,einheit:'zeilen'});
+   assert.equal(r.steps.status_removed,'uebersprungen');
+   assert.equal(r.steps.pg_status_removed,'ok');
+   assert.equal(existsSync(share),false);
+   assert.equal(await zeilen(id),0);
+   assert.equal(await zeilen(nachbar),1);
+   assert.equal((await C.getWrapperStatus(ziel,PC,true)).status,'entfernt');
+   const wieder=await purgeDaten();
+   assert.equal(wieder.statusCode,200);
+   assert.equal(wieder.json().geloeschteZeilen,0,'Wiederholung ist idempotent');
+   check(true,'P35-T48 purge über den Runtime-Daemon löscht das PG-Wissen der Zielidentität');
+  } finally {
+   globalThis.fetch=fetchVorher;
+   envAnwenden(vorher);
+   rmSync(basis,{recursive:true,force:true});
+   await pool.query('DELETE FROM specialist_jobs WHERE id=$1',[auftrag]);
+  }
+ });
+
  await section('E User-Routen daemon-zugang (Guard)',async()=>{
   let app2;
   try{
@@ -256,7 +342,7 @@ try{
     const label='P29-T3 daemon-jobs.ts specialist/jobs '+runtime+' '+project;
     const query=new URLSearchParams({host,daemon_id:daemonId,projekte:project,warte:'0'});
     const antwort=await req('GET','/api/daemon/specialist/jobs?'+query,token);
-    check(antwort.statusCode===200,label+' erwartet HTTP 200, erhalten '+antwort.statusCode);
+    check(antwort.statusCode===200,label+' erwartet HTTP 200, erhalten '+antwort.statusCode+(antwort.statusCode===200?'':': '+mask(antwort.body)));
     const jobs=antwort.json().jobs;
     if(!Array.isArray(jobs)) throw Error(label+' erwartet jobs[], erhalten '+typeof jobs);
     return jobs;
@@ -302,6 +388,7 @@ try{
  });
 }catch(e){failures.push('Setup: '+mask(e.message));console.error(mask(e.stack));}
 finally{
+ await app?.close();
  await pool?.end().catch(()=>undefined);
  await admin.query('DROP SCHEMA IF EXISTS '+schema+' CASCADE').catch(()=>undefined);
  await admin.end();

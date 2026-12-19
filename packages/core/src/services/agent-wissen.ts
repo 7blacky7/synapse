@@ -522,13 +522,24 @@ export async function legeAgentWissenAn(
 export async function loescheAgentWissen(
   project: string,
   agent: WissensZiel,
+  db: Pick<PoolClient, 'query'> = getPool(),
 ): Promise<{ geloeschteZeilen: number }> {
   const z = wissensBezug(project, agent);
-  const ergebnis = await getPool().query(
+  const ergebnis = await db.query(
     `DELETE FROM ${z.tabelle} WHERE project = $1 AND ${z.spalte} = $2`,
     [project, z.wert],
   );
   return { geloeschteZeilen: ergebnis.rowCount ?? 0 };
+}
+
+/** Schließt den gebundenen Container-Purge im selben DB-Schritt ab. */
+export async function schliesseContainerPurgeAb(ziel: Extract<AgentZiel, { art: 'identity' }>) {
+  const { markiereWrapperPurge } = await import('./wrapper-status.js');
+  return inTransaktion(async client => {
+    const schritt = await markiereWrapperPurge(ziel, ziel.project, client);
+    const { geloeschteZeilen } = await loescheAgentWissen(ziel.project, ziel, client);
+    return { schritt, geloeschteZeilen };
+  });
 }
 
 /** Alle Agenten, zu denen Wissen in der Datenbank liegt (= listAgentDirs). */

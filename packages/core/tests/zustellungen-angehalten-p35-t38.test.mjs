@@ -14,7 +14,8 @@ test('P35-T38: Stop und neue Nachricht bleiben sichtbar, aber lösen keinen Stau
   await db.query(`
     CREATE TEMP TABLE agent_identitaet_wrapper_status (
       identity_id text PRIMARY KEY, status text, project text DEFAULT 'fixture',
-      last_activity timestamptz DEFAULT now(), wrapper_pid int DEFAULT 42
+      last_activity timestamptz DEFAULT now(), wrapper_pid int DEFAULT 42,
+      beendet_erkannt_am timestamptz, beendet_details jsonb
     );
     CREATE TEMP TABLE agent_identitaeten (
       id text PRIMARY KEY, status text, project text DEFAULT 'fixture', start_ort text, start_ziel text
@@ -48,6 +49,31 @@ test('P35-T38: Stop und neue Nachricht bleiben sichtbar, aber lösen keinen Stau
   const faellig = { offen: 2, faellig: 2, zurueck: 0, angehalten: 0, empfaenger: 0 };
   const angehalten = { offen: 2, faellig: 0, zurueck: 2, angehalten: 2, empfaenger: 1 };
   assert.deepEqual(await werte(), faellig);
+
+  await t.test('P35-T44 (#48273): crashed mit belegtem Ende des Container-Wrappers', async () => {
+    await db.query(`
+      UPDATE agent_identitaeten SET start_ort = 'container', start_ziel = 'claude';
+      UPDATE agent_identitaet_wrapper_status SET status = 'crashed', last_activity = now() - interval '1 minute';
+    `);
+    assert.deepEqual(await werte(), faellig, 'Crashed ohne Endbeleg genügt nicht');
+    await db.query(`
+      UPDATE agent_identitaet_wrapper_status
+        SET beendet_erkannt_am = now() - interval '20 seconds', beendet_details = '{"wrapper_pid":41}';
+    `);
+    assert.deepEqual(await werte(), faellig, 'Endbeleg einer anderen PID genügt nicht');
+    await db.query("UPDATE agent_identitaet_wrapper_status SET beendet_details = '{\"wrapper_pid\":42}'");
+    assert.deepEqual(await werte(), angehalten, 'Belegtes Ende bei weiterhin aktiver Identität hält Zustellungen an');
+    await db.query("INSERT INTO agent_identitaet_laeufe VALUES ('agent', 'aktiv', now())");
+    assert.deepEqual(await werte(), faellig, 'Ein späterer Lauf ist wieder fällig');
+    await db.query(`
+      DELETE FROM agent_identitaet_laeufe;
+      UPDATE agent_identitaet_wrapper_status SET status = 'idle', last_activity = now();
+    `);
+    assert.deepEqual(await werte(), faellig, 'Ein wieder laufender Wrapper ist wieder fällig');
+    await db.query("UPDATE agent_identitaet_wrapper_status SET status = 'crashed'");
+    assert.deepEqual(await werte(), faellig, 'Ein alter Endbeleg zählt nach neuem Lebenszeichen nicht');
+    await db.query("UPDATE agent_identitaet_wrapper_status SET status = 'idle', beendet_erkannt_am = NULL, beendet_details = NULL");
+  });
 
   await t.test('P35-T44 (#48133): Container-Stop mit aktiver Identität und veralteter Wrapperzeile', async () => {
     await db.query(`
