@@ -30,7 +30,7 @@ import { haengeAusloeserHinweiseAn, holeAusloeserHinweisMetriken, fuehreHinweisp
 import { haengeFallSkillHinweisAn, type FallSkillOptionen } from '@synapse/core';
 import { fuehreArtefaktAus, fuehreArtefaktDateiAufrufAus, begrenzeArtefaktWerkzeugAntwort } from '../services/agent-runtime/artefakt-tool.js';
 import { ARTEFAKT_DEFINITION, ANMERKUNGEN_DEFINITION, fuehreAnmerkungenAus } from '@synapse/core';
-import { mainToolAccess, mainToolListeMitProfil, mainToolAblehnung, MCP_STREAMABLE_HTTP_PFADE, type MainToolAccess } from '../services/agent-runtime/main-tool-profile.js';
+import { istDesktopMcpAnfrage, mainToolAccess, mainToolListeMitProfil, mainToolAblehnung, MCP_STREAMABLE_HTTP_PFADE, type MainToolAccess } from '../services/agent-runtime/main-tool-profile.js';
 import { leseW1bSchalter } from '@synapse/core';
 import { initialisiereW1bAnmeldungHinweise, herkunftsortAusKopf, initialisiereZwangsPinHinweise } from '@synapse/core';
 import { bearbeiterAusAufruf } from './task-bearbeiter.js';
@@ -6513,13 +6513,18 @@ async function handleToolCallKern(
  * P15-T33 E0.5: bei GLOBAL abgeschaltetem Jev fehlt das Tool jev.
  * P22-T56: die Variante (ausweis/legacy/gemeinsam) haengt an der Verbindung; Debug unter _meta nur bei Schalter EIN.
  */
-async function toolsListeErgebnis(headers: Record<string, unknown>, mainAccess: MainToolAccess): Promise<Record<string, unknown>> {
+async function toolsListeErgebnis(
+  headers: Record<string, unknown>,
+  mainAccess: MainToolAccess,
+  desktopMcp = false,
+): Promise<Record<string, unknown>> {
   const ausweis = typeof headers['x-synapse-agent-token'] === 'string' ? headers['x-synapse-agent-token'] as string : undefined;
   const verbindung = await entscheideToolListeVerbindung({
     transport: 'rest', transportToken: ausweis,
     userAgent: typeof headers['user-agent'] === 'string' ? headers['user-agent'] as string : undefined,
   });
-  const basis = mainAccess.profile === 'artefakt-only' && mainAccess.sessionId ? MCP_TOOLS : await filtereJevTool(MCP_TOOLS);
+  const werkzeuge = desktopMcp ? MCP_TOOLS.filter(tool => tool.name !== 'intern') : MCP_TOOLS;
+  const basis = mainAccess.profile === 'artefakt-only' && mainAccess.sessionId ? werkzeuge : await filtereJevTool(werkzeuge);
   return {
     tools: await mainToolListeMitProfil(await beworbeneAgentTools(basis, { mitAusweis: ausweis !== undefined, verbindung }), mainAccess, ausweis),
     ...toolListeMeta(verbindung),
@@ -6569,7 +6574,13 @@ async function fuehreToolsCallAus(
   herkunft?: string,
   plattformLauf?: string,
   cliBindung?: ReturnType<typeof cliBindungAusHeader>,
+  desktopMcp = false,
 ): Promise<unknown> {
+  if (desktopMcp && toolName === 'intern') {
+    const ablehnung = { ...INTERN_TOOL_AUS, message: 'Das Tool "intern" ist für Desktop-MCP-Sitzungen gesperrt.' };
+    void protokolliereFruehAbweisung(toolName, toolArgs, agentTransportToken, access.agentId ?? derivedAgentId ?? null, ablehnung);
+    return baueToolErgebnis(ablehnung, { tool: toolName, isError: true, strukturiert: true });
+  }
   // P22-T13 K16.1: Originalargumente VOR jeder serverseitigen Vorbelegung sichern.
   const explizitArgs: Record<string, unknown> = { ...toolArgs };
   const tokenAufruf = Object.hasOwn(toolArgs, 'token') || agentTransportToken !== undefined;
@@ -6874,7 +6885,8 @@ export async function mcpRoutes(fastify: FastifyInstance): Promise<void> {
 
         case 'tools/list':
           // Siehe toolsListeErgebnis (Hauptagent, Jev, P22-T56 je Verbindung).
-          result = accountsErzwungen() ? { tools: [] } : await toolsListeErgebnis(request.headers as Record<string, unknown>, mainAccess);
+          result = accountsErzwungen() ? { tools: [] }
+            : await toolsListeErgebnis(request.headers as Record<string, unknown>, mainAccess, istDesktopMcpAnfrage(request));
           break;
 
         case 'tools/call': {
@@ -6890,6 +6902,7 @@ export async function mcpRoutes(fastify: FastifyInstance): Promise<void> {
             // P22-T117: Lauf-Nachweis des Plattform-Laufs (nur Modellanzeige bei chat(anmelden)).
             typeof request.headers['x-synapse-plattform-lauf'] === 'string' ? request.headers['x-synapse-plattform-lauf'] : undefined,
             cliBindungAusHeader(request, params?.name, params?.arguments as Record<string, unknown> | undefined),
+            istDesktopMcpAnfrage(request),
           );
           break;
         }
@@ -6970,7 +6983,8 @@ export async function mcpRoutes(fastify: FastifyInstance): Promise<void> {
 
         case 'tools/list':
           // Siehe toolsListeErgebnis (Hauptagent, Jev, P22-T56 je Verbindung).
-          result = accountsErzwungen() ? { tools: [] } : await toolsListeErgebnis(request.headers as Record<string, unknown>, mainAccess);
+          result = accountsErzwungen() ? { tools: [] }
+            : await toolsListeErgebnis(request.headers as Record<string, unknown>, mainAccess, istDesktopMcpAnfrage(request));
           break;
 
         case 'tools/call': {
@@ -6989,6 +7003,7 @@ export async function mcpRoutes(fastify: FastifyInstance): Promise<void> {
             // P22-T117: Lauf-Nachweis des Plattform-Laufs (nur Modellanzeige bei chat(anmelden)).
             typeof request.headers['x-synapse-plattform-lauf'] === 'string' ? request.headers['x-synapse-plattform-lauf'] : undefined,
             cliBindungAusHeader(request, params?.name, params?.arguments as Record<string, unknown> | undefined),
+            istDesktopMcpAnfrage(request),
           );
           break;
         }

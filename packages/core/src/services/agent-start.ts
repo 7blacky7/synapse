@@ -186,9 +186,13 @@ async function starte(s: Start, akteur: W1bAkteur, grund: string): Promise<Roh> 
     identityId:id,startActorIdentityId,args:{...args,project_path:undefined,cwd:undefined}})
     : await enqueueSpecialistJob({project,action:'spawn',hostname:s.ziel,args,startActorIdentityId});
   const r = await waitForSpecialistJob(job.id,60_000);
-  return r.status === 'done'
-    ? { ...r.result, success:r.result?.success === true, job_id:job.id, identity_id:id, kontext_gesichert:id ? (await leseDesktopKontext(id)).aktiv : false }
-    : { success:false, error:r.error ?? 'desktop_start_unbestaetigt', job_id:job.id, status:r.status };
+  if (r.status === 'done') {
+    return { ...r.result, success:r.result?.success === true, job_id:job.id, identity_id:id, kontext_gesichert:id ? (await leseDesktopKontext(id)).aktiv : false };
+  }
+  const message = desktop?.pruefung.cli === 'agy' && r.error?.startsWith('desktop_agy_') &&
+    typeof r.result?.message === 'string' ? r.result.message : undefined;
+  return { success:false, error:r.error ?? 'desktop_start_unbestaetigt', job_id:job.id, status:r.status,
+    ...(message ? { message } : {}) };
 }
 
 function fachfehler(error: unknown): Roh {

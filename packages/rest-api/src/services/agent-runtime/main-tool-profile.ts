@@ -4,6 +4,7 @@
  * Testoverride: intern/main_synapse (freigegeben), frisch gelesen; Fehler -> Basis.
  * Der Scope ist nur die minimale W2-Sessionbindung; W1 ersetzt ihn durch Run-Principals.
  */
+import type { FastifyRequest } from 'fastify';
 import { alleSchalter, getPool, entscheideToolListe, entscheideToolAufruf, gateToolListe, type InternSchalterStand } from '@synapse/core';
 import { leseHauptagentSchalter, HAUPTAGENT_PROJEKT, HAUPTAGENT_AGENT_ID, HAUPTAGENT_ROLLE } from '@synapse/core';
 import { getTokenRow, type AuthTokenRow } from '../auth.js';
@@ -23,6 +24,16 @@ export const HAUPTAGENT_IDENTITAET_SCOPE = 'hauptagent:identitaet:';
  */
 export const AGENT_IDENTITAET_SCOPE = 'agent:identitaet:';
 const DESKTOP_MCP_IDENTITAET_SCOPE = 'agent:desktop-mcp:';
+const desktopMcpAnfragen = new WeakSet<FastifyRequest>();
+
+/** Der Auth-Hook übergibt den bereits geprüften Bearer-Scope. */
+export function merkeDesktopMcpAnfrage(request: FastifyRequest, scope: string | null): void {
+  if (scope?.startsWith(DESKTOP_MCP_IDENTITAET_SCOPE)) desktopMcpAnfragen.add(request);
+}
+
+export function istDesktopMcpAnfrage(request: FastifyRequest): boolean {
+  return desktopMcpAnfragen.has(request);
+}
 
 export function agentIdentitaetScope(identityId: string): string {
   if (!/^[a-zA-Z0-9-]{1,128}$/.test(identityId)) throw new Error('Ungueltige Agenten-Identitaet');
