@@ -16,6 +16,10 @@ CREATE TABLE IF NOT EXISTS desktop_cli_angebote (
   verbraucht_am TIMESTAMPTZ, entscheidung TEXT, grund TEXT, kontext_aktiv BOOLEAN NOT NULL DEFAULT FALSE
 );
 ALTER TABLE desktop_cli_angebote ADD COLUMN IF NOT EXISTS kontext_aktiv BOOLEAN NOT NULL DEFAULT FALSE;
+-- Alte Gemini-CLI-Angebote abschließen, damit sie im Verlauf erhalten bleiben.
+UPDATE desktop_cli_angebote
+   SET verbraucht_am=NOW(), entscheidung='verwerfen', grund='desktop_cli_entfernt'
+ WHERE cli='gemini' AND verbraucht_am IS NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_desktop_cli_angebote_offen
   ON desktop_cli_angebote(konto,projekt,hostname,cli) WHERE verbraucht_am IS NULL;
 

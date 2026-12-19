@@ -208,7 +208,7 @@ export async function leseSpawnOptionen(project: string, akteur: W1bAkteur) {
   const daemon = { claude, codex };
   // API-Worker sind keine CLI-Spezialisten. Keine Zugangsdaten, Preisinformationen oder Job-IDs.
   for (const m of registry) {
-    if (!['anthropic', 'openai', 'google'].includes(m.provider)) continue;
+    if (!['anthropic', 'openai'].includes(m.provider)) continue;
     const rt = await runtimeFuerModell(m.alias);
     const fehler = sperre ?? (!rt ? 'runtime_unbekannt' : !daemon[rt] ? 'runtime_daemon_nicht_angemeldet' : null);
     eintraege.set(m.alias, { id: m.alias, name: m.alias, effort_stufen: m.effortStufen ?? [],

@@ -251,6 +251,10 @@ function bucheChatFolgeAbschluss(auftraege: string) {
       AND z.status='pending' AND z.zustellung->>'folgen_index'=b.position::text`;
 }
 
+// Historische Gemini-CLI-Jobs aus beiden Desktop-Warteschlangen aussondern.
+const entfernteDesktopCli = `((action IN ('desktop_cli_pruefen','desktop_cli_installieren') AND args->>'cli' IS NOT DISTINCT FROM 'gemini')
+  OR (args->>'startart' IS NOT DISTINCT FROM 'desktop_cli' AND args->>'desktop_cli' IS NOT DISTINCT FROM 'gemini'))`;
+
 function keineAndereDesktopInstallation(hostSql: string) {
   return `(j.action<>'desktop_cli_installieren' OR NOT EXISTS (
     SELECT 1 FROM specialist_jobs in_arbeit WHERE in_arbeit.action='desktop_cli_installieren'
@@ -282,6 +286,7 @@ export async function claimDesktopKontoJob(accountId:string, host:string, daemon
          JOIN auth_tokens t ON t.token_hash=b.token_hash AND t.account_id=$1
          JOIN auth_accounts a ON a.id=t.account_id AND NOT a.gesperrt
          WHERE j.desktop_konto_id=$1 AND j.args->>'target_hostname'=$2 AND j.status='pending'
+           AND NOT ${entfernteDesktopCli}
            AND (t.expires_at IS NULL OR t.expires_at>NOW())
            AND (j.args->>'desktop_steuerung' IS DISTINCT FROM 'true' OR EXISTS (
              SELECT 1 FROM specialist_jobs start WHERE start.id=(j.args->>'desktop_start_job_id')::uuid
@@ -397,6 +402,7 @@ export async function claimPendingSpecialistJob(
        )
        SELECT j.* FROM specialist_jobs j CROSS JOIN ausfuehrer a
        WHERE j.project = $1 AND j.status = 'pending' AND j.desktop_konto_id IS NULL
+         AND NOT ${entfernteDesktopCli}
          AND (($3::text IS NULL AND j.args->>'target_runtime' IS NULL
                AND ((j.args->>'target_hostname'=a.hostname AND EXISTS (SELECT 1 FROM lokale_hosts WHERE hostname=a.hostname))
                  OR (j.args->>'target_hostname' IS NULL AND NOT $4::boolean
@@ -503,7 +509,7 @@ export async function completeSpecialistJob(
        WHERE job.action='desktop_cli_installieren' AND job.args->>'desktop_angebot_bis_abschluss'='true'
          AND $2='done' AND $3::jsonb @> '{"success":true}'::jsonb
          AND a.id::text=job.args->>'angebot_id' AND a.projekt=job.project AND a.hostname=job.args->>'target_hostname'
-         AND a.cli=job.args->>'cli' AND a.verbraucht_am IS NULL
+         AND a.cli=job.args->>'cli' AND a.cli<>'gemini' AND a.verbraucht_am IS NULL
        RETURNING a.projekt,a.konto,a.hostname,a.name,a.kontext_aktiv,job.created_at
      ), praef AS (
        INSERT INTO desktop_cli_praeferenzen(konto,projekt,hostname,entscheidung,geaendert_am)
@@ -612,14 +618,15 @@ export async function expirePendingSpecialistJobs(maxAgeSec: number = 30): Promi
   const res = await pool.query<{ id: string }>(
     `WITH verfallen AS (
        UPDATE specialist_jobs
-       SET status='rejected',error='expired',
-         message=CASE WHEN ${chatFolgeAuftrag}
-           THEN 'Nachrichtenfolge wurde nicht rechtzeitig abgeholt.'
+       SET status='rejected',error=CASE WHEN ${entfernteDesktopCli} THEN 'desktop_cli_entfernt' ELSE 'expired' END,
+         message=CASE WHEN ${entfernteDesktopCli} THEN 'Die Gemini CLI wird nicht mehr unterstützt.'
+           WHEN ${chatFolgeAuftrag} THEN 'Nachrichtenfolge wurde nicht rechtzeitig abgeholt.'
            ELSE 'Job verworfen — Projekt war laenger als ' || $1::text || 's nicht aktiv. Aktiviere im Tray und sende erneut.' END,
          completed_at=NOW(),updated_at=NOW()
-       WHERE status='pending' AND NOT ${dauerhaftWartendeDesktopInstallation}
+       WHERE status='pending' AND (${entfernteDesktopCli} OR (
+         NOT ${dauerhaftWartendeDesktopInstallation}
          AND created_at < NOW() - (CASE WHEN ${chatFolgeAuftrag}
-           THEN ${chatFolgeWartezeit} ELSE $1::integer * interval '1 second' END)
+           THEN ${chatFolgeWartezeit} ELSE $1::integer * interval '1 second' END)))
        RETURNING id,action,args,target_identity_id,status,result,completed_at
      ), chat_folge AS (
        ${bucheChatFolgeAbschluss('verfallen')}

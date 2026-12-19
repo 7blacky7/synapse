@@ -721,6 +721,7 @@ export async function daemonJobsRoutes(fastify: FastifyInstance, optionen: Daemo
               OR (j.desktop_konto_id IS NULL AND j.args->>'desktop_ohne_projekt' IS DISTINCT FROM 'true'))
             AND i.project=j.project AND i.account_id=$5 AND i.status='aktiv' AND i.agent_id=$8`,
         [auftragId,project,body.identity_id,d.daemonId,d.accountId,d.tokenHash,d.host,agent])).rows[0] : undefined;
+    if (desktopJob?.cli === 'gemini') return reply.code(409).send({ success:false, error:'desktop_cli_entfernt' });
     if (!desktopJob?.ohne_projekt && !(await projektDesDaemons())) {
       if (pcStart && (body.auftrag_id !== undefined || body.identity_id !== undefined)) {
         return reply.code(403).send({ success: false, error: 'daemon_identity_auftrag_falsch' });
@@ -784,8 +785,7 @@ export async function daemonJobsRoutes(fastify: FastifyInstance, optionen: Daemo
           if (d.runtime?.runtime !== 'claude') runtime_mod_env.SYNAPSE_RUNTIME_SYNAPSE_MODS_STAND = '';
           // t223-Nachbesserung: Startstand cache_waechter fuer die Wrapper-Telemetrie (nur Claude-Runtime; AUS = kein Abruf).
           runtime_mod_env.SYNAPSE_CACHE_WAECHTER_START = d.runtime?.runtime === 'claude' && (await cacheWaechterSchalter(project)).aktiv ? '1' : '0';
-          const desktopMcp = desktopJob && (desktopJob.cli === 'claude' || desktopJob.cli === 'codex' || desktopJob.cli === 'agy' ||
-            (desktopJob.cli === 'gemini' && desktopJob.ohne_projekt)) && d.accountId
+          const desktopMcp = desktopJob && (desktopJob.cli === 'claude' || desktopJob.cli === 'codex' || desktopJob.cli === 'agy') && d.accountId
             ? await issueServiceToken(desktopMcpIdentitaetScope(i.id), 'desktop-mcp:' + auftragId, ACCESS_TTL_MS, undefined, d.accountId)
             : null;
           const startKoordinator = desktopJob && typeof auftragId === 'string'

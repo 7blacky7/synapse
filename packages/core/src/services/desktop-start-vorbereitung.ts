@@ -12,7 +12,7 @@ export const DESKTOP_ENTSCHEIDUNGEN = ['lokal','plattform','spaeter'] as const;
 type Entscheidung = typeof DESKTOP_ENTSCHEIDUNGEN[number];
 export const DESKTOP_ANGEBOT_ENTSCHEIDUNGEN = [...DESKTOP_ENTSCHEIDUNGEN, 'verwerfen'] as const;
 type AngebotEntscheidung = typeof DESKTOP_ANGEBOT_ENTSCHEIDUNGEN[number];
-type Cli = 'claude' | 'codex' | 'agy' | 'gemini';
+type Cli = 'claude' | 'codex' | 'agy';
 type Roh = Record<string, unknown>;
 
 export interface DesktopPruefung {
@@ -29,12 +29,14 @@ export interface DesktopVorbereitung {
   konto?: string;
 }
 
-const PROVIDER: Readonly<Record<string, Cli>> = { anthropic:'claude', openai:'codex', antigravity:'agy', google:'gemini' };
+const PROVIDER: Readonly<Partial<Record<string, Cli>>> = { anthropic:'claude', openai:'codex', antigravity:'agy' };
 const text = (v: unknown): string | null => typeof v === 'string' ? v.slice(0,1000) : null;
 
 function praefKonto(): string { return aktuellerAccountZugang()?.accountId ?? 'legacy'; }
 
 async function desktopCliPruefen(project: string, hostname: string, cli: Cli, konto?: string): Promise<DesktopPruefung> {
+  // Gespeicherte Startvorschauen können noch eine entfernte CLI enthalten.
+  if (!Object.values(PROVIDER).includes(cli)) throw new ProfilVerwaltungFehler('desktop_cli_unbekannt');
   const job = konto ? await enqueueDesktopKontoJob({project,host:hostname,accountId:konto,action:'desktop_cli_pruefen',args:{cli}})
     : await enqueueSpecialistJob({ project, hostname, action:'desktop_cli_pruefen', args:{ cli, target_hostname:hostname } });
   const r = await waitForSpecialistJob(job.id, 12_000);
@@ -70,7 +72,7 @@ function desktopAngebotMoeglich(p: DesktopPruefung, entscheidung: Entscheidung |
 }
 
 export async function desktopVorbereiten(project: string, hostname: string, provider: string, name: string, r: Roh, trayAngebot: boolean, konto?: string): Promise<DesktopVorbereitung> {
-  const cli = PROVIDER[provider];
+  const cli = Object.hasOwn(PROVIDER,provider) ? PROVIDER[provider] : undefined;
   if (!cli) throw new ProfilVerwaltungFehler('desktop_cli_unbekannt');
   if (r.desktop_entscheidung !== undefined || r.desktop_installieren !== undefined || r.desktop_kontext !== undefined)
     throw new ProfilVerwaltungFehler('desktop_nur_im_tray_einrichten');
@@ -119,7 +121,7 @@ export async function desktopZurAusfuehrung(project: string, hostname: string, d
 export async function desktopCliFuerProjekt(project: string, hostname: string, providers: readonly string[]): Promise<string[]> {
   if ((await lesePraeferenz(project,hostname))?.entscheidung !== 'lokal') return [];
   const bereit = await Promise.all(providers.map(async provider => {
-    const cli = PROVIDER[provider];
+    const cli = Object.hasOwn(PROVIDER,provider) ? PROVIDER[provider] : undefined;
     if (!cli) return null;
     const p = await desktopCliPruefen(project,hostname,cli).catch(() => null);
     return p && !cliFehler(p) ? provider : null;
@@ -140,7 +142,7 @@ export async function leseDesktopStartRechner(project: string, modelle: readonly
     const ziel = await daemonProjektZiel(project, { hostname, heartbeatPruefen:true }).catch(() => null);
     return { hostname, provider:ziel ? await desktopCliFuerProjekt(project,hostname,provider) : [] };
   }));
-  const rechnerFuer = (p: string) => [...new Set([
+  const rechnerFuer = (p: string) => !Object.hasOwn(PROVIDER,p) ? [] : [...new Set([
     ...projektRechner.filter(pc => pc.provider.includes(p)).map(pc => pc.hostname), ...kontoRechner,
   ])];
   const rechner = [...new Set([...projektRechner.filter(pc => pc.provider.length).map(pc => pc.hostname), ...kontoRechner])];
@@ -175,7 +177,7 @@ export async function leseDesktopCliAngebote(d: TrayHost) {
          AND j.args->>'desktop_angebot_bis_abschluss'='true' AND j.status IN ('pending','running')
        ORDER BY j.created_at DESC LIMIT 1
      ) AS installations_job_id FROM desktop_cli_angebote a
-     WHERE a.konto=$1 AND a.hostname=$2 AND a.verbraucht_am IS NULL
+     WHERE a.konto=$1 AND a.hostname=$2 AND a.verbraucht_am IS NULL AND a.cli<>'gemini'
        AND ((a.pruefung->>'desktop_ohne_projekt' = 'true' AND $3) OR EXISTS (SELECT 1 FROM projects p WHERE p.name=a.projekt AND p.hostname=a.hostname AND p.enabled AND p.path NOT LIKE '/virtual/%'))
      ORDER BY a.erstellt_am, a.id`, [d.accountId ?? 'legacy',d.host,!!d.accountId]);
   return r.rows.map(({pruefung,installations_job_id,...a}: TrayAngebot) => ({
@@ -194,7 +196,7 @@ export async function entscheideDesktopCliAngebot(d: TrayHost, id: string, entsc
     const ergebnis = await (async () => {
       const r = await client.query<TrayAngebot>(
         `SELECT id AS angebot_id,projekt AS project,name,pruefung FROM desktop_cli_angebote
-         WHERE id=$1 AND konto=$2 AND hostname=$3 AND verbraucht_am IS NULL FOR UPDATE`, [id,konto,d.host]);
+         WHERE id=$1 AND konto=$2 AND hostname=$3 AND verbraucht_am IS NULL AND cli<>'gemini' FOR UPDATE`, [id,konto,d.host]);
       const angebot = r.rows[0];
       if (!angebot) return { success:false, error:'desktop_angebot_unbekannt' };
       const auftraege = await client.query<{id:string}>(

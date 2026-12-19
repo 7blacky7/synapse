@@ -290,8 +290,6 @@ function Dashboard({ project }: DashboardProps) {
                   <option value="sonnet">Claude Sonnet 3.5 / 3.7</option>
                   <option value="haiku">Claude Haiku</option>
                   <option value="opus[1m]">Claude Opus (1M Context)</option>
-                  <option value="gemini-flash">Gemini 1.5 Flash</option>
-                  <option value="gemini-pro">Gemini 1.5 Pro</option>
                   <option value="antigravity">Antigravity (Keyring)</option>
                 </select>
               </div>
