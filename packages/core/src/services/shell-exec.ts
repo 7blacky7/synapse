@@ -28,7 +28,7 @@ import { ermittleShellLage, type ShellLage, type ShellLageKontext } from './shel
 import {pruefeShellStart,type ShellBestaetigung}from'./shell-start-sicherung.js';
 import {aktuelleShellDemaskierung,type ShellBestaetigungEingabe,type ShellDemaskierung}from'./shell-rueckfrage.js';
 import{holeShellStartKatalog,geschuetzteShellProzesse,beginneShellSicherungsJob,beendeShellSicherungsJob}from'./shell-sicherungs-lauf.js';
-import { waehleShellStart } from './shell-start.js';
+import { shellStartArgumente, waehleShellStart } from './shell-start.js';
 import {holeShellDbFreigabe} from './shell-db-freigabe.js';
 import type {ShellDbFreigabe} from './shell-db-zuordnung.js';
 import type { SicherungsShell } from './shell-sicherung-parser.js';
@@ -332,9 +332,10 @@ export async function execShellInProject(
     // Ohne detached liegt das Kind in der Prozessgruppe des DAEMONS (gemessen:
     // PGID des Waisen == Daemon-PID). Ein Gruppen-Kill haette damit den Daemon
     // selbst erschlagen. Deshalb: eigene Gruppe, dann gezielt -pgid beenden.
-    const child = spawn(start.programm, [...start.prefix, args.command], {
+    const aufruf = shellStartArgumente(start, args.command);
+    const child = spawn(start.programm, aufruf.argumente, {
       cwd, env: jobUmgebung.env, stdio: ['ignore', 'pipe', 'pipe'],
-      detached: start.detached, windowsHide: true,
+      detached: start.detached, windowsHide: true, windowsVerbatimArguments: aufruf.windowsVerbatimArguments,
     });
 
     /**

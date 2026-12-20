@@ -9,3 +9,13 @@ export function waehleShellStart(shell: SicherungsShell | undefined, platform: N
   if(art==='pwsh')return {shell:art,programm:platform==='win32'?'pwsh.exe':'pwsh',prefix:['-NoLogo','-NoProfile','-NonInteractive','-Command'],detached:platform!=='win32'};
   return {shell:art,programm:art,prefix:['-c'],detached:platform!=='win32'};
 }
+
+export function shellStartArgumente(start: ReturnType<typeof waehleShellStart>, kommando: string) {
+  // cmd /s /c entfernt genau das äußere Paar. Die inneren Anführungszeichen
+  // des bereits geprüften Kommandos müssen unverändert bei cmd ankommen.
+  const cmd = start.shell === 'cmd';
+  return {
+    argumente: [...start.prefix, cmd ? '"' + kommando + '"' : kommando],
+    windowsVerbatimArguments: cmd,
+  };
+}
