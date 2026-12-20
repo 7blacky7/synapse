@@ -7,7 +7,7 @@ import { FreeModelPoolDriver } from './free-pool-driver.js';
 import { TerminalSessionRegistry } from './terminal-sessions.js';
 import { starteRuntimeKnotenVermittler } from '../runtime-knoten-vermittler.js';
 import type { AgentRuntimeDriver, MainAgentSession, RuntimeName, RuntimeStatus } from './types.js';
-import { leseHauptagentSchalter, stelleMainIdentitaetSicher, fuehreRuntimeWechselAus, fuehreZustellungAus, hauptagentIdentitaetsId, istMainLaufRuntime } from '@synapse/core';
+import { leseHauptagentSchalter, stelleMainIdentitaetSicher, fuehreRuntimeWechselAus, fuehreZustellungAus, hauptagentIdentitaetsId, istMainLaufRuntime, CLI_CONTAINER_STANDARD, leseMainLauf, runtimeDaemonAngemeldet, type MainLaufStand } from '@synapse/core';
 import { fuehreMainWarteschlangeAus, warteschlangeAktiv } from '@synapse/core';
 import { fuehreStartOrtZustellungenAus, fuehreModInboxZustellungenAus, pruefeVerwaisteSpezialistenJobs } from '@synapse/core';
 import { registriereCliModellKatalog, standardModellFuerRuntime, type CliModellRuntime, type StandardModellWahl } from '@synapse/core';
@@ -32,6 +32,19 @@ const RUNTIME_WECHSEL_TAKT_MS = 10_000;
 
 /** P22-T73: Takt der Warteschlange des Main-Chats (Schalter main_warteschlange; ohne wartende Zeile nur eine Abfrage). */
 const WARTESCHLANGE_TAKT_MS = Math.max(1_000, Number(process.env.SYNAPSE_HAUPTAGENT_WARTESCHLANGE_MS) || 3_000);
+
+/** Ein neuer Containerstart ist ein Zeitbeleg. Der Rohbefund über das Prozessende bleibt unverändert. */
+export function mainContainerWechsel(status: RuntimeStatus, lauf: MainLaufStand) {
+  const wrapper = lauf.wrapper;
+  const start = status.container.gestartetAm;
+  if (status.container.name !== CLI_CONTAINER_STANDARD || status.container.status !== 'running' ||
+      status.pruefung?.quelle === 'letzter_guter_stand' || lauf.zustand !== 'aus' ||
+      wrapper?.status !== 'crashed' || wrapper.runtime !== status.runtime || !wrapper.last_activity || !start) return null;
+  const gestartet = Date.parse(start);
+  const zuletztAktiv = Date.parse(wrapper.last_activity);
+  if (!Number.isFinite(gestartet) || !Number.isFinite(zuletztAktiv) || gestartet <= zuletztAktiv) return null;
+  return { container_gestartet_am: start, wrapper_zuletzt_aktiv: wrapper.last_activity };
+}
 
 export class AgentRuntimeManager {
   readonly terminals = new TerminalSessionRegistry();
@@ -261,12 +274,22 @@ export class AgentRuntimeManager {
     return id && wahl ? {identity_id:id,wahl} : null;
   }
 
-  async mainAssignment(): Promise<{ runtime: RuntimeName | null; status: RuntimeStatus | null; api_lauf?: { identity_id: string; wahl: ApiLaufWahl } }> {
+  async mainAssignment(): Promise<{ runtime: RuntimeName | null; status: RuntimeStatus | null; api_lauf?: { identity_id: string; wahl: ApiLaufWahl };
+    container_wechsel?: NonNullable<ReturnType<typeof mainContainerWechsel>> & { daemon_bereit: boolean } }> {
     const api = await this.mainApiWahl();
     if (api) return {runtime:null,status:null,api_lauf:api};
     const config = await this.repository.getAssignedMain();
     if (!config) return { runtime: null, status: null };
-    return { runtime: config.runtime, status: await this.driver(config.runtime).status() };
+    const status = await this.driver(config.runtime).status();
+    const ergebnis = { runtime: config.runtime, status };
+    if (!istMainLaufRuntime(config.runtime) || status.container.name !== CLI_CONTAINER_STANDARD ||
+        status.container.status !== 'running' || !status.container.gestartetAm) return ergebnis;
+    const hauptagent = await leseHauptagentSchalter().catch(() => null);
+    if (!hauptagent?.aktiv) return ergebnis;
+    const id = await hauptagentIdentitaetsId().catch(() => null);
+    const lauf = id ? await leseMainLauf(id).catch(() => null) : null;
+    const wechsel = lauf ? mainContainerWechsel(status, lauf) : null;
+    return wechsel ? { ...ergebnis, container_wechsel: { ...wechsel, daemon_bereit: await runtimeDaemonAngemeldet(config.runtime) } } : ergebnis;
   }
 
   async createMainSession(runtime?: RuntimeName): Promise<MainAgentSession> {

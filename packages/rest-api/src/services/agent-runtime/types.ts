@@ -28,6 +28,7 @@ export interface RuntimeStatus {
     name: string;
     id: string | null;
     status: RuntimeContainerState;
+    gestartetAm?: string | null;
   };
   authentication: {
     status: RuntimeAuthState;

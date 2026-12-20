@@ -123,6 +123,20 @@ try{
   check(await C.runtimeDaemonAngemeldet('claude')===true,'frisches Lebenszeichen -> angemeldet');
  });
 
+ await section('P29-T21: Wiederanlauf nur fuer den beobachteten Absturz',async()=>{
+  await wrapper('stopped');
+  await pool.query("UPDATE agent_identitaet_wrapper_status SET provider='anthropic' WHERE identity_id=$1",[MAIN]);
+  const davor=(await C.leseMainLauf(MAIN)).wrapper.last_activity;
+  const e={identity_id:MAIN,runtime:'claude',modell:'sonnet',warte_ms:0,absturz_letzte_aktivitaet:davor};
+  check(await err(()=>C.stelleMainLaufSicher(e))==='main_neustart_veraltet','ein bewusst gestoppter Hauptagent bleibt aus');
+  await pool.query("UPDATE agent_identitaet_wrapper_status SET status='crashed' WHERE identity_id=$1",[MAIN]);
+  check(await err(()=>C.stelleMainLaufSicher({...e,absturz_letzte_aktivitaet:'2000-01-01T00:00:00.000Z'}))==='main_neustart_veraltet','ein veralteter Absturz startet keinen Lauf');
+  const [a,b]=await Promise.all([C.stelleMainLaufSicher(e),C.stelleMainLaufSicher(e)]);
+  check(a.spawn_job_id===b.spawn_job_id&&[a.neu,b.neu].filter(Boolean).length===1,'Doppelklick startet genau einen Lauf');
+  await pool.query("UPDATE specialist_jobs SET status='done' WHERE target_identity_id=$1 AND status='pending'",[MAIN]);
+  await wrapper(null);
+ });
+
  await section('Erstkontakt: genau ein Spawn',async()=>{
   await wrapper(null);
   const [a,b]=await Promise.all([C.stelleMainLaufSicher({identity_id:MAIN,runtime:'claude',modell:'sonnet',warte_ms:0}),C.stelleMainLaufSicher({identity_id:MAIN,runtime:'claude',modell:'sonnet',warte_ms:0})]);

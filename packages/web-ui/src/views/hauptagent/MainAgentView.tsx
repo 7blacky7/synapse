@@ -13,8 +13,8 @@ import { ToolActivity } from '../../components/agent-chat-teile';
 import { loadMainAgentToolCallResult, loadMainAgentToolCallViewModels } from '../../api/control-plane-adapter';
 import {
   clearMainAgentVerlauf, createMainAgentSession, getMainAgentRuntime, getMainAgentVerlauf, streamMainAgentMessage, getMainAgentWarteschlangeSchalter,
-  abonniereToolKarten,
-  type AgentArtifactEvent, type AgentRuntimeName, type AgentRuntimeStatus, type MainAgentVerlauf, type MainAgentVerlaufEintrag,
+  abonniereToolKarten, starteMainAgentNachContainerwechsel,
+  type AgentArtifactEvent, type AgentRuntimeName, type AgentRuntimeStatus, type MainAgentRuntimeState, type MainAgentVerlauf, type MainAgentVerlaufEintrag,
 } from '../../api/agent-runtime';
 import type { Theme } from '../../components/workspace/workspace-typen';
 import type { AgentMessage } from '../../components/gemeinsam/agent-nachrichten-typen';
@@ -40,6 +40,10 @@ export function MainAgentView({ project, showDashboard, nurKnopf = false, ueberH
   const [toolError, setToolError] = useState('');
   const [runtimeMode, setRuntimeMode] = useState<'unknown' | 'mock' | AgentRuntimeName>('unknown');
   const [mainRuntime, setMainRuntime] = useState<AgentRuntimeStatus | null>(null);
+  const [mainContainerWechsel, setMainContainerWechsel] = useState<MainAgentRuntimeState['container_wechsel']>();
+  const [mainNeustartLaeuft, setMainNeustartLaeuft] = useState(false);
+  const [mainNeustartText, setMainNeustartText] = useState('');
+  const mainNeustartRef = useRef(false);
   const [mainApi, setMainApi] = useState<{identity_id:string;wahl:{modell:string;anbieter:string;phase:string;am:string}}|null>(null);
   const [mainRuntimeResolved, setMainRuntimeResolved] = useState(false);
   const [runtimeSessionId, setRuntimeSessionId] = useState('');
@@ -205,6 +209,8 @@ export function MainAgentView({ project, showDashboard, nurKnopf = false, ueberH
         const result = await getMainAgentRuntime();
         if (active) {
           setMainRuntime(result.status);
+          setMainContainerWechsel(result.container_wechsel);
+          if (!result.container_wechsel) setMainNeustartText('');
           // t219-Schnitt: api_lauf kommt erst mit P22-T202; ohne das Feld gilt null (wie die deployte alte Huelle).
           setMainApi((result as { api_lauf?: typeof mainApi }).api_lauf ?? null);
           setMainRuntimeResolved(true);
@@ -223,6 +229,31 @@ export function MainAgentView({ project, showDashboard, nurKnopf = false, ueberH
   const mainRuntimeReady = mainApi ? mainApi.wahl.phase === 'aktiv' : mainRuntime?.assignedToMain === true
     && mainRuntime.container.status === 'running'
     && mainRuntime.authentication.status === 'authenticated';
+  const mainNeustartBereit = mainContainerWechsel?.neustart_bereit ?? !!(mainRuntimeReady && mainContainerWechsel?.daemon_bereit);
+  async function mainNeuStarten() {
+    const runtime = mainRuntime?.runtime;
+    if (!mainContainerWechsel || !mainNeustartBereit || mainNeustartRef.current || (runtime !== 'claude' && runtime !== 'codex')) return;
+    mainNeustartRef.current = true;
+    setMainNeustartLaeuft(true);
+    setMainNeustartText('');
+    try {
+      const stand = await starteMainAgentNachContainerwechsel(runtime, mainContainerWechsel);
+      setMainNeustartText(stand.zustand === 'laeuft' ? 'Der Hauptagent läuft wieder.' : 'Neustart beauftragt.');
+    } catch (error) {
+      const code = error instanceof Error ? error.message : '';
+      const meldungen: Record<string, string> = {
+        main_neustart_veraltet: 'Der Laufstand hat sich geändert. Die Anzeige wird aktualisiert.',
+        main_neustart_nicht_bereit: 'Prüfe die CLI-Anmeldung und die Verbindung des Runtime-Daemons.',
+        main_neustart_modell_fehlt: 'Wähle ein verfügbares CLI-Modell für den Hauptagenten.',
+        modell_nicht_erlaubt: 'Prüfe die Freigabe des Hauptagenten-Modells unter Anbindungen.',
+      };
+      setMainNeustartText(meldungen[code] ?? 'Der Neustart ist fehlgeschlagen. Prüfe den Hauptagenten unter Steuerung.');
+    } finally {
+      mainNeustartRef.current = false;
+      setMainNeustartLaeuft(false);
+    }
+  }
+
   // Die bestehende Session-Tabelle nutzt einen Legacy-Transportschluessel; die API-Wahl bleibt separat sichtbar.
   const assignedRuntime = mainApi ? 'claude' : mainRuntime?.runtime ?? null;
   // P22-T73: mit Warteschlange bleibt der Chat auch bei gestopptem Container echt (die Nachricht wartet, die Antwort kommt von selbst).
@@ -517,14 +548,26 @@ export function MainAgentView({ project, showDashboard, nurKnopf = false, ueberH
             <button type="button" className="chat-mode-cycle active" onClick={cycleChatMode} title="Auto → Fixiert → Minimiert">{chatCollapsed ? '□ Öffnen' : chatMode === 'auto' ? '◌ Auto · weiter' : '● Fixiert · weiter'}</button>
             {/* P22-T62/T64: die Statuspille ist selbst die Modell-/Runtime-Wahl ('Claude · <modell> · bereit', Klick = Auswahl). */}
             <HauptagentModellChip status={{
-              real: runtimeMode === 'claude' || runtimeMode === 'codex',
-              text: mainApi ? 'API · ' + mainApi.wahl.anbieter + ' · ' + mainApi.wahl.modell + ' · ' + mainApi.wahl.phase : runtimeMode === 'unknown' ? 'prüfe …' : runtimeMode === 'mock'
+              real: !mainContainerWechsel && (runtimeMode === 'claude' || runtimeMode === 'codex'),
+              text: mainApi ? 'API · ' + mainApi.wahl.anbieter + ' · ' + mainApi.wahl.modell + ' · ' + mainApi.wahl.phase : mainContainerWechsel && !thinking ? 'Main gestoppt' : runtimeMode === 'unknown' ? 'prüfe …' : runtimeMode === 'mock'
                 ? (mainRuntime?.container.status === 'running' && mainRuntime.authentication.status === 'not_authenticated' ? 'nicht angemeldet' : 'Kein Agent')
                 : thinking ? 'streaming' : mainRuntime?.pruefung?.haengt ? 'bereit (Prüfung hängt)' : 'bereit',
               hinweis: mainRuntime?.pruefung?.hinweis ?? null,
             }} />
           </div>
         </div>
+        {mainContainerWechsel && !mainApi && !thinking && !chatCollapsed && (
+          <div className="verlauf-leiste verlauf-aus" role="status" data-main-container-wechsel
+            title={'Containerstart ' + new Date(mainContainerWechsel.container_gestartet_am).toLocaleString('de-DE')
+              + ' · letztes Lebenszeichen ' + new Date(mainContainerWechsel.wrapper_zuletzt_aktiv).toLocaleString('de-DE')}>
+            <span>Der CLI-Container wurde neu gestartet. Der Hauptagent läuft nicht.
+              {!mainNeustartBereit && ' Prüfe die CLI-Anmeldung und die Verbindung des Runtime-Daemons.'}</span>
+            <button type="button" disabled={!mainNeustartBereit || mainNeustartLaeuft} onClick={() => void mainNeuStarten()}>
+              {mainNeustartLaeuft ? 'Neustart wird beauftragt …' : 'Hauptagent neu starten'}
+            </button>
+            {mainNeustartText && <span>{mainNeustartText}</span>}
+          </div>
+        )}
         {steuerungOffen && !chatCollapsed && <HauptagentSteuerung />}
         <div className="message-feed" ref={feedRef} onScroll={handleFeedScroll}>
           {verlauf.verfuegbar === true && (verlauf.mehr || messages.length > 0) && <div className="verlauf-leiste">

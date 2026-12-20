@@ -47,6 +47,7 @@ export interface MainAgentRuntimeState {
   api_lauf?: { identity_id: string; wahl: { modell: string; anbieter: string; phase: string; am: string } };
   runtime: AgentRuntimeName | null;
   status: AgentRuntimeStatus | null;
+  container_wechsel?: { container_gestartet_am: string; wrapper_zuletzt_aktiv: string; daemon_bereit: boolean };
 }
 
 export interface MainAgentSession {
@@ -330,7 +331,8 @@ export async function controlAgentRuntime(
 
 export async function getMainAgentRuntime(): Promise<MainAgentRuntimeState> {
   const payload = await jsonRequest<{ success: true } & MainAgentRuntimeState>('/api/main-agent/runtime');
-  return { runtime: payload.runtime, status: payload.status, ...(payload.api_lauf ? {api_lauf:payload.api_lauf} : {}) };
+  return { runtime: payload.runtime, status: payload.status, ...(payload.api_lauf ? {api_lauf:payload.api_lauf} : {}),
+    ...(payload.container_wechsel ? { container_wechsel: payload.container_wechsel } : {}) };
 }
 
 export async function assignMainAgentRuntime(runtime: AgentRuntimeName | null): Promise<MainAgentRuntimeState> {

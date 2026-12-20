@@ -374,6 +374,7 @@ export class CodexRuntimeDriver implements AgentRuntimeDriver {
     const config = stored;
     let containerState: RuntimeStatus['container']['status'] = 'not_created';
     let containerId: string | null = null;
+    let gestartetAm: string | null = null;
     let installed = false;
     let version: string | null = null;
     let authStatus: RuntimeStatus['authentication']['status'] = 'unknown';
@@ -388,6 +389,7 @@ export class CodexRuntimeDriver implements AgentRuntimeDriver {
       containerId = info.Id;
       containerState = info.State?.Running ? 'running' : info.State?.Status === 'created' ? 'created' : 'stopped';
       if (info.State?.Running) {
+        gestartetAm = info.State.StartedAt ?? null;
         await this.zugriff.pruefePidKapazitaet(container.name, info.HostConfig?.PidsLimit);
         const versionResult = await this.execCapture(container, ['codex', '--version'], 5_000);
         installed = versionResult.exitCode === 0;
@@ -428,7 +430,7 @@ export class CodexRuntimeDriver implements AgentRuntimeDriver {
       rootPath: config.rootPath || DEFAULT_ROOT,
       image: config.image || DEFAULT_IMAGE,
       model: config.model,
-      container: { name: config.containerName, id: containerId, status: containerState },
+      container: { name: config.containerName, id: containerId, status: containerState, gestartetAm },
       authentication: { status: authStatus, ...(authMethod ? { method: authMethod } : {}) },
       ...(diagnostic ? { diagnostic } : {}),
       version,

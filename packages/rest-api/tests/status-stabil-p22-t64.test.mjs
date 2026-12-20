@@ -28,6 +28,22 @@ const timeout = () => status({ installed: false, authentication: { status: 'unkn
 const ausgeloggt = () => status({ authentication: { status: 'not_authenticated' } });
 const ein = (o = {}) => async () => ({ aktiv: true, quelle: 'produkt-schalter', negativ_bestaetigung: 2, guter_stand_minuten: 10, letzter_fehler: null, ...o });
 
+await section('P29-T21 Hauptagent nach Container-Neustart', async () => {
+  const { mainContainerWechsel } = await load('packages/rest-api/dist/services/agent-runtime/manager.js');
+  const zuletzt = '2026-12-14T13:18:16Z';
+  const neustart = '2026-12-14T13:26:39Z';
+  const aktuell = status({ container: { name: 'synapse-runtime-cli', id: 'frisch', status: 'running', gestartetAm: neustart } });
+  const lauf = { zustand: 'aus', wrapper: { status: 'crashed', runtime: 'claude', last_activity: zuletzt } };
+  const wechsel = mainContainerWechsel(aktuell, lauf);
+  check(wechsel?.container_gestartet_am === neustart && wechsel.wrapper_zuletzt_aktiv === zuletzt, 'P29-T21 Neustart nach letztem Hauptagenten-Lebenszeichen sichtbar');
+  check(mainContainerWechsel(aktuell, { ...lauf, zustand: 'startet' }) === null, 'P29-T21 gestarteter Auftrag verdrängt den Hinweis');
+  check(mainContainerWechsel(aktuell, { ...lauf, zustand: 'laeuft', wrapper: { ...lauf.wrapper, status: 'running' } }) === null, 'P29-T21 neu angemeldeter Main verdrängt den Hinweis');
+  check(mainContainerWechsel(aktuell, { ...lauf, wrapper: { ...lauf.wrapper, status: 'stopped' } }) === null, 'P29-T21 planmäßiger Agentenstopp bleibt eigener Fall');
+  check(mainContainerWechsel(aktuell, { ...lauf, wrapper: { ...lauf.wrapper, runtime: 'codex' } }) === null, 'P29-T21 fremde Runtime bleibt eigener Fall');
+  check(mainContainerWechsel({ ...aktuell, container: { ...aktuell.container, gestartetAm: zuletzt } }, lauf) === null, 'P29-T21 alter Container belegt keinen Neustart');
+  check(mainContainerWechsel({ ...aktuell, pruefung: { quelle: 'letzter_guter_stand' } }, lauf) === null, 'P29-T21 abgelaufener Docker-Stand belegt keinen neuen Start');
+});
+
 await section('A klassifiziereLauf', async () => {
   const k = (s, e = true) => S.klassifiziereLauf(s, e);
   check(k(status()).ergebnis === 'ok' && k(status()).eindeutig, 'ok eindeutig');

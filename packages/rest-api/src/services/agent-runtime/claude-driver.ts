@@ -471,6 +471,7 @@ export class ClaudeRuntimeDriver implements AgentRuntimeDriver {
 
     let containerState: RuntimeStatus['container']['status'] = 'not_created';
     let containerId: string | null = null;
+    let gestartetAm: string | null = null;
     let installed = false;
     let version: string | null = null;
     let authStatus: RuntimeStatus['authentication']['status'] = 'unknown';
@@ -486,6 +487,7 @@ export class ClaudeRuntimeDriver implements AgentRuntimeDriver {
       containerId = info.Id;
       containerState = info.State?.Running ? 'running' : info.State?.Status === 'created' ? 'created' : 'stopped';
       if (info.State?.Running) {
+        gestartetAm = info.State.StartedAt ?? null;
         await this.zugriff.pruefePidKapazitaet(container.name, info.HostConfig?.PidsLimit);
         const versionResult = await this.execCapture(container, ['claude', '--version'], 5_000);
         installed = versionResult.exitCode === 0;
@@ -524,7 +526,7 @@ export class ClaudeRuntimeDriver implements AgentRuntimeDriver {
       rootPath: stored.rootPath || DEFAULT_ROOT,
       image: stored.image || DEFAULT_IMAGE,
       model: stored.model ?? DEFAULT_MODEL,
-      container: { name: stored.containerName, id: containerId, status: containerState },
+      container: { name: stored.containerName, id: containerId, status: containerState, gestartetAm },
       authentication: { status: authStatus, ...(authMethod ? { method: authMethod } : {}) },
       ...(diagnostic ? { diagnostic } : {}),
       version,
