@@ -121,7 +121,8 @@ try{
 
  await section('E Routen',async()=>{
   const {agentRuntimeRoutes}=await load('packages/rest-api/dist/routes/agent-runtimes.js');
-  app=requireApi('fastify')({logger:false});await app.register(agentRuntimeRoutes);
+  const {specialistRoutes}=await load('packages/rest-api/dist/routes/specialists.js');
+  app=requireApi('fastify')({logger:false});await app.register(agentRuntimeRoutes);await app.register(specialistRoutes);
   const m=(await app.inject({method:'GET',url:'/api/anbindungen/modelle'})).json();
   const an=m.anbieter?.find(a=>a.id==='anthropic-api'),sonnet=an?.modelle.find(x=>x.modell==='api-sonnet');
   const {fuehreAgyUsageAus}=await load('packages/rest-api/dist/services/agent-runtime/cli-kontingent-probe.js');
@@ -161,7 +162,45 @@ try{
   } finally {
     await schalter('anbindungen_freigaben',true);
   }
-  check(modellProben===1,'P29-T30 die Katalogroute liest nur den gespeicherten Stand');
+  const {issueSessionToken}=await load('packages/rest-api/dist/services/auth.js');
+  await pool.query("INSERT INTO auth_accounts (id,name,rolle) VALUES ($1,'Testbestand','instanz_admin') ON CONFLICT (id) DO NOTHING",[C.BESTANDS_ACCOUNT_ID]);
+  const sitzung=await issueSessionToken();
+  const spawnOptionen=async()=>app.inject({method:'GET',url:'/api/projects/'+P+'/specialists/spawn-optionen',
+    headers:{authorization:'Bearer '+sitzung.token}});
+  const optionen=await spawnOptionen();
+  const startModelle=optionen.json().modelle??[];
+  const startGemini=startModelle.find(x=>x.id===gemini),startOpus=startModelle.find(x=>x.id===opus);
+  check(optionen.statusCode===200&&startGemini?.ort_container.grund==='modell_nicht_erlaubt'&&
+    startOpus?.ort_container.grund!=='modell_nicht_erlaubt'&&startOpus?.ort_pc.bereit===false,
+    'P29-T28 Projekt-Startkatalog übernimmt Antigravity-Varianten und deren Freigabe; Varianten nur im Container',optionen.json());
+  await schalter('anbindungen_freigaben',false);
+  try {
+    const aus=(await spawnOptionen()).json().modelle?.find(x=>x.id===gemini);
+    check(aus&&aus.ort_container.grund!=='modell_nicht_erlaubt','P29-T28 Freigabeschalter AUS lässt die konkrete Variante im Startkatalog zu',aus);
+  } finally { await schalter('anbindungen_freigaben',true); }
+  check(modellProben===1,'P29-T28 und T30 Katalogrouten lesen nur den gespeicherten Stand');
+  await C.setzeProfilProduktSchalter({ebene:'projekt',project:P,funktion:'spawn_ort_ableiten',aktiv:true,grund:'P29-T28 impliziter Container'},{system:'user'});
+  await pool.query("UPDATE agent_identitaeten SET start_ort='container' WHERE id=$1",[W.identity_id]);
+  const startOrt=await C.waehleSpawnOrt({project:P,name:'p30-arbeit',action:'spawn',model:opus});
+  check(startOrt?.ort==='container'&&startOrt.quelle==='ziel_startort',
+    'P29-T28 impliziter Container-Spawn eines konkreten Modells fällt nicht auf PC zurück',startOrt);
+  await C.setzeProfilProduktSchalter({ebene:'projekt',project:P,funktion:'spezialisten_container',aktiv:true,grund:'P29-T28 Freigabe vor Containerjob'},{system:'user'});
+  const spawne=model=>C.spawneImContainer({project:P,name:'p30-arbeit',model,expertise:'Test Antigravity',task:'Freigabe prüfen'},USER);
+  const jobAnzahl=async()=>(await pool.query('SELECT count(*) FROM specialist_jobs WHERE project=$1',[P])).rows[0].count;
+  const jobsVorher=await jobAnzahl();
+  const abgewiesenerStart=await spawne(gemini);
+  check(abgewiesenerStart.error==='modell_nicht_erlaubt'&&abgewiesenerStart.details?.anbindung_quelle==='modell',
+    'P29-T28 ein individuell gesperrtes agy-Modell wird vor dem Spawn abgewiesen',abgewiesenerStart);
+  const {wechslePlattformAgentModell}=await load('packages/core/dist/services/plattform-agent-modellwechsel.js');
+  check(await err(()=>wechslePlattformAgentModell({identity_id:W.identity_id,runtime:'agy',modell:gemini,grund:'Test P29 Wechsel'},USER))==='modell_nicht_erlaubt',
+    'P29-T28 ein gesperrtes agy-Modell wird vor dem Wechsel abgewiesen');
+  await setze('agy',null,false);
+  try {
+    const standard=await spawne('antigravity');
+    check(standard.error==='modell_nicht_erlaubt'&&standard.details?.anbindung_quelle==='anbieter',
+      'P29-T28 Anbieter-Sperre gilt auch für den agy-Standard ohne Effort-Argument',standard);
+  } finally { await setze('agy',null,null); }
+  check(await jobAnzahl()===jobsVorher,'P29-T28 abgewiesene Starts und Wechsel reihen keine Jobs ein');
   const fenster=agy?.agy_kontingent?.agy?.fenster;
   check(agy?.id==='agy'&&agy.agy_kontingent.schalter.an===true&&fenster?.map(f=>f.label+':'+f.prozent).join(',')==='Woche (Gemini):20,Woche (Claude/GPT):70',
     'P29-T26 accountweite Route liefert beide gespeicherten Wochenfenster',fenster);

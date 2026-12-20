@@ -5,7 +5,7 @@
  *   1. vorhandene Ziel-Identitaet (gleicher Name im Projekt, aktiv) mit start_ort container|daemon -> container|pc (ziel_startort),
  *   2. sonst Startort des Aufrufers (Fremdprojekt-Identitaet bzw. Principal; container -> container, aufrufer_startort),
  *   3. sonst 'pc' (standard).
- *   'container' nur, wenn jedes Modell eine Container-Runtime hat (runtimeFuerModell), sonst 'pc' mit debug.container_verworfen.
+ *   'container' nur, wenn jedes Modell dort unterstützt wird. Bei agy prüft der tatsächliche Container-Start die Bereitschaft.
  *   Ist 'pc' gewaehlt und fuer das Projekt kein PC-Daemon verbunden (daemon_heartbeats, DAEMON_HEARTBEAT_ALIVE_SEC), weist der
  *   REST-Weg sofort mit pc_daemon_nicht_verbunden ab statt einen Job einzureihen, der nach 30 s verfaellt. Die Antwort nennt
  *   ort, ort_quelle und ort_debug. Ein ausdrueckliches ort bleibt unveraendert. AUS/Lesefehler = Bestand.
@@ -89,11 +89,16 @@ export async function waehleSpawnOrt(e: { project: string; action: string; name?
     }
     if (ort === 'container') {
       const { runtimeFuerModell } = await import('./agent-container.js');
+      const { AGY_MODELL_SCHLUESSEL } = await import('./anbindung-freigaben.js');
       const modelle = e.action === 'spawn_batch'
         ? (Array.isArray(e.specialists) ? e.specialists.map((s) => (s && typeof s === 'object' ? (s as Record<string, unknown>).model : undefined)) : [])
         : [e.model];
       const ohne: unknown[] = [];
-      for (const m of modelle) if (!(await runtimeFuerModell(m))) ohne.push(typeof m === 'string' ? m : null);
+      for (const m of modelle) {
+        const modell = typeof m === 'string' ? m.trim() : null;
+        if (modell && (modell === 'antigravity' || AGY_MODELL_SCHLUESSEL.test(modell))) continue;
+        if (!(await runtimeFuerModell(modell))) ohne.push(modell);
+      }
       if (modelle.length === 0 || ohne.length > 0) {
         debug.container_verworfen = { grund: 'modell_ohne_container_runtime', modelle: ohne, vorher: quelle };
         ort = 'pc';

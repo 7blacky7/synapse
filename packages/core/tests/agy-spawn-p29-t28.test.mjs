@@ -15,16 +15,14 @@ const e = M.resolveModel('agy/gemini-4-neon-low');
 ok(e && e.provider === 'antigravity' && e.fullId === 'gemini-4-neon-low' && e.alias === 'agy/gemini-4-neon-low' && e.runtimePath === '@synapse/agents-antigravity/runtime', 'A agy/<id> aufgeloest', e);
 ok(M.resolveModel('agy/Bad Id') === null || M.resolveModel('agy/Bad Id')?.provider !== 'antigravity', 'A ungueltige ID nicht als agy');
 
-// B Pruefpunkt: pruefeSpawnEffort wirft fuer agy/<id> nicht (ohne Registry-Eintrag, mit und ohne Effort).
-// WICHTIG (ahorn-Wunsch 2): Bei agy wird ein uebergebener effort STILLSCHWEIGEND IGNORIERT. Der Effort steckt allein in der
-// Modell-ID (z. B. ...-low/-high), die agy-Runtime (container-acp) wertet effort nicht aus. 'agy/x-low' mit effort 'high'
-// laeuft also mit low. Massgeblich ist nur die ID.
+// B pruefeSpawnEffort akzeptiert gültige Stufen für konkrete agy-Modelle auch ohne Registry-Eintrag.
+// Die eigentliche Variantenwahl findet im ACP-Start statt, abgesichert in container-acp-modell-p29-t28.test.mjs (P35-T29).
 const S = await import(new URL('packages/core/dist/services/specialist-spawn-args.js', repo).href);
 for (const effort of [undefined, 'high', 'low']) {
   await S.pruefeSpawnEffort('agy/claude-opus-5-5-high', effort, { getModel: async () => null });
   checks++;
 }
-console.log('PASS P29-T28 B pruefeSpawnEffort laesst agy/<id> durch (effort wird bei agy ignoriert, Effort steckt in der ID)');
+console.log('PASS P29-T28 B pruefeSpawnEffort akzeptiert gültige Stufen für agy/<id>');
 
 // C Quelltext: Spawn prueft die Freigabe, Worker bindet agy/<id> wie antigravity.
 const ac = readFileSync(new URL('packages/core/src/services/agent-container.ts', repo), 'utf8');

@@ -5,7 +5,7 @@ import { desktopVorbereiten, desktopNichtBereit, desktopZurAusfuehrung, initiali
 import { aktuellerW1bAkteur, pflichtText, ProfilVerwaltungFehler, profilTransaktion, pruefeProfilVerwalter } from './agent-profil-verwalter.js';
 import type { W1bAkteur } from './agent-profil-vertrag.js';
 import { agentVorbereiten, AGENT_NAMENSREGEL } from './agent-ausweis-dienst.js';
-import { agyTransport, runtimeFuerModell, spawneImContainer } from './agent-container.js';
+import { runtimeFuerModell, spawneImContainer } from './agent-container.js';
 import { apiProviderFuerModell, spawneAlsApiLauf } from './api-agent-einstieg.js';
 import { daemonDesktopZiel } from './daemon-zielhost.js';
 import { AGY_MODELL_SCHLUESSEL } from './anbindung-freigaben.js';
@@ -104,8 +104,7 @@ async function ermittleZiel(startart: Startart, model: string, project: string, 
     if (!ziel) fehler('kein_pc_daemon');
     return { ziel: ziel.hostname, pfad: ziel.path ?? '/virtual/desktop-konto', konto:'konto' in ziel ? ziel.konto : undefined, kontoTray:'kontoTray' in ziel };
   }
-  const runtime = model === 'antigravity' || AGY_MODELL_SCHLUESSEL.test(model)
-    ? await agyTransport(project) : await runtimeFuerModell(model);
+  const runtime = await runtimeFuerModell(model, project);
   if (!runtime) fehler('runtime_unbekannt');
   return { ziel: runtime, pfad: '/projects/' + project };
 }

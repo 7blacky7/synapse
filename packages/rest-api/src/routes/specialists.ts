@@ -5,7 +5,7 @@
 import { createHash } from 'node:crypto';
 import { FastifyInstance, type FastifyRequest, type FastifyReply } from 'fastify';
 import {
-  listWrapperStatus,
+  listWrapperStatus, accountsErzwungen, BESTANDS_ACCOUNT_ID,
   waehleSpezialisten,
   kennzeichnung,
   fuehreAgentenStartAus, leseSpawnOptionen, leseDesktopStartOptionen, leseCliContainerAgy, ProfilVerwaltungFehler, leseDesktopKontext, setzeDesktopKontext, aktuellerAccountZugang,
@@ -24,6 +24,8 @@ import {
 } from '@synapse/core';
 
 import { profilAkteur, RouteFehler } from './agent-profil.js';
+import { accountPrincipal } from '../services/account-autorisation.js';
+import { leseAgyModelleStand } from '../services/agent-runtime/cli-agy-modelle.js';
 import { agentennetzwerkRoutes } from './agentennetzwerk.js';
 import { leseNetzwerkKonfiguration, hauptagentIdentitaetsId } from '@synapse/core';
 // P22-T330: gemeinsamer LISTEN-Client fuer /events (Schalter sse_gemeinsamer_listen).
@@ -145,7 +147,10 @@ export async function specialistRoutes(fastify: FastifyInstance): Promise<void> 
     try {
       const project = request.params.name;
       const wer = await profilAkteur(request, project);
-      const lesen = () => leseSpawnOptionen(project, wer.akteur);
+      // Der vorhandene Messcache gehört zum gemeinsamen Bestandscontainer.
+      const agyModelle = !accountsErzwungen() || accountPrincipal(request)?.account_id === BESTANDS_ACCOUNT_ID
+        ? leseAgyModelleStand().modelle : [];
+      const lesen = () => leseSpawnOptionen(project, wer.akteur, agyModelle);
       return wer.user ? await mitUserHerkunft('web-ui-chat', lesen) : await lesen();
     } catch (e) {
       if (e instanceof RouteFehler) return reply.code(e.status).send({ success: false, error: e.code });

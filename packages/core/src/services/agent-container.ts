@@ -30,6 +30,8 @@ import { istVirtuellesProjekt } from './virtuelle-projekte.js';
 import { aktuellerAccountZugang, accountsErzwungen, BESTANDS_ACCOUNT_ID } from './auth-account.js';
 import { pruefeRuntimeInstanz, RuntimeInstanzFehler } from './runtime-instanz.js';
 import { runtimeInstanzDaemonErreichbar, type RuntimeInstanzSpezialistZiel } from './runtime-instanz-daemon.js';
+import { AGY_MODELL_PRAEFIX, AGY_MODELL_SCHLUESSEL, bewerteAnbindung, leseAnbindungSchalter, leseAnbindungZeilen, pruefeCliAnbindung } from './anbindung-freigaben.js';
+import type { AgyModell } from './agy-modelle.js';
 
 export const SPEZIALISTEN_CONTAINER_FUNKTION = 'spezialisten_container' as const;
 export const SPAWN_ORTE = ['pc', 'container'] as const;
@@ -48,10 +50,11 @@ export function leseSpawnOrt(v: unknown): SpawnOrt | null {
   return v as SpawnOrt;
 }
 
-/** Runtime-Container fuer ein Modell (Registry-Provider, sonst Namensregel). null = keine Container-Runtime. */
-export async function runtimeFuerModell(model: unknown): Promise<SpecialistZielRuntime | null> {
+/** Antigravity nutzt projektgebunden den gemeinsamen Container. Ohne Projekt werden nur die eigenen Runtime-Driver aufgelöst. */
+export async function runtimeFuerModell(model: unknown, project?: string): Promise<SpecialistZielRuntime | null> {
   if (typeof model !== 'string' || !model.trim()) return null;
   const m = model.trim();
+  if (m === 'antigravity' || AGY_MODELL_SCHLUESSEL.test(m)) return project ? agyTransport(project) : null;
   const { getModel } = await import('./model-registry.js');
   const e = await getModel(m).catch(() => null);
   if (e?.provider === 'anthropic') return 'claude';
@@ -139,7 +142,7 @@ async function letzteAgyPruefung(project: string): Promise<LetztePruefung | null
   const r = await getPool().query<{ stand: string; completed_at: Date }>(
     `SELECT completed_at, CASE WHEN status='done' THEN COALESCE(result->>'error', 'anmeldepruefung_ok') ELSE message END AS stand
        FROM specialist_jobs WHERE project=$1 AND action='spawn'
-        AND args->>'cli_id'='agy' AND args->>'model'='antigravity'
+        AND args->>'cli_id'='agy'
         AND args->>'target_runtime' IN ('claude','codex') AND target_identity_id IS NOT NULL
         AND completed_at IS NOT NULL
         AND ((status='done' AND (result->>'success' IS DISTINCT FROM 'false'
@@ -184,7 +187,7 @@ export async function leseCliContainerAgy(project: string, akteur: W1bAkteur) {
 }
 
 /** Nur für autorisierte Verwalter. POST entscheidet nochmals über Modell und Identität. */
-export async function leseSpawnOptionen(project: string, akteur: W1bAkteur) {
+export async function leseSpawnOptionen(project: string, akteur: W1bAkteur, agyModelle: readonly AgyModell[] = []) {
   await pruefeProfilVerwalter(akteur, project);
   const { AGENT_NAMENSREGEL } = await import('./agent-ausweis-dienst.js');
   const s = await leseProfilProduktSchalter(SPEZIALISTEN_CONTAINER_FUNKTION, project);
@@ -240,6 +243,17 @@ export async function leseSpawnOptionen(project: string, akteur: W1bAkteur) {
   eintraege.set('antigravity', { id: 'antigravity', name: 'Antigravity', effort_stufen: [],
     ort_container: agyZustand,
     ort_pc: pcStand('antigravity'), rechner:rechnerFuer('antigravity') });
+  if (agyModelle.length) {
+    const freigaben = await leseAnbindungSchalter();
+    const zeilen = freigaben.aktiv ? await leseAnbindungZeilen() : [];
+    for (const m of agyModelle) {
+      const id = AGY_MODELL_PRAEFIX + m.id;
+      const freigabe = bewerteAnbindung(zeilen, 'agy', id, true);
+      eintraege.set(id, { id, name: m.name, effort_stufen: [],
+        ort_container: freigabe.frei ? agyZustand : zustand(false, 'modell_nicht_erlaubt', agyZustand.letzte_pruefung),
+        ort_pc: zustand(false, 'agy_nur_cli_container'), rechner: [] });
+    }
+  }
   const modelle = [...eintraege.values()];
   const verfuegbar = modelle.some(m => m.ort_container.bereit !== false);
   return { ...basis, orte: [{ id: 'container', verfuegbar, grund: verfuegbar ? null : sperre ?? agyGrund },
@@ -337,9 +351,8 @@ async function spawneImContainerMit(e: ContainerSpawnEingabe, system: 'system' |
     const model = String(args.model);
     await pruefeSpawnEffort(args.model, args.effort).catch((err: unknown) => fehler('invalid_effort', { grund: err instanceof Error ? err.message : String(err) }));
     // P29-T28 C4: Sammel-Alias 'antigravity' oder je Modell 'agy/<id>' (Freigabe unter Anbindungen wie bei Claude/Codex).
-    const { AGY_MODELL_SCHLUESSEL, pruefeCliAnbindung, leseAnbindungSchalter, leseAnbindungZeilen } = await import('./anbindung-freigaben.js');
     const agy = (model === 'antigravity' || AGY_MODELL_SCHLUESSEL.test(model)) && !system;
-    if (agy && (model !== 'antigravity' || args.effort)) await pruefeCliAnbindung('agy', model);
+    if (agy) await pruefeCliAnbindung('agy', model);
     if (agy && args.effort) {
       const anbindung = await leseAnbindungSchalter();
       args.agy_effort_gesperrte_modelle = anbindung.aktiv
@@ -347,7 +360,7 @@ async function spawneImContainerMit(e: ContainerSpawnEingabe, system: 'system' |
             .map(z => z.modell === '*' ? z.modell : z.modell.slice(4))
         : [];
     }
-    const runtime = agy ? await agyTransport(project) : await runtimeFuerModell(model);
+    const runtime = await runtimeFuerModell(model, agy ? project : undefined);
     if (erwarteteRuntime && runtime !== erwarteteRuntime) fehler('startziel_geaendert');
     if (!runtime) fehler('runtime_unbekannt', { model, hinweis: 'Container gibt es fuer Claude- (claude) und Codex-Modelle (codex).' });
     const { runtimeDaemonAngemeldet } = await import('./hauptagent-lauf.js');
