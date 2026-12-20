@@ -104,15 +104,19 @@ function pruefeModell(s: Awaited<ReturnType<typeof apiAuswahlStand>>, alias: str
   if (s.blocker?.length) fehler(s.blocker[0],{blocker:s.blocker,einstellungen:'API-Agenten'});
   const m = s.modelle.find(x=>x.alias===alias);
   if (!m) fehler('modell_unbekannt');
+  if (m.anbieter === 'venice-api' && m.anbieter_fehlt_seit) fehler('modell_beim_anbieter_weggefallen', {
+    anbieter:m.anbieter, loesung:'Venice-Katalog unter Anbindungen abgleichen und ein verfügbares Modell wählen.',
+  });
   if (!apiModellPreisBekannt(m)) fehler('preis_unbekannt', { loesung: 'Ein- und Ausgabepreise unter Anbindungen prüfen.' });
   if (!s.budget?.erlaubte_modelle.includes(alias)) fehler('modell_nicht_erlaubt');
   if (s.identity?.rolle !== 'main' && s.identity && !s.freigabe?.modelle.includes(alias)) fehler('modell_nicht_freigegeben');
   if (m.anbieter === 'deepseek-api' && !s.anbieter?.['deepseek-api']?.schalter_aktiv) fehler('deepseek_aus',{funktion:API_DEEPSEEK_FUNKTION});
-  if (m.anbieter === 'venice-api' && !s.anbieter?.['venice-api']?.schalter_aktiv) fehler('venice_aus',{funktion:API_VENICE_FUNKTION});
+  if (m.anbieter === 'venice-api' && !s.anbieter?.['venice-api']?.schalter_aktiv) fehler('venice_aus',{funktion:API_VENICE_FUNKTION, loesung:'Produkt-Schalter api_venice_direkt einschalten.'});
   if (m.anbieter === 'google-api' && !s.anbieter?.['google-api']?.schalter_aktiv) fehler('google_aus',{funktion:API_GOOGLE_FUNKTION, loesung:'Gemini-API unter Anbindungen einschalten.'});
   if (m.anbieter === 'ollama-api' && !s.anbieter?.['ollama-api']?.schalter_aktiv) fehler('ollama_aus',{funktion:'modell_endpunkte', loesung:'Modell-Endpunkte einschalten und Ollama testen.'});
   if (m.anbieter === 'endpunkt-api' || !s.anbieter?.[m.anbieter]?.vorhanden) fehler('api_zugang_fehlt',{
     anbieter:m.anbieter, ...(m.anbieter === 'google-api' ? {loesung:'Gemini-API-Schlüssel unter Anbindungen hinterlegen.'} : {}),
+    ...(m.anbieter === 'venice-api' ? {loesung:'Venice-API-Schlüssel unter Anbindungen hinterlegen und prüfen.'} : {}),
   });
   return m;
 }

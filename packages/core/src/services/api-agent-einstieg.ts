@@ -24,13 +24,15 @@ import { leseProfilProduktSchalter } from './agent-profil-schalter.js';
 import { istVirtuellesProjekt } from './virtuelle-projekte.js';
 import { API_DEEPSEEK_FUNKTION, leseDeepseekSchalter } from './api-deepseek.js';
 import { aktuellerGoogleKey, leseGoogleSchalter, API_GOOGLE_FUNKTION } from './api-google.js';
+import { leseVeniceSchalter, API_VENICE_FUNKTION } from './api-venice.js';
+import { aktuellerVeniceKey } from './api-venice-schluessel.js';
 import { pruefeOllamaModell } from './modell-endpunkt-zugriff.js';
 import { EndpunktFehler } from './modell-endpunkte.js';
 import { leseApiLaufSchalter, legeApiLaufAn, legeApiEingangAn, RUECKFALL_MARKE_SQL, type ApiEingangQuelle } from './api-agent-lauf-dienst.js';
 import { mitApiWahlSperre, offeneCliStarts, laufendeCliWrapper } from './api-wahl-sperre.js';
 import { leseAnbindungSchalter, leseAnbindungZeilen, bewerteAnbindung } from './anbindung-freigaben.js';
 
-export const API_PROVIDER = ['anthropic-api', 'openrouter-api', 'deepseek-api', 'google-api', 'ollama-api'] as const;
+export const API_PROVIDER = ['anthropic-api', 'openrouter-api', 'deepseek-api', 'venice-api', 'google-api', 'ollama-api'] as const;
 const TASK_MAX_ZEICHEN = 200_000;
 
 function fehler(code: string, details?: Record<string, unknown>): never { throw new ProfilVerwaltungFehler(code, details); }
@@ -104,6 +106,11 @@ export async function spawneAlsApiLauf(e: ApiSpawnEingabe, authentifiziert?: W1b
       fehler('funktion_aus', { funktion: API_DEEPSEEK_FUNKTION, hinweis: 'DeepSeek direkt ist AUS (Standard); nur ausdruecklich einschalten.' });
     }
     const model = String(e.model).trim();
+    if (anbieter === 'venice-api') {
+      const s = await leseVeniceSchalter(e.project);
+      if (!s.aktiv) fehler('venice_aus', { funktion: API_VENICE_FUNKTION, loesung: 'Produkt-Schalter api_venice_direkt einschalten.' });
+      if (!(await aktuellerVeniceKey()).key) fehler('api_zugang_fehlt', { anbieter, loesung: 'Venice-API-Schlüssel unter Anbindungen hinterlegen und prüfen.' });
+    }
     if (anbieter === 'google-api') {
       const s = await leseGoogleSchalter(e.project);
       if (!s.aktiv) fehler('google_aus', { funktion: API_GOOGLE_FUNKTION, loesung: 'Gemini-API unter Anbindungen einschalten.' });

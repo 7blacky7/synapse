@@ -3,7 +3,7 @@
  * Verträge unverändert aus P22-T202/T278: GET /api/main-agent/api/laeufe/auswahl?identity_id, GET /api/main-agent/api/laeufe?project,
  * POST /api/main-agent/api/laeufe/starten | cli | steuern. Die CLI/API-Sperre, Budget und Freigaben prüft weiter der Server.
  */
-export type ApiModell = { alias: string; anbieter: string; anbieter_modell: string; context_window: number | null; eingabe: number | null; ausgabe: number | null; cache_lesen: number | null };
+export type ApiModell = { alias: string; anbieter: string; anbieter_modell: string; anbieter_fehlt_seit?: string | null; context_window: number | null; eingabe: number | null; ausgabe: number | null; cache_lesen: number | null };
 export type ApiWahl = { modell: string; anbieter: string; phase: string; fehler?: string };
 export type ApiAuswahlStand = {
   schalter: { aktiv: boolean; quelle: string; letzter_fehler?: string | null };
@@ -44,6 +44,7 @@ export const AUTO_AUFTRAG = 'Laufwechsel über die Modellwahl der Web-UI. Lies d
 export const neuerStartSchluessel = (): string => Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-');
 
 const KURZGRUND: Record<string, string> = {
+  modell_beim_anbieter_weggefallen: 'bei Venice weggefallen',
   google_aus: 'Gemini-API aus', ollama_aus: 'Modell-Endpunkte aus', ollama_endpunkt_freigabe_fehlt: 'Ollama-Endpunkt nicht freigegeben',
   funktion_aus: 'Funktion api aus', api_lauf_aus: 'API-Lauf aus', budget_fehlt: 'kein Budget', budget_erschoepft: 'Budget erschöpft',
   api_freigabe_fehlt: 'keine Freigabe', agent_budget_erschoepft: 'Limit erreicht', api_laufplaetze_belegt: 'Laufplätze belegt',
@@ -55,6 +56,7 @@ const KURZGRUND: Record<string, string> = {
 export function sperrCode(s: ApiAuswahlStand, m: ApiModell): string | null {
   const b = (s.blocker ?? [])[0];
   if (b) return b;
+  if (m.anbieter === 'venice-api' && m.anbieter_fehlt_seit) return 'modell_beim_anbieter_weggefallen';
   const preisBekannt = m.anbieter === 'ollama-api' ? m.eingabe === 0 && m.ausgabe === 0 : (m.eingabe ?? 0) > 0 && (m.ausgabe ?? 0) > 0;
   if (!preisBekannt) return 'preis_fehlt';
   // P30-T7: mit account-weiten Freigaben (Server liefert die wirksame Liste) heisst der Grund „nicht freigeschaltet“.
@@ -158,8 +160,9 @@ const HINWEIS: Record<string, string> = {
   nicht_freigeschaltet: 'Das Modell ist nicht freigeschaltet. User oder Koordinator geben es account-weit unter Anbindungen frei.',
   nicht_im_budget: 'Das Modell ist im globalen Budget nicht erlaubt (Einstellungen › API-Agenten › Budget).',
   zugang_unbekannt: 'Der Zugang dieses Anbieters ist unbekannt (Stand nicht lesbar).',
-  api_laufplaetze_belegt: 'Alle API-Laufplätze sind belegt.', deepseek_aus: 'DeepSeek ist AUS (Schalter api_deepseek_direkt).', venice_aus: 'Venice ist AUS (Schalter api_venice_direkt).',
-  api_zugang_fehlt: 'Für diesen Anbieter ist kein API-Key hinterlegt.', api_zugang_ungueltig: 'Der Anbieter lehnt den API-Key ab (HTTP 401/403).',
+  api_laufplaetze_belegt: 'Alle API-Laufplätze sind belegt.', deepseek_aus: 'DeepSeek ist AUS (Schalter api_deepseek_direkt).', venice_aus: 'Venice ist ausgeschaltet. Produkt-Schalter api_venice_direkt einschalten.',
+  modell_beim_anbieter_weggefallen: 'Das Modell ist im Venice-Katalog weggefallen. Unter Anbindungen abgleichen und ein verfügbares Modell wählen.',
+  api_zugang_fehlt: 'Für diesen Anbieter ist kein API-Schlüssel hinterlegt. Unter Anbindungen hinterlegen.', api_zugang_ungueltig: 'Der Anbieter lehnt den API-Schlüssel ab (HTTP 401/403). Unter Anbindungen prüfen oder ersetzen.',
   anbieter_guthaben_fehlt: 'Beim Anbieter fehlt Guthaben (HTTP 402).',
   cli_laeuft: 'Der Agent läuft gerade als CLI. Ein API-Modell im Modell-Chip wählen, um kontrolliert zu wechseln.',
   api_lauf_aktiv: 'Der Agent läuft als API-Lauf. Ein CLI-Modell im Modell-Chip wählen, um zu wechseln.',

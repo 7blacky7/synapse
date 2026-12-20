@@ -68,6 +68,7 @@ export const ABHILFE: Record<string, string> = {
   budget_erschoepft: 'API-Budget ist fuer den Zeitraum verbraucht.',
   deepseek_aus: 'Produkt-Schalter api_deepseek_direkt einschalten.',
   venice_aus: 'Produkt-Schalter api_venice_direkt einschalten.',
+  modell_beim_anbieter_weggefallen: 'Venice-Katalog abgleichen und ein verfügbares Modell freischalten.',
   google_aus: 'Produkt-Schalter api_google_direkt einschalten.',
   ollama_aus: 'Modell-Endpunkte einschalten und einen Ollama-Endpunkt je Rechner einrichten.',
   ollama_keine_modelle: 'Unter Modell-Endpunkte einen Ollama-Rechner hinzufügen, testen und lokale Modelle übernehmen.',
@@ -320,11 +321,12 @@ export async function anbindungenRoutes(fastify: FastifyInstance, deps: Anbindun
         return {
           id: anbieter, art: 'api' as const, name: API_NAMEN[anbieter], eintrag: anbieterAn(anbieter), anmeldung: z.vorhanden ? 'authenticated' : 'not_authenticated',
           grund_code: anbieter === 'ollama-api' ? (!z.schalter_aktiv ? 'ollama_aus' : !ollamaModelle.size ? 'ollama_keine_modelle' : null)
-            : z.vorhanden ? null : 'api_zugang_fehlt', stand: null,
+            : anbieter === 'venice-api' && !z.schalter_aktiv ? 'venice_aus' : z.vorhanden ? null : 'api_zugang_fehlt', stand: null,
           modelle: apiModelle.filter(m => m.anbieter === anbieter && (anbieter !== 'ollama-api' || ollamaModelle.has(m.alias))).map((m) => {
             const f = bewerte(anbieter, m.alias, budget.erlaubte_modelle.includes(m.alias));
             const neu = zeilen.some(z => z.anbieter === anbieter && z.modell === m.alias && !z.frei && z.gesetzt_von === 'anbindung-abgleich');
-            const grund = !apiModellPreisBekannt(m) ? 'preis_unbekannt' : !f.frei ? 'nicht_freigeschaltet' : !z.vorhanden ? 'api_zugang_fehlt'
+            const grund = anbieter === 'venice-api' && m.anbieter_fehlt_seit ? 'modell_beim_anbieter_weggefallen'
+              : !apiModellPreisBekannt(m) ? 'preis_unbekannt' : !f.frei ? 'nicht_freigeschaltet' : !z.vorhanden ? 'api_zugang_fehlt'
               : anbieter === 'deepseek-api' && !z.schalter_aktiv ? 'deepseek_aus' : anbieter === 'venice-api' && !z.schalter_aktiv ? 'venice_aus'
               : anbieter === 'google-api' && !z.schalter_aktiv ? 'google_aus' : anbieter === 'ollama-api' && !z.schalter_aktiv ? 'ollama_aus' : !budget.gesetzt ? 'budget_fehlt' : budget.erschoepft ? 'budget_erschoepft' : null;
             return { modell: m.alias, name: m.anbieter_modell, kontext: m.context_window, preis_ein: m.eingabe, preis_aus: m.ausgabe,

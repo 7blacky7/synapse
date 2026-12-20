@@ -447,6 +447,9 @@ export async function reserviereApiAufruf(e: ApiReservierungEingabe): Promise<Ap
   const modelle = await leseApiModelle();
   const m = modelle.find(x => x.alias === e.modell);
   if (!m) fehler('modell_unbekannt', { modell: e.modell, loesung: 'Einen freigegebenen Modellalias auswählen.' });
+  if (m.anbieter === API_ANBIETER_VENICE && m.anbieter_fehlt_seit) fehler('modell_beim_anbieter_weggefallen', {
+    modell: e.modell, anbieter: m.anbieter, loesung: 'Venice-Katalog unter Anbindungen abgleichen und ein verfügbares Venice-Modell freischalten.',
+  });
   if (e.erwarteter_anbieter !== undefined && m.anbieter !== e.erwarteter_anbieter) {
     fehler('modell_anbieter_geaendert', { modell: e.modell, anbieter: m.anbieter, loesung: 'Modellverbindung prüfen und Auftrag erneut senden.' });
   }

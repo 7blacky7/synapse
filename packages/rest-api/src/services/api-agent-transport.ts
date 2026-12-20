@@ -391,10 +391,10 @@ async function rufeVenice(a: TransportAnfrage): Promise<TransportErgebnis> {
   }
   const schalter = await leseVeniceSchalter(a.kontext.project);
   if (!schalter.aktiv) {
-    throw new TransportFehler('funktion_aus', 503, `Venice direkt ist AUS (Produkt-Schalter ${API_VENICE_FUNKTION}, Quelle ${schalter.quelle})`);
+    throw new TransportFehler('venice_aus', 503, 'Produkt-Schalter api_venice_direkt einschalten.', { funktion: API_VENICE_FUNKTION, quelle: schalter.quelle });
   }
   const { key } = await aktuellerVeniceKey();
-  if (!key) throw new TransportFehler('api_zugang_fehlt', 503, `Kein Venice-Key: unter Anbindungen › API hinzufügen hinterlegen oder in der Umgebung der synapse-api setzen (${VENICE_KEY_ENV}, Rueckfall ${VENICE_KEY_RUECKFALL_ENV})`);
+  if (!key) throw new TransportFehler('api_zugang_fehlt', 503, 'Venice-API-Schlüssel unter Anbindungen hinterlegen und prüfen.', { anbieter: API_ANBIETER_VENICE });
   return rufeOpenAiFormat(a, {
     anbieter: API_ANBIETER_VENICE, name: 'Venice', key, url: `${veniceBasis()}/chat/completions`,
     kopf: {}, zusatz: { stream: false, venice_parameters: { include_venice_system_prompt: false } }, reasoning_zurueck: false,
@@ -495,7 +495,7 @@ async function rufeOpenAiFormat(a: TransportAnfrage, z: OpenAiZiel): Promise<Tra
         method: 'POST',
         headers: { ...(!google && (!ollama || key) ? { Authorization: 'Bearer ' + key } : {}),
           'Content-Type': 'application/json', Accept: 'application/json', ...z.kopf },
-        body: JSON.stringify(body), signal, ...(google || ollama ? { redirect: 'error' } : {}),
+        body: JSON.stringify(body), signal, ...(google || ollama || z.anbieter === API_ANBIETER_VENICE ? { redirect: 'error' } : {}),
       });
       const text = await antwort.text();
       let roh: Record<string, unknown> = {};
