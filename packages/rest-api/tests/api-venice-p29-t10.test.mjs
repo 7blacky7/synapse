@@ -22,6 +22,9 @@ Object.assign(process.env,{SYNAPSE_SHELL_JOB:'1',SYNAPSE_SKIP_EMBEDDINGS:'1',PAR
 const {Pool}=require('pg'),admin=new Pool({connectionString:url.href});
 const schema='p29_t10_'+process.pid+'_'+randomUUID().slice(0,8);
 const P='p29-t10-projekt';
+const fetcher=globalThis.fetch;
+let ungemockt=0;
+globalThis.fetch=async()=>{ungemockt++;throw new Error('Ungemockter Netzwerkaufruf in der Anbieter-Fixture');};
 const failures=[];let pool,checks=0;
 function check(ok,label,info){checks++;if(ok)return;failures.push(label);console.error('FAIL '+label+(info!==undefined?' | DEBUG tatsaechlich: '+JSON.stringify(info).slice(0,600):''));}
 async function section(name,fn){try{await fn();console.log('ABSCHNITT '+name+' durchlaufen');}catch(e){failures.push(name);console.error('FAIL Abschnitt '+name+': '+e.stack);}}
@@ -212,7 +215,7 @@ try{
     const stand=await A.apiAuswahlStand(W.identity_id,USER);
     const {laeufe}=await C.apiLaeufeStand(USER,P);
     const {pruefeApiWelleChromium}=await import('./api-welle-p29-browser-helfer.mjs');
-    await pruefeApiWelleChromium({stand,lauf:laeufe.find(l=>l.identity_id===W.identity_id),google,ollama,venice});
+    await pruefeApiWelleChromium({stand,lauf:laeufe.find(l=>l.identity_id===W.identity_id),google,ollama,venice,fetcher});
   }
  });
 }catch(e){failures.push('Aufbau');console.error(e.stack);}
@@ -220,5 +223,7 @@ finally{
  await pool?.end().catch(()=>{});
  await admin.query('DROP SCHEMA IF EXISTS '+schema+' CASCADE').catch(()=>{});await admin.end();
 }
+check(ungemockt===0,'Alle Anbieteraufrufe liefen über die vorgesehenen Mocks',ungemockt);
+console.log('P29 Anbieter-Fixtures network=' + ungemockt);
 console.log(`P29-T10: ${checks-failures.length}/${checks}`+(failures.length?' | FEHLER: '+failures.join('; '):''));
 process.exit(failures.length?1:0);

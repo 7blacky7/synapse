@@ -150,7 +150,7 @@ const HINWEIS: Record<string, string> = {
   api_agent_gesperrt: 'Dieser Agent ist für API-Modelle gesperrt (Einstellungen › API-Agenten › Freigaben je Agent).',
   preis_unbekannt: 'Für dieses Modell fehlt ein Preis in der Modell-Registry. Bitte ein anderes Modell wählen.',
   modell_unbekannt: 'Dieses Modell gibt es in der Modell-Registry nicht (mehr). Bitte ein anderes wählen.',
-  budget_fehlt: 'Kein API-Budget gesetzt (Einstellungen › API-Agenten › Budget).', budget_erschoepft: 'Das globale API-Budget ist erreicht.',
+  budget_fehlt: 'Kein API-Budget gesetzt (Einstellungen › API-Agenten › Budget).', budget_erschoepft: 'Das globale API-Restbudget reicht nicht aus. Budget unter Einstellungen prüfen und den Lauf fortsetzen.',
   api_freigabe_fehlt: 'Für diesen Agenten fehlt eine API-Freigabe (Einstellungen › API-Agenten › Freigaben je Agent).', agent_budget_erschoepft: 'Das eigene API-Limit ist erreicht.',
   // P22-T279 Punkt 8: jeder Blocker nennt den Schalter bzw. den Ort zum Beheben.
   funktion_aus: 'Funktion api ist AUS (Schalter hauptagent_api; für Agenten zusätzlich api_agenten im Projekt) – Einstellungen › API-Agenten.',

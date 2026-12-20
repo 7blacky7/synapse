@@ -197,11 +197,17 @@ export async function anbindungenRoutes(fastify: FastifyInstance, deps: Anbindun
   });
   fastify.put<{ Body: { key?: unknown; grund?: unknown } }>('/api/anbindungen/google-key', async (request, reply) => {
     reply.header('Cache-Control', 'no-store');
-    try { return { success:true, google_key:await setzeGoogleKey(await deps.akteur(request), request.body?.key, request.body?.grund) }; } catch (error) { return deps.fehler(reply, error); }
+    try {
+      const a = await deps.akteur(request);
+      return { success:true, google_key:await setzeGoogleKey(a?.art === 'user' ? a : null, request.body?.key, request.body?.grund) };
+    } catch (error) { return deps.fehler(reply, error); }
   });
   fastify.delete<{ Body: { grund?: unknown } }>('/api/anbindungen/google-key', async (request, reply) => {
     reply.header('Cache-Control', 'no-store');
-    try { return { success:true, google_key:await entferneGoogleKey(await deps.akteur(request), request.body?.grund) }; } catch (error) { return deps.fehler(reply, error); }
+    try {
+      const a = await deps.akteur(request);
+      return { success:true, google_key:await entferneGoogleKey(a?.art === 'user' ? a : null, request.body?.grund) };
+    } catch (error) { return deps.fehler(reply, error); }
   });
   fastify.post('/api/anbindungen/google-key/testen', async (request, reply) => {
     reply.header('Cache-Control', 'no-store');
