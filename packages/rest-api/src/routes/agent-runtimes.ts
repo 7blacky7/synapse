@@ -14,13 +14,15 @@ import { agentApiRoutes, apiAuswahlAgentAkteur } from './agent-api.js';
 import { leseApiLaufWahl, leseWirksameApiLaufWahl, verwalterKoordinator, protokolliereRuntimeConfig } from '@synapse/core';
 import { beendeApiAuswahl, starteApiAuswahl } from '../services/api-agent-auswahl.js';
 import { bestaetigeLaufstart, laufstartAufrufer, LaufstartFehler, laufstartVorschau } from '../services/laufstart-bestaetigung.js';
+import { leseAgyModelleStand } from '../services/agent-runtime/cli-agy-modelle.js';
 import { apiLaufMainTurn, type ApiMainTurnInfo } from '../services/agent-runtime/dauerhafter-main.js';
 import { userInboxRoutes } from './user-inbox.js';
 import { anbindungenRoutes } from './anbindungen.js';
 import { quellenanmerkungenRoutes } from './quellenanmerkungen.js';
 import {
   leseHauptagentSchalter, setzeHauptagentSchalter, hauptagentStatus, listeRuntimeAuftraege, legeRuntimeAuftragAn, brecheRuntimeAuftragAb, w1bFehlerStatus,
-  listeRuntimeProjekte,
+  listeRuntimeProjekte, stelleMainIdentitaetSicher, leseAgyContainerZustand, agyTransport,
+  AGY_MODELL_PRAEFIX, AGY_MODELL_SCHLUESSEL, bewerteAnbindung, leseAnbindungSchalter, leseAnbindungZeilen, pruefeCliAnbindung,
   leseHauptagentHeartbeat, setzeHauptagentHeartbeat, hauptagentIdentitaetsId, leseVerbrauchSchalter, setzeVerbrauchSchalter, leseAgentVerbrauch,
   bucheAgentVerbrauch, HAUPTAGENT_PROJEKT, HAUPTAGENT_AGENT_ID,
   leseRuntimeUeberwachung, setzeRuntimeUeberwachungSchalter, setzeRuntimeUeberwachungEinstellungen, markiereRuntimeAngehalten,
@@ -1339,13 +1341,20 @@ export async function agentRuntimeRoutes(fastify: FastifyInstance): Promise<void
     let modell = typeof b.modell === 'string' && b.modell.trim() ? b.modell.trim() : null;
     // User 14.12.2026: Hauptagent mit Antigravity. runtime 'agy' (bzw. Modell agy/<id>) -> Transport des gemeinsamen CLI-Containers
     // (wie bei allen anderen Agenten, plattform-agent-modellwechsel.ts); Freigabe je Modell unter Anbindungen.
-    if (runtime === 'agy' || (modell && /^agy\//.test(modell))) {
-      if (!modell || !/^agy\/[a-z0-9._-]{1,80}$/.test(modell)) {
+    const agy = runtime === 'agy' || modell?.startsWith(AGY_MODELL_PRAEFIX) === true;
+    if (agy) {
+      if (!modell || !AGY_MODELL_SCHLUESSEL.test(modell)) {
         return reply.status(400).send({ success: false, error: { code: 'modell_passt_nicht', message: 'Antigravity-Modelle heissen agy/<id>', details: { modell, runtime } } });
       }
       try {
-        const { agyTransport, pruefeCliAnbindung, HAUPTAGENT_PROJEKT } = await import('@synapse/core');
         await pruefeCliAnbindung('agy', modell);
+        const katalog = leseAgyModelleStand();
+        if (!katalog.modelle.some(m => AGY_MODELL_PRAEFIX + m.id === modell)) {
+          const code = katalog.gelesen_am ? 'agy_modell_nicht_im_katalog' : 'agy_modellliste_fehlt';
+          return reply.code(409).send({ success:false, error:{ code, message:code, details:{ modell,
+            hinweis: katalog.gelesen_am ? 'Wähle eine aktuelle Antigravity-Variante aus dem Modellkatalog.' :
+              'Lies den Antigravity-Modellkatalog unter Anbindungen ein und öffne die Modellauswahl erneut.' } } });
+        }
         runtime = await agyTransport(HAUPTAGENT_PROJEKT);
       } catch (error) { return sendFachFehler(reply, error); }
     }
@@ -1354,9 +1363,11 @@ export async function agentRuntimeRoutes(fastify: FastifyInstance): Promise<void
       return reply.status(400).send({ success: false, error: { code: 'runtime_unbekannt', message: 'runtime_unbekannt' } });
     }
     try {
-      await manager.assertMainRuntimeReady(runtime as RuntimeName, false);
+      await manager.assertMainRuntimeReady(runtime as RuntimeName, false, agy ? modell : null);
     } catch {
-      return reply.status(409).send({ success: false, error: { code: 'runtime_nicht_bereit', message: 'Runtime ist nicht installiert, laufend und angemeldet' } });
+      return agy ? reply.status(409).send({ success:false, error:{ code:'agy_container_nicht_bereit', message:'agy_container_nicht_bereit',
+        details:{ hinweis:'Starte den gemeinsamen CLI-Container und prüfe Antigravity unter Anbindungen.' } } })
+        : reply.status(409).send({ success: false, error: { code: 'runtime_nicht_bereit', message: 'Runtime ist nicht installiert, laufend und angemeldet' } });
     }
     // P22-T62 (Schalter hauptagent_cli_modelle EIN): Modell muss in der Liste der Ziel-Runtime stehen; ehrliche Meldung statt
     // stillem Ersetzen. Codex-slug ohne Praefix wird zu 'codex/<slug>'.
@@ -1373,15 +1384,20 @@ export async function agentRuntimeRoutes(fastify: FastifyInstance): Promise<void
       } catch (error) { return sendFachFehler(reply, error); }
     }
     try {
-      const identitaet = (await leseHauptagentSchalter()).aktiv ? await hauptagentIdentitaetsId() : null;
-      if (identitaet) {
+      const hauptagentAn = (await leseHauptagentSchalter()).aktiv;
+      let identitaet = hauptagentAn ? await hauptagentIdentitaetsId() : null;
+      if (agy && !hauptagentAn) return reply.code(409).send({ success:false, error:{ code:'hauptagent_aus', message:'hauptagent_aus',
+        details:{ hinweis:'Schalte den Hauptagenten in der Hauptagent-Steuerung ein.' } } });
+      if (identitaet || agy) {
         const status = await hauptagentStatus(USER) as { identitaet?: { runtime_tatsaechlich?: string | null; runtime_gewuenscht?: string | null; modell_gewuenscht?: string | null } };
         const aktuell = status.identitaet?.runtime_tatsaechlich ?? status.identitaet?.runtime_gewuenscht ?? null;
         // P22-T65 (Schalter hauptagent_cli_modelle EIN): Effort-Stufe je Modell. Ohne Modell gilt das aktuelle Modell derselben
         // Runtime (Effort-Wechsel ohne Modellwechsel = modellwechsel). Ungueltige Stufe -> ehrliche Meldung. Ohne Stufe beim
         // Modellwechsel bleibt die gespeicherte Stufe dieses Modells (sonst Standard der CLI).
         const effortRoh = typeof b.effort === 'string' && b.effort.trim() ? b.effort.trim() : null;
-        const cliEin = (runtime === 'claude' || runtime === 'codex') && (await leseCliModelleSchalter()).aktiv;
+        const cliEin = !agy && (runtime === 'claude' || runtime === 'codex') && (await leseCliModelleSchalter()).aktiv;
+        if (agy && effortRoh) return reply.code(400).send({ success:false, error:{code:'agy_effort_als_modellvariante', message:'agy_effort_als_modellvariante',
+          details:{ hinweis:'Wähle die Antigravity-Modellvariante mit der gewünschten Denkstufe.' } } });
         let effort: string | null = null;
         if (effortRoh) {
           if (!cliEin) return reply.status(400).send({ success: false, error: { code: 'effort_nur_mit_modellwahl', message: 'Effort-Wahl braucht den Schalter hauptagent_cli_modelle' } });
@@ -1398,10 +1414,12 @@ export async function agentRuntimeRoutes(fastify: FastifyInstance): Promise<void
           effort = (await leseEffortWahl().catch(() => ({} as Record<string, string>)))[modell] ?? null;
         }
         if (!bestaetigt) return laufstartVorschau(wer,HAUPTAGENT_PROJEKT,
-          { runtime:b.runtime, erwartete_runtime:runtime, modell, effort:effort ?? undefined, hands_off:b.hands_off, api_beenden:b.api_beenden === true },
-          { startart:'container_cli', name:'Hauptagent', ort:runtime, modell, effort });
-        if (b.api_beenden === true) await beendeApiAuswahl(identitaet,String(b.grund),USER);
-        const nurModell = !!modell && aktuell === runtime;
+          { runtime:agy ? 'agy' : b.runtime, erwartete_runtime:runtime, modell, effort:effort ?? undefined, hands_off:b.hands_off, api_beenden:b.api_beenden === true },
+          { startart:'container_cli', name:'Hauptagent', ort:agy ? 'Gemeinsamer CLI-Container' : runtime, modell, effort });
+        const hatteIdentitaet = !!identitaet;
+        identitaet ??= (await stelleMainIdentitaetSicher(USER, { runtime })).identity_id;
+        if (b.api_beenden === true && hatteIdentitaet) await beendeApiAuswahl(identitaet,String(b.grund),USER);
+        const nurModell = hatteIdentitaet && !!modell && aktuell === runtime;
         const ergebnis = await legeRuntimeAuftragAn(USER, {
           art: nurModell ? 'modellwechsel' : 'runtime_wechsel',
           gewuenscht: nurModell ? { modell, ...(effort ? { effort } : {}) } : { runtime, ...(modell ? { modell } : {}), ...(effort ? { effort } : {}) },
@@ -1448,7 +1466,22 @@ export async function agentRuntimeRoutes(fastify: FastifyInstance): Promise<void
           modelle: (liste?.modelle ?? []).map((m) => ({ ...m, modell: synapseModellId(rt, m.id), effort_wahl: effortWahl[synapseModellId(rt, m.id)] ?? null })),
         };
       }));
-      return { success: true, schalter, runtimes };
+      const agyStand = leseAgyModelleStand();
+      const [agyZustand, agyFreigaben] = await Promise.all([leseAgyContainerZustand(HAUPTAGENT_PROJEKT), leseAnbindungSchalter()]);
+      const zeilen = agyFreigaben.aktiv ? await leseAnbindungZeilen() : [];
+      const agy = {
+        runtime: 'agy', label: 'Antigravity', bereit: agyZustand.bereit !== false, zugewiesen: false,
+        grund: agyZustand.bereit === false ? agyZustand.grund : agyStand.modelle.length ? null : 'agy_modellliste_fehlt',
+        standard: { modell:null, quelle:'keins', grund:null, user_wahl:null }, user_wahl:null, pruefung:null,
+        quelle:'cli', quelle_detail:'agy models', stand:agyStand.gelesen_am, cli_version:null, hinweise:[],
+        modelle: agyStand.modelle.map(m => {
+          const modell = AGY_MODELL_PRAEFIX + m.id;
+          const freigabe = bewerteAnbindung(zeilen, 'agy', modell, true);
+          return { id:modell, modell, name:m.name, sichtbar:true, beschreibung:null, standard:false, standard_effort:null, effort_stufen:[],
+            kontext_ein:null, kontext_aus:null, gruppe:null, ...freigabe };
+        }),
+      };
+      return { success: true, schalter, runtimes: [...runtimes, agy] };
     } catch (error) { return sendFachFehler(reply, error); }
   });
   fastify.get('/api/main-agent/verbrauch/schalter', async (_request, reply) => {

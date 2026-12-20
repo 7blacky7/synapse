@@ -129,7 +129,7 @@ export function HauptagentModellChip({ kompakt = true, status: anzeige, identity
       anfrage<AnbindungKurz>('/api/anbindungen/freigaben').catch(() => null),
     ]);
     // User 14.12.2026: Antigravity auch fuer den Hauptagenten (Wechsel ueber /api/main-agent/wechsel mit runtime 'agy').
-    const agyStand = await anfrage<AgyAnbieter>('/api/anbindungen/modelle?anbieter=agy').catch(() => null);
+    const agyStand = istMain ? null : await anfrage<AgyAnbieter>('/api/anbindungen/modelle?anbieter=agy').catch(() => null);
     // P22-T289 Nachbesserung (User-Befund deepseek-umsetzer): ein API-Lauf (api_agent_laeufe) entsteht auch ohne Laufwahl, z. B. per
     // specialist spawn. Frueher wurde er nur mit Wahl gelesen -> Chip 'extern · nicht identifizierbar'. Quelle unveraendert GET api/laeufe?project.
     const laufProjekt = st?.identity?.project ?? (istMain ? null : project ?? null);
@@ -184,7 +184,7 @@ export function HauptagentModellChip({ kompakt = true, status: anzeige, identity
     return () => { document.removeEventListener('pointerdown', zu); document.removeEventListener('keydown', taste); };
   }, [offen, laden]);
 
-  const runtimes: MainAgentModellRuntime[] = istMain ? [...(modelle?.runtimes ?? []), ...(modelle ? [agyGruppe(agy)] : [])] : [katalogGruppe('claude', claudeKatalog), katalogGruppe('codex', codexKatalog), agyGruppe(agy)];
+  const runtimes: MainAgentModellRuntime[] = istMain ? (modelle?.runtimes ?? []) : [katalogGruppe('claude', claudeKatalog), katalogGruppe('codex', codexKatalog), agyGruppe(agy)];
   const i = status?.identitaet ?? null;
   const zugewiesen = modelle?.runtimes.find((r) => r.zugewiesen)?.runtime ?? null;
   const ortRt = !istMain && ort ? (/codex/i.test(ort) ? 'codex' : /claude/i.test(ort) ? 'claude' : null) : null;
@@ -219,7 +219,7 @@ export function HauptagentModellChip({ kompakt = true, status: anzeige, identity
   const real = istMain ? !!anzeige?.real : laufart !== 'extern';
   const titel = istMain
     ? 'Gewählt: ' + (apiAktuell ? apiText : rt ? (CLI_GRUPPE[rt] ?? rt) + ' · ' + (gewaehlt ?? 'Standard') : 'keine Runtime')
-      + ' · läuft: ' + (i?.runtime_tatsaechlich ? (CLI_GRUPPE[i.runtime_tatsaechlich] ?? i.runtime_tatsaechlich) + ' · ' + (laeuft ?? '?') : 'unbestätigt')
+      + ' · läuft: ' + (laufRt ? (CLI_GRUPPE[laufRt] ?? laufRt) + ' · ' + (laeuft ?? '?') : 'unbestätigt')
       + (wechselOffen ? ' · Wechsel läuft' : '')
     : (apiAktuell ? apiText + ' · ' + apiAktuell.stand : cliText ? 'Läuft über ' + cliText : 'Kein CLI- oder API-Lauf dieser Identität erkennbar (z. B. Web-KI).')
       + (ort ? ' · Ort: ' + ort : '') + (name ? ' · ' + name : '');
@@ -239,7 +239,7 @@ export function HauptagentModellChip({ kompakt = true, status: anzeige, identity
       // Endpunkt beendet sie (api_lauf_beenden), erst nachdem Rezept, Schalter und Modell serverseitig geprueft sind.
       const apiBeenden = !!(apiAktuell || wahlFehler);
       if (istMain) {
-        await wechsleHauptagentCli({ runtime, modell, effort, api_beenden: apiBeenden }, AUTO_GRUND);
+        if (!await wechsleHauptagentCli({ runtime, modell, effort, api_beenden: apiBeenden }, AUTO_GRUND)) return;
       } else {
         // P22-T326 F4: externer Lauf -> Rueckfrage, danach mit uebernahme_bestaetigt; fachlicher Fehler (auch Rueckfall) als Meldung.
         let r = await wechsleAgentModellUi(identityId, runtime as 'claude' | 'codex' | 'agy', modell, AUTO_GRUND, false, apiBeenden);
@@ -340,6 +340,7 @@ export function HauptagentModellChip({ kompakt = true, status: anzeige, identity
     <div ref={menueRef} className="hauptagent-modell-chip chip-portal" style={{ left: pos.x, top: pos.y }} onPointerDown={(event) => event.stopPropagation()}>
       <div className="chip-menue" role="menu" aria-label={'Modell ' + (name ?? 'Hauptagent')} style={{ maxHeight: 'min(64vh, calc(100vh - ' + Math.round(pos.y + 16) + 'px))' }}>
         {istMain && !modelle && <p>Modelllisten nicht ladbar.</p>}
+        {istMain && meldung?.fehler && <p className="hinweis" role="alert">{meldung.text}</p>}
         {wahlFehler && <p className="hinweis" title={wahlFehler.fehler ?? ''}>⚠ {wahlFehler.text}</p>}
         {istMain && modelle && !modelle.schalter.aktiv && <p className="hinweis">Modellwahl aus den CLI-Listen ist AUS (Schalter hauptagent_cli_modelle): Altverhalten, keine Listenprüfung.</p>}
         {lauf && <div className="gruppe">
@@ -363,9 +364,9 @@ export function HauptagentModellChip({ kompakt = true, status: anzeige, identity
               + (r.pruefung.hinweis ? ' – ' + r.pruefung.hinweis : '') + (r.pruefung.schalter.aktiv ? '' : ' (Stabilisierung AUS)')}</small>}
           {istMain && r.bereit && r.modelle.length === 0 && <small className="hinweis">keine Modelle: {r.grund ?? 'unbekannt'}</small>}
           {istMain && r.bereit && modelle?.schalter.aktiv && !apiAktuell && <EffortLeiste r={r} />}
-          {r.bereit && r.modelle.filter((m) => (m.sichtbar || m.modell === r.user_wahl || gleich(m.modell, gewaehlt)) && (!cliGesperrt(anbindung, r.runtime, m.modell) || (r.runtime === laufRt && gleich(m.modell, laeuft)) || (r.runtime === rt && gleich(m.modell, gewaehlt)))).map((m) => {
+          {r.bereit && r.modelle.filter((m) => (m.sichtbar || m.modell === r.user_wahl || gleich(m.modell, gewaehlt)) && (r.runtime === 'agy' || !cliGesperrt(anbindung, r.runtime, m.modell) || (r.runtime === laufRt && gleich(m.modell, laeuft)) || (r.runtime === rt && gleich(m.modell, gewaehlt)))).map((m) => {
             const aktiv = !apiAktuell && r.runtime === rt && gleich(m.modell, gewaehlt);
-            const gesperrt = cliGesperrt(anbindung, r.runtime, m.modell);
+            const gesperrt = r.runtime === 'agy' && istMain ? m.frei === false : cliGesperrt(anbindung, r.runtime, m.modell);
             return <div key={m.modell} className={'modell-zeile' + (aktiv ? ' aktiv' : '')}>
               <button type="button" role="menuitem" className={aktiv ? 'aktiv' : ''} disabled={busy || aktiv || gesperrt} title={gesperrt ? 'Nicht freigeschaltet: User oder Koordinator geben das Modell unter Anbindungen frei.' : m.beschreibung ?? ''}
                 onClick={() => void waehleModell(r, m)}>

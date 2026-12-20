@@ -119,9 +119,17 @@ export async function fuehreRuntimeAuftragAus(a: RuntimeAuftrag, runtime: string
   if (a.status === 'claimed') await melde(a, 'accepted');
   const pfad = runtimeProjektPfad(a.project);
   try {
-    const stop = erfolg(await dispatchSpecialistAction(alsJob(a, 'stop', {}), { lokalerProjektpfad: pfad }));
-    // Ein bereits gestoppter Wrapper ist fuer Neustart/Wechsel kein Fehler; fuer den Stop-Auftrag zaehlt nur das Ziel.
+    const stopErgebnis = await dispatchSpecialistAction(alsJob(a, 'stop', {}), { lokalerProjektpfad: pfad });
+    if (a.art === 'modellwechsel') {
+      // Wie beim Runtime-Wechsel muss der Stop den Prozesstod ausdrücklich bestätigen.
+      const beleg = werkzeugErgebnis(stopErgebnis);
+      if (beleg?.success !== true) {
+        const grund = typeof beleg?.message === 'string' ? beleg.message : 'Stopp ohne Erfolgsbestätigung';
+        throw new Error('stop_alte_runtime_fehlgeschlagen: ' + grund);
+      }
+    }
     if (a.art === 'stop') {
+      const stop = erfolg(stopErgebnis);
       if (!stop.ok && !/nicht (gefunden|verbunden|aktiv)|not running|kein/i.test(stop.meldung ?? '')) throw new Error(stop.meldung ?? 'stop fehlgeschlagen');
       await melde(a, 'completed', { tatsaechlich: { runtime } });
       return 'completed';

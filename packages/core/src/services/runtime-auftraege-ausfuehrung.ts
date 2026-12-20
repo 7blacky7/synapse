@@ -17,6 +17,8 @@
  *   update (CLI-Update aus P22-T4) bleibt pending, bis sein Ausfuehrer existiert.
  */
 import { getPool } from '../db/client.js';
+import { AGY_MODELL_SCHLUESSEL, pruefeCliAnbindung } from './anbindung-freigaben.js';
+import { HAUPTAGENT_PROJEKT } from './virtuelle-projekte.js';
 import { AUSWEIS_IM_TEXT } from './agent-ausweis-format.js';
 import { istUserWahlAuftrag, leseCliModelleSchalter } from './hauptagent-modelle.js';
 import { apiBelegteIdentitaeten, OHNE_API_SPERRE_ARTEN, versucheApiWahlSperre } from './api-wahl-sperre.js';
@@ -118,12 +120,29 @@ export async function claimeRuntimeAuftraege(o: {
   } finally {
     db.release();
   }
-  return r.rows.map(z => ({
+  const auftraege = r.rows.map(z => ({
     auftrag_id: z.id, identity_id: z.identity_id, project: z.project, agent_id: z.agent_id, art: z.art, status: z.status,
     gewuenscht: z.gewuenscht ?? {}, hands_off: z.hands_off, claim_revision: z.claim_revision,
     lease_bis: z.lease_bis.toISOString(), modell_konfiguriert: z.modell_bestaetigt,
     effort_konfiguriert: z.effort_konfiguriert ?? null, versoehnen: z.war_accepted,
   }));
+  const erlaubt: AuftragFuerDaemon[] = [];
+  for (const a of auftraege) {
+    const modell = a.art === 'neustart' ? a.modell_konfiguriert : a.art === 'modellwechsel' ? a.gewuenscht.modell : null;
+    if (a.project === HAUPTAGENT_PROJEKT && typeof modell === 'string' && AGY_MODELL_SCHLUESSEL.test(modell)) {
+      try {
+        await pruefeCliAnbindung('agy', modell);
+      } catch (e) {
+        const fehler = e as { code?: string; details?: { hinweis?: string } };
+        if (fehler.code !== 'modell_nicht_erlaubt') throw e;
+        await meldeRuntimeAuftrag({ projekte: o.projekte, auftrag_id: a.auftrag_id, claim_revision: a.claim_revision,
+          wer: 'anbindungen-freigaben', meldung: { schritt: 'rejected', fehler: fehler.code + ': ' + (fehler.details?.hinweis ?? '') } });
+        continue;
+      }
+    }
+    erlaubt.push(a);
+  }
+  return erlaubt;
 }
 
 export type AuftragMeldung =

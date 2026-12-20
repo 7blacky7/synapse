@@ -108,7 +108,7 @@ export function HauptagentSteuerung() {
 
   const ausfuehren = async (text: string, fn: () => Promise<unknown>) => {
     setBusy(true);
-    try { await fn(); setFehler(false); setMeldung(text); await laden(); } catch (reason) { setFehler(true); setMeldung(reason instanceof Error ? reason.message : String(reason)); } finally { setBusy(false); }
+    try { if (await fn() === false) return; setFehler(false); setMeldung(text); await laden(); } catch (reason) { setFehler(true); setMeldung(reason instanceof Error ? reason.message : String(reason)); } finally { setBusy(false); }
   };
   const grundOk = grund.trim().length >= 5;
   const wechsel = async (runtime: string, modell?: string) => {
@@ -154,8 +154,8 @@ export function HauptagentSteuerung() {
         <option value="">{modelle ? 'Modell wählen …' : 'Modelllisten nicht ladbar'}</option>
         {(modelle?.runtimes ?? []).map(r => <optgroup key={r.runtime} label={(CLI_GRUPPE[r.runtime] ?? r.label) + (r.grund ? ' – ' + r.grund : '')}>
           {r.modelle.length === 0 && <option value="" disabled>{'keine Modelle: ' + (r.grund ?? 'unbekannt')}</option>}
-          {r.modelle.filter(m => m.sichtbar || m.modell === r.user_wahl).map(m => <option key={m.modell} value={r.runtime + '|' + m.modell} disabled={!r.bereit} title={m.beschreibung ?? ''}>
-            {m.name}{m.name !== m.id ? ' (' + m.id + ')' : ''}{m.modell === r.standard.modell ? ' · Standard' : ''}{m.modell === r.user_wahl ? ' · deine Wahl' : ''}</option>)}
+          {r.modelle.filter(m => m.sichtbar || m.modell === r.user_wahl).map(m => <option key={m.modell} value={r.runtime + '|' + m.modell} disabled={!r.bereit || m.frei === false} title={m.frei === false ? 'Unter Anbindungen freigeben.' : m.beschreibung ?? ''}>
+            {m.name}{m.name !== m.id ? ' (' + m.id + ')' : ''}{m.frei === false ? ' · gesperrt, unter Anbindungen freigeben' : ''}{m.modell === r.standard.modell ? ' · Standard' : ''}{m.modell === r.user_wahl ? ' · deine Wahl' : ''}</option>)}
         </optgroup>)}
       </select>
         <button type="button" disabled={busy || !modellWahl} onClick={() => {

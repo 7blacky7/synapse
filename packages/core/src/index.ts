@@ -1047,7 +1047,7 @@ export type { RuntimeDaemonBindung, RuntimeProjekt, RuntimeDaemonZugangStatus } 
 // P22-T6 (W2c): dauerhafter Main-Lauf im Container (Spawn/Wake ueber specialist_jobs mit target_runtime) + Ausfuehrung der Runtime-Auftraege.
 export {
   MainLaufFehler, leseMainLaufOptionen, istMainLaufRuntime, HAUPTAGENT_EXPERTISE, HAUPTAGENT_AUFGABE, hauptagentContainerPfad,
-  leseMainLauf, runtimeDaemonAngemeldet, werkzeugErgebnis, stelleMainLaufSicher, sendeMainTurn, heartbeatBeimSpawnFuerZiel,
+  leseMainLauf, runtimeDaemonAngemeldet, werkzeugErgebnis, stelleMainLaufSicher, leseMainProfilModell, sendeMainTurn, heartbeatBeimSpawnFuerZiel,
   modellPasstZuRuntime, fuehreRuntimeWechselAus, beendeMainLauf, MAIN_STOP_FRIST_MS, MAIN_VERWAIST_MS,
 } from './services/hauptagent-lauf.js';
 // P22-T62: Modellwahl des Hauptagenten aus den CLI-Listen (Schalter hauptagent_cli_modelle).

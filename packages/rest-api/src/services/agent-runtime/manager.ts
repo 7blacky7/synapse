@@ -7,7 +7,7 @@ import { FreeModelPoolDriver } from './free-pool-driver.js';
 import { TerminalSessionRegistry } from './terminal-sessions.js';
 import { starteRuntimeKnotenVermittler } from '../runtime-knoten-vermittler.js';
 import type { AgentRuntimeDriver, MainAgentSession, RuntimeName, RuntimeStatus } from './types.js';
-import { leseHauptagentSchalter, stelleMainIdentitaetSicher, fuehreRuntimeWechselAus, fuehreZustellungAus, hauptagentIdentitaetsId, istMainLaufRuntime, CLI_CONTAINER_STANDARD, leseMainLauf, runtimeDaemonAngemeldet, type MainLaufStand } from '@synapse/core';
+import { leseHauptagentSchalter, stelleMainIdentitaetSicher, fuehreRuntimeWechselAus, fuehreZustellungAus, hauptagentIdentitaetsId, istMainLaufRuntime, CLI_CONTAINER_STANDARD, leseMainLauf, runtimeDaemonAngemeldet, AGY_MODELL_SCHLUESSEL, leseMainProfilModell, type MainLaufStand } from '@synapse/core';
 import { fuehreMainWarteschlangeAus, warteschlangeAktiv } from '@synapse/core';
 import { fuehreStartOrtZustellungenAus, fuehreModInboxZustellungenAus, pruefeVerwaisteSpezialistenJobs } from '@synapse/core';
 import { registriereCliModellKatalog, standardModellFuerRuntime, type CliModellRuntime, type StandardModellWahl } from '@synapse/core';
@@ -342,10 +342,20 @@ export class AgentRuntimeManager {
     }
   }
 
-  async assertMainRuntimeReady(runtime: RuntimeName, requireAssigned = true): Promise<RuntimeStatus> {
+  async assertMainRuntimeReady(runtime: RuntimeName, requireAssigned = true, zielModell?: string | null): Promise<RuntimeStatus> {
     const assigned = (await this.repository.getAssignedMain())?.runtime;
     if (requireAssigned && assigned !== runtime) throw new Error('Runtime ist dem Main-Agenten nicht zugewiesen');
     const status = await this.driver(runtime).status();
+    if (istMainLaufRuntime(runtime)) {
+      const id = requireAssigned && zielModell === undefined && (await leseHauptagentSchalter()).aktiv ? await hauptagentIdentitaetsId() : null;
+      const modell = id ? await leseMainProfilModell(id) : zielModell;
+      if (modell && AGY_MODELL_SCHLUESSEL.test(modell)) {
+        // Claude/Codex transportieren den Auftrag. Die Antigravity-Anmeldung prüft der vorhandene Runtime-Worker beim Start.
+        if (status.container.name !== CLI_CONTAINER_STANDARD || status.container.status !== 'running' || !await runtimeDaemonAngemeldet(runtime))
+          throw new Error('agy_container_nicht_bereit: Starte den gemeinsamen CLI-Container und prüfe Antigravity unter Anbindungen.');
+        return { ...status, model: modell };
+      }
+    }
     if (!status.installed || status.container.status !== 'running' || status.authentication.status !== 'authenticated') {
       throw new Error('Main-Agent-Runtime ist nicht installiert, laufend und authentifiziert');
     }

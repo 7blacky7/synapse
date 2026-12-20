@@ -44,7 +44,7 @@ try{
  }
  url.searchParams.set('options','-c search_path='+schema+',public');process.env.DATABASE_URL=url.href;
  core=await load('packages/core/dist/index.js');pool=core.getPool();
- for(const file of ['agent-identitaet-schema','agent-bezug-schema','agent-profil-schema','agent-ausweis-schema','agent-ausweis-nr-schema','agent-runtime-auftraege-schema',
+ for(const file of ['agent-identitaet-schema','agent-bezug-schema','agent-profil-schema','agent-ausweis-schema','agent-ausweis-nr-schema','agent-runtime-auftraege-schema','agenten-start-schema',
   'agent-verbrauch-schema','agent-api-budget-schema','api-agent-freigaben-schema','anbindung-freigaben-schema']){
   const module=await load('packages/core/dist/db/'+file+'.js');
   await pool.query(Object.values(module).find(v=>typeof v==='string'));
@@ -53,7 +53,8 @@ try{
  await pool.query(`INSERT INTO model_registry (alias, full_id, provider, context_window, env_required, runtime_binary, runtime_path, corridor_min, corridor_max,
    pricing_input_usd_per_mtok, pricing_output_usd_per_mtok, output_limit) VALUES
   ('api-haiku','claude-haiku','anthropic-api',200000,ARRAY[]::TEXT[],'node','x',73,88,1,5,1000),
-  ('api-sonnet','claude-sonnet','anthropic-api',200000,ARRAY[]::TEXT[],'node','x',80,97,2,10,1000)
+  ('api-sonnet','claude-sonnet','anthropic-api',200000,ARRAY[]::TEXT[],'node','x',80,97,2,10,1000),
+  ('antigravity','antigravity','antigravity',200000,ARRAY[]::TEXT[],'node','@synapse/agents-antigravity/runtime',75,90,NULL,NULL,16000)
   ON CONFLICT (alias) DO UPDATE SET pricing_input_usd_per_mtok=EXCLUDED.pricing_input_usd_per_mtok, pricing_output_usd_per_mtok=EXCLUDED.pricing_output_usd_per_mtok`);
  const C=core,USER={art:'user'};
  await C.setzeProfilProduktSchalter({ebene:'global',funktion:'alle',aktiv:true,grund:'Test P30 alle'},{system:'user'});
@@ -222,6 +223,79 @@ try{
   const {dockerLogText}=await load('packages/rest-api/dist/routes/anbindungen.js');
   const kopf=Buffer.from([1,0,0,0,0,0,0,3]);
   check(dockerLogText(Buffer.concat([kopf,Buffer.from('abc'),kopf,Buffer.from('def')]))==='abcdef'&&dockerLogText(Buffer.from('roh'))==='roh','E dockerLogText entrahmt');
+ });
+ await section('G P29-T29 Hauptagent auf Antigravity',async()=>{
+  const projekt=C.HAUPTAGENT_PROJEKT, container=C.CLI_CONTAINER_STANDARD;
+  const gemini='agy/gemini-4-neon-high',opus='agy/claude-opus-5-5-low';
+  const {issueSessionToken}=await load('packages/rest-api/dist/services/auth.js');
+  const sitzung=await issueSessionToken();
+  const headers={authorization:'Bearer '+sitzung.token};
+  const wechseln=payload=>app.inject({method:'POST',url:'/api/main-agent/wechsel',headers,payload});
+  const vorschau=modell=>wechseln({runtime:'agy',modell,startart:'container_cli'});
+  const bestaetigen=id=>wechseln({action:'bestaetigen',id,grund:'P29-T29 Antigravity-Wechsel im Fixture'});
+
+  await C.setzeHauptagentSchalter(USER,{aktiv:true,grund:'P29-T29 Hauptagent im Fixture'});
+  await schalter('cli_container_gemeinsam',true);
+  await schalter('cli_katalog',true);
+  await schalter('hauptagent_cli_modelle',false);
+  await pool.query("INSERT INTO cli_katalog(id,anzeige,bin_name) VALUES('agy','Antigravity','agy') ON CONFLICT (id) DO NOTHING");
+  await pool.query("INSERT INTO cli_container_auswahl(container_name,cli_id,kanal) VALUES($1,'agy','image')",[container]);
+  await pool.query(`INSERT INTO agent_runtime_instances(runtime,driver,role,root_path,image,container_name,assigned_to_main)
+    VALUES ('claude','claude','main','/fixture/cli','fixture-image',$1,true),
+           ('codex','codex','main','/fixture/cli','fixture-image',$1,false)
+    ON CONFLICT (runtime) DO UPDATE SET container_name=EXCLUDED.container_name,assigned_to_main=EXCLUDED.assigned_to_main`,[container]);
+  const daemonHash='a'.repeat(64);
+  await pool.query("INSERT INTO auth_tokens(token_hash,kind,scope,last_used_at,account_id) VALUES($1,'service','runtime-daemon:claude',NOW(),$2)",[daemonHash,C.BESTANDS_ACCOUNT_ID]);
+  await pool.query('INSERT INTO daemon_restore_host_bindings(token_hash,hostname) VALUES($1,$2)',[daemonHash,container]);
+  const {getAgentRuntimeManager}=await load('packages/rest-api/dist/services/agent-runtime/manager.js');
+  const treiber=getAgentRuntimeManager().driver('claude'), statusVorher=treiber.status;
+  treiber.status=async()=>({runtime:'claude',configured:true,installed:false,container:{status:'running',name:container},
+    authentication:{status:'not_authenticated'},assignedToMain:true,model:'opus'});
+  try {
+   const liste=(await app.inject({method:'GET',url:'/api/main-agent/modelle',headers})).json();
+   const mainAgy=liste.runtimes?.find(r=>r.runtime==='agy');
+   check(mainAgy?.bereit&&mainAgy.modelle.map(m=>m.modell).join(',')===[gemini,opus].join(',')&&mainAgy.modelle[0].frei===false,
+     'P29-T29 Main-Katalog verwendet die Modelle und Sperren aus Anbindungen',mainAgy??liste);
+   const sperre=await vorschau(gemini), sperrfehler=sperre.json().error;
+   check(sperre.statusCode>=400&&sperrfehler?.code==='modell_nicht_erlaubt'&&sperrfehler.details?.hinweis.includes('Anbindungen'),
+     'P29-T29 Sperrgrund und Abhilfe bereits in der Vorschau',sperre.json());
+   const unbekannt=await vorschau('agy/nicht-im-katalog');
+   check(unbekannt.statusCode===409&&unbekannt.json().error?.code==='agy_modell_nicht_im_katalog','P29-T29 unbekannte Variante kann nicht gestartet werden',unbekannt.json());
+   const erster=await vorschau(opus), vp=erster.json();
+   check(erster.statusCode===200&&vp.vorschau?.modell===opus&&vp.gestartet===false&&await C.hauptagentIdentitaetsId()===null,
+     'P29-T29 konkretes Modell in der Vorschau, Main-Identität erst bei Bestätigung',vp);
+   if (!vp.bestaetigung_id) return;
+   await setze('agy',opus,false);
+   const widerrufen=await bestaetigen(vp.bestaetigung_id);
+   check(widerrufen.json().error?.code==='modell_nicht_erlaubt'&&await C.hauptagentIdentitaetsId()===null,
+     'P29-T29 nach Vorschau gesperrtes Modell erzeugt bei Bestätigung noch keinen Lauf',widerrufen.json());
+   await setze('agy',opus,true);
+
+   const bereit=(await vorschau(opus)).json();
+   const gestartet=await bestaetigen(bereit.bestaetigung_id);
+   const main=await C.hauptagentIdentitaetsId();
+   const job=gestartet.json().auftrag;
+   check(main&&gestartet.statusCode===200&&job?.art==='runtime_wechsel'&&job.gewuenscht?.modell===opus&&job.gewuenscht.runtime==='claude',
+     'P29-T29 bestätigter Erststart erstellt den vorhandenen Main-Runtime-Auftrag',gestartet.json());
+   if (!main) return;
+
+   // Simulierter vorausgegangener Lauf auf dem Transport, keine echte CLI.
+   await pool.query("UPDATE agent_identitaeten SET modell_bestaetigt='opus',startrezept=jsonb_set(startrezept,'{runtime}','\"claude\"') WHERE id=$1",[main]);
+   const start=await C.stelleMainLaufSicher({identity_id:main,runtime:'claude',modell:opus,runtime_wechsel:true,modell_explizit:true,warte_ms:0});
+   const startArgs=(await pool.query('SELECT args FROM specialist_jobs WHERE id=$1',[start.spawn_job_id])).rows[0]?.args;
+   check(startArgs?.model===opus&&startArgs.cli_id==='agy'&&startArgs.target_runtime==='claude',
+     'P29-T29 exaktes agy-Modell gewinnt auch bei ausgeschaltetem CLI-Listenschalter',startArgs);
+   await pool.query('DELETE FROM specialist_jobs WHERE id=$1',[start.spawn_job_id]);
+   await pool.query('UPDATE agent_identitaeten SET modell_bestaetigt=$2 WHERE id=$1',[main,opus]);
+   const wechsel=await C.legeRuntimeAuftragAn(USER,{art:'modellwechsel',gewuenscht:{modell:opus},grund:'P29-T29 Nachträgliche Sperre, Fixture'});
+   await setze('agy',opus,false);
+   const claims=await C.claimeRuntimeAuftraege({projekte:[projekt],arten:['modellwechsel']});
+   const abgelehnt=(await pool.query('SELECT status,letzter_fehler FROM agent_runtime_auftraege WHERE id=$1',[wechsel.auftrag.auftrag_id])).rows[0];
+   check(claims.length===0&&abgelehnt?.status==='rejected'&&abgelehnt.letzter_fehler.includes('Anbindungen'),
+     'P29-T29 vor dem Daemon-Claim gesperrter Wechsel kann den alten Lauf nicht stoppen',abgelehnt);
+   check(await err(()=>C.stelleMainLaufSicher({identity_id:main,runtime:'claude',modell:'opus',warte_ms:0}))==='modell_nicht_erlaubt',
+     'P29-T29 automatische Wiederaufnahme eines gesperrten agy-Modells erzeugt keinen Spawn');
+  } finally { treiber.status=statusVorher; }
  });
 }finally{
  if(app)await app.close().catch(()=>{});

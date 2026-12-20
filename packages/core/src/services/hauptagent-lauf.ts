@@ -28,6 +28,7 @@ import { setzeHeartbeatKonfiguration, type HeartbeatKonfiguration } from './wrap
 import { claimeRuntimeAuftraege, meldeRuntimeAuftrag, meldeAuftragFortschritt, type AuftragFuerDaemon } from './runtime-auftraege-ausfuehrung.js';
 import type { AgentZiel } from './agent-bezug.js';
 import { leseCliModelleSchalter, pruefeModellFuerRuntime, effortFuerStart, pruefeEffortFuerModell } from './hauptagent-modelle.js';
+import { AGY_MODELL_SCHLUESSEL, pruefeCliAnbindung } from './anbindung-freigaben.js';
 
 export class MainLaufFehler extends Error {
   constructor(readonly code: string, readonly details?: Record<string, unknown>) { super(code); }
@@ -90,7 +91,23 @@ export function istMainLaufRuntime(runtime: unknown): runtime is SpecialistZielR
  * P22-T62: Altregel (Schalter hauptagent_cli_modelle AUS); EIN prueft pruefeModellFuerRuntime gegen die CLI-Liste.
  */
 /** User 14.12.2026: Antigravity-Modell (agy/<id>) - Spawn mit cli_id 'agy' ueber den Transport des gemeinsamen CLI-Containers. */
-export const istAgyModell = (modell: string | null | undefined): boolean => !!modell && /^agy\/[a-z0-9._-]{1,80}$/.test(modell);
+export const istAgyModell = (modell: string | null | undefined): boolean => !!modell && AGY_MODELL_SCHLUESSEL.test(modell);
+
+export async function leseMainProfilModell(identityId: string): Promise<string | null> {
+  const r = await getPool().query<{ modell_bestaetigt: string | null }>('SELECT modell_bestaetigt FROM agent_identitaeten WHERE id=$1', [identityId]);
+  return r.rows[0]?.modell_bestaetigt?.trim() || null;
+}
+
+async function pruefeMainAgyFreigabe(modell: string | null): Promise<void> {
+  if (!modell || !istAgyModell(modell)) return;
+  try {
+    await pruefeCliAnbindung('agy', modell);
+  } catch (e) {
+    const fehler = e as { code?: string; details?: Record<string, unknown> };
+    if (fehler.code !== 'modell_nicht_erlaubt') throw e;
+    throw new MainLaufFehler(fehler.code, { ...fehler.details, meldung: fehler.details?.hinweis });
+  }
+}
 
 export function modellPasstZuRuntime(modell: string | null | undefined, runtime: SpecialistZielRuntime): boolean {
   if (!modell) return false;
@@ -274,6 +291,8 @@ export interface MainStartEingabe {
   warte_ms?: number;
   /** P22-T62 (Schalter hauptagent_cli_modelle EIN): ausdruecklich gewaehltes Modell geht vor dem konfigurierten Profil-Modell. */
   modell_explizit?: boolean;
+  /** Beim Runtime-Wechsel entscheidet das bestätigte Ziel auch zwischen agy und einem CLI-Standard. */
+  runtime_wechsel?: boolean;
   /** P22-T71: letzter Ausweg, wenn ein Wrapper auf einer anderen Runtime sich nicht stoppen laesst (Container-Neustart). */
   erzwinge?: ((runtime: SpecialistZielRuntime) => Promise<void>) | null;
 }
@@ -288,6 +307,7 @@ export async function stelleMainLaufSicher(e: MainStartEingabe): Promise<{ zusta
   // Identitaet schrieben sonst abwechselnd dieselbe Statuszeile, und Turns gingen an den falschen.
   const vorab = await leseMainLauf(e.identity_id, e.runtime);
   if (vorab.andere_runtime) {
+    await pruefeMainAgyFreigabe(e.runtime_wechsel ? e.modell : (await leseMainProfilModell(e.identity_id)) ?? e.modell);
     const b = await beendeMainLauf(e.identity_id, vorab.andere_runtime, { erzwinge: e.erzwinge ?? null });
     if (!b.beendet) throw new MainLaufFehler('main_laeuft_auf_anderer_runtime', { runtime: vorab.andere_runtime, job_id: b.job_id, meldung: b.grund });
   }
@@ -302,12 +322,13 @@ export async function stelleMainLaufSicher(e: MainStartEingabe): Promise<{ zusta
     jobId = stand.spawn_job_id;
     if (!jobId) {
       // Konfiguriertes Profil-Modell (modell_bestaetigt, nach completed modellwechsel nachgezogen) vor dem Runtime-Standard.
-      const p = await getPool().query<{ modell_bestaetigt: string | null }>('SELECT modell_bestaetigt FROM agent_identitaeten WHERE id=$1', [e.identity_id]);
-      const konfiguriert = p.rows[0]?.modell_bestaetigt?.trim() || null;
+      const konfiguriert = await leseMainProfilModell(e.identity_id);
       // P22-T62: Schalter EIN -> Profil-Modell nur, wenn es in der Liste der Ziel-Runtime steht; ausdrueckliche Wahl geht vor.
       const ein = (await leseCliModelleSchalter()).aktiv;
       let modell = e.modell;
-      if (konfiguriert && !(ein && e.modell_explizit)) {
+      const mitAgy = istAgyModell(modell) || istAgyModell(konfiguriert);
+      const zielHatVorrang = mitAgy ? e.runtime_wechsel : ein && e.modell_explizit;
+      if (konfiguriert && !zielHatVorrang) {
         if (!ein) modell = modellPasstZuRuntime(konfiguriert, e.runtime) ? konfiguriert : e.modell;
         else {
           const pr = await pruefeModellFuerRuntime(konfiguriert, e.runtime, { schalter: true });
@@ -316,8 +337,12 @@ export async function stelleMainLaufSicher(e: MainStartEingabe): Promise<{ zusta
       }
       // P22-T65 (Schalter EIN): ohne ausdrueckliche Stufe die gespeicherte Wahl dieses Modells bzw. sein standard_effort.
       let effort = e.effort ?? null;
-      if (istAgyModell(modell)) effort = null;
-      else if (ein && !effort && (e.runtime === 'claude' || e.runtime === 'codex')) effort = (await effortFuerStart(e.runtime, modell)).effort;
+      if (istAgyModell(modell)) {
+        await pruefeMainAgyFreigabe(modell);
+        effort = null;
+      } else if (ein && !effort && (e.runtime === 'claude' || e.runtime === 'codex')) {
+        effort = (await effortFuerStart(e.runtime, modell)).effort;
+      }
       const job = await enqueueSpecialistJob({
         project: HAUPTAGENT_PROJEKT, action: 'spawn',
         args: {
@@ -453,6 +478,7 @@ async function wechsleRuntime(a: AuftragFuerDaemon, d: RuntimeWechselDienste, fo
     if (!pe.ok) throw new MainLaufFehler(pe.grund ?? 'effort_ungueltig', { effort: gewEffort, modell, stufen: pe.stufen });
     effort = pe.effort;
   }
+  await pruefeMainAgyFreigabe(modell);
   if (!(await runtimeDaemonAngemeldet(ziel))) throw new MainLaufFehler('runtime_daemon_fehlt', { runtime: ziel });
   const failover = a.gewuenscht.failover === 'ja';
   // P22-T58-Failover: der alte Container ist schon gestoppt (docker stop). Kein Stop-Job; die Wrapper-Zeile steht aber noch
@@ -490,7 +516,7 @@ async function wechsleRuntime(a: AuftragFuerDaemon, d: RuntimeWechselDienste, fo
   // P22-T71: fertig erst, wenn der Main auf der Ziel-Runtime laeuft (sonst gaebe es ein 'completed' ohne Main).
   await fortschritt('startet', { runtime: ziel, modell });
   const start = await stelleMainLaufSicher({
-    identity_id: a.identity_id, runtime: ziel, modell, warte_ms: warte * 2, modell_explizit: ein && !!gew, effort, erzwinge: d.erzwingeStop ?? null,
+    identity_id: a.identity_id, runtime: ziel, modell, warte_ms: warte * 2, modell_explizit: !!gew, runtime_wechsel: true, effort, erzwinge: d.erzwingeStop ?? null,
   });
   if (start.zustand !== 'laeuft') throw new MainLaufFehler('main_start_dauert', { spawn_job_id: start.spawn_job_id });
   await fortschritt('laeuft', { runtime: ziel, modell });

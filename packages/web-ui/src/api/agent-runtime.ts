@@ -276,7 +276,7 @@ export interface RegistryAbgleich {
 
 /** P22-T62: Modelle beider CLI-Runtimes fuer die Hauptagent-Steuerung (GET /api/main-agent/modelle). */
 export interface MainAgentModellRuntime {
-  runtime: 'claude' | 'codex';
+  runtime: 'claude' | 'codex' | 'agy';
   label: string;
   bereit: boolean;
   zugewiesen: boolean;
@@ -293,7 +293,7 @@ export interface MainAgentModellRuntime {
   hinweise: string[];
   /** modell = Synapse-ID fuer den Wechsel (codex: 'codex/<slug>'). */
   /** effort_wahl (P22-T65) = gespeicherte Stufe dieses Modells; sonst gilt standard_effort. */
-  modelle: Array<CliModell & { modell: string; effort_wahl?: string | null }>;
+  modelle: Array<CliModell & { modell: string; effort_wahl?: string | null; frei?: boolean }>;
 }
 export interface MainAgentModelle {
   schalter: { aktiv: boolean; quelle: string; bis: string | null; letzter_fehler: string | null };

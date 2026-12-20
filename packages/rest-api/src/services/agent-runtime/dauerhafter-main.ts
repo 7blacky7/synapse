@@ -9,7 +9,7 @@ import {
   leseHauptagentSchalter, hauptagentIdentitaetsId, leseMainLaufOptionen, runtimeDaemonAngemeldet, stelleMainLaufSicher,
   sendeMainTurn, MainLaufFehler, leseMainLauf, standardModellFuerRuntime, warteschlangeAktiv, type SpecialistZielRuntime,
   getPool, HAUPTAGENT_PROJEKT, apiProviderFuerModell, leseApiLaufSchalter, legeApiLaufAn, legeApiEingangAn, leseApiLaufWahl,
-  leseApiVerlaufHauptverlaufSchalter,
+  leseApiVerlaufHauptverlaufSchalter, AGY_MODELL_SCHLUESSEL, leseMainProfilModell,
 } from '@synapse/core';
 import type { MainAgentSession, RuntimeMessageResult, RuntimeStreamEvent } from './types.js';
 import { merkeMainTurnSession, vergissMainTurnSession } from './artifact-stream.js';
@@ -141,6 +141,11 @@ export async function dauerhafterMainTurn(
   if (apiTurn) return apiTurn;
   const optionen = leseMainLaufOptionen();
   if (!(await runtimeDaemonAngemeldet(runtime))) {
+    const profilModell = await leseMainProfilModell(session.identityId);
+    if (profilModell && AGY_MODELL_SCHLUESSEL.test(profilModell)) {
+      throw new MainLaufFehler('agy_container_nicht_bereit', { modell: profilModell, runtime,
+        meldung: 'Starte den gemeinsamen CLI-Container, damit Antigravity bereit ist.' });
+    }
     if (optionen.ohne_daemon === 'fehler') throw new Error('Runtime-Daemon im Container ist nicht angemeldet (runtime_daemon_fehlt)');
     emit({ event: 'runtime', data: { hauptagent: { weg: 'altweg', hinweis: 'runtime_daemon_fehlt' } } });
     return null;
@@ -169,15 +174,20 @@ export async function dauerhafterMainTurn(
         // P22-T279 Punkt 3: Rueckfall ohne verfuegbares Kettenmodell -> klarer Fehler statt Start mit dem API-Modell als Vorgabe.
         throw new MainLaufFehler('rueckfall_ohne_modell', { runtime, grund: 'Tageslimit erreicht, aber kein Modell der Rueckfall-Kette ist verfuegbar (Einstellungen > API-Agenten > Rueckfall bei Tageslimit).' });
       } else {
-        // P22-T279 Punkt 3: ein API-Alias ist nie Vorgabe fuer den CLI-Start (Schalter hauptagent_cli_modelle AUS = Altstandard).
-        const apiAlias = !!(await apiProviderFuerModell(modell).catch(() => null));
-        const w = await standardModellFuerRuntime(runtime, async () => {
-          if (apiAlias) throw new MainLaufFehler('rueckfall_ohne_modell', { runtime, modell, grund: 'API-Modell ist keine Vorgabe fuer den CLI-Start; CLI-Modell im Modell-Chip waehlen.' });
-          return modell;
-        });
-        if (!w.modell) throw new MainLaufFehler('standardmodell_unbestimmt', { runtime, grund: w.grund });
-        startModell = w.modell;
-        modellExplizit = w.quelle === 'user_wahl';
+        const profilModell = await leseMainProfilModell(session.identityId);
+        if (profilModell && AGY_MODELL_SCHLUESSEL.test(profilModell)) {
+          startModell = profilModell;
+        } else {
+          // P22-T279 Punkt 3: ein API-Alias ist nie Vorgabe fuer den CLI-Start (Schalter hauptagent_cli_modelle AUS = Altstandard).
+          const apiAlias = !!(await apiProviderFuerModell(modell).catch(() => null));
+          const w = await standardModellFuerRuntime(runtime, async () => {
+            if (apiAlias) throw new MainLaufFehler('rueckfall_ohne_modell', { runtime, modell, grund: 'API-Modell ist keine Vorgabe fuer den CLI-Start; CLI-Modell im Modell-Chip waehlen.' });
+            return modell;
+          });
+          if (!w.modell) throw new MainLaufFehler('standardmodell_unbestimmt', { runtime, grund: w.grund });
+          startModell = w.modell;
+          modellExplizit = w.quelle === 'user_wahl';
+        }
       }
     }
     const start = await stelleMainLaufSicher({ identity_id: session.identityId, runtime, modell: startModell, modell_explizit: modellExplizit });
