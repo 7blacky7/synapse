@@ -143,6 +143,43 @@ try{
  const setzeProfil=async p=>pool.query('UPDATE agent_identitaeten SET profil=$2::jsonb, profil_revision=profil_revision+1 WHERE id=$1',[idn,JSON.stringify(p)]);
  const imAufruf=async fn=>C.mitAgentToolAufruf('thought',{action:'get',project,id:thoughtId,token:tok},'srv-c',async k=>fn(k));
 
+ await section('Antwort-Overrides je Tool und Aktion mit Profilrevision und Audit',async()=>{
+  const {aendereProfil,pruefeProfilInhalt}=await load('packages/core/dist/services/agent-profil-dienst-a.js');
+  const user={art:'user'};
+  const grund='P22-T13 Antwort-Override';
+  const revision=(await C.leseWirksamesProfil(idn)).profil_revision;
+  await pool.query("INSERT INTO agent_profil_schalter(ebene,project,funktion,aktiv,grund,gesetzt_von) VALUES('projekt',$1,'profilverwaltung',true,$2,'user')",[project,grund]);
+  assert.throws(()=>pruefeProfilInhalt({antwort:{tools:{thought:{hinweise:{fehler:false}}}}}),{code:'hinweis_pflicht_nicht_abschaltbar'});
+  const antwort={
+   tools:{thought:{hinweise:{open_plans:false},kontext_budget:1,kontext_stufe:'minimal'}},
+   aktionen:{'thought.add':{hinweise:{open_plans:true},kontext_budget:null,kontext_stufe:'normal'}},
+  };
+  const gespeichert=await aendereProfil({identity_id:idn,erwartete_revision:revision,patch:{antwort},grund},user);
+  check(gespeichert.profil_revision===revision+1,'Antwort-Override erzeugt eine Profilrevision');
+  const audit=(await pool.query("SELECT neu, grund FROM agent_identitaet_audit WHERE identity_id=$1 AND aktion='profil_geaendert'",[idn])).rows.find(row=>row.grund===grund);
+  check(gleich(audit?.neu?.inhalt?.antwort,antwort),'Audit enthält Antwort-Override und Änderungsgrund');
+  process.env.SYNAPSE_W1B_ANTWORTANPASSUNG='1';
+  try {
+   const lies=(tool,args)=>C.mitAgentToolAufruf(tool,{...args,project,token:tok},'srv-c',async()=>({
+    hinweis:C.hinweisAktiv('open_plans'), pflicht:C.hinweisAktiv('fehler'), snapshot:C.aktuellerZuschnittSnapshot(),
+   }));
+   const aktion=await lies('thought',{action:'add',content:'Fixture'});
+   const werkzeug=await lies('thought',{action:'get',id:thoughtId});
+   const fremd=await lies('memory',{action:'list'});
+   check(aktion.hinweis&&aktion.pflicht&&aktion.snapshot?.stufe==='normal'&&aktion.snapshot?.kontext_budget===null,'Aktions-Override überschreibt Tool-Override');
+   check(!werkzeug.hinweis&&werkzeug.pflicht&&werkzeug.snapshot?.stufe==='minimal'&&werkzeug.snapshot?.kontext_budget===1,'Tool-Override gilt für andere Aktionen');
+   check(fremd.hinweis&&fremd.snapshot?.stufe===null,'Andere Tools behalten den Profilstandard');
+   for(const t of [rest,stdio]){
+    const add=await t.call('thought',{action:'add',project,content:'Antwort-Override '+t.name,token:tok});
+    const get=await t.call('thought',{action:'get',project,id:thoughtId,token:tok});
+    check(add.success!==false&&!add.antwort_zuschnitt?.budget&&get.antwort_zuschnitt?.budget?.kontext_budget===1,'Antwortbudget je Aktion wirkt auf '+t.name);
+   }
+  } finally {
+   delete process.env.SYNAPSE_W1B_ANTWORTANPASSUNG;
+   await setzeProfil({});
+  }
+ });
+
  await section('Resolver Typ -> Override (Legacy/ID), Revision frisch, fail-closed',async()=>{
   const leer=await C.leseWirksamesProfil(idn);
   check(leer.zuschnitt===null&&leer.typ===null&&gleich(leer.werte,{}),'ohne Profil: kein Zuschnitt = heutiges Verhalten');
@@ -157,6 +194,13 @@ try{
   check(gleich(a.inhalt,{kontext_stufe:'kompakt',hinweise:{open_plans:false},modell:'p',zuschnitt:{aktionen:{'thought.add':'verweigert'}}}),'Typteil identisch zu Paket A leseWirksamenTypInhalt');
   check(w.zuschnitt?.aktionen?.['thought.add']==='verweigert'&&w.zuschnitt.revision===idn+':1:tp:1'&&w.zuschnitt.intern_user_festgelegt===false,'Zuschnitt mit Revision, intern nur mit User-Festlegung');
   check(w.typ?.id==='tp'&&w.typ.scope==='projekt'&&w.profil_revision===1,'Typ/Revision');
+  await pool.query("UPDATE agent_identitaeten SET modell_bestaetigt='bestaetigt' WHERE id=$1",[idn]);
+  await setzeProfil({modell:'altes-profilmodell'});
+  const bestaetigt=await C.leseWirksamesProfil(idn);
+  check(bestaetigt.werte.modell==='bestaetigt'&&bestaetigt.herkunft.modell==='profil','Bestätigtes Profilmodell vor JSON-Altwert und Typ-Default');
+  await pool.query('UPDATE agent_identitaeten SET modell_bestaetigt=NULL WHERE id=$1',[idn]);
+  const alt=await C.leseWirksamesProfil(idn);
+  check(alt.werte.modell==='altes-profilmodell'&&alt.herkunft.modell==='profil','Ohne Bestätigung gilt das vorhandene JSON-Profilmodell');
   await setzeProfil({zuschnitt:{tools:{memory:'vielleicht'}}});
   let fehler;try{await C.leseWirksamesProfil(idn);}catch(e){fehler=e.code;}
   check(String(fehler).startsWith('zuschnitt_ungueltig'),'ungueltiger Regelwert -> Fehler (fail-closed)');
@@ -167,7 +211,8 @@ try{
   for(const t of [rest,stdio])check((await t.call('chat',{action:'identitaet',token:tok})).success===true,'C1: identitaet trotz Profilfehler '+t.name);
   await pool.query("UPDATE agent_identitaeten SET typ_id='tp', typ_revision=1, profil='{}'::jsonb, profil_revision=profil_revision+1 WHERE id=$1",[idn]);
   for(const t of [rest,stdio]){
-   check((await t.call('thought',{action:'add',project,content:'x',token:tok})).error==='profil_aktion_gesperrt','Gate aus Projekttyp '+t.name);
+   const gesperrt=await t.call('thought',{action:'add',project,content:'x',token:tok});
+   check(gesperrt.error==='profil_aktion_gesperrt'&&typeof gesperrt.message==='string'&&gesperrt.message.trim()!=='','Gate aus Projekttyp mit Sperrgrund '+t.name);
    check((await t.call('thought',{action:'get',project,id:thoughtId,token:tok})).success!==false,'erlaubte Aktion '+t.name);
   }
   await pool.query("UPDATE agent_identitaeten SET typ_id=NULL, typ_revision=NULL, profil='{}'::jsonb, profil_revision=profil_revision+1 WHERE id=$1",[idn]);
@@ -196,6 +241,41 @@ try{
   await setzeProfil({hinweise:{'ausloeser.c-quelle':false}});
   const au=await imAufruf(async()=>[C.hinweisAktiv('ausloeser.c-quelle'),C.hinweisAktiv('ausloeser.andere')]);
   check(au[0]===false&&au[1]===true,'Ausloeserquelle einzeln schaltbar');
+  await setzeProfil({hinweise:{ausloeser:false,'ausloeser.log_strom_veraltet':false}});
+  const quellen=await imAufruf(async()=>({
+   generisch:C.hinweisAktiv('ausloeser.andere'),
+   leser:C.hinweisAktiv('ausloeser.format_ohne_leser'),
+   pin:C.hinweisAktiv('ausloeser.zwangs_pin'),
+   log:C.hinweisAktiv('ausloeser.log_strom_veraltet'),
+   antwort:C.projiziereToolAntwort({success:true,ausloeser_hinweise:['Hinweis einer freigegebenen Quelle']},'thought','get'),
+  }));
+  check(!quellen.generisch&&quellen.leser&&quellen.pin&&!quellen.log,'AUS für generische Auslöser und einzelne eingetragene Quellen wirkt getrennt');
+  check(gleich(quellen.antwort.ausloeser_hinweise,['Hinweis einer freigegebenen Quelle']),'Antwortprojektion erhält die bereits je Quelle gefilterten Hinweise');
+ });
+
+ await section('Review P22-T13: Reverse-Vorabsuche nur bei aktivem Hinweis',async()=>{
+  const {ergaenzeReverseLeserHinweisKontext}=await load('packages/core/dist/services/reverse-leser-hinweis.js');
+  const args={action:'status',project,reverse_id:randomUUID(),token:tok};
+  const antwort={success:true,felder:{daten:true}};
+  const original=pool.query;
+  let schalterAbfragen=0;
+  pool.query=function(sql,...rest){
+   const werte=Array.isArray(rest[0])?rest[0]:sql?.values;
+   if(werte?.flat().includes('reverse_leser_hinweise'))schalterAbfragen++;
+   return original.call(this,sql,...rest);
+  };
+  try {
+   const pruefe=()=>C.mitAgentToolAufruf('reverse',args,'srv-c',()=>ergaenzeReverseLeserHinweisKontext(pool,args,antwort));
+   await setzeProfil({hinweise:{'ausloeser.format_ohne_leser':false}});
+   const aus=await pruefe();
+   check(aus===antwort&&schalterAbfragen===0,'Review P2-a: kein Reverse-Hinweiskontext und keine Vorabfrage bei AUS');
+   await setzeProfil({hinweise:{ausloeser:false,'ausloeser.format_ohne_leser':true}});
+   await pruefe();
+   check(schalterAbfragen>0,'Review P2-a: explizit aktive Unterart prüft weiterhin den Reverse-Schalter');
+  } finally {
+   pool.query=original;
+   await setzeProfil({});
+  }
  });
 
  await section('Ausgeschaltet = kein Claim, keine Suche; Wiedereinschalten liefert neu',async()=>{

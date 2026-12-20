@@ -33,6 +33,8 @@ export interface ZuschnittSnapshot {
   /** Schalter w1b_antwortanpassung fuer diesen Aufruf (Snapshot); false = nur Gate */
   anpassung: boolean;
   hinweise: Readonly<Record<string, boolean>>;
+  /** Hinweisregeln für Aktion und Tool in Vorrangfolge. */
+  antwort_hinweise?: ReadonlyArray<Readonly<Record<string, boolean>>>;
   stufe: ZuschnittStufe | null;
   limits: Readonly<Record<string, number>>;
   kontext_budget: number | null;
@@ -82,7 +84,9 @@ export function hinweisAktiv(schluessel: string, agentId?: string | null): boole
     return true;
   }
   if (e.klasse === 'pflicht') return true;
-  const ausdruecklich = s.hinweise[schluessel] ?? (schluessel !== e.schluessel ? s.hinweise[e.schluessel] : undefined);
+  const ausdruecklich = [...(s.antwort_hinweise ?? []), s.hinweise]
+    .map(werte => werte[schluessel] ?? werte[e.schluessel])
+    .find(wert => typeof wert === 'boolean');
   const an = typeof ausdruecklich === 'boolean' ? ausdruecklich : standardFuerStufe(e, s.stufe);
   if (!an) s.entscheidungen[schluessel] = e.pflichtanteile?.length ? 'pflichtanteil' : 'aus';
   return an;

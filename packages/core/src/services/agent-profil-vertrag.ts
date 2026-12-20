@@ -182,6 +182,12 @@ export interface ProfilZuschnitt {
   intern_user_festgelegt?: { user_auftrag: string } | null;
 }
 
+export interface ProfilAntwortOverride {
+  kontext_stufe?: KontextStufe;
+  kontext_budget?: number | null;
+  hinweise?: Record<string, boolean>;
+}
+
 export interface ProfilInhalt {
   modell?: string | null;
   provider?: string | null;
@@ -199,6 +205,11 @@ export interface ProfilInhalt {
   zuschnitt?: ProfilZuschnitt;
   /** Schluessel aus HINWEIS_KATALOG; Pflichtklassen sind nicht abschaltbar */
   hinweise?: Record<string, boolean>;
+  /** Pro Feld hat die Aktion Vorrang vor dem Tool und dem Profilstandard. */
+  antwort?: {
+    tools?: Record<string, ProfilAntwortOverride>;
+    aktionen?: Record<string, ProfilAntwortOverride>;
+  };
   startrezept?: Record<string, unknown>;
   /**
    * P22-T53: freier Arbeitskontext (Objekt). Nur hier duerfen Ausweise stehen, und nur im Profil eines Koordinators, geschrieben

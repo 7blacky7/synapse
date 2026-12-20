@@ -4,6 +4,7 @@ import {createHash} from 'node:crypto';
 import type {Pool} from 'pg';
 import {getPool} from '../db/client.js';
 import {aktuelleAgentIdentityId} from './agent-bezug.js';
+import {hinweisAktiv} from './agent-zuschnitt-kontext.js';
 import {registriereHinweisQuelle,type HinweisQuelle,type AusloeserHinweis} from './ausloeser-hinweise.js';
 import {leseReverseEinstellwerte,leseReverseProduktSchalter,reverseZahl} from './reverse-einstellwerte.js';
 import {gruppiereRv27Dateien} from './hex-rv27.js';
@@ -47,6 +48,7 @@ const registrySql="SELECT md5(COALESCE(string_agg(r.id||':'||z.status||':'||COAL
 const AKTIONEN=new Set(['dateien','status','struktur','inspect']);
 export async function ergaenzeReverseLeserHinweisKontext(pool:Pool,a:Row,antwort:Row):Promise<Row>{
  if(!AKTIONEN.has(String(a.action))||antwort.success!==true||typeof a.project!=='string'||typeof a.reverse_id!=='string')return antwort;
+ if(!hinweisAktiv('ausloeser.format_ohne_leser'))return antwort;
  const schalter=await leseReverseProduktSchalter('reverse_leser_hinweise',null,pool);
  if(!schalter.aktiv||schalter.letzter_fehler)return antwort; // AUS: keine zusätzlichen Felder/Quellenabfragen.
  // P22-T287 (07e01c38): je Kennung abschaltbar - Regel reverse_leser_hinweise AUS fuer den Aufrufer = keine Felder/Hinweise.

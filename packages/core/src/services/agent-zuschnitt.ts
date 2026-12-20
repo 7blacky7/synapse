@@ -43,6 +43,7 @@ interface ProfilZeile {
   id: string;
   project: string;
   profil: Record<string, unknown> | null;
+  modell_bestaetigt: string | null;
   profil_revision: number;
   typ_id: string | null;
   typ_revision: number | null;
@@ -53,7 +54,7 @@ interface ProfilZeile {
   global_inhalt: Record<string, unknown> | null;
 }
 
-const PROFIL_SQL = `SELECT i.id, i.project, i.profil, i.profil_revision, i.typ_id, i.typ_revision,
+const PROFIL_SQL = `SELECT i.id, i.project, i.profil, i.modell_bestaetigt, i.profil_revision, i.typ_id, i.typ_revision,
     t.scope, t.schluessel, t.aktuelle_revision, tr.inhalt AS typ_inhalt, gr.inhalt AS global_inhalt
   FROM agent_identitaeten i
   LEFT JOIN agent_typen t ON t.id = i.typ_id
@@ -110,6 +111,10 @@ export async function leseWirksamesProfil(identity_id: string, _akteur?: W1bAkte
   if (z.scope === 'projekt') anwenden(z.global_inhalt, 'global_typ');
   anwenden(z.typ_inhalt, z.scope === 'global' ? 'global_typ' : 'projekt_typ');
   anwenden(z.profil, 'profil');
+  if (z.modell_bestaetigt?.trim()) {
+    werte.modell = z.modell_bestaetigt;
+    herkunft.modell = 'profil';
+  }
   const typRevision = z.typ_id ? (z.typ_revision ?? z.aktuelle_revision ?? 0) : null;
   const revision = `${z.id}:${z.profil_revision}:${z.typ_id ?? '-'}:${typRevision ?? 0}`;
   const inhalt = werte as ProfilInhalt;
@@ -143,16 +148,26 @@ function stufeAus(v: unknown): ZuschnittStufe | null {
  * K16.8: requestweiter Snapshot fuer Gate, Hinweise und Projektion (eine PG-Lesung). Wirft bei Fehler; der
  * Aufrufer lehnt dann vor dem Handler ab (ausser den nicht sperrbaren Anmelde-/Sitzungsaktionen, C1).
  */
-export async function bereiteZuschnittSnapshotVor(p: IdentitaetsAgentPrincipal, o: { anpassung: boolean }): Promise<ZuschnittSnapshot> {
+export async function bereiteZuschnittSnapshotVor(p: IdentitaetsAgentPrincipal, o: { anpassung: boolean; tool: string; aktion?: string }): Promise<ZuschnittSnapshot> {
   const start = performance.now();
   const profil = await leseWirksamesProfil(p.identity_id);
   if (profil.project !== p.project) throw new ZuschnittFehler('profil_projekt_abweichend');
   const w = profil.werte;
+  const tool = w.antwort?.tools;
+  const aktionen = w.antwort?.aktionen;
+  const schluessel = o.aktion ? o.tool + '.' + o.aktion : '';
+  const werkzeug = o.anpassung && tool && Object.hasOwn(tool, o.tool) ? tool[o.tool] : undefined;
+  const aktion = o.anpassung && aktionen && Object.hasOwn(aktionen, schluessel) ? aktionen[schluessel] : undefined;
+  const budget = aktion?.kontext_budget !== undefined ? aktion.kontext_budget
+    : werkzeug?.kontext_budget !== undefined ? werkzeug.kontext_budget : w.kontext_budget;
   const s: ZuschnittSnapshot = {
     identity_id: p.identity_id, agent_id: p.agent_id, project: p.project,
     revision: profil.zuschnitt?.revision ?? profilRevisionText(profil), anpassung: o.anpassung,
-    hinweise: boolMap(w.hinweise), stufe: stufeAus(w.kontext_stufe), limits: zahlMap(w.zuschnitt?.limits),
-    kontext_budget: typeof w.kontext_budget === 'number' && w.kontext_budget > 0 ? w.kontext_budget : null,
+    hinweise: boolMap(w.hinweise),
+    antwort_hinweise: [boolMap(aktion?.hinweise), boolMap(werkzeug?.hinweise)],
+    stufe: stufeAus(aktion?.kontext_stufe ?? werkzeug?.kontext_stufe ?? w.kontext_stufe),
+    limits: zahlMap(w.zuschnitt?.limits),
+    kontext_budget: typeof budget === 'number' && budget > 0 ? budget : null,
     herkunft: profil.herkunft as Record<string, string>, zuschnitt: profil.zuschnitt,
     zeiten: { start, revision_ms: performance.now() - start, erster_hinweis: null }, entscheidungen: {}, limit_anpassungen: [],
   };
@@ -229,6 +244,8 @@ export function projiziereToolAntwort<T>(ergebnis: T, tool: string, action?: str
   for (const e of HINWEIS_KATALOG) {
     if (e.klasse === 'pflicht') continue;
     for (const feld of e.felder ?? []) {
+      // Die Registry filtert Auslöser vor dem Claim je Quelle. Das gemeinsame Textfeld trägt keine Quell-IDs.
+      if (feld === 'ausloeser_hinweise') continue;
       const [kopf, unter] = feld.split('.');
       if (!(kopf in aus) || hinweisAktiv(e.schluessel)) continue;
       if (unter) {
@@ -290,6 +307,7 @@ export function zuschnittDiagnose(): Record<string, unknown> | null {
   const s = aktuellerZuschnittSnapshot();
   if (!s) return null;
   return { identity_id: s.identity_id, revision: s.revision, anpassung: s.anpassung, stufe: s.stufe, herkunft: s.herkunft,
-    hinweise: s.hinweise, entscheidungen: s.entscheidungen, limit_anpassungen: s.limit_anpassungen,
+    hinweise: s.hinweise, antwort_hinweise: s.antwort_hinweise, kontext_budget: s.kontext_budget,
+    entscheidungen: s.entscheidungen, limit_anpassungen: s.limit_anpassungen,
     zuschnitt: s.zuschnitt ? { revision: s.zuschnitt.revision, quelle: s.zuschnitt.quelle ?? null } : null };
 }

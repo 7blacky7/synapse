@@ -159,7 +159,7 @@ function tiefeSchluessel(v: unknown, tiefe = 0): string[] {
 }
 
 const PROFIL_SCHLUESSEL = ['modell', 'provider', 'effort', 'kontextfenster', 'kontext_budget', 'kontext_stufe', 'rolle', 'regeln',
-  'briefing', 'arbeitsweise', 'channels', 'zuschnitt', 'hinweise', 'startrezept', 'skills', 'kontext'];
+  'briefing', 'arbeitsweise', 'channels', 'zuschnitt', 'hinweise', 'antwort', 'startrezept', 'skills', 'kontext'];
 /** P22-T49: Skill-Name wie in der Skill-DB (z. B. superpowers-test-driven-development, plugin:skill). */
 const SKILL_NAME = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,127}$/;
 const ZUSCHNITT_SCHLUESSEL = ['standard', 'tools', 'aktionen', 'schreiben', 'shell_stufe_max', 'limits', 'intern_user_festgelegt'];
@@ -184,6 +184,48 @@ function regelMap(v: unknown, feld: string, schluesselMuster: RegExp): void {
   }
 }
 
+function pruefeProfilHinweise(hinweise: unknown, feld: string): void {
+  if (hinweise === undefined) return;
+  if (!hinweise || typeof hinweise !== 'object' || Array.isArray(hinweise)) {
+    throw new ProfilDienstFehler('inhalt_ungueltig', { felder: [feld] });
+  }
+  for (const [k, v] of Object.entries(hinweise)) {
+    if (typeof v !== 'boolean') throw new ProfilDienstFehler('inhalt_ungueltig', { felder: [feld + '.' + k] });
+    const e = hinweisEintrag(k);
+    if (!v && e?.klasse === 'pflicht') throw new ProfilDienstFehler('hinweis_pflicht_nicht_abschaltbar', { hinweis: k });
+    if (!e && HINWEIS_KATALOG_VOLLSTAENDIG) throw new ProfilDienstFehler('hinweis_unbekannt', { hinweis: k });
+  }
+}
+
+function pruefeAntwortOverrides(antwort: unknown): void {
+  if (antwort === undefined) return;
+  if (!antwort || typeof antwort !== 'object' || Array.isArray(antwort)) {
+    throw new ProfilDienstFehler('inhalt_ungueltig', { felder: ['antwort'] });
+  }
+  for (const [bereich, eintraege] of Object.entries(antwort)) {
+    const feld = 'antwort.' + bereich;
+    const muster = bereich === 'tools' ? /^[a-z0-9_]{1,64}$/ : /^[a-z0-9_]{1,64}\.[a-z0-9_]{1,64}$/;
+    if (!['tools', 'aktionen'].includes(bereich) || !eintraege || typeof eintraege !== 'object' || Array.isArray(eintraege)) {
+      throw new ProfilDienstFehler('inhalt_ungueltig', { felder: [feld] });
+    }
+    for (const [name, override] of Object.entries(eintraege)) {
+      const pfad = feld + '.' + name;
+      if (!muster.test(name) || !override || typeof override !== 'object' || Array.isArray(override)) {
+        throw new ProfilDienstFehler('inhalt_ungueltig', { felder: [pfad] });
+      }
+      const wert = override as Record<string, unknown>;
+      if (Object.keys(wert).some(k => !['kontext_stufe', 'kontext_budget', 'hinweise'].includes(k))) {
+        throw new ProfilDienstFehler('inhalt_ungueltig', { felder: [pfad] });
+      }
+      if (wert.kontext_stufe !== undefined && !['normal', 'kompakt', 'minimal'].includes(wert.kontext_stufe as string)) {
+        throw new ProfilDienstFehler('inhalt_ungueltig', { felder: [pfad + '.kontext_stufe'] });
+      }
+      zahlOderNull(wert.kontext_budget, pfad + '.kontext_budget');
+      pruefeProfilHinweise(wert.hinweise, pfad + '.hinweise');
+    }
+  }
+}
+
 /**
  * Strukturpruefung eines Profil-/Typ-Inhalts. Pflichthinweise sind nicht abschaltbar; keine Zugangswerte.
  * P22-T53: ausweisImKontext erlaubt Ausweise unter kontext (nur aendereProfil; ob sie dort stehen duerfen, entscheidet
@@ -205,15 +247,8 @@ export function pruefeProfilInhalt(inhalt: unknown, opt: { ausweisImKontext?: bo
   textListe(o.channels, 'channels');
   textListe(o.skills, 'skills');
   if (Array.isArray(o.skills) && o.skills.some(x => !SKILL_NAME.test(x as string))) throw new ProfilDienstFehler('inhalt_ungueltig', { felder: ['skills'] });
-  if (o.hinweise !== undefined) {
-    if (!o.hinweise || typeof o.hinweise !== 'object' || Array.isArray(o.hinweise)) throw new ProfilDienstFehler('inhalt_ungueltig', { felder: ['hinweise'] });
-    for (const [k, v] of Object.entries(o.hinweise)) {
-      if (typeof v !== 'boolean') throw new ProfilDienstFehler('inhalt_ungueltig', { felder: ['hinweise.' + k] });
-      const e = hinweisEintrag(k);
-      if (!v && e?.klasse === 'pflicht') throw new ProfilDienstFehler('hinweis_pflicht_nicht_abschaltbar', { hinweis: k });
-      if (!e && HINWEIS_KATALOG_VOLLSTAENDIG) throw new ProfilDienstFehler('hinweis_unbekannt', { hinweis: k });
-    }
-  }
+  pruefeProfilHinweise(o.hinweise, 'hinweise');
+  pruefeAntwortOverrides(o.antwort);
   if (o.zuschnitt !== undefined) {
     const z = o.zuschnitt as Record<string, unknown> | null;
     if (!z || typeof z !== 'object' || Array.isArray(z)) throw new ProfilDienstFehler('inhalt_ungueltig', { felder: ['zuschnitt'] });

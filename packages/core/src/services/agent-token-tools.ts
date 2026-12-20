@@ -1009,6 +1009,23 @@ async function bereiteAgentToolAufrufVorKern(
       basis.antwort = mainLesend ? mainNurLesenAblehnung(tool, action, fremd.project) : visumAblehnung(tool, action, fremd.project, fremd.heimat, fremd.identity_id, fremd.visum_bis);
       return basis;
     }
+    // P22-T13 Paket C (K16.4/K16.8): EIN requestweiter Profil-Snapshot (eine PG-Lesung der aktuellen
+    // Profil-/Typrevision) fuer Gate, Hinweisfilter VOR Suche/Claim und Agentenprojektion. Fehler ->
+    // Ablehnung vor dem Handler, nie alte Freigaben; die nicht sperrbaren Anmelde-/Sitzungsaktionen
+    // (Auflage C1) laufen dann ohne Zuschnitt (= heutiges Verhalten) weiter.
+    // P22-T287 S2: Produktquelle profil_antwortanpassung je Identitaet (identitaet > typ > projekt > global > Env); intern-Override hat Vorrang.
+    const anpassung = (await leseAntwortanpassungSchalter(p.project, { identity_id: p.identitaet.id })).freigegeben;
+    if (!global && (strikt || anpassung)) {
+      try {
+        await bereiteZuschnittSnapshotVor(agentPrincipalAusAnmeldung(p), { anpassung, tool, aktion: action });
+      } catch {
+        if (!istNichtSperrbareAktion(tool, action)) {
+          basis.antwort = { success: false, error: 'profil_nicht_pruefbar', tool,
+            message: 'Der aktuelle Profilzuschnitt konnte nicht ermittelt werden; der Aufruf wurde vor der Ausfuehrung abgelehnt.' };
+          return basis;
+        }
+      }
+    }
     if (anmeldung) {
       if (await anmeldungAn()) await merkeHerkunftsort(p.lauf_id, herkunftVon(optionen));
       // P22-T113: selbst gestartete Agenten (nur angemeldet) als extern merken, nie ueber einen Daemon-/Container-Ort (Schalter agent_start_ort).
@@ -1059,23 +1076,6 @@ async function bereiteAgentToolAufrufVorKern(
       // P22-T44 (Debug): Heimat, Schalter mehrprojekt mit Quelle, Projekte im Ausweis mit Zugang und Ablauf.
       basis.antwort = { success: true, action: 'identitaet', principal: zeigePrincipal(p, token), schalter,
         ausweis_projekte: await ausweisProjekteStatus(p.identitaet.id, p.project) };
-    }
-    // P22-T13 Paket C (K16.4/K16.8): EIN requestweiter Profil-Snapshot (eine PG-Lesung der aktuellen
-    // Profil-/Typrevision) fuer Gate, Hinweisfilter VOR Suche/Claim und Agentenprojektion. Fehler ->
-    // Ablehnung vor dem Handler, nie alte Freigaben; die nicht sperrbaren Anmelde-/Sitzungsaktionen
-    // (Auflage C1) laufen dann ohne Zuschnitt (= heutiges Verhalten) weiter.
-    // P22-T287 S2: Produktquelle profil_antwortanpassung je Identitaet (identitaet > typ > projekt > global > Env); intern-Override hat Vorrang.
-    const anpassung = (await leseAntwortanpassungSchalter(p.project, { identity_id: p.identitaet.id })).freigegeben;
-    if (!global && (strikt || anpassung)) {
-      try {
-        await bereiteZuschnittSnapshotVor(agentPrincipalAusAnmeldung(p), { anpassung });
-      } catch {
-        if (!istNichtSperrbareAktion(tool, action)) {
-          basis.antwort = { success: false, error: 'profil_nicht_pruefbar', tool,
-            message: 'Der aktuelle Profilzuschnitt konnte nicht ermittelt werden; der Aufruf wurde vor der Ausfuehrung abgelehnt.' };
-          return basis;
-        }
-      }
     }
     // P22-T13 K16.2: EIN Gate vor dem Handler. Kein Profil = heutiges Verhalten; Fehler beim
     // Ermitteln des Zuschnitts lehnt ab statt alte/fremde Freigaben zu verwenden (K16.8).

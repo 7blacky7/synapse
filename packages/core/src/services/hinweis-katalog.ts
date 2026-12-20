@@ -128,7 +128,11 @@ export const HINWEIS_KATALOG: readonly HinweisKatalogEintrag[] = [
     felder: ['ausloeser_hinweise'], zustand: 'RV19 je Sitzung/Eintrag/Gruppe, Quellschlüssel mit Registryrevision', bindung: BEIDE,
     tools: 'reverse dateien/status/struktur/inspect', groesse: '<= 240 Zeichen', konfiguration: PROFIL + '; global reverse_leser_hinweise Standard AUS; PG leser_hinweis_min_dateien/leser_hinweis_funktionen' },
   { schluessel: 'ausloeser.log_strom_veraltet', klasse: 'optional', quelle: 'shell-log-strom.ts', zweck: 'Koordinatorhinweis fuer veraltete Log-Stroeme', standard: true, kompakt: false, felder: ['ausloeser_hinweise'], tools: '*', konfiguration: PROFIL },
-  { schluessel: 'ausloeser', klasse: 'optional', quelle: 'haengeAusloeserHinweiseAn/haengeAusloeserTextHinweiseAn Registry (ausloeser.<quelle_id>)', zweck: 'registrierte Ausloeserhinweise',
+  { schluessel: 'ausloeser.zwangs_pin', klasse: 'optional', quelle: 'zwangs-pin.ts initialisiereZwangsPinHinweise',
+    zweck: 'Hinweis auf eine noch ungelesene Pflicht-Memory bei betroffenen Pfaden', standard: true, kompakt: false,
+    felder: ['ausloeser_hinweise'], bindung: BEIDE, tools: '*', konfiguration: PROFIL },
+  { schluessel: 'ausloeser', klasse: 'optional', quelle: 'haengeAusloeserHinweiseAn/haengeAusloeserTextHinweiseAn Registry (ausloeser.<quelle_id>)',
+    zweck: 'Standard für registrierte Auslöser ohne eigenen Katalogeintrag',
     standard: true, kompakt: false, felder: ['ausloeser_hinweise'], zustand: 'ausloeser_hinweis_zustellungen / agent_identitaet_hinweis_zustellungen', bindung: BEIDE,
     tools: '*', groesse: '<= 2 Zeilen', konfiguration: PROFIL + ' (auch einzeln ausloeser.<quelle_id>); kontextprofil_setzen hinweise_aus/hinweise_nur (Legacy)' },
 ];
@@ -136,8 +140,8 @@ export const HINWEIS_KATALOG: readonly HinweisKatalogEintrag[] = [
 export const HINWEIS_KATALOG_VOLLSTAENDIG = true;
 
 export function hinweisEintrag(schluessel: string): HinweisKatalogEintrag | undefined {
-  const basis = schluessel.startsWith('ausloeser.') ? 'ausloeser' : schluessel;
-  return HINWEIS_KATALOG.find(h => h.schluessel === basis);
+  const exakt = HINWEIS_KATALOG.find(h => h.schluessel === schluessel);
+  return exakt ?? (schluessel.startsWith('ausloeser.') ? HINWEIS_KATALOG.find(h => h.schluessel === 'ausloeser') : undefined);
 }
 
 /** Pflichtklassen (Fehler, Sicherheit, Werkzeugregeln, Status) kann kein Profil abschalten. */
@@ -166,6 +170,7 @@ export const HINWEIS_PRODUZENTEN: readonly HinweisProduzent[] = [
   { katalog: 'werkzeug_regeln', transport: 'stdio', ort: 'server.ts haengeWerkzeugRegelnAn', feld: 'werkzeug_regeln', filter: 'pflicht' },
   { katalog: 'werkzeug_regeln', transport: 'rest', ort: 'mcp.ts attachWerkzeugRegeln', feld: 'werkzeug_regeln', filter: 'pflicht' },
   { katalog: 'ausloeser.log_strom_veraltet', transport: 'beide', ort: 'shell-log-strom.ts initialisiereLogStromHinweise', feld: 'ausloeser_hinweise', filter: 'vor_suche_claim' },
+  { katalog: 'ausloeser.format_ohne_leser', transport: 'beide', ort: 'reverse-leser-hinweis.ts initialisiereReverseLeserHinweise', feld: 'ausloeser_hinweise', filter: 'vor_suche_claim' },
   { katalog: 'ausloeser.zwangs_pin', transport: 'beide', ort: 'zwangs-pin.ts initialisiereZwangsPinHinweise', feld: 'ausloeser_hinweise', filter: 'vor_suche_claim' },
   { katalog: 'ausloeser', transport: 'stdio', ort: 'server.ts haengeAusloeserTextHinweiseAn', feld: 'ausloeser_hinweise', filter: 'vor_suche_claim' },
   { katalog: 'ausloeser', transport: 'rest', ort: 'mcp.ts attachWerkzeugRegeln -> haengeAusloeserHinweiseAn', feld: 'ausloeser_hinweise', filter: 'vor_suche_claim' },
