@@ -40,7 +40,7 @@ export const anbieterName = (a: string): string => ANBIETER_NAME[a] ?? a;
 
 /** Automatischer Grund und erster Auftrag des API-Wechsels aus dem Chip (der Server verlangt beide, das Formular entfällt). */
 export const AUTO_GRUND = 'Modellwahl in der Web-UI';
-export const AUTO_AUFTRAG = 'Laufwechsel über die Modellwahl der Web-UI. Lies deine Übergabe und arbeite an deinen offenen Aufgaben weiter.';
+export const AUTO_AUFTRAG = 'Modellwahl in der Web-UI. Setze deine Arbeit an den offenen Aufgaben fort.';
 export const neuerStartSchluessel = (): string => Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-');
 
 const KURZGRUND: Record<string, string> = {

@@ -80,6 +80,38 @@ try{
  await v.takt();await v.warteAufTurns();await v.beende();
  const sichtbar=await pool.query("SELECT text,meta->>'quelle' AS quelle FROM hauptagent_verlauf WHERE identity_id=$1 AND text LIKE 'FAKE-T202-ANTWORT%'",[id]);
  check(sichtbar.rows.length===1&&sichtbar.rows[0].quelle==='api','API-Worker-Antwort sichtbar im vorhandenen Chat, Herkunft API',sichtbar.rows);
+ // P29-T6: der bestätigte API-Modellwechsel erhält Sitzung, Verlauf und ausstehende Aufträge.
+ const zielmodell='or-t202-wechsel';
+ await pool.query(`INSERT INTO model_registry(alias,full_id,provider,context_window,output_limit,corridor_min,corridor_max,pricing_input_usd_per_mtok,pricing_output_usd_per_mtok)
+   VALUES($1,'fixture/wechsel','openrouter-api',100000,1000,70,88,0.25,1)`,[zielmodell]);
+ await C.setzeApiBudget(USER,{grenze_usd:0.1,zeitraum:'tag',erlaubte_modelle:[anfrage.modell,zielmodell],grund:'P29-T6 Testbudget'});
+ await C.setzeApiFreigabe(USER,{identity_id:id,modelle:[anfrage.modell,zielmodell],grenze_usd:0.05,grund:'P29-T6 beide Modelle freigegeben'});
+ const arbeitsauftrag=await C.legeApiEingangAn({identity_id:id,text:'Bereits eingereihte Arbeit',quelle:'auftrag',absender:'user'});
+ const laufstand=async()=> (await pool.query('SELECT modell,sitzung::text AS sitzung FROM api_agent_laeufe WHERE identity_id=$1',[id])).rows[0];
+ const verlaufstand=async()=> (await pool.query('SELECT nr,inhalt FROM api_agent_verlauf WHERE identity_id=$1 AND sitzung=$2 ORDER BY nr',[id,start.lauf.sitzung])).rows;
+ const vorWechsel=await laufstand(), verlaufVorWechsel=await verlaufstand();
+ check(verlaufVorWechsel.length>0,'P29-T6 Sitzung enthält den bisherigen Turn');
+ const waehle={...anfrage,modell:zielmodell,idempotenz_schluessel:randomUUID()};
+ const umstellen=()=>A.starteApiAuswahl(waehle,USER,{aktivenLaufErhalten:true});
+ await pool.query("UPDATE api_agent_laeufe SET lease_token=gen_random_uuid(),lease_bis=NOW()+interval '1 minute' WHERE identity_id=$1",[id]);
+ check(await error(umstellen)==='lauf_turn_aktiv','P29-T6 aktive Lease blockiert den Modellwechsel');
+ assert.deepEqual(await laufstand(),vorWechsel);
+ await pool.query('UPDATE api_agent_laeufe SET lease_token=NULL,lease_bis=NULL WHERE identity_id=$1',[id]);
+ const umgestellt=await umstellen();
+ check(umgestellt.identity_id===id&&umgestellt.lauf.sitzung===vorWechsel.sitzung&&(await laufstand()).modell===zielmodell,
+   'P29-T6 Modellwechsel auf derselben Identität und Sitzung');
+ assert.deepEqual(await verlaufstand(),verlaufVorWechsel);
+ const eingang=await pool.query('SELECT erledigt_am FROM api_agent_eingang WHERE id=$1 AND identity_id=$2',[arbeitsauftrag.id,id]);
+ check(eingang.rows.length===1&&eingang.rows[0].erledigt_am===null,'P29-T6 offener Auftrag bleibt erhalten');
+ check((await umstellen()).idempotent===true,'P29-T6 dieselbe Bestätigung wechselt nur einmal');
+ const wechselzeilen=await pool.query("SELECT id FROM hauptagent_verlauf WHERE identity_id=$1 AND weg='wechsel' AND modell=$2",[id,zielmodell]);
+ check(wechselzeilen.rows.length===1,'P29-T6 genau ein Chat-Hinweis zum Modellwechsel');
+ check(await error(()=>A.wechsleApiAuswahlFuerRouter({identity_id:id,anlass:'ablehnung',
+   von:{modell:zielmodell,anbieter:'openrouter-api'},nach:{modell:anfrage.modell,anbieter:'openrouter-api'}},USER))==='router_anlass_ungueltig',
+   'P29-T6 Ablehnung ist kein Router-Anlass');
+ await A.starteApiAuswahl({...anfrage,idempotenz_schluessel:randomUUID()},USER,{aktivenLaufErhalten:true});
+ await C.setzeApiBudget(USER,{grenze_usd:0.1,zeitraum:'tag',erlaubte_modelle:[anfrage.modell],grund:'T202 kleines privates Budget'});
+ await C.setzeApiFreigabe(USER,{identity_id:id,modelle:[anfrage.modell],grenze_usd:0.05,grund:'T202 explizite Freigabe'});
  await C.legeApiEingangAn({identity_id:id,text:'Offener Auftrag fuer Wechselprobe',quelle:'auftrag',absender:'user'});
  await pool.query("UPDATE api_agent_laeufe SET lease_token=gen_random_uuid(),lease_bis=NOW()+interval '1 minute' WHERE identity_id=$1",[id]);
  check(await error(()=>A.beendeApiAuswahl(id,'T202 User wechselt auf CLI',USER))==='lauf_turn_aktiv','CLI-Wechsel wartet auf Turn');

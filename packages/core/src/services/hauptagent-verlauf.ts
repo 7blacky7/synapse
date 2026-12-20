@@ -25,7 +25,7 @@
  * DEBUG: verlaufStatus() (GET /api/main-agent/verlauf/status): Schalter samt Quelle, Identitaet, Anzahl, sichtbar, laufende
  *   Antworten, letzter Schreibfehler mit Zeit.
  */
-import type { QueryConfig } from 'pg';
+import type { PoolClient, QueryConfig } from 'pg';
 import { getPool } from '../db/client.js';
 import { leseDesktopKontext, zeitSeitKontextfreigabe } from './desktop-start-vorbereitung.js';
 import { leseProfilProduktSchalter, setzeProfilProduktSchalter } from './agent-profil-schalter.js';
@@ -917,12 +917,12 @@ export async function importiereSitzungsEintraege(identity_id: string | null, ei
 
 /**
  * P22-T286: generische Wechsel-Zeile fuer JEDE Identitaet (Nicht-Main-Rueckfall/-Uebergabe), meta wie erzeugeVerlaufUebergabe:
- * thought_id, von, nach, anlass — baueStartkontext liest meta->>'thought_id' der juengsten weg='wechsel'-Zeile. Wirft nie.
+ * thought_id, von, nach, anlass. Ein Aufrufer mit eigener Transaktion entscheidet bei einem Schreibfehler über den Rollback.
  */
 export async function schreibeWechselZeile(identity_id: string, e: { von?: string | null; nach?: string | null; anlass: string;
-  thought_id?: string | null; runtime?: string | null; modell?: string | null }): Promise<string | null> {
+  thought_id?: string | null; runtime?: string | null; modell?: string | null }, db?: PoolClient): Promise<string | null> {
   try {
-    const r = await getPool().query<{ id: string }>(
+    const r = await (db ?? getPool()).query<{ id: string }>(
       `INSERT INTO hauptagent_verlauf (identity_id, rolle, richtung, weg, status, text, meta, zaehlt, runtime, modell)
        VALUES ($1,'system','intern','wechsel','fertig',$2,$3::jsonb,false,$4,$5) RETURNING id::text AS id`,
       [identity_id, `Wechsel ${e.von ? wechselAnzeige(e.von) : '?'} -> ${e.nach ? wechselAnzeige(e.nach) : '?'} (${e.anlass})`,
@@ -933,6 +933,7 @@ export async function schreibeWechselZeile(identity_id: string, e: { von?: strin
     return id;
   } catch (error) {
     merkeFehler('wechsel_zeile', error);
+    if (db) throw error;
     return null;
   }
 }

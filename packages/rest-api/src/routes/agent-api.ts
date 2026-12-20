@@ -191,7 +191,7 @@ export async function agentApiRoutes(fastify: FastifyInstance, verwaltungsAkteur
       }
       const b = await bestaetigeLaufstart(wer,body);
       return { success:true,startart:'api_agent',...await starteApiAuswahl({ ...b.auftrag, grund:b.grund,
-        kosten_bestaetigt:true, wechsel_bestaetigt:true, idempotenz_schluessel:b.id },akteur) };
+        kosten_bestaetigt:true, wechsel_bestaetigt:true, idempotenz_schluessel:b.id },akteur,{ aktivenLaufErhalten:true }) };
     } catch(error) {
       if (error instanceof LaufstartFehler) return reply.code(error.status).send({ success:false,error:{code:error.code} });
       return sendeFehler(reply,error);

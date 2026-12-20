@@ -3,6 +3,7 @@
  * Kein Provideraufruf beim Lesen/Pruefen. CLI/API-Wechsel sperrt die Identitaet vor dem Stop.
  */
 import { createHash } from 'node:crypto';
+import type { PoolClient } from 'pg';
 import {
   getPool, HAUPTAGENT_PROJEKT, HAUPTAGENT_EXPERTISE, HAUPTAGENT_AUFGABE, hauptagentIdentitaetsId, stelleMainIdentitaetSicher,
   leseApiAuswahlSchalter, leseApiLaufWahl, mitApiWahlSperre, schreibeApiLaufWahl, type ApiLaufWahl,
@@ -14,6 +15,7 @@ import {
   leseApiLaufwahlRobust, API_LAUFWAHL_ROBUST_FUNKTION, apiAnbindungStand,
   leseAboApiFallback, ABO_API_WECHSEL_AKTEUR, API_AGENT_ROLLEN, type SteuerAkteur, type ApiFreigabe,
   leseAboKette, leseFreeAboAusfuehrer, wechslePlattformAgentAbo, ABO_KETTE_PROVIDER, jobInhalt,
+  laufendeCliWrapper, schreibeWechselZeile, leseRouter, pruefeAnbindungRecht, stufenName, type RouterStand,
 } from '@synapse/core';
 import { findeAboKandidaten, type AboKetteDienste, type AboKetteStand, type AboSignal } from './abo-kette.js';
 import { waehleFreiesAboModell, pruefeFreiesAboModell } from './abo-kette-free.js';
@@ -143,11 +145,90 @@ async function keineOffenenStarts(db: import('pg').PoolClient, id: string, proje
 type StartApiEingabe = { identity_id?: unknown; modell?: unknown; auftrag?: unknown; grund?: unknown;
   kosten_bestaetigt?: unknown; wechsel_bestaetigt?: unknown; idempotenz_schluessel?: unknown };
 
-export async function starteApiAuswahl(e: StartApiEingabe, akteur: SteuerAkteur | null) {
-  return wechsleAufApi(e, akteur);
+export async function starteApiAuswahl(e: StartApiEingabe, akteur: SteuerAkteur | null, optionen?: { aktivenLaufErhalten?: boolean }) {
+  return wechsleAufApi(e, akteur, undefined, optionen?.aktivenLaufErhalten === true);
 }
 
-async function wechsleAufApi(e: StartApiEingabe, akteur: SteuerAkteur | null, abo?: { ziel: NonNullable<Awaited<ReturnType<typeof ziel>>>; resetMs: number; kostenlos?: true }) {
+const API_ROUTER_ANLASS = {
+  kontingent: 'Abo-Kontingent verbraucht', preis: 'Modellpreis gestiegen', budget: 'Anbieter-Budget fast erreicht',
+} as const;
+export interface ApiRouterModellwechsel {
+  identity_id: string;
+  von: { modell: string; anbieter: string };
+  nach: { modell: string; anbieter: string };
+  anlass: keyof typeof API_ROUTER_ANLASS;
+}
+
+/** Aufrufvertrag für eine gewählte Router-Stufe. Auslöser und Reihenfolge stammen aus der gespeicherten Router-Konfiguration. */
+export async function wechsleApiAuswahlFuerRouter(e: ApiRouterModellwechsel, akteur: SteuerAkteur) {
+  if (!Object.hasOwn(API_ROUTER_ANLASS, e.anlass)) fehler('router_anlass_ungueltig');
+  const s = await apiAuswahlStand(e.identity_id, akteur);
+  if (!s.identity || s.identity.rolle === 'main') fehler('router_ziel_ungueltig');
+  await pruefeAnbindungRecht(akteur, true);
+  const modell = pruefeModell(s, e.nach.modell);
+  if (modell.anbieter !== e.nach.anbieter) fehler('modell_anbieter_geaendert');
+  const router = await leseRouter(akteur, e.identity_id);
+  const quelle = router.kette.find((stufe: RouterStand['kette'][number]) => stufe.aktuell && stufe.modell === e.von.modell && stufe.anbieter === e.von.anbieter);
+  const ziel = router.kette.find((stufe: RouterStand['kette'][number]) => !stufe.aktuell && stufe.sperrgrund === null);
+  if (!router.schalter.aktiv || !router.aktiv || !router.regeln[e.anlass] || quelle?.sperrgrund !== e.anlass
+    || ziel?.modell !== e.nach.modell || ziel.anbieter !== e.nach.anbieter) fehler('router_wechsel_nicht_freigegeben');
+  const wer = await pruefeSteuerRecht(akteur, s.identity.project);
+  const w: ApiLaufWahl = { laufart:'api', modell:modell.alias, anbieter:modell.anbieter, phase:'aktiv',
+    grund:'Auto-Router: ' + API_ROUTER_ANLASS[e.anlass], wer, am:new Date().toISOString() };
+  const ergebnis = await wechsleAktivesApiModell(s.identity, w, null, e);
+  if (!ergebnis) fehler('api_lauf_nicht_aktiv');
+  return ergebnis;
+}
+
+async function wechsleAktivesApiModell(z: NonNullable<Awaited<ReturnType<typeof ziel>>>, w: ApiLaufWahl, auftrag: string | null, router?: ApiRouterModellwechsel) {
+  return mitApiWahlSperre([z.identity_id], async (db: PoolClient) => {
+    const r = await db.query<{ modell: string; anbieter: string; status: string; sitzung: string; aktiv: boolean; letzte_sperre: string | null }>(
+      `SELECT modell, anbieter, status, sitzung::text AS sitzung, letzter_fehler AS letzte_sperre,
+              lease_token IS NOT NULL AND lease_bis > NOW() AS aktiv
+         FROM api_agent_laeufe WHERE identity_id=$1 FOR UPDATE`, [z.identity_id]);
+    const lauf = r.rows[0];
+    const budgetPause = router?.anlass === 'budget' && lauf?.status === 'pausiert' && lauf.letzte_sperre?.includes('budget');
+    if (!lauf || (!['bereit', 'laeuft'].includes(lauf.status) && !budgetPause)) return null;
+    const alt = (await db.query<{ wahl: ApiLaufWahl | null }>(
+      `SELECT startrezept->'api_lauf_wahl' AS wahl FROM agent_identitaeten WHERE id=$1 AND status='aktiv' FOR UPDATE`, [z.identity_id])).rows[0];
+    if (!alt) fehler('identitaet_nicht_aktiv');
+    const wahl = alt.wahl;
+    if (wahl && w.idempotenz_schluessel && wahl.idempotenz_schluessel === w.idempotenz_schluessel && wahl.phase === 'aktiv') {
+      if (wahl.modell !== w.modell || wahl.auftrag_hash !== w.auftrag_hash) fehler('idempotenz_konflikt');
+      return { identity_id:z.identity_id, wahl, idempotent:true, eingang:{ id:wahl.eingang_id } };
+    }
+    if (wahl?.phase === 'wechsel') fehler('wechsel_laeuft');
+    if (lauf.aktiv) fehler('lauf_turn_aktiv', { loesung:'Den aktuellen Turn abwarten und das Modell erneut wählen.' });
+    if (router && (lauf.modell !== router.von.modell || lauf.anbieter !== router.von.anbieter)) fehler('startziel_geaendert');
+    await keineOffenenStarts(db,z.identity_id,z.project,z.agent_id);
+    const chat = await db.query("SELECT 1 FROM agent_runtime_sessions WHERE identity_id=$1 AND status='running' LIMIT 1", [z.identity_id]);
+    if (chat.rows.length) fehler('main_chat_turn_aktiv');
+    if (await laufendeCliWrapper(z.project,z.identity_id,z.agent_id)) fehler('cli_laeuft');
+
+    const gewechselt = lauf.modell !== w.modell || lauf.anbieter !== w.anbieter;
+    if (gewechselt) {
+      await db.query("UPDATE api_agent_turns SET ende='verwaist', beendet_am=NOW(), meldung=COALESCE(meldung,'Turn ohne Abschluss beim Modellwechsel') WHERE identity_id=$1 AND beendet_am IS NULL", [z.identity_id]);
+      await db.query(`UPDATE api_agent_laeufe SET modell=$2, anbieter=$3, status='bereit', letzter_fehler=NULL,
+        lease_token=NULL, lease_bis=NULL, kontext_tokens=NULL, kontext_fenster=NULL, kontext_anteil=NULL, aktualisiert_am=NOW()
+        WHERE identity_id=$1`, [z.identity_id,w.modell,w.anbieter]);
+      await schreibeWechselZeile(z.identity_id,{ von:stufenName(lauf), nach:stufenName(w),
+        anlass:router ? w.grund : 'Bestätigte API-Modellwahl', runtime:w.anbieter, modell:w.modell },db);
+      if (router) await db.query(`INSERT INTO anbindung_router_protokoll (identity_id,von,nach,anlass,erfolg)
+        VALUES ($1,$2,$3,$4,true)`, [z.identity_id,stufenName(lauf),stufenName(w),API_ROUTER_ANLASS[router.anlass]]);
+    }
+    const eingang = auftrag ? await legeApiEingangAn({ identity_id:z.identity_id,text:auftrag,quelle:'auftrag',absender:w.wer },db) : null;
+    const neueWahl: ApiLaufWahl = {...w,phase:'aktiv',...(eingang ? {eingang_id:eingang.id} : {})};
+    await schreibeApiLaufWahl(db,z.identity_id,neueWahl);
+    await db.query("INSERT INTO agent_identitaet_audit (identity_id,wer,aktion,alt,neu,grund) VALUES($1,$2,'api_laufwahl',$3::jsonb,$4::jsonb,$5)",
+      [z.identity_id,w.wer,JSON.stringify({ modell:lauf.modell,anbieter:lauf.anbieter }),
+        JSON.stringify({ modell:w.modell,anbieter:w.anbieter,sitzung:lauf.sitzung,eingang_id:eingang?.id ?? null,
+          quelle:router ? 'auto-router' : 'modellwahl',kosten_bestaetigt:true }),w.grund]);
+    return { identity_id:z.identity_id, lauf:{ identity_id:z.identity_id,sitzung:lauf.sitzung,status:gewechselt ? 'bereit' : lauf.status,neu:false },
+      wahl:neueWahl,eingang,hinweis:'Die API-Sitzung und ihr Verlauf bleiben erhalten.' };
+  });
+}
+
+async function wechsleAufApi(e: StartApiEingabe, akteur: SteuerAkteur | null, abo?: { ziel: NonNullable<Awaited<ReturnType<typeof ziel>>>; resetMs: number; kostenlos?: true }, aktivenLaufErhalten = false) {
   const id = typeof e.identity_id === 'string' ? e.identity_id : '';
   const modell = typeof e.modell === 'string' ? e.modell.trim() : '';
   const grund = typeof e.grund === 'string' ? e.grund.trim() : '';
@@ -175,6 +256,10 @@ async function wechsleAufApi(e: StartApiEingabe, akteur: SteuerAkteur | null, ab
   const z = abo?.ziel ?? s!.identity!;
   const wer = abo ? ABO_API_WECHSEL_AKTEUR : await pruefeSteuerRecht(akteur,z.project);
   const w: ApiLaufWahl = { laufart:'api', modell, anbieter:m.anbieter, phase:'wechsel', grund, wer, am:new Date().toISOString(), ...(schluessel ? {idempotenz_schluessel:schluessel,auftrag_hash} : {}) };
+  if (aktivenLaufErhalten && !abo) {
+    const vorhanden = await wechsleAktivesApiModell(z,w,auftrag);
+    if (vorhanden) return vorhanden;
+  }
   // Fix Modellwechsel (User-Befund 14.12.2026): Laeuft gerade ein Turn (aktive Lease), SOFORT mit lauf_turn_aktiv ablehnen, nicht erst nach
   // der Uebergabe-Anforderung (bis 120 s Wartezeit ohne Rueckmeldung in der UI, und ein blockierter Agent schreibt sie ohnehin nicht).
   const vorab = await getPool().query<{ aktiv: boolean; rest_s: number | null }>("SELECT (lease_token IS NOT NULL AND lease_bis>NOW()) AS aktiv, CEIL(GREATEST(0, EXTRACT(EPOCH FROM (lease_bis - NOW()))))::int AS rest_s FROM api_agent_laeufe WHERE identity_id=$1", [z.identity_id]);
@@ -570,7 +655,7 @@ export async function beendeApiAuswahl(id: string, grund: string, akteur: Steuer
   if(grund.trim().length<10) fehler('grund_fehlt');
   const vorhanden=await getPool().query('SELECT 1 FROM api_agent_laeufe WHERE identity_id=$1',[z.identity_id]);
   if (!vorhanden.rows.length && !(await leseApiLaufWahl(z.identity_id))) return {identity_id:z.identity_id,laufart:'cli'};
-  const ergebnis = await mitApiWahlSperre([z.identity_id],async db=>{
+  const ergebnis = await mitApiWahlSperre([z.identity_id],async (db: PoolClient)=>{
     const aktuell = await db.query<{phase:string}>("SELECT startrezept->'api_lauf_wahl'->>'phase' AS phase FROM agent_identitaeten WHERE id=$1",[z.identity_id]);
     if(aktuell.rows[0]?.phase==='wechsel') fehler('wechsel_laeuft');
     await db.query("UPDATE api_agent_laeufe SET status='gestoppt',aktualisiert_am=NOW() WHERE identity_id=$1",[z.identity_id]);
