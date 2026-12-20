@@ -66,6 +66,7 @@ try{
  url.searchParams.set('options','-c search_path='+schema+',public');process.env.DATABASE_URL=url.href;
  C=await import('../../core/dist/index.js');pool=C.getPool();
  const A=await import('../dist/services/api-agent-auswahl.js'),T=await import('../dist/services/api-agent-transport.js'),L=await import('../dist/services/api-agent-lauf.js');
+ await pool.query(C.AGENT_API_BUDGET_SCHEMA_SQL);
  await pool.query(C.API_AGENT_LAUF_SCHEMA_SQL);
  await pool.query(C.API_AGENT_SCHLUESSEL_SCHEMA_SQL);
  await pool.query('CREATE SEQUENCE IF NOT EXISTS agent_ausweis_nr');
@@ -172,12 +173,15 @@ delete process.env.SYNAPSE_API_KEY_AUSWEICHEN;delete process.env.SYNAPSE_API_CAC
  v=new L.LaufVerwaltung({db:pool,ausweis:async()=>h.token,
   liste:async()=>[{name:'chat',description:'Chat',inputSchema:{type:'object',properties:{}}},{name:'thought',description:'Thought',inputSchema:{type:'object',properties:{}}}],
   aufruf:async name=>({content:[{type:'text',text:name==='thought'?JSON.stringify({success:true,id:uebergabeId}):'ok'}]}),
-  transport:async()=>{aufrufe.push(1);runde+=1;
-   return runde<=3?antwort([{typ:'werkzeug_aufruf',id:'t'+runde,name:'mcp__synapse__chat',eingabe:{action:'identitaet'}}],'werkzeug'):antwort([{typ:'text',text:runde===4?'Fertig.':'UEBERGABE-TEXT'}],'ende');}});
+  transport:async anfrage=>{
+   const uebergabe=anfrage.verlauf.at(-1)?.inhalt.some(b=>b.typ==='text'&&b.text===L.UEBERGABE_AUFTRAG);
+   aufrufe.push(uebergabe ? 'uebergabe' : 'werkzeug');
+   if(uebergabe)return antwort([{typ:'text',text:'UEBERGABE-TEXT'}],'ende');
+   return antwort([{typ:'werkzeug_aufruf',id:'t'+(++runde),name:'mcp__synapse__chat',eingabe:{action:'identitaet'}}],'werkzeug');}});
  const sitzungVorher=(await pool.query('SELECT sitzung::text s FROM api_agent_laeufe WHERE identity_id=$1',[h.identity_id])).rows[0].s;
  await v.takt();await v.warteAufTurns();
  const lh=(await pool.query('SELECT sitzung::text s,neustarts FROM api_agent_laeufe WHERE identity_id=$1',[h.identity_id])).rows[0];
- check(lh.neustarts===1&&lh.s!==sitzungVorher&&aufrufe.length===5,'H: Neustart bei 50k Tokens (Fenster nur 25 %), Uebergabe-Turn, neue Sitzung',{lh,aufrufe:aufrufe.length});
+ check(lh.neustarts===1&&lh.s!==sitzungVorher&&aufrufe.join(',')==='werkzeug,werkzeug,werkzeug,uebergabe','H: Bei 50k folgt nach drei Werkzeugrunden die Übergabe statt eines weiteren Arbeitsschritts',{lh,aufrufe});
  check(v.zustand().neustart_tokens===1,'H: Debug zustand().neustart_tokens zaehlt den Neustart',v.zustand().neustart_tokens);
  await v.beende();
 
@@ -189,9 +193,11 @@ delete process.env.SYNAPSE_API_KEY_AUSWEICHEN;delete process.env.SYNAPSE_API_CAC
  v=new L.LaufVerwaltung({db:pool,ausweis:async()=>i2.token,
   liste:async()=>[{name:'chat',description:'Chat',inputSchema:{type:'object',properties:{}}},{name:'thought',description:'Thought',inputSchema:{type:'object',properties:{}}}],
   aufruf:async(name,args)=>{if(name==='thought')thoughts.push(args);return {content:[{type:'text',text:name==='thought'?JSON.stringify({success:true,id:randomUUID()}):'ok'}]};},
-  transport:async()=>{runde2+=1;
-   if(runde2===5)throw Object.assign(new Error('anfrage_abgelehnt'),{code:'anfrage_abgelehnt'});
-   return runde2<=3?antwort([{typ:'werkzeug_aufruf',id:'u'+runde2,name:'mcp__synapse__chat',eingabe:{action:'identitaet'}}],'werkzeug'):antwort([{typ:'text',text:'Fertig zwei.'}],'ende');}});
+  transport:async anfrage=>{
+   if(anfrage.verlauf.at(-1)?.inhalt.some(b=>b.typ==='text'&&b.text===L.UEBERGABE_AUFTRAG)){
+    throw Object.assign(new Error('anfrage_abgelehnt'),{code:'anfrage_abgelehnt'});
+   }
+   return antwort([{typ:'werkzeug_aufruf',id:'u'+(++runde2),name:'mcp__synapse__chat',eingabe:{action:'identitaet'}}],'werkzeug');}});
  await v.takt();await v.warteAufTurns();
  const li=(await pool.query('SELECT neustarts FROM api_agent_laeufe WHERE identity_id=$1',[i2.identity_id])).rows[0];
  const th=thoughts.find(x=>Array.isArray(x.tags)&&x.tags.includes('uebergabe'));
@@ -199,6 +205,42 @@ delete process.env.SYNAPSE_API_KEY_AUSWEICHEN;delete process.env.SYNAPSE_API_CAC
  const neuNachricht=(await pool.query("SELECT inhalt::text t FROM api_agent_verlauf WHERE identity_id=$1 AND sitzung=(SELECT sitzung FROM api_agent_laeufe WHERE identity_id=$1) ORDER BY nr LIMIT 1",[i2.identity_id])).rows[0]?.t??'';
  check(/search\(action:\\"verlauf\\"/.test(neuNachricht)||/search\(action:"verlauf"/.test(neuNachricht),'I: Neustart-Nachricht nennt die Verlaufssuche',neuNachricht.slice(0,300));
  await v.beende();
+
+ // P29-T8: kompletter erster Request mit Produktions-Gate und echter Anmeldung zum lokalen Anbieter-Fixture.
+ const kompaktUmgebung=process.env.SYNAPSE_API_WERKZEUG_KOMPAKT;
+ const messAuftrag='P29-T8 erster Request: Antworte mit einem Wort.';
+ const schaetzQuelle='Lokales Anthropic-Fixture: JSON-Zeichen / 3,5, keine Anbieter-Usage';
+ let vollZeichen=0;
+ fake.je[KEY_WEB]='ok'; fake.je[KEY_ENV]='ok';
+ try {
+  for(const modus of ['voll','kompakt']){
+   if(modus==='voll')process.env.SYNAPSE_API_WERKZEUG_KOMPAKT='0';
+   else delete process.env.SYNAPSE_API_WERKZEUG_KOMPAKT;
+   const x=await agent('p29-t8-'+modus);
+   await C.legeApiLaufAn({identity_id:x.identity_id,project:P,agent_id:x.agent_id,rolle:'subagent',modell:'api-haiku',anbieter:'anthropic-api',gestartet_von:'test-p29'});
+   await C.legeApiEingangAn({identity_id:x.identity_id,text:messAuftrag,quelle:'auftrag',absender:'user'});
+   v=new L.LaufVerwaltung({db:pool,ausweis:async()=>x.token,transport:T.rufeApiTransport});
+   const start=fake.anfragen.length;
+   await v.takt();await v.warteAufTurns();await v.beende();
+   const requests=fake.anfragen.slice(start).filter(r=>JSON.stringify(r.body?.messages??[]).includes(messAuftrag));
+   assert.equal(requests.length,1,`P29-T8 ${modus}: erster Request der Testidentität`);
+   const body=requests[0].body;
+   const zeichen=(wert)=>JSON.stringify(wert??null).length;
+   const stand={modus,quelle:schaetzQuelle,werkzeuge:body.tools?.length??0,werkzeug_zeichen:zeichen(body.tools),
+    system_zeichen:zeichen(body.system),nachrichten_zeichen:zeichen(body.messages),request_zeichen:zeichen(body),
+    ca_tokens_request:Math.ceil(zeichen(body)/3.5)};
+   console.log('P29-T8 erster Request '+JSON.stringify(stand));
+   check(stand.werkzeuge>0&&JSON.stringify(body.system).includes('Synapse-Anmeldung'),'P29-T8 erster Request mit sichtbarer Werkzeugliste und echtem Onboarding',stand);
+   if(modus==='voll')vollZeichen=stand.request_zeichen;
+   else {
+    check(stand.ca_tokens_request<15000,'P29-T8 kompletter kompakter Start unter 15k geschätzt ('+schaetzQuelle+')',stand);
+    check(stand.request_zeichen<vollZeichen&&body.tools.some(t=>t.name==='mcp__synapse__werkzeug_info'),'P29-T8 kompakter Start spart Payload und bietet volle Schemas auf Abruf',stand);
+   }
+  }
+ } finally {
+  if(kompaktUmgebung===undefined)delete process.env.SYNAPSE_API_WERKZEUG_KOMPAKT;
+  else process.env.SYNAPSE_API_WERKZEUG_KOMPAKT=kompaktUmgebung;
+ }
 }catch(e){failures.push(mask(e.message));console.error('FAIL Abbruch: '+mask(e.stack));}
 finally{
  await v?.beende().catch(()=>{});
