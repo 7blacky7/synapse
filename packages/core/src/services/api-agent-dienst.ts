@@ -38,7 +38,9 @@ import {
 } from './api-agent-freigabe.js';
 import type { AusweisAkteur, W1bAkteur } from './agent-profil-vertrag.js';
 import { leseAnbindungSchalter, leseAnbindungZeilen, bewerteAnbindung, apiAnbindungStand } from './anbindung-freigaben.js';
-import { leseBudgetSchalter, pruefeAnbieterBudgetTx } from './anbindung-budget.js';
+import { error as logFehler } from 'node:console';
+import { budgetStufe, leseBudgetSchalter, meldeEinmal, pruefeAnbieterBudgetTx } from './anbindung-budget.js';
+import { leseProfilProduktSchalter } from './agent-profil-schalter.js';
 import { apiLaeufeStand, steuereApiLauf, setzeApiLaufEinstellungen, API_LAUF_EINSTELLUNG_NAMEN, API_LAUF_STEUERUNG } from './api-agent-lauf-dienst.js';
 import { rolleFuerAgent } from './agent-rollen.js';
 import { deepseekTarif } from './api-deepseek.js';
@@ -315,6 +317,41 @@ export async function leseApiBudget(): Promise<ApiBudgetStand> {
   return budgetAus(z, await verbrauchImZeitraum(getPool(), beginn), beginn);
 }
 
+const API_BUDGET_HINWEISE = 'api_budget_hinweise' as const;
+const BUDGET_HINWEIS_SCHWELLEN = [80, 90, 100] as const;
+const API_BUDGET_ABHILFE = 'Bis zum nächsten Budgetzeitraum warten oder die User-Freigabe unter Einstellungen › API-Agenten prüfen lassen.';
+
+function apiBudgetAnteil(budget: ApiBudgetStand): number | null {
+  return budget.grenze_usd ? Number((100 * budget.verbraucht_usd / budget.grenze_usd).toPrecision(15)) : null;
+}
+
+async function apiBudgetHinweisStand(budget: ApiBudgetStand) {
+  const schalter = await leseProfilProduktSchalter(API_BUDGET_HINWEISE, null);
+  const anteil = apiBudgetAnteil(budget);
+  return { schalter, schwellen_prozent: BUDGET_HINWEIS_SCHWELLEN, anteil_prozent: anteil,
+    stufe: anteil === null ? null : budgetStufe(anteil) };
+}
+
+async function meldeGlobalesApiBudget(budget?: ApiBudgetStand): Promise<void> {
+  const s = await leseProfilProduktSchalter(API_BUDGET_HINWEISE, null);
+  if (!s.aktiv || s.letzter_fehler) return;
+  const b = budget ?? await leseApiBudget();
+  if (!b.grenze_usd || !b.beginn || !b.zeitraum) return;
+  const anteil = apiBudgetAnteil(b);
+  if (anteil === null) return;
+  for (const schwelle of BUDGET_HINWEIS_SCHWELLEN) {
+    if (anteil < schwelle) break;
+    const text = schwelle === 100
+      ? 'Globales API-Budget erreicht. Für weitere kostenpflichtige Aufrufe fehlt Budget. ' + API_BUDGET_ABHILFE
+      : `Globales API-Budget seit ${b.beginn} zu mindestens ${schwelle} % gebunden (abgerechnet und reserviert).`;
+    await meldeEinmal(`api-budget-global:${b.zeitraum}:${b.beginn}:${schwelle}`, text);
+  }
+}
+
+function planeGlobaleApiBudgetMeldung(budget?: ApiBudgetStand): void {
+  void meldeGlobalesApiBudget(budget).catch(() => logFehler('[api-budget] Globale Warnung konnte nicht gespeichert werden.'));
+}
+
 /**
  * User: ganzes Budget. P29-T2: Koordinator (api-budget-koordinator.ts) nur die Modellliste eines bestehenden Budgets.
  * Modelle muessen API-Modelle mit bekanntem Preis sein.
@@ -371,6 +408,8 @@ export interface ApiReservierungEingabe {
   agent_id: string;
   /** Registry-Alias (z. B. api-opus) */
   modell: string;
+  /** Erwarteter Anbieter aus dem in diesem Request ausgewählten Transport. */
+  erwarteter_anbieter?: ApiAnbieter;
   /** Zeichen der gesamten Eingabe (system + messages + tools), fuer die konservative Schaetzung */
   eingabe_zeichen: number;
   max_tokens: number;
@@ -404,9 +443,13 @@ export async function reserviereApiAufruf(e: ApiReservierungEingabe): Promise<Ap
   if (!Number.isInteger(e.max_tokens) || e.max_tokens < 1) fehler('max_tokens_ungueltig');
   const modelle = await leseApiModelle();
   const m = modelle.find(x => x.alias === e.modell);
-  if (!m) fehler('modell_unbekannt', { modell: e.modell });
+  if (!m) fehler('modell_unbekannt', { modell: e.modell, loesung: 'Einen freigegebenen Modellalias auswählen.' });
+  if (e.erwarteter_anbieter !== undefined && m.anbieter !== e.erwarteter_anbieter) {
+    fehler('modell_anbieter_geaendert', { modell: e.modell, anbieter: m.anbieter, loesung: 'Modellverbindung prüfen und Auftrag erneut senden.' });
+  }
   if (!preisBekannt(m)) fehler('preis_unbekannt', { modell: e.modell, anbieter: m.anbieter,
-    grund: 'Ein- und Ausgabepreis fehlen oder sind für den kostenpflichtigen Transport nicht verwendbar.' });
+    grund: 'Ein- und Ausgabepreis fehlen oder sind für den kostenpflichtigen Transport nicht verwendbar.',
+    loesung: 'Preise unter Anbindungen aktualisieren oder ein freigegebenes Modell mit bekannten Preisen wählen.' });
   // P30-T2: mit anbindungen_freigaben entscheidet die account-weite Freigabe, die Einzelfreigabe ist nur noch Limit/Verbot.
   const anbindung = await leseAnbindungSchalter();
   const anbieterBudget = await leseBudgetSchalter();
@@ -415,14 +458,18 @@ export async function reserviereApiAufruf(e: ApiReservierungEingabe): Promise<Ap
     await c.query('BEGIN');
     const b = (await c.query<BudgetZeile>(
       'SELECT grenze_usd, zeitraum, reset_tag, erlaubte_modelle, grund, gesetzt_von, gesetzt_am FROM api_agent_budget WHERE id = 1 FOR UPDATE')).rows[0];
-    if (!b) fehler('budget_fehlt', { grund: 'Ohne API-Budget keine kostenpflichtigen Aufrufe' });
+    if (!b) fehler('budget_fehlt', { grund: 'Ohne API-Budget keine kostenpflichtigen Aufrufe',
+      loesung: 'Der User kann in Einstellungen › API-Agenten oder mit admin api_budget ein Budget setzen.' });
     const imBudget = (b.erlaubte_modelle ?? []).includes(e.modell);
     const freigabe = anbindung.aktiv ? bewerteAnbindung(await leseAnbindungZeilen(c), m.anbieter, e.modell, imBudget) : { frei: imBudget, quelle: 'standard' as const };
-    if (!freigabe.frei) fehler('modell_nicht_erlaubt', { modell: e.modell, erlaubte_modelle: b.erlaubte_modelle ?? [], ...(anbindung.aktiv ? { anbindung_quelle: freigabe.quelle } : {}) });
+    if (!freigabe.frei) fehler('modell_nicht_erlaubt', { modell: e.modell, erlaubte_modelle: b.erlaubte_modelle ?? [],
+      loesung: 'Ein ausdrücklich freigegebenes Modell wählen oder die Freigabe prüfen lassen.', ...(anbindung.aktiv ? { anbindung_quelle: freigabe.quelle } : {}) });
     const einst = await leseApiEinstellungen(c);
     const maxTokens = Math.min(e.max_tokens, einst.max_tokens_obergrenze.wert, m.output_limit ?? Number.MAX_SAFE_INTEGER);
     const eingabeTokens = Math.ceil(Math.max(0, e.eingabe_zeichen) / 3);
-    const reserve = rund((eingabeTokens * m.eingabe * einst.cache_schreib_faktor.wert + maxTokens * m.ausgabe) / 1e6);
+    const preis = { eingabe: m.eingabe, ausgabe: m.ausgabe, cache_lesen: m.cache_lesen, cache_faktor: einst.cache_schreib_faktor.wert };
+    const maximal = (eingabeTokens * preis.eingabe * preis.cache_faktor + maxTokens * preis.ausgabe) / 1e6;
+    const reserve = Math.ceil(Number((maximal * 1e8).toPrecision(15))) / 1e8;
     await verfalleAbgelaufene(c);
     const beginn = apiZeitraumBeginn(b.zeitraum, b.reset_tag);
     // P22-T179: Freigabe dieses Agenten (Modell, eigene Grenze) unter derselben Sperre wie das globale Budget.
@@ -432,15 +479,17 @@ export async function reserviereApiAufruf(e: ApiReservierungEingabe): Promise<Ap
     const v = await verbrauchImZeitraum(c, beginn);
     const grenze = Number(b.grenze_usd);
     const verbraucht = rund(v.gebucht + v.offen + v.verfallen);
-    if (verbraucht + reserve > grenze) {
-      fehler('budget_erschoepft', { grenze_usd: grenze, verbraucht_usd: verbraucht, benoetigt_usd: reserve, rest_usd: Math.max(0, rund(grenze - verbraucht)), beginn, zeitraum: b.zeitraum });
+    if (rund(verbraucht + reserve) > grenze) {
+      fehler('budget_erschoepft', { grenze_usd: grenze, verbraucht_usd: verbraucht, benoetigt_usd: reserve, rest_usd: Math.max(0, rund(grenze - verbraucht)), beginn, zeitraum: b.zeitraum,
+        grund: 'Das globale Restbudget reicht für die Reservierung dieses Aufrufs nicht aus.', loesung: API_BUDGET_ABHILFE });
     }
     const id = randomUUID();
     const frist = await c.query<{ frist_bis: Date }>(
-      `INSERT INTO api_agent_reservierungen (id, identity_id, project, modell, anbieter_modell, reserviert_usd, status, frist_bis)
-       VALUES ($1,$2,$3,$4,$5,$6,'offen', NOW() + make_interval(mins => $7::int)) RETURNING frist_bis`,
-      [id, e.identity_id, e.project, e.modell, m.anbieter_modell, reserve, einst.reservierung_minuten.wert]);
+      `INSERT INTO api_agent_reservierungen (id, identity_id, project, modell, anbieter_modell, reserviert_usd, status, frist_bis, anbieter, preisbasis)
+       VALUES ($1,$2,$3,$4,$5,$6,'offen', NOW() + make_interval(mins => $7::int),$8,$9::jsonb) RETURNING frist_bis`,
+      [id, e.identity_id, e.project, e.modell, m.anbieter_modell, reserve, einst.reservierung_minuten.wert, m.anbieter, JSON.stringify(preis)]);
     await c.query('COMMIT');
+    if (reserve > 0) planeGlobaleApiBudgetMeldung(budgetAus(b, { ...v, offen: v.offen + reserve }, beginn));
     return { reservierung_id: id, modell: e.modell, anbieter: m.anbieter, anbieter_modell: m.anbieter_modell, reserviert_usd: reserve, max_tokens: maxTokens,
       rest_usd_vorher: Math.max(0, rund(grenze - verbraucht)), frist_bis: frist.rows[0].frist_bis.toISOString() };
   } catch (err) {
@@ -484,8 +533,9 @@ export async function schliesseApiAufrufAb(e: ApiAbschlussEingabe): Promise<ApiA
   const c = await getPool().connect();
   try {
     await c.query('BEGIN');
-    const r = (await c.query<{ id: string; identity_id: string | null; project: string | null; modell: string; anbieter_modell: string; reserviert_usd: string; status: string; usd: string | null; usd_quelle: string | null; erstellt_am: Date }>(
-      'SELECT id, identity_id, project, modell, anbieter_modell, reserviert_usd, status, usd, usd_quelle, erstellt_am FROM api_agent_reservierungen WHERE id = $1 FOR UPDATE', [e.reservierung_id])).rows[0];
+    const r = (await c.query<{ id: string; identity_id: string | null; project: string | null; modell: string; anbieter_modell: string; reserviert_usd: string; status: string; usd: string | null; usd_quelle: string | null; erstellt_am: Date; anbieter: string | null;
+      preisbasis: { eingabe: number; ausgabe: number; cache_lesen: number | null; cache_faktor: number } | null }>(
+      'SELECT id, identity_id, project, modell, anbieter_modell, reserviert_usd, status, usd, usd_quelle, erstellt_am, anbieter, preisbasis FROM api_agent_reservierungen WHERE id = $1 FOR UPDATE', [e.reservierung_id])).rows[0];
     if (!r) fehler('reservierung_unbekannt');
     if (r.status !== 'offen' && r.status !== 'verfallen') {
       await c.query('COMMIT');
@@ -497,8 +547,10 @@ export async function schliesseApiAufrufAb(e: ApiAbschlussEingabe): Promise<ApiA
       await c.query('COMMIT');
       return { usd: 0, usd_quelle: 'keine', status: 'freigegeben' };
     }
-    const modell = (await leseApiModelle()).find(x => x.alias === r.modell);
-    const einst = await leseApiEinstellungen(c);
+    const modell = r.anbieter && r.preisbasis ? undefined : (await leseApiModelle()).find(x => x.alias === r.modell);
+    const anbieter = r.anbieter ?? modell?.anbieter ?? null;
+    const preis = r.preisbasis ?? (preisBekannt(modell)
+      ? { ...modell, cache_faktor: (await leseApiEinstellungen(c)).cache_schreib_faktor.wert } : null);
     let usd: number;
     let quelle: 'antwort' | 'reservierung';
     const gemeldet = e.usage?.kosten_usd;
@@ -506,11 +558,11 @@ export async function schliesseApiAufrufAb(e: ApiAbschlussEingabe): Promise<ApiA
       // P22-T183: Kosten laut Anbieter (OpenRouter usage.cost) - Quelle 'antwort' wie bei Jev (CHECK der Tabellen unveraendert).
       usd = rund(gemeldet);
       quelle = 'antwort';
-    } else if (e.usage && preisBekannt(modell)) {
-      usd = apiKostenAusUsage(e.usage, modell, einst.cache_schreib_faktor.wert);
+    } else if (e.usage && preis) {
+      usd = apiKostenAusUsage(e.usage, preis, preis.cache_faktor);
       // P22-T278: DeepSeek direkt meldet keine Kosten; Registry = Spitzentarif, Nebenzeit halber Preis. P3 d (Kanal 37424): Tarif nach
       // ANFRAGEBEGINN (Reservierung erstellt_am, unmittelbar vor dem Anbieteraufruf), nicht nach dem Abschluss.
-      if (modell.anbieter === API_ANBIETER_DEEPSEEK) usd = rund(usd * deepseekTarif(r.erstellt_am).faktor);
+      if (anbieter === API_ANBIETER_DEEPSEEK) usd = rund(usd * deepseekTarif(r.erstellt_am).faktor);
       quelle = 'antwort';
     } else {
       usd = Number(r.reserviert_usd);
@@ -524,12 +576,13 @@ export async function schliesseApiAufrufAb(e: ApiAbschlussEingabe): Promise<ApiA
         e.stop_reason ? String(e.stop_reason).slice(0, 64) : null, e.fehler ? e.fehler.slice(0, 500) : null]);
     await bucheAgentVerbrauch({
       project: r.project ?? HAUPTAGENT_PROJEKT, identity_id: r.identity_id, agent_id: e.agent_id,
-      runtime: modell?.anbieter === API_ANBIETER_OPENROUTER ? 'openrouter-api' : modell?.anbieter === API_ANBIETER_DEEPSEEK ? 'deepseek-api' : modell?.anbieter === API_ANBIETER_VENICE ? 'venice-api' : 'claude-api', zugang: 'api',
+      runtime: anbieter === API_ANBIETER ? 'claude-api' : anbieter ?? 'unbekannt', zugang: 'api',
       modell: r.anbieter_modell, input_tokens: tok(u.input_tokens), output_tokens: tok(u.output_tokens),
       cache_read_tokens: tok(u.cache_read_input_tokens), cache_creation_tokens: tok(u.cache_creation_input_tokens),
       usd, usd_quelle: quelle, quelle: 'api_worker', referenz: 'api-reservierung:' + r.id,
     }, c);
     await c.query('COMMIT');
+    if (usd > 0) planeGlobaleApiBudgetMeldung();
     return { usd, usd_quelle: quelle, status: 'gebucht' };
   } catch (err) {
     await c.query('ROLLBACK').catch(() => undefined);
@@ -551,23 +604,32 @@ export async function apiKostenUebersicht(o: { seit?: unknown; bis?: unknown } =
   if (Number.isNaN(bis.getTime()) || Number.isNaN(seit.getTime())) fehler('zeitpunkt_ungueltig', { grund: 'seit/bis muessen ISO-Zeitpunkte sein' });
   const SUMMEN = `count(*)::int AS aufrufe, COALESCE(sum(r.usd),0) AS usd, COALESCE(sum(r.input_tokens),0)::bigint AS input_tokens,
     COALESCE(sum(r.output_tokens),0)::bigint AS output_tokens`;
-  const wo = `FROM api_agent_reservierungen r LEFT JOIN agent_identitaeten i ON i.id = r.identity_id
-    WHERE r.status IN ('gebucht','verfallen') AND r.erstellt_am >= $1 AND r.erstellt_am < $2`;
+  const wo = `FROM (
+    SELECT r.identity_id, r.project, r.modell, COALESCE(r.anbieter,m.provider,'unbekannt') AS anbieter,
+      r.usd, r.input_tokens,r.output_tokens,r.erstellt_am
+    FROM api_agent_reservierungen r LEFT JOIN model_registry m ON m.alias=r.modell
+    WHERE r.status IN ('gebucht','verfallen') AND r.erstellt_am >= $1 AND r.erstellt_am < $2
+    UNION ALL
+    SELECT v.identity_id,v.project,v.modell,split_part(v.modell,'/',1),v.usd,v.input_tokens,v.output_tokens,v.zeit
+    FROM agent_verbrauch v WHERE v.runtime='free-pool' AND v.zugang='api' AND v.quelle='api_worker'
+      AND v.zeit >= $1 AND v.zeit < $2
+  ) r LEFT JOIN agent_identitaeten i ON i.id=r.identity_id`;
   const q = async (sql: string) => (await getPool().query(sql, [seit, bis])).rows as Array<Record<string, unknown>>;
   const alsZeile = (z: Record<string, unknown>): Record<string, unknown> => ({ ...z, aufrufe: Number(z.aufrufe), usd: rund(zahl(z.usd)),
     input_tokens: Number(z.input_tokens), output_tokens: Number(z.output_tokens) });
-  const [gesamt, monat, agent, projekt, modell] = await Promise.all([
+  const [gesamt, monat, agent, projekt, modell, anbieter] = await Promise.all([
     q(`SELECT ${SUMMEN} ${wo}`),
     q(`SELECT to_char(date_trunc('month', r.erstellt_am), 'YYYY-MM') AS monat, ${SUMMEN} ${wo} GROUP BY 1 ORDER BY 1 DESC`),
     q(`SELECT r.identity_id, i.agent_id, ${SUMMEN} ${wo} GROUP BY 1, 2 ORDER BY 4 DESC`),
     q(`SELECT r.project, ${SUMMEN} ${wo} GROUP BY 1 ORDER BY 3 DESC`),
     q(`SELECT r.modell, ${SUMMEN} ${wo} GROUP BY 1 ORDER BY 3 DESC`),
+    q(`SELECT r.anbieter, ${SUMMEN} ${wo} GROUP BY 1 ORDER BY 3 DESC, 1`),
   ]);
   return {
     seit: seit.toISOString(), bis: bis.toISOString(),
     gesamt: alsZeile(gesamt[0] ?? { aufrufe: 0, usd: 0, input_tokens: 0, output_tokens: 0 }),
-    je_monat: monat.map(alsZeile), je_agent: agent.map(alsZeile), je_projekt: projekt.map(alsZeile), je_modell: modell.map(alsZeile),
-    hinweis: 'USD aus usage der Anbieter-Antwort x Preis der model_registry; ohne usage oder verfallen = volle Reservierung. Kalendermonate in Server-Zeit.',
+    je_monat: monat.map(alsZeile), je_agent: agent.map(alsZeile), je_projekt: projekt.map(alsZeile), je_modell: modell.map(alsZeile), je_anbieter: anbieter.map(alsZeile),
+    hinweis: 'Bezahlte Aufrufe verwenden gemeldete Kosten oder die Preisbasis der Reservierung. Ohne Nutzungsdaten zählt die Reservierung. Bestätigte Free-Pool-Aufrufe zählen mit 0 USD.',
   };
 }
 
@@ -644,7 +706,11 @@ export async function fuehreApiAgentAdminAus(
         return { success: true, action, schalter: await setzeApiSchalter(akteur, { aktiv: args.aktiv, grund: args.grund }) };
       case 'api_budget':
         // P29-T2: den Budgetstand liest auch der Koordinator, der die Modellliste setzen darf.
-        if (modus === 'status') { if (!(await budgetKoordinator(akteur))) await pruefeLeser(akteur); return { success: true, action, budget: await leseApiBudget() }; }
+        if (modus === 'status') {
+          if (!(await budgetKoordinator(akteur))) await pruefeLeser(akteur);
+          const budget = await leseApiBudget();
+          return { success: true, action, budget, budget_hinweise: await apiBudgetHinweisStand(budget) };
+        }
         if (modus === 'setzen') {
           return { success: true, action, budget: await setzeApiBudget(akteur, { grenze_usd: args.grenze_usd, zeitraum: args.api_zeitraum,
             reset_tag: args.reset_tag, erlaubte_modelle: args.erlaubte_modelle, grund: args.grund }) };

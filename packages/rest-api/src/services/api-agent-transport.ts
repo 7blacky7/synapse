@@ -15,11 +15,12 @@
  *   -Fehlschuss) mit Tarif-Faktor (core), reasoning_content der laufenden Runde geht zurueck (Thinking-Modus mit Werkzeugen).
  * Der Key steht nie in einer Antwort oder Meldung (Text wird maskiert); die Debugzeile nennt nur die Key-Quelle.
  */
+import { randomUUID } from 'node:crypto';
 import Anthropic from '@anthropic-ai/sdk';
 import { anthropicWerkzeuge } from './api-anthropic-schema.js';
 import { pruefeFreiesAboModell, rufeFreiesAboZiel } from './abo-kette-free.js';
 import {
-  reserviereApiAufruf, schliesseApiAufrufAb, leseApiModelle, aktuellerApiKey, ausweichApiKey, anthropicKopfzeilenAktuell, istWorkspaceFehlt, API_WORKSPACE_HINWEIS,
+  bucheAgentVerbrauch, reserviereApiAufruf, schliesseApiAufrufAb, leseApiModelle, aktuellerApiKey, ausweichApiKey, anthropicKopfzeilenAktuell, istWorkspaceFehlt, API_WORKSPACE_HINWEIS,
   API_ANBIETER, API_ANBIETER_OPENROUTER, API_ANBIETER_DEEPSEEK, API_DEEPSEEK_FUNKTION, leseDeepseekSchalter, API_ANBIETER_VENICE, API_VENICE_FUNKTION, API_ANBIETER_ENDPUNKT, endpunktZugang, EndpunktFehler, anfrageZusatz, leseVeniceSchalter, aktuellerVeniceKey, nachAnthropic, vonAnthropic, stopAusAnthropic, nachOpenAi, werkzeugeNachOpenAi, antwortAusOpenAi,
   nutzungAusOpenAi,
   type ApiAnbieter, type ApiNachricht, type ApiWerkzeugDef, type ApiAnbieterAntwort, type ApiUsage, type ApiNutzung,
@@ -160,6 +161,14 @@ export async function rufeKostenlosenAboTransport(a: TransportAnfrage): Promise<
   if (!daten) throw new TransportFehler('free_antwort_ohne_kostenbeleg', 503);
   const teil = antwortAusOpenAi((daten.choices as unknown[])[0]);
   const nutzung = nutzungAusOpenAi(daten.usage);
+  const k = a.kontext;
+  const buchung = await bucheAgentVerbrauch({
+    project: k.project, identity_id: k.identity_id, agent_id: k.agent_id, runtime: 'free-pool', zugang: 'api', modell: ziel.ref,
+    input_tokens: nutzung?.input, output_tokens: nutzung?.output,
+    cache_read_tokens: nutzung?.cache_read, cache_creation_tokens: nutzung?.cache_creation,
+    usd: 0, usd_quelle: 'antwort', quelle: 'api_worker', referenz: 'free-pool:' + randomUUID(),
+  });
+  if (!buchung.gebucht) console.warn('[api-agent] Free-Pool-Verbrauch konnte nicht gebucht werden:', buchung.grund);
   return {
     anbieter: 'free-pool', anthropic_nachricht: null,
     antwort: { inhalt: teil.inhalt, stop: teil.stop, stop_roh: teil.stop_roh, nutzung, kosten_usd: 0 },
@@ -231,6 +240,7 @@ async function rufeAnthropic(a: TransportAnfrage): Promise<TransportErgebnis> {
   let reservierung: Awaited<ReturnType<typeof reserviereApiAufruf>> | null = await reserviereApiAufruf({
     identity_id: k.identity_id, project: k.project, agent_id: k.agent_id, modell: a.modell,
     eingabe_zeichen: eingabeZeichen({ system: a.system, messages, tools }), max_tokens: a.max_tokens, zugang: k.zugang,
+    erwarteter_anbieter: API_ANBIETER,
   });
   try {
     let nachricht: Awaited<ReturnType<ReturnType<Anthropic['messages']['stream']>['finalMessage']>>;
@@ -242,7 +252,7 @@ async function rufeAnthropic(a: TransportAnfrage): Promise<TransportErgebnis> {
         ...(tools.length ? { tools: cacheAn && !a.system ? (tools as Array<Record<string, unknown>>).map((t, i) => (i === tools.length - 1 ? { ...t, cache_control: { type: 'ephemeral' } } : t)) : tools } : {}),
       } as unknown as Parameters<Anthropic['messages']['stream']>[0];
       const mitSchluessel = (apiKey: string) => {
-        const optionen = { apiKey, defaultHeaders: kopfzeilen };
+        const optionen = { apiKey, defaultHeaders: kopfzeilen, maxRetries: 0 };
         const client = a.anthropicFabrik ? a.anthropicFabrik(optionen) : new Anthropic(optionen);
         return client.messages.stream(params, { signal: a.signal }).finalMessage();
       };
@@ -432,6 +442,7 @@ async function rufeOpenAiFormat(a: TransportAnfrage, z: OpenAiZiel): Promise<Tra
   let reservierung: Awaited<ReturnType<typeof reserviereApiAufruf>> | null = await reserviereApiAufruf({
     identity_id: k.identity_id, project: k.project, agent_id: k.agent_id, modell: a.modell,
     eingabe_zeichen: eingabeZeichen({ messages, tools }), max_tokens: a.max_tokens, zugang: k.zugang,
+    erwarteter_anbieter: z.anbieter,
   });
   const maske = (t: string): string => maskiereAnbieterText(t, key);
   const holen = a.holen ?? fetch;

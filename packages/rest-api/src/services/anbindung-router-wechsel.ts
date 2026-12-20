@@ -16,7 +16,7 @@ export const routerDienste: RouterDienste = {
   wechsle: async (w) => {
     const anlass = 'Auto-Router: ' + w.anlass;
     const grund = anlass + ' (P30-T8)';
-    const api = (modell: string) => starteApiAuswahl({ identity_id: w.identity_id, modell, grund, auftrag: AUFTRAG, kosten_bestaetigt: true, wechsel_bestaetigt: true }, w.akteur);
+    const api = (modell: string) => starteApiAuswahl({ identity_id: w.identity_id, modell, grund, auftrag: AUFTRAG, kosten_bestaetigt: true, wechsel_bestaetigt: true }, w.akteur, { autoRouter:true });
     if (istApi(w.nach.anbieter)) {
       await api(w.nach.modell);
       await schreibeWechselZeile(w.identity_id, { von: stufenName(w.von), nach: stufenName(w.nach), anlass, modell: w.nach.modell });
@@ -25,7 +25,7 @@ export const routerDienste: RouterDienste = {
     const vonApi = istApi(w.von.anbieter);
     const r = await wechslePlattformAgentModell({ identity_id: w.identity_id, runtime: w.nach.anbieter, modell: w.nach.modell, grund }, w.akteur, {
       quelle: 'auto-router', anlass,
-      vorAusfuehrung: vonApi ? async () => ({ ...(await beendeApiAuswahl(w.identity_id, grund, w.akteur)) }) : undefined,
+      vorAusfuehrung: vonApi ? async () => ({ ...(await beendeApiAuswahl(w.identity_id, grund, w.akteur, { autoRouter:true })) }) : undefined,
       // Scheitert der Container-Start, laeuft der Agent mit genau dem bisherigen API-Modell weiter.
       nachFehlschlag: vonApi ? async () => ({ ...(await api(w.von.modell)) }) : undefined,
     });

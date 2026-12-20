@@ -44,6 +44,9 @@ CREATE TABLE IF NOT EXISTS api_agent_reservierungen (
   frist_bis TIMESTAMPTZ NOT NULL,
   abgeschlossen_am TIMESTAMPTZ
 );
+-- P29-T7: historische Buchungen behalten Anbieter und Preisbasis der eigentlichen Reservierung.
+ALTER TABLE api_agent_reservierungen ADD COLUMN IF NOT EXISTS anbieter TEXT;
+ALTER TABLE api_agent_reservierungen ADD COLUMN IF NOT EXISTS preisbasis JSONB;
 CREATE INDEX IF NOT EXISTS idx_api_agent_reservierungen_zeit ON api_agent_reservierungen(erstellt_am);
 CREATE INDEX IF NOT EXISTS idx_api_agent_reservierungen_offen ON api_agent_reservierungen(frist_bis) WHERE status = 'offen';
 CREATE INDEX IF NOT EXISTS idx_api_agent_reservierungen_identity ON api_agent_reservierungen(identity_id, erstellt_am);

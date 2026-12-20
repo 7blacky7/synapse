@@ -125,7 +125,15 @@ try{
  const mitKey=await A.apiAuswahlStand(W.identity_id,USER);
  check(mitKey.anbieter['deepseek-api'].vorhanden&&mitKey.anbieter['deepseek-api'].quelle==='SYNAPSE_DEEPSEEK_API_KEY'&&!JSON.stringify(mitKey).includes(KEY),'Key nur als vorhanden/Quelle, Wert nie in der Antwort');
 
- // 401-Weg im Lauf: Anbieterfehler sichtbar, nichts berechnet, Auftrag bleibt, keine Wiederholung, Stop.
+ // Die maximal reservierte Ausgabe muss zum kleinen Fixture-Budget passen.
+ await C.setzeApiEinstellungen(USER,{werte:{max_tokens_obergrenze:65536},grund:'T278 Vorabprüfung Agentenbudget'});
+ const probe=()=>T.rufeApiTransport({kontext:{identity_id:W.identity_id,agent_id:W.agent_id,project:P,zugang:'agent'},
+  modell:'ds-flash',max_tokens:65536,verlauf:[],werkzeuge:[],holen:echtesFetch});
+ check(await error(probe)==='agent_budget_erschoepft'&&fake.anfragen.length===0,
+  'P29-T7: 65.536 Ausgabetokens zu 1,20 USD pro Million überschreiten das Agentenbudget schon vor HTTP');
+ await C.setzeApiEinstellungen(USER,{werte:{max_tokens_obergrenze:4096},grund:'T278 realistische Obergrenze im kleinen Fixture-Budget'});
+
+ // 401-Weg im Lauf: Anbieterfehler sichtbar, nichts berechnet, keine Wiederholung, Stop.
  const start=await A.starteApiAuswahl(anfrage(W.identity_id),USER);
  check(start.wahl.phase==='aktiv'&&start.wahl.anbieter==='deepseek-api','Start Arbeitsagent mit DeepSeek direkt',start.wahl);
  const werkzeugAufrufe=[];
@@ -136,7 +144,7 @@ try{
  await v.takt();await v.warteAufTurns();
  const lauf=async id=>(await pool.query('SELECT status,letzter_fehler,lease_token,letzte_aktivitaet,kontext_tokens,kontext_fenster FROM api_agent_laeufe WHERE identity_id=$1',[id])).rows[0];
  let l=await lauf(W.identity_id);
- check(fake.anfragen.length===1&&fake.anfragen[0].pfad==='/chat/completions'&&fake.anfragen[0].auth==='Bearer '+KEY,'genau ein Anbieteraufruf mit Bearer-Key',fake.anfragen.map(a=>a.pfad));
+ check(fake.anfragen.length===1&&fake.anfragen[0].pfad==='/chat/completions'&&fake.anfragen[0].auth==='Bearer '+KEY,'genau ein Anbieteraufruf mit Bearer-Key',{anfragen:fake.anfragen.map(a=>a.pfad),lauf:l,ende:v.zustand().letzte[0]});
  const b0=fake.anfragen[0].body;
  check(b0?.model==='deepseek-flash'&&b0.stream===false&&b0.thinking?.type==='enabled'&&b0.usage===undefined&&b0.max_tokens<=65536&&b0.tools?.[0]?.function?.name==='mcp__synapse__thought',
   'Anfrage im OpenAI-Format an deepseek-flash mit Werkzeugen',b0&&{model:b0.model,stream:b0.stream,max:b0.max_tokens});
@@ -242,70 +250,29 @@ try{
    check(g.statusCode===200&&g.json().rueckfall?.quelle==='standard','C: REST GET /api/main-agent/api/rueckfall',g.body.slice(0,300));
   }finally{await app.close();}
  }
- C.registriereCliModellKatalog(async rt=>rt==='codex'
-  ?{modelle:[{id:'gpt-6.1-luna',name:'GPT-6.1 Luna',beschreibung:null,sichtbar:true,gruppe:null,familie:null,standard:false}],grund:null}:{modelle:[],grund:'leer'});
- const spawns=[];
- const vr=new L.LaufVerwaltung({db:pool,liste:async()=>[],ausweis:async()=>K.token,aufruf:async()=>({content:[{type:'text',text:'T278 Rueckfall Anmeldung'}]}),
-  transport:async()=>{throw Object.assign(Error('Budget erschoepft'),{code:'budget_erschoepft'});},
-  rueckfall:async a=>{spawns.push({name:a.name,model:a.model,effort:a.effort??null,task:a.task});
-   return a.model==='haiku'?{success:false,error:'runtime_daemon_nicht_angemeldet'}:{success:true,runtime:'codex'};}});
- try{await vr.takt();await vr.warteAufTurns();}finally{await vr.beende();C.registriereCliModellKatalog(null);}
- const ks=spawns.filter(s=>s.name===K.agent_id);
- check(ks.length===2&&ks[0].model==='haiku'&&ks[0].effort===null&&ks[1].model==='codex/gpt-6.1-luna'&&ks[1].effort==='low'&&ks[1].task.includes('Antworte T278 genau einmal.'),
-  'C: haiku scheitert -> terra nicht verfuegbar -> luna mit Effort low, Originalauftrag dabei',spawns);
- check(spawns.every(s=>s.name===K.agent_id),'C: Main startet keinen Spezialisten',spawns.map(s=>s.name));
- const lk=await lauf(K.identity_id);
- check(lk.status==='gestoppt'&&String(lk.letzter_fehler).startsWith('rueckfall_container:')&&String(lk.letzter_fehler).includes('codex/gpt-6.1-luna'),'C: Koordinator-Lauf gestoppt, Rueckfall benannt',lk);
- check(await C.leseApiLaufWahl(K.identity_id)===null,'C: API-Wahl vor dem CLI-Start freigegeben (P1)');
- check((await pool.query('SELECT count(*)::int n FROM api_agent_eingang WHERE identity_id=$1 AND erledigt_am IS NULL',[K.identity_id])).rows[0].n===0,'C: Originalauftrag genau einmal uebergeben');
- const dk=vr.zustand().letzte.find(e=>e.ende==='ruckfall_container'&&e.identity_id===K.identity_id);
- check(dk?.versuche?.map(x=>x.modell+':'+x.ergebnis).join()==='haiku:fehlgeschlagen,codex/gpt-6.1-terra:nicht_verfuegbar,codex/gpt-6.1-luna:gestartet','C: Debug nennt die Versuche',dk);
- const chatK=(await pool.query("SELECT text FROM hauptagent_verlauf WHERE identity_id=$1 AND text LIKE 'Tageslimit erreicht%'",[K.identity_id])).rows;
- check(chatK.length===1&&chatK[0].text.includes('codex/gpt-6.1-luna'),'C: Wechsel im Chat sichtbar (Tageslimit erreicht)',chatK);
- const am=(await pool.query("SELECT gewuenscht,status FROM agent_runtime_auftraege WHERE identity_id=$1 AND art='modellwechsel' AND erstellt_von='api-tageslimit'",[M.identity_id])).rows;
- check(am.length===1&&am[0].gewuenscht.modell==='haiku'&&am[0].status==='pending','C: Main -> Modellwechsel-Auftrag auf haiku (eigene Claude-Runtime)',am);
- const lm=await lauf(M.identity_id);
- check(lm.status==='gestoppt'&&lm.lease_token===null&&await C.leseApiLaufWahl(M.identity_id)===null,'C: Main-API-Lauf beendet, Wahl frei',lm);
- const cm=await C.claimeRuntimeAuftraege({projekte:[C.HAUPTAGENT_PROJEKT]});
- check(cm.length===1&&cm[0].art==='modellwechsel'&&cm[0].gewuenscht.modell==='haiku','C: Daemon bekommt den Rueckfall-Wechsel (P1-Grenze laesst ihn durch)',cm);
+ // P29-T7: Budgetpause für DeepSeek am Koordinator und Hauptagenten.
+ const DM=await import('../dist/services/agent-runtime/dauerhafter-main.js');
+ const versuche=[];
+ const lv=L.starteApiAgentLauf({db:pool,takt_ms:3600000,liste:async()=>[],ausweis:async()=>K.token,
+  aufruf:async()=>({content:[{type:'text',text:'T278 Budgetpause Anmeldung'}]}),
+  transport:async()=>{versuche.push(1);throw Object.assign(Error('Budget erschöpft'),{code:'budget_erschoepft'});}});
+ try{
+  await lv.takt();await lv.warteAufTurns();
+  const lk=await lauf(K.identity_id), lm=await lauf(M.identity_id);
+  check(lk.status==='pausiert'&&lk.letzter_fehler==='budget_erschoepft'&&(await C.leseApiLaufWahl(K.identity_id))?.phase==='aktiv',
+   'P29-T7 pausiert DeepSeek beim Koordinator mit aktiver Wahl',lk);
+  check(lm.status==='pausiert'&&lm.lease_token===null&&(await C.leseApiLaufWahl(M.identity_id))?.phase==='aktiv',
+   'P29-T7 pausiert DeepSeek beim Main mit aktiver Wahl',lm);
+  const anfragen=versuche.length;
+  const session={id:'t278-budget',identityId:M.identity_id,runtimeSessionId:'t278-budget-rs',context:{}};
+  const modell=(await C.leseApiLaufWahl(M.identity_id)).modell;
+  check(await error(()=>DM.apiLaufMainTurn(session,'T278 weiterer Chat',modell,()=>{}))==='budget_erschoepft',
+   'P29-T7 Main-Chat meldet den Budgetgrund für eine bereits pausierte Sitzung');
+  check(versuche.length===anfragen,'P29-T7 weiterer Chat löst keinen Modellaufruf aus');
+  const jobs=(await pool.query("SELECT id FROM agent_runtime_auftraege WHERE identity_id=$1 AND erstellt_von='api-tageslimit'",[M.identity_id])).rows;
+  check(jobs.length===0,'P29-T7 kein CLI-Modellwechsel bei Budgetgrenze',jobs);
+ }finally{await lv.beende();}
 
- // P2-1 (Abnahme 1dbf6af2): Main MIT Laufwahl, Tageslimit im Chat-Turn -> sauberer Rueckfall, Chatnachricht genau einmal.
- {
-  const DM=await import('../dist/services/agent-runtime/dauerhafter-main.js');
-  await pool.query("UPDATE agent_runtime_auftraege SET status='completed',abgeschlossen_am=NOW() WHERE identity_id=$1 AND status IN ('pending','claimed','accepted')",[M.identity_id]);
-  const sm2=await A.starteApiAuswahl(anfrage('main','ds-v4-pro'),USER);
-  check(sm2.wahl.phase==='aktiv'&&sm2.wahl.modell==='ds-v4-pro','P2-1: Main erneut per Laufwahl auf DeepSeek',sm2.wahl);
-  C.registriereCliModellKatalog(async rt=>rt==='codex'
-   ?{modelle:[{id:'gpt-6.1-luna',name:'GPT-6.1 Luna',beschreibung:null,sichtbar:true,gruppe:null,familie:null,standard:false}],grund:null}:{modelle:[],grund:'leer'});
-  const rufe=[],versuche=[],UID=randomUUID();
-  const lv=L.starteApiAgentLauf({db:pool,takt_ms:3600000,liste:async()=>[],ausweis:async()=>K.token,
-   aufruf:async(name,args)=>{rufe.push({name,args});return {content:[{type:'text',text:name==='thought'?JSON.stringify({success:true,id:UID}):'ok'}]};},
-   transport:async()=>{versuche.push(1);throw Object.assign(Error('Budget erschoepft'),{code:'budget_erschoepft'});}});
-  try{
-   const ev=[],info={};
-   const session={id:'t278-p21',identityId:M.identity_id,runtimeSessionId:'t278-p21-rs',context:{}};
-   const r=await DM.apiLaufMainTurn(session,'P21-CHAT-T278 bitte genau einmal',sm2.wahl.modell,e=>ev.push(e),info);
-   check(r===null,'P2-1: Chat-Turn mit Laufwahl geht in den Bestand statt Fehler',r);
-   check(info.rueckfall?.modell==='haiku','P2-1: Rueckfallmodell geht an den Aufrufer (haiku)',info);
-   check(ev.some(x=>x.data?.hauptagent?.weg==='ruckfall_container'&&x.data.hauptagent.mit_wahl===true),'P2-1: Ereignis ruckfall_container (mit Wahl)',ev);
-   const ein=(await pool.query("SELECT erledigt_am IS NOT NULL AS erledigt,turn_id FROM api_agent_eingang WHERE identity_id=$1 AND text LIKE 'P21-CHAT-T278%'",[M.identity_id])).rows;
-   check(ein.length===1&&ein[0].erledigt&&ein[0].turn_id===null,'P2-1: Chatnachricht genau ein Eingang, erledigt ohne API-Turn',ein);
-   check((await pool.query('SELECT count(*)::int n FROM api_agent_eingang WHERE identity_id=$1 AND erledigt_am IS NULL',[M.identity_id])).rows[0].n===0,'P2-1: kein offener Eingang -> kein spaeterer API-Turn mit derselben Nachricht');
-   check((await pool.query("SELECT count(*)::int n FROM api_agent_turns WHERE identity_id=$1 AND ende='fertig' AND antwort LIKE '%P21%'",[M.identity_id])).rows[0].n===0&&versuche.length===1,'P2-1: kein API-Ergebnis, genau ein Anbieterversuch',versuche.length);
-   const lm2=await lauf(M.identity_id);
-   check(lm2.status==='gestoppt'&&String(lm2.letzter_fehler).startsWith('rueckfall_container:')&&String(lm2.letzter_fehler).includes('haiku')&&lm2.lease_token===null&&await C.leseApiLaufWahl(M.identity_id)===null,
-    'P2-1: Lauf gestoppt (Marke nennt haiku), Lease und Wahl frei',lm2);
-   const th=rufe.find(x=>x.name==='thought');
-   check(th&&/NICHT aus dieser Uebergabe ausfuehren/.test(th.args.content)&&th.args.content.includes('P21-CHAT-T278'),'P2-1: Uebergabe nennt die Chatnachricht nur zur Info (kein Doppel durch den neuen Main)',th?.args?.content?.slice(-300));
-   const au=(await pool.query("SELECT id,gewuenscht->>'modell' AS modell FROM agent_runtime_auftraege WHERE identity_id=$1 AND erstellt_von='api-tageslimit' AND status='pending'",[M.identity_id])).rows;
-   check(au.length===1&&au[0].modell==='haiku','P2-1: genau ein Modellwechsel-Auftrag auf haiku (startet den Container-Main)',au);
-   check(await error(()=>DM.warteAufRueckfallWechsel(M.identity_id,300,50))==='main_start_dauert','P2-1: Wechsel offen -> Chat wartet, startet nicht parallel (main_start_dauert)');
-   await pool.query("UPDATE agent_runtime_auftraege SET status='completed',abgeschlossen_am=NOW() WHERE id=$1",[au[0].id]);
-   check((await DM.warteAufRueckfallWechsel(M.identity_id,300,50)).gewartet_ms<300,'P2-1: Wechsel erledigt -> Chat geht an den laufenden Container-Main weiter');
-   const r2=await DM.apiLaufMainTurn(session,'P21-FOLGE-T278',sm2.wahl.modell,()=>{});
-   check(r2===null&&(await pool.query("SELECT count(*)::int n FROM api_agent_eingang WHERE text LIKE 'P21-FOLGE%'")).rows[0].n===0,'P2-1: Folge-Chat im Rueckfall -> Bestand, kein neuer API-Eingang');
-  }finally{await lv.beende();C.registriereCliModellKatalog(null);}
- }
  // P2-2 (Abnahme 1dbf6af2): spawneAlsApiLauf unter der CLI/API-Sperre; Rueckrichtung CLI-Start neben aktivem API-Lauf.
  {
   const X=await vor('t278-p22','subagent');

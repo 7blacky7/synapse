@@ -44,7 +44,10 @@ export class AnbieterDirekt implements ApiAnbieterAdapter {
       const code = (err as { code?: unknown })?.code;
       if (typeof code === 'string' && /^[a-z][a-z0-9_]{2,80}$/.test(code)) {
         // Fachfehler der Reservierung (funktion_aus, budget_erschoepft, api_freigabe_fehlt, preis_unbekannt, ...).
-        throw new ApiAnbieterFehler(code, code, (err as { details?: unknown }).details);
+        const details = (err as { details?: { grund?: unknown; loesung?: unknown } }).details;
+        const grund = typeof details?.grund === 'string' ? details.grund : code;
+        const loesung = typeof details?.loesung === 'string' ? ` ${details.loesung}` : '';
+        throw new ApiAnbieterFehler(code, grund + loesung, details);
       }
       throw err;
     }

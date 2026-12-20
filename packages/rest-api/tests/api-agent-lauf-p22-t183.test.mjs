@@ -550,87 +550,54 @@ try{
   // REST-Weg (handleToolCallKern): specialist spawn landet im API-Lauf; Quelltext stdio-Weg ruft dieselben core-Funktionen.
   const stdio=await readFile(join(repo,'packages/mcp-server/src/tools/consolidated/specialist.ts'),'utf8');
   const rest=await readFile(join(repo,'packages/rest-api/src/routes/mcp.ts'),'utf8');
-  check(/spawneAlsApiLauf/.test(stdio)&&/stoppeAlsApiLauf/.test(stdio)&&/spawneAlsApiLauf/.test(rest)&&/stoppeAlsApiLauf/.test(rest),'P22-T183 specialist spawn/stop: REST und stdio rufen dieselben core-Einstiege');
+  const agentStart=await readFile(join(repo,'packages/core/src/services/agent-start.ts'),'utf8');
+  check(/fuehreAgentenStartAus\(/.test(stdio)&&/fuehreAgentenStartAus\(/.test(rest)&&/return await spawneAlsApiLauf\(/.test(agentStart)
+    &&/stoppeAlsApiLauf\(/.test(stdio)&&/stoppeAlsApiLauf\(/.test(rest),'P22-T183 specialist: REST und stdio teilen die bestätigte Kern-Startkante und den API-Stopp');
  });
- await section('I Rueckfall auf Container bei Tageslimit (api-agent-lauf.ts, agent-container.ts spawneRueckfallImContainer)',async()=>{
+ await section('I Budgetpause vor dem ersten Aufruf und mitten im Turn',async()=>{
   const L=await load('packages/rest-api/dist/services/api-agent-lauf.js');
-  const warte=ms=>new Promise(r=>setTimeout(r,ms));
-  // P22-T278 (User ae449129, 08.11.2026): eine Rueckfall-Kette fuer ALLE API-Anbieter; containerModellFuer (api-<cli> -> <cli>, sonst sonnet) entfaellt.
-  check(L.containerModellFuer===undefined&&L.RUECKFALL_AUFTRAG_VON==='api-tageslimit','P22-T278 containerModellFuer entfaellt, Rueckfall-Kette fuer alle Anbieter');
-  const ein=await C.leseApiLaufEinstellungen();
-  check(!('auto_turns_max' in ein)&&!C.API_LAUF_EINSTELLUNG_NAMEN.includes('auto_turns_max'),'P22-T183 User-Korrektur: auto_turns_max entfernt (einzige Grenze = Tageslimit)');
-  // spawneRueckfallImContainer: serverintern ohne Akteur (public spawneImContainer verlangt User/Koordinator).
-  await C.setzeProfilProduktSchalter({ebene:'projekt',project:P,funktion:'spezialisten_container',aktiv:true,grund:'Test T183 Container EIN'},{system:'user'});
-  const pub=await C.spawneImContainer({project:P,name:W.agent_id,model:'sonnet',expertise:'x',task:'y'});
-  const sys=await C.spawneRueckfallImContainer({project:P,name:W.agent_id,model:'sonnet',expertise:'x',task:'y'});
-  check(pub.error==='recht_fehlt'&&sys.success===false&&sys.error==='kontingent_erreicht','P22-T183 agent-container.ts: Rueckfall-Spawn ohne Akteur (Kontingent/Schalter gelten), oeffentlicher Spawn weiter nur User/Koordinator',{pub:pub.error,sys:sys.error});
-  await C.setzeProfilProduktSchalter({ebene:'projekt',project:P,funktion:'spezialisten_container',aktiv:false,grund:'Test T183 Container AUS'},{system:'user'});
-  const R=await vor('t183-rueck','subagent');
-  await C.legeApiLaufAn({identity_id:R.identity_id,project:P,agent_id:R.agent_id,rolle:'subagent',modell:'or-deepseek-chat',anbieter:'openrouter-api',gestartet_von:'test-t183'});
-  const UID=randomUUID();const spawns=[];const plan=[];const werkzeugRufe=[];
-  const transport=async()=>{const x=plan.shift()??{text:'Ok.'};if(x.fehler)throw Object.assign(new Error(x.fehler),{code:x.fehler});
-   const inhalt=x.werkzeug?[{typ:'werkzeug_aufruf',id:'rf'+randomUUID().slice(0,6),name:'mcp__synapse__chat',eingabe:{action:'identitaet'}}]:[{typ:'text',text:x.text}];
-   return {anbieter:'openrouter-api',antwort:{inhalt,stop:x.werkzeug?'werkzeug':'ende',stop_roh:null,nutzung:{input:100,output:5,cache_read:0,cache_creation:0},kosten_usd:0.0001},
+  const R=await vor('t183-budget','subagent');
+  const start=await C.legeApiLaufAn({identity_id:R.identity_id,project:P,agent_id:R.agent_id,rolle:'subagent',modell:'or-deepseek-chat',anbieter:'openrouter-api',gestartet_von:'test-t183'});
+  const antworten=[], werkzeugRufe=[];
+  const transport=async()=>{const x=antworten.shift();
+   if(x?.fehler)throw Object.assign(new Error(x.fehler),{code:x.fehler});
+   const inhalt=[{typ:'werkzeug_aufruf',id:'budget-werkzeug',name:'mcp__synapse__chat',eingabe:{action:'identitaet'}}];
+   return {anbieter:'openrouter-api',antwort:{inhalt,stop:'werkzeug',stop_roh:null,nutzung:{input:100,output:5,cache_read:0,cache_creation:0},kosten_usd:0.0001},
     kosten:{usd:0.0001},rest_usd:0,kontext_tokens:100};};
-  const aufruf=async(name,args)=>{werkzeugRufe.push({name,args});
-   if(name==='thought')return {content:[{type:'text',text:JSON.stringify({success:true,id:UID})}]};
-   return {content:[{type:'text',text:'ok'}]};};
-  const liste=async()=>[{name:'chat',description:'Chat',inputSchema:{type:'object',properties:{}}},{name:'thought',description:'Thought',inputSchema:{type:'object',properties:{}}}];
-  const v=new L.LaufVerwaltung({transport,aufruf,liste,ausweis:async()=>R.token,rueckfall:async x=>{spawns.push(x);return {success:true,ort:'container',runtime:'claude',identity_id:R.identity_id};}});
-  const lauf=async x=>(await pool.query('SELECT status,letzter_fehler,lease_token FROM api_agent_laeufe WHERE identity_id=$1',[x.identity_id])).rows[0];
-  const offen=async x=>(await pool.query('SELECT count(*)::int n FROM api_agent_eingang WHERE identity_id=$1 AND erledigt_am IS NULL',[x.identity_id])).rows[0].n;
-  // 1) Tageslimit vor dem Anbieteraufruf: Rueckfall mit Uebergabe, offene Eingaenge gehen mit.
-  plan.push({text:'Erste Antwort.'},{fehler:'budget_erschoepft'});
-  await C.legeApiEingangAn({identity_id:R.identity_id,text:'Erster Auftrag',quelle:'auftrag',absender:'user'});
-  await v.takt();await v.warteAufTurns();
-  await C.legeApiEingangAn({identity_id:R.identity_id,text:'Zweite Nachricht',quelle:'chat',absender:'claude-x',sofort:true});
-  await C.legeApiEingangAn({identity_id:R.identity_id,text:'Dritte Nachricht',quelle:'inbox',absender:'claude-y',sofort:true});
-  await v.takt();await v.warteAufTurns();
-  const l1=await lauf(R);const th=werkzeugRufe.find(w=>w.name==='thought');const sp=spawns[0];
-  check(l1.status==='gestoppt'&&/^rueckfall_container: Container-Agent gestartet \(haiku\)/.test(l1.letzter_fehler??'')&&l1.lease_token===null&&await offen(R)===0,
-   'P22-T183 Rueckfall: budget_erschoepft -> Lauf gestoppt mit Marke rueckfall_container, Eingaenge uebergeben',l1);
-  check(th&&th.args.tags.includes('session-uebergabe')&&/Erste Antwort\./.test(th.args.content)&&/Zweite Nachricht/.test(th.args.content)&&/Dritte Nachricht/.test(th.args.content),
-   'P22-T183 Rueckfall: Uebergabe-thought (session-uebergabe) aus Verlauf + offenen Eingaengen',th?.args);
-  check(spawns.length===1&&sp.name===R.agent_id&&sp.project===P&&sp.model==='haiku'&&sp.task.includes(UID)&&/Zweite Nachricht/.test(sp.task)&&/Dritte Nachricht/.test(sp.task),
-   'P22-T183 Rueckfall: Container-Agent mit demselben Namen (= Identitaet/Ausweis), Uebergabe und offenen Eingaengen im Auftrag',sp);
-  const z=v.zustand().ruckfall_container;
-  check(z.anzahl===1&&z.letzter.ok===true&&z.letzter.thought===UID&&v.zustand().letzte.some(x=>x.ende==='ruckfall_container'),'P22-T183 LaufVerwaltung.zustand: Debug ruckfall_container',z);
-  // Im Rueckfall: Inbox und stop gehen an den Bestand; KEIN automatischer Rueckwechsel.
-  await C.postToInbox('claude-x',R.agent_id,'Nach dem Rueckfall',P);await warte(400);
-  await v.takt();await v.warteAufTurns();
-  check(await offen(R)===0&&(await lauf(R)).status==='gestoppt'&&C.apiLaufZustellungStand().im_rueckfall>=1,'P22-T183 Rueckfall: Inbox bleibt beim Container-Agenten (kein Eingang, kein Turn, kein Rueckwechsel)');
-  check(await C.mitUserHerkunft('web-ui-chat',()=>C.stoppeAlsApiLauf(P,R.agent_id))===null,'P22-T183 Rueckfall: stop geht an den Bestand (Daemon)');
-  await C.steuereApiLauf(USER,{identity_id:R.identity_id,aktion:'fortsetzen',grund:'Test T183 User wechselt zurueck'});
-  check((await lauf(R)).status==='bereit','P22-T183 Rueckfall: Rueckwechsel nur ausdruecklich durch den User (fortsetzen)');
-  // 2) Tageslimit mitten im Turn; Spawn scheitert -> Status fehler mit Grund.
-  plan.push({werkzeug:true},{fehler:'budget_erschoepft'});const spawnsF=[];
-  const vF=new L.LaufVerwaltung({transport,aufruf,liste,ausweis:async()=>R.token,rueckfall:async x=>{spawnsF.push(x);return {success:false,error:'kontingent_erreicht'};}});
-  await C.legeApiEingangAn({identity_id:R.identity_id,text:'Mitten im Turn',quelle:'chat',sofort:true});
-  await vF.takt();await vF.warteAufTurns();
-  const l2=await lauf(R);
-  // P22-T278 (User ae449129): Kette fuer alle Anbieter -> jedes verfuegbare Rueckfallmodell genau einmal, erst haiku.
-  check(spawnsF.length>=1&&spawnsF[0].model==='haiku'&&new Set(spawnsF.map(x=>x.model)).size===spawnsF.length
-   &&vF.zustand().ruckfall_container.letzter.versuche.every(x=>x.ergebnis!=='gestartet')&&l2.status==='fehler'&&/^rueckfall_container_fehlgeschlagen: kontingent_erreicht/.test(l2.letzter_fehler??'')&&vF.zustand().ruckfall_container.fehlgeschlagen===1,
-   'P22-T183 Rueckfall: budget_erschoepft mitten im Turn -> Rueckfall; Spawn scheitert -> Status fehler mit Grund',l2);
-  // 3) Grenze je Agent (agent_budget_erschoepft, Live-Grenztest): Rueckfall statt Status fehler.
-  await C.steuereApiLauf(USER,{identity_id:R.identity_id,aktion:'fortsetzen',grund:'Test T183 Agent-Grenze'});
-  plan.length=0;plan.push({fehler:'agent_budget_erschoepft'});const vorA=spawns.length;
-  await C.legeApiEingangAn({identity_id:R.identity_id,text:'Grenze des Agenten',quelle:'chat',sofort:true});
-  await v.takt();await v.warteAufTurns();
-  const l3=await lauf(R);
-  check(spawns.length===vorA+1&&l3.status==='gestoppt'&&/^rueckfall_container: .*agent_budget_erschoepft/.test(l3.letzter_fehler??'')&&await offen(R)===0,
-   'P22-T183 Rueckfall: agent_budget_erschoepft (nicht begonnen) -> gestoppt mit rueckfall_container statt fehler',l3);
-  // Gegenprobe Schalter AUS: kein Turn, kein Rueckfall (Bestand).
-  await C.setzeProfilProduktSchalter({ebene:'projekt',project:P,funktion:'api_agenten_lauf_intern',aktiv:false,grund:'Test T183 Gegenprobe AUS'},{system:'user'});
-  await C.steuereApiLauf(USER,{identity_id:R.identity_id,aktion:'fortsetzen',grund:'Test T183 Gegenprobe'});
-  plan.length=0;plan.push({fehler:'budget_erschoepft'});const vorSpawns=spawns.length;
-  await C.legeApiEingangAn({identity_id:R.identity_id,text:'Bei AUS',quelle:'chat',sofort:true});
-  await v.takt();await v.warteAufTurns();
-  check(spawns.length===vorSpawns&&(await lauf(R)).status==='bereit'&&await offen(R)>=1,'P22-T183 Rueckfall Gegenprobe: Schalter AUS -> kein Turn, kein Rueckfall (Bestand)');
-  await C.setzeProfilProduktSchalter({ebene:'projekt',project:P,funktion:'api_agenten_lauf_intern',aktiv:true,grund:'Test T183 wieder EIN'},{system:'user'});
-  await C.steuereApiLauf(USER,{identity_id:R.identity_id,aktion:'stoppen',grund:'Test T183 Ende'});
-  const dm=await readFile(join(repo,'packages/rest-api/src/services/agent-runtime/dauerhafter-main.ts'),'utf8');
-  check(/rueckfall_container/.test(dm)&&/ruckfall_container/.test(dm),'P22-T183 dauerhafter-main.ts: Main im Rueckfall -> Bestand (Container-Main)');
+  const aufruf=async (name,args)=>{werkzeugRufe.push({name,action:args.action});return {content:[{type:'text',text:'ok'}]};};
+  const liste=async()=>[{name:'chat',description:'Chat',inputSchema:{type:'object',properties:{}}}];
+  const v=new L.LaufVerwaltung({transport,aufruf,liste,ausweis:async()=>R.token});
+  const lauf=async()=>(await pool.query('SELECT status,modell,sitzung::text AS sitzung,letzter_fehler,lease_token FROM api_agent_laeufe WHERE identity_id=$1',[R.identity_id])).rows[0];
+  const eingang=async id=>(await pool.query('SELECT erledigt_am,turn_id FROM api_agent_eingang WHERE id=$1',[id])).rows[0];
+  const fortsetzen=()=>C.steuereApiLauf(USER,{identity_id:R.identity_id,aktion:'fortsetzen',grund:'Budget im Fixture wieder freigegeben'});
+  const e=await C.legeApiEingangAn({identity_id:R.identity_id,text:'Unbegonnener Auftrag',quelle:'auftrag'});
+  try {
+   antworten.push({fehler:'budget_erschoepft'});
+   await v.takt();await v.warteAufTurns();
+   const l1=await lauf();
+   check(l1.status==='pausiert'&&l1.letzter_fehler==='budget_erschoepft'&&l1.lease_token===null&&l1.sitzung===start.sitzung&&l1.modell==='or-deepseek-chat',
+    'P29-T7 globales Budget pausiert denselben Lauf',l1);
+   check((await eingang(e.id)).erledigt_am===null&&(await eingang(e.id)).turn_id===null,'P29-T7 unbegonnener Eingang bleibt offen');
+   check(!(await v.takt()).gestartet.includes(R.identity_id),'P29-T7 pausierter Lauf startet keinen neuen Turn');
+   await fortsetzen();
+   antworten.push({werkzeug:true},{fehler:'anbieter_budget_erschoepft'});
+   await v.takt();await v.warteAufTurns();
+   const l2=await lauf();
+   check(l2.status==='pausiert'&&l2.letzter_fehler==='anbieter_budget_erschoepft'&&l2.sitzung===start.sitzung,
+    'P29-T7 Anbieterbudget in einer späteren Runde erhält den Lauf',l2);
+   check((await eingang(e.id)).erledigt_am!==null&&werkzeugRufe.filter(x=>x.name==='chat'&&x.action==='identitaet').length===1,
+    'P29-T7 bereits ausgeführtes Werkzeug wird nicht erneut eingereiht',werkzeugRufe);
+   const p=(await pool.query("SELECT text FROM hauptagent_verlauf WHERE identity_id=$1 AND meta->>'art'='api_budget_sperre'",[R.identity_id])).rows;
+   check(p.length===2&&p.every(x=>x.text.includes('Lauf anschließend fortsetzen')),'P29-T7 Chat nennt Grund und Abhilfe',p);
+   check(v.zustand().budget_sperren.anzahl>=2,'P29-T7 Debug zählt Budgetpausen',v.zustand().budget_sperren);
+   await fortsetzen();
+   antworten.push({fehler:'agent_budget_erschoepft'});
+   const e2=await C.legeApiEingangAn({identity_id:R.identity_id,text:'Agentenbudget probe',quelle:'auftrag'});
+   await v.takt();await v.warteAufTurns();
+   const l3=await lauf();
+   check(l3.status==='pausiert'&&l3.letzter_fehler==='agent_budget_erschoepft'&&(await eingang(e2.id)).erledigt_am===null,
+    'P29-T7 Agentenbudget vor dem ersten Aufruf erhält offenen Eingang',l3);
+  } finally {await v.beende();}
  });
  check(network===0,'P22-T183: kein externes Netz (nur lokale Fake-Server)',network);
 }finally{

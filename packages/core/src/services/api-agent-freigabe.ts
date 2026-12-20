@@ -202,19 +202,26 @@ export async function pruefeAgentFreigabeTx(
     'SELECT aktiv, modelle, grenze_usd FROM api_agent_freigaben WHERE identity_id = $1 FOR SHARE', [e.identity_id])).rows[0];
   if (e.nur_limit) {
     if (!z) return { grenze_usd: null, verbraucht_usd: 0 };
-    if (!z.aktiv) fehler('api_agent_gesperrt', { identity_id: e.identity_id, hinweis: 'Dieser Agent ist fuer die kostenpflichtige API gesperrt (Freigabe aktiv=false).' });
+    if (!z.aktiv) fehler('api_agent_gesperrt', { identity_id: e.identity_id,
+      hinweis: 'Dieser Agent ist fuer die kostenpflichtige API gesperrt (Freigabe aktiv=false).',
+      grund: 'Dieser Agent ist für kostenpflichtige API-Aufrufe gesperrt.', loesung: 'Die Freigabe durch den User prüfen lassen.' });
   } else {
     if (!z || !z.aktiv) {
       fehler('api_freigabe_fehlt', { identity_id: e.identity_id,
-        hinweis: 'Kostenpflichtige API nur mit Freigabe dieses Agenten (admin api_freigabe modus setzen: User oder Main mit user_auftrag).' });
+        hinweis: 'Kostenpflichtige API nur mit Freigabe dieses Agenten (admin api_freigabe modus setzen: User oder Main mit user_auftrag).',
+        grund: 'Für diesen Agenten fehlt die Freigabe für kostenpflichtige API-Aufrufe.',
+        loesung: 'Der User kann eine Freigabe für den Agenten erteilen.' });
     }
-    if (!(z.modelle ?? []).includes(e.modell)) fehler('modell_nicht_freigegeben', { modell: e.modell, freigegeben: z.modelle ?? [] });
+    if (!(z.modelle ?? []).includes(e.modell)) fehler('modell_nicht_freigegeben', { modell: e.modell, freigegeben: z.modelle ?? [],
+      grund: 'Dieses Modell ist für den Agenten nicht freigegeben.', loesung: 'Ein für den Agenten freigegebenes Modell wählen.' });
   }
   const verbraucht = (await verbrauchJeIdentitaet(c, e.beginn, e.identity_id)).get(e.identity_id) ?? 0;
   const grenze = z.grenze_usd === null ? null : Number(z.grenze_usd);
   if (grenze !== null && verbraucht + e.reserve_usd > grenze) {
     fehler('agent_budget_erschoepft', { identity_id: e.identity_id, grenze_usd: grenze, verbraucht_usd: verbraucht, benoetigt_usd: e.reserve_usd,
-      rest_usd: Math.max(0, rund(grenze - verbraucht)), beginn: e.beginn });
+      rest_usd: Math.max(0, rund(grenze - verbraucht)), beginn: e.beginn,
+      grund: 'Das Restbudget des Agenten reicht für diesen Aufruf nicht aus.',
+      loesung: 'Bis zum nächsten Budgetzeitraum warten oder die Freigabe des Agenten prüfen lassen.' });
   }
   return { grenze_usd: grenze, verbraucht_usd: verbraucht };
 }

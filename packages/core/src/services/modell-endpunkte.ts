@@ -46,7 +46,7 @@ interface ParamDef {
   gruppe: 'kontext' | 'verhalten' | 'sampling' | 'kosten' | 'frei'; anfrage?: string;
 }
 /** Body-Felder, die Synapse selbst setzt; freie Anfrage-Felder duerfen sie nicht ueberschreiben. */
-export const ENDPUNKT_FELDER_GESPERRT: readonly string[] = ['model', 'messages', 'tools', 'tool_choice', 'max_tokens', 'stream'];
+export const ENDPUNKT_FELDER_GESPERRT: readonly string[] = ['model', 'messages', 'tools', 'tool_choice', 'max_tokens', 'max_completion_tokens', 'max_output_tokens', 'max_new_tokens', 'n', 'best_of', 'stream'];
 /** Kopfzeilen, die Synapse selbst setzt (Schluessel, Format). */
 export const ENDPUNKT_KOPF_GESPERRT: readonly string[] = ['authorization', 'content-type', 'content-length', 'host'];
 export const ENDPUNKT_PARAMETER: Readonly<Record<string, ParamDef>> = {

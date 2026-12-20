@@ -40,7 +40,7 @@ try{
  url.searchParams.set('options','-c search_path='+schema+',public');process.env.DATABASE_URL=url.href;
  const C=await load('packages/core/dist/index.js');pool=C.getPool();
  for(const file of ['agent-identitaet-schema','agent-bezug-schema','agent-profil-schema','agent-ausweis-schema','agent-ausweis-nr-schema','agent-runtime-auftraege-schema',
-  'agent-verbrauch-schema','agent-api-budget-schema','api-agent-freigaben-schema','anbindung-freigaben-schema','anbindung-budget-schema','anbindung-router-schema']){
+  'agent-verbrauch-schema','agent-api-budget-schema','api-agent-freigaben-schema','anbindung-freigaben-schema','anbindung-budget-schema','anbindung-router-schema','api-agent-lauf-schema']){
   const module=await load('packages/core/dist/db/'+file+'.js');
   await pool.query(Object.values(module).find(v=>typeof v==='string'));
  }
@@ -122,6 +122,18 @@ try{
   wirft=null;await kontingent('claude',false);
   await setze(USER,CLI,false);await altern();
   check((await C.routerTakt(dienste)).length===0,'D Router aus = kein Takt');
+ });
+ await section('E P29-T7 Budget hält die Router-Stufe',async()=>{
+  await setze(USER,[{anbieter:'anthropic-api',modell:'api-haiku'},CLI[0]]);
+  await C.legeApiLaufAn({identity_id:A.identity_id,project:P,agent_id:A.agent_id,rolle:'subagent',modell:'api-haiku',anbieter:'anthropic-api',gestartet_von:'test'});
+  await pool.query("UPDATE api_agent_laeufe SET status='pausiert',letzter_fehler='anbieter_budget_erschoepft' WHERE identity_id=$1",[A.identity_id]);
+  const vorher=wechsel.length;
+  check(await takt()==='anbieter_budget_erschoepft'&&wechsel.length===vorher,'E Budgetpause blockiert einen automatischen Router-Wechsel');
+  const s=await C.leseRouter(USER,A.identity_id);
+  check(s.budget_sperre?.code==='anbieter_budget_erschoepft'&&s.budget_sperre?.loesung.includes('fortsetzen'),'E Router-Stand zeigt Grund und Abhilfe',s.budget_sperre);
+  const preis=C.routerSperrgrund({anbieter:'ollama-api',modell:'ep-test',basis_ein:0,basis_aus:0},
+    {frei:()=>true,kontingent:new Set(),budget:new Map(),preise:new Map([['ep-test',{ein:0,aus:0}]])},C.ROUTER_STANDARD_REGELN);
+  check(preis===null,'E geprüfter Ollama-Nulltarif ist im Router ein gültiger Preis');
  });
 }catch(e){failures.push('Aufbau');console.error(e.stack);}
 finally{

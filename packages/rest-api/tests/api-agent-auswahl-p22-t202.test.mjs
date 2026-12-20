@@ -26,7 +26,7 @@ try{
   const q='"'+tablename.replaceAll('"','""')+'"';await admin.query('CREATE TABLE '+schema+'.'+q+' (LIKE public.'+q+' INCLUDING ALL)');
  }
  // Der vorkonfigurierte Testbestand kann vor den Desktop-Migrationen liegen.
- const desktopMigrationen = await Promise.all(['209_desktop_cli_start.sql','211_desktop_konto.sql'].map(datei =>
+ const desktopMigrationen = await Promise.all(['120_agent_api_budget.sql','209_desktop_cli_start.sql','211_desktop_konto.sql'].map(datei =>
   readFile(new URL('../../core/src/db/schema-sql/'+datei,import.meta.url),'utf8')));
  await admin.query('BEGIN; SET LOCAL search_path TO '+schema+';\n'+desktopMigrationen.join('\n')+'\nCOMMIT;');
  const serials=await admin.query("SELECT table_name,column_name FROM information_schema.columns WHERE table_schema=$1 AND column_default LIKE 'nextval(%'",[schema]);
@@ -266,6 +266,11 @@ try{
   const freeAntwort=await T.rufeKostenlosenAboTransport({kontext:{identity_id:frei.identity_id,project:P,agent_id:frei.name,zugang:'agent'},
    modell:nullRef,max_tokens:20,verlauf:[{rolle:'user',inhalt:[{typ:'text',text:'Test'}]}]});
   check(freeAntwort.kosten.usd===0&&freeAntwort.anbieter==='free-pool','P35-T45 Produktions-Transport bleibt auf exaktem Nullkostenmodell',freeAntwort.kosten);
+  const buchung=(await pool.query('SELECT modell,usd::float8,input_tokens::int,output_tokens::int FROM agent_verbrauch WHERE identity_id=$1 AND runtime=$2',
+   [frei.identity_id,'free-pool'])).rows;
+  assert.deepEqual(buchung,[{modell:nullRef,usd:0,input_tokens:1,output_tokens:1}]);
+  const kosten=await C.apiKostenUebersicht();
+  check(kosten.je_modell.some(m=>m.modell===nullRef&&m.aufrufe===1&&m.usd===0), 'P29-T7 Free-Pool-Nullkosten erscheinen in der Kostenübersicht');
   await C.setzeProfilProduktSchalter({ebene:'projekt',project:P,funktion:'api_agenten_lauf_intern',aktiv:false,grund:'P35-T45 kostenloser Lauf getrennt'}, {system:'user'});
   try {
    check(await C.stelleApiLaufZu(P,'identity:'+frei.identity_id,'P35-T45 echte PN im Fixture','chat','t202-koord'),
@@ -355,7 +360,7 @@ try{
    check(sitzung.statusCode===200,'Main REST Session ohne CLI',sitzung.json());
    const turn=await mainApp.inject({method:'POST',url:'/api/main-agent/sessions/'+sitzung.json().session.id+'/messages',payload:{message:'Hallo Main per API'}});
    check(turn.statusCode===200&&turn.body.includes('MAIN-API-T202-ANTWORT')&&turn.body.includes('api_lauf')&&turn.body.includes('event: done'),'Main REST-Nachricht ueber API-SSE beantwortet',turn.body.slice(-600));
-   const buchungen=(await pool.query('SELECT count(*)::int n FROM agent_verbrauch')).rows[0].n;
+   const buchungen=(await pool.query('SELECT count(*)::int n FROM agent_verbrauch WHERE identity_id=$1',[main.identity_id])).rows[0].n;
    check(buchungen===0,'Main-Route bucht Fake-API-Usage nicht nochmals als Abo-Verbrauch',buchungen);
  }finally{await mainApp.close();await mainWorker.beende();}
  check(netz===0,'keine Netzwerk-/Modellaufrufe',netz);

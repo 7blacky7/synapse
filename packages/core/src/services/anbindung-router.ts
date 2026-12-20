@@ -14,7 +14,7 @@ import { leseProfilProduktSchalter } from './agent-profil-schalter.js';
 import {
   ANBINDUNG_API_ANBIETER, ANBINDUNG_CLI_ANBIETER, bewerteAnbindung, leseAnbindungSchalter, leseAnbindungZeilen, pruefeAnbindungRecht, type AnbindungAkteur,
 } from './anbindung-freigaben.js';
-import { leseAnbieterBudgets, leseBudgetSchalter } from './anbindung-budget.js';
+import { apiBudgetSperrhinweis, istApiBudgetSperre, leseAnbieterBudgets, leseBudgetSchalter } from './anbindung-budget.js';
 import { pruefeSteuerRecht, type SteuerAkteur } from './runtime-agenten-steuerung.js';
 
 export const ANBINDUNGEN_ROUTER_FUNKTION = 'anbindungen_router' as const;
@@ -37,7 +37,7 @@ export interface RouterProtokoll { von: string | null; nach: string; anlass: str
 export interface RouterStand {
   schalter: { aktiv: boolean; quelle: string; letzter_fehler: string | null };
   identity_id: string; aktiv: boolean; kette: Array<RouterStufe & { sperrgrund: RouterSperrgrund | null; preis_ein: number | null; preis_aus: number | null; aktuell: boolean }>;
-  regeln: RouterRegeln; gesetzt_von: string | null; gesetzt_am: string | null; protokoll: RouterProtokoll[];
+  regeln: RouterRegeln; budget_sperre: ReturnType<typeof apiBudgetSperrhinweis> | null; gesetzt_von: string | null; gesetzt_am: string | null; protokoll: RouterProtokoll[];
 }
 
 export const ROUTER_STANDARD_REGELN: RouterRegeln = { kontingent: true, preis: false, preis_prozent: 20, budget: true, zurueck: true };
@@ -51,7 +51,8 @@ export const stufenName = (s: { anbieter: string; modell: string }): string => s
 export function routerSperrgrund(s: RouterStufe, lage: RouterLage, regeln: RouterRegeln): RouterSperrgrund | null {
   if (!lage.frei(s.anbieter, s.modell)) return 'gesperrt';
   const preis = lage.preise.get(s.modell);
-  if (istApi(s.anbieter) && !(preis?.ein && preis.aus)) return 'preis_unbekannt';
+  const preisBekannt = s.anbieter === 'ollama-api' ? preis?.ein === 0 && preis.aus === 0 : (preis?.ein ?? 0) > 0 && (preis?.aus ?? 0) > 0;
+  if (istApi(s.anbieter) && !preisBekannt) return 'preis_unbekannt';
   if (regeln.kontingent && lage.kontingent.has(s.anbieter)) return 'kontingent';
   if (regeln.budget && (lage.budget.get(s.anbieter) ?? 0) >= ROUTER_BUDGET_PROZENT) return 'budget';
   if (regeln.preis && preis) {
@@ -81,12 +82,12 @@ export async function leseRouterSchalter(): Promise<{ aktiv: boolean; quelle: st
   return { aktiv: s.aktiv && !s.letzter_fehler, quelle: s.quelle, letzter_fehler: s.letzter_fehler };
 }
 
-interface Ziel { identity_id: string; project: string; agent_id: string; rolle: string; modell_bestaetigt: string | null; api_modell: string | null; api_aktiv: boolean }
+interface Ziel { identity_id: string; project: string; agent_id: string; rolle: string; modell_bestaetigt: string | null; api_modell: string | null; api_aktiv: boolean; api_fehler: string | null }
 
 async function ladeZiel(identity_id: unknown): Promise<Ziel> {
   if (typeof identity_id !== 'string' || !/^[a-f0-9-]{36}$/i.test(identity_id)) fehler('identitaet_unbekannt');
   const r = await getPool().query<Ziel>(
-    `SELECT i.id::text AS identity_id, i.project, i.agent_id, i.rolle, i.modell_bestaetigt, l.modell AS api_modell,
+    `SELECT i.id::text AS identity_id, i.project, i.agent_id, i.rolle, i.modell_bestaetigt, l.modell AS api_modell, l.letzter_fehler AS api_fehler,
             COALESCE(l.status IN ('bereit','laeuft') OR (l.status = 'pausiert' AND l.letzter_fehler LIKE '%budget%'), FALSE) AS api_aktiv
        FROM agent_identitaeten i LEFT JOIN api_agent_laeufe l ON l.identity_id::text = i.id::text
       WHERE i.id = $1 AND i.status = 'aktiv' LIMIT 1`, [identity_id]);
@@ -141,6 +142,7 @@ export async function leseRouter(akteur: AnbindungAkteur | null, identity_id: un
   const aktuell = aktuelleStufe(kette, z);
   return {
     schalter, identity_id: z.identity_id, aktiv: zeile?.aktiv === true, regeln,
+    budget_sperre: istApiBudgetSperre(z.api_fehler) ? apiBudgetSperrhinweis(z.api_fehler) : null,
     kette: kette.map((s, i) => ({ ...s, aktuell: i === aktuell, sperrgrund: routerSperrgrund(s, lage, regeln), preis_ein: lage.preise.get(s.modell)?.ein ?? null, preis_aus: lage.preise.get(s.modell)?.aus ?? null })),
     gesetzt_von: zeile?.gesetzt_von ?? null, gesetzt_am: zeile?.gesetzt_am.toISOString() ?? null, protokoll,
   };
@@ -215,6 +217,7 @@ export async function routerTakt(dienste: RouterDienste): Promise<Array<{ identi
         try {
           const z = await ladeZiel(zeile.identity_id);
           if (z.rolle === 'main') { merke('ziel_ist_main'); continue; }
+          if (istApiBudgetSperre(z.api_fehler)) { merke(z.api_fehler); continue; }
           const regeln = { ...ROUTER_STANDARD_REGELN, ...zeile.regeln };
           const aktuell = aktuelleStufe(zeile.kette, z);
           const letzter = (await getPool().query<{ nach: string; juengst: boolean }>(
@@ -226,6 +229,7 @@ export async function routerTakt(dienste: RouterDienste): Promise<Array<{ identi
           const vomRouter = aktuell >= 0 && erfolg?.nach === stufenName(zeile.kette[aktuell]);
           const wahl = waehleRouterStufe(zeile.kette, aktuell, lage, regeln, vomRouter);
           if (wahl.ziel === null) { merke(wahl.grund); continue; }
+          if (wahl.anlass === 'budget') { merke('router_budget_bestaetigung_fehlt'); continue; }
           if (!(z.api_aktiv || (await dienste.laeuft(z)))) { merke('agent_ruht'); continue; }
           // Die Runtime-Ueberwachung zieht den Agenten gerade um: nicht dazwischenfunken.
           const umzug = await getPool().query("SELECT 1 FROM runtime_ueberwachung_umzuege WHERE identity_id::text = $1 AND status IN ('aktiv','wechsel_stop','zurueck_stop') LIMIT 1", [z.identity_id]);

@@ -312,24 +312,16 @@ try{
   check(!!sk&&sk.text.includes('T286-T8-ANTWORT'),'T8','Startkontext des neuen Laufs enthaelt die Zuege',sk?sk.text.slice(0,200):null);
  });
 
- await section('T6 Rueckfall',async()=>{
+ await section('T6 Budgetpause im Verlauf',async()=>{
   const A=await ident('t286-t6');await neuerLauf(A,'subagent');
   await eingang(A.identity_id,'T286-T6-AUFTRAG');
-  await pool.query("INSERT INTO api_agent_rueckfall (id,modelle,effort,grund,gesetzt_von,gesetzt_am) VALUES (1,ARRAY['haiku'],NULL,'T286 Testkette','user',NOW()) ON CONFLICT (id) DO UPDATE SET modelle=EXCLUDED.modelle, grund=EXCLUDED.grund");
-  let spawnArgs=null;
   setAntworten([wirft('budget_erschoepft')]);
-  const v=verwaltung({rueckfall:async args=>{spawnArgs=args;return {success:true,runtime:'claude'};}});
+  const v=verwaltung();
   await v.takt();await v.warteAufTurns();
-  check(!!spawnArgs&&spawnArgs.model==='haiku','T6','Rueckfall-Ziel = Kandidat der Kette (haiku), nicht das API-Modell',spawnArgs&&{modell:spawnArgs.model});
-  const w=(await pool.query("SELECT text,meta FROM hauptagent_verlauf WHERE identity_id=$1 AND weg='wechsel'",[A.identity_id])).rows;
-  check(w.length===1,'T6','genau eine Wechsel-Zeile fuer den Nicht-Main',w.length);
-  if(w[0]){
-   check(w[0].meta.anlass==='api_rueckfall','T6','Wechsel-Zeile anlass api_rueckfall',w[0].meta);
-   check(w[0].meta.thought_id===THOUGHT_ID,'T6','Wechsel-Zeile traegt meta.thought_id der Uebergabe',w[0].meta.thought_id);
-   check(w[0].meta.von==='openrouter-api/'+MOD,'T6','Wechsel-Zeile nennt das von-Modell',w[0].meta.von);
-   check(String(w[0].meta.nach||'')!==w[0].meta.von,'T6','Wechsel-Zeile nennt ein anderes Ziel als das von-Modell',w[0].meta.nach);
-  }
-  check(v.zustand().ruckfall_container.anzahl===1,'T6','Rueckfall im Debug gezaehlt',v.zustand().ruckfall_container);
+  const hinweis=(await pool.query("SELECT text,meta,weg FROM hauptagent_verlauf WHERE identity_id=$1 AND (weg='wechsel' OR meta->>'art'='api_budget_sperre')",[A.identity_id])).rows;
+  check(hinweis.length===1&&hinweis[0].weg==='lauf'&&hinweis[0].meta.code==='budget_erschoepft'
+    &&hinweis[0].text.includes('fortsetzen'),'T6','Budgetpause erscheint als Laufhinweis mit Abhilfe',hinweis);
+  check(v.zustand().budget_sperren.anzahl===1,'T6','Budgetpause im Debug gezählt',v.zustand().budget_sperren);
  });
 
  await section('K1 parallel',async()=>{

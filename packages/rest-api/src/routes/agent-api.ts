@@ -71,11 +71,13 @@ function sendeFehler(reply: FastifyReply, error: unknown): FastifyReply {
   }
   const code = (error as { code?: unknown })?.code;
   if (typeof code === 'string' && CODE.test(code)) {
-    const details = (error as { details?: unknown }).details;
-    // P22-T179: Grenze des Agenten wie das Budget (402); fehlende Freigabe bzw. nicht freigegebenes Modell = verboten (403).
-    const status = code === 'budget_erschoepft' || code === 'budget_fehlt' || code === 'agent_budget_erschoepft' ? 402
-      : code === 'api_freigabe_fehlt' || code === 'modell_nicht_freigegeben' ? 403 : w1bFehlerStatus(code);
-    return reply.status(status).send({ success: false, error: { code, message: code, ...(details && typeof details === 'object' ? { details } : {}) } });
+    const details = (error as { details?: { grund?: unknown; loesung?: unknown } }).details;
+    // Bedarfs- und Restbudget in details belassen, damit der Fehler auch maschinell auswertbar bleibt.
+    const status = code === 'budget_erschoepft' || code === 'budget_fehlt' || code === 'agent_budget_erschoepft' || code === 'anbieter_budget_erschoepft' ? 402
+      : code === 'api_freigabe_fehlt' || code === 'modell_nicht_freigegeben' || code === 'api_agent_gesperrt' ? 403 : w1bFehlerStatus(code);
+    const message = typeof details?.loesung === 'string'
+      ? [typeof details.grund === 'string' ? details.grund : code, details.loesung].join(' ') : code;
+    return reply.status(status).send({ success: false, error: { code, message, ...(details && typeof details === 'object' ? { details } : {}) } });
   }
   return reply.status(500).send({ success: false, error: { code: 'api_transport_fehler', message: 'Interner Fehler im API-Transport' } });
 }

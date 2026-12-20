@@ -5,7 +5,7 @@
  * Nur synapse_test, eigenes privates Schema.
  */
 import assert from 'node:assert/strict';
-import {randomUUID} from 'node:crypto';
+import {randomBytes,randomUUID} from 'node:crypto';
 import {createRequire} from 'node:module';
 import {dirname,resolve,join} from 'node:path';
 import {fileURLToPath,pathToFileURL} from 'node:url';
@@ -42,7 +42,7 @@ try{
  url.searchParams.set('options','-c search_path='+schema+',public');process.env.DATABASE_URL=url.href;
  const C=await load('packages/core/dist/index.js');pool=C.getPool();
  for(const file of ['agent-identitaet-schema','agent-bezug-schema','agent-profil-schema','agent-ausweis-schema','agent-ausweis-nr-schema','agent-runtime-auftraege-schema',
-  'agent-verbrauch-schema','agent-api-budget-schema','api-agent-freigaben-schema','api-agent-lauf-schema','venice-schema']){
+  'agent-verbrauch-schema','agent-api-budget-schema','api-agent-freigaben-schema','api-agent-lauf-schema','venice-schema','google-ollama-api-schema']){
   const module=await load('packages/core/dist/db/'+file+'.js');
   await pool.query(Object.values(module).find(v=>typeof v==='string'));
  }
@@ -92,7 +92,7 @@ try{
   const aufruf=holen=>T.rufeApiTransport({kontext:{identity_id:W.identity_id,agent_id:W.agent_id,project:P,zugang:'agent'},modell:'vn-glm-5',max_tokens:200,
    verlauf:[{rolle:'user',inhalt:[{typ:'text',text:'Hallo'}]}],werkzeuge:[],holen});
   const ok=async()=>antwort(200,{choices:[{message:{role:'assistant',content:'ok'},finish_reason:'stop'}],usage:{prompt_tokens:1000,completion_tokens:500}});
-  check(await err(()=>aufruf(ok))==='funktion_aus','C Schalter AUS = funktion_aus');
+  check(await err(()=>aufruf(ok))==='venice_aus','C Schalter AUS nennt Venice und Abhilfe');
   await schalter('api_venice_direkt',true);
   check(await err(()=>aufruf(ok))==='api_zugang_fehlt','C ohne Key = api_zugang_fehlt');
   process.env.SYNAPSE_VENICE_API_KEY='vn-test-key-123456';
@@ -106,7 +106,49 @@ try{
   try{await aufruf(async()=>antwort(401,{error:{message:'invalid key vn-test-key-123456'}}));}catch(x){check(!String(x.message).includes('vn-test-key-123456'),'C Key steht nie in der Meldung',x.message);}
   check(await err(()=>aufruf(async()=>antwort(402,{error:{message:'x'}})))==='anbieter_guthaben_fehlt','C 402 = Guthaben fehlt');
   check(await err(()=>aufruf(async()=>antwort(429,{error:{message:'x'}})))==='ueberlastet','C 429 = ueberlastet');
+  await C.setzeApiBudget(USER,{grenze_usd:0.01,zeitraum:'tag',erlaubte_modelle:['vn-glm-5'],grund:'P29-T7 Venice Vorab-Sperre'});
+  await pool.query("UPDATE api_agent_reservierungen SET usd=0.01 WHERE id=(SELECT id FROM api_agent_reservierungen WHERE identity_id=$1 AND status='gebucht' AND usd>0 ORDER BY erstellt_am LIMIT 1)",[W.identity_id]);
+  let netzNachSperre=0;
+  try {
+   await aufruf(async()=>{netzNachSperre++;return ok();});
+   check(false,'P29-T7 Venice lehnt Budgetüberschreitung vor dem HTTP-Aufruf ab');
+  } catch (x) {
+   check(x.code==='budget_erschoepft'&&typeof x.details?.grund==='string'&&typeof x.details?.loesung==='string',
+    'P29-T7 Venice meldet den Budgetgrund und die Abhilfe');
+  }
+  check(netzNachSperre===0,'P29-T7 Venice sendet bei erreichter Grenze keine Anfrage');
   delete process.env.SYNAPSE_VENICE_API_KEY;
+ });
+ await section('D P29-T7 Google- und Ollama-Preisbasis',async()=>{
+  process.env.SYNAPSE_AGENT_TOKEN_SCHLUESSEL=randomBytes(32).toString('hex');
+  await C.setzeApiKeySchalter(USER,{aktiv:true,grund:'P29-T7 Test-Schlüsselspeicher'});
+  await schalter('api_google_direkt',true);
+  await C.setzeGoogleKey(USER,'fixture-gemini-schluessel','P29-T7 synthetischer API-Schlüssel');
+  const W=await C.W12_DIENSTE.ausweis.agentVorbereiten({project:P,name:'p29-t7-modelle',rolle:'subagent',grund:'P29-T7 Preisfixture'},USER);
+  const aliasGoogle='gg-p29-t7', aliasOllama='ep-p29-t7';
+  await pool.query(`INSERT INTO model_registry(alias,full_id,provider,context_window,output_limit,corridor_min,corridor_max,pricing_input_usd_per_mtok,pricing_output_usd_per_mtok)
+    VALUES($1,'gemini-fixture','google-api',16000,200,70,88,2,4),($2,'qwen-fixture','ollama-api',16000,200,70,88,0,0)`,[aliasGoogle,aliasOllama]);
+  const modelle=[aliasGoogle,aliasOllama];
+  const budget=grenze_usd=>C.setzeApiBudget(USER,{grenze_usd,zeitraum:'tag',erlaubte_modelle:modelle,grund:'P29-T7 Testbudget für Google und Ollama'});
+  await budget(100);
+  await C.setzeApiFreigabe(USER,{identity_id:W.identity_id,modelle,grund:'P29-T7 beide Modelle ausdrücklich freigegeben'});
+  const T=await load('packages/rest-api/dist/services/api-agent-transport.js');
+  const kontext={identity_id:W.identity_id,agent_id:W.agent_id,project:P,zugang:'agent'};
+  let anfragen=0;
+  const holen=async()=>{anfragen++;return antwort(200,{candidates:[{content:{parts:[{text:'Antwort'}]},finishReason:'STOP'}],
+    usageMetadata:{promptTokenCount:200,candidatesTokenCount:50,thoughtsTokenCount:25}});};
+  const sende=()=>T.rufeApiTransport({kontext,modell:aliasGoogle,max_tokens:200,holen});
+  const ergebnis=await sende();
+  check(ergebnis.anbieter==='google-api'&&ergebnis.antwort.nutzung.output===75&&Math.abs(ergebnis.kosten.usd-0.0007)<1e-8,
+   'D Gemini bucht tatsächliche Eingabe- und Thinking-Tokens zum Registry-Tarif');
+  await budget(0.01);
+  check(await err(sende)==='budget_erschoepft'&&anfragen===1,'D Google wird am ausgeschöpften Budget vor dem zweiten HTTP-Aufruf gesperrt');
+  await budget(100);
+  const r=await C.reserviereApiAufruf({...kontext,modell:aliasOllama,erwarteter_anbieter:'ollama-api',eingabe_zeichen:300,max_tokens:200});
+  const k=await C.schliesseApiAufrufAb({reservierung_id:r.reservierung_id,agent_id:W.agent_id,usage:{input_tokens:123,output_tokens:45}});
+  const z=(await pool.query('SELECT anbieter,input_tokens::int AS i,output_tokens::int AS o FROM api_agent_reservierungen WHERE id=$1',[r.reservierung_id])).rows[0];
+  check(r.reserviert_usd===0&&k.usd===0&&z.anbieter==='ollama-api'&&z.i===123&&z.o===45,
+   'D Ollama bucht gemessene Tokens bei verifiziertem Nulltarif',z);
  });
 }catch(e){failures.push('Aufbau');console.error(e.stack);}
 finally{

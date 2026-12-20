@@ -15,6 +15,19 @@ import { postToInbox } from './inbox.js';
 
 export const ANBINDUNGEN_BUDGET_FUNKTION = 'anbindungen_budget' as const;
 export const PREIS_SCHWELLE_PROZENT = 10;
+const API_BUDGET_GRUENDE = {
+  budget_erschoepft: { grund: 'Das globale API-Restbudget reicht für den nächsten Aufruf nicht aus.', loesung: 'Auf den nächsten Zeitraum warten oder das globale API-Budget unter Einstellungen prüfen lassen. Den Lauf anschließend fortsetzen.' },
+  agent_budget_erschoepft: { grund: 'Das API-Restbudget dieses Agenten reicht für den nächsten Aufruf nicht aus.', loesung: 'Die Budgetgrenze unter API-Agenten › Freigaben je Agent prüfen lassen und den Lauf fortsetzen.' },
+  anbieter_budget_erschoepft: { grund: 'Das Restbudget dieses API-Anbieters reicht für den nächsten Aufruf nicht aus.', loesung: 'Auf den nächsten Zeitraum warten oder das Anbieter-Budget unter Anbindungen prüfen lassen. Den Lauf anschließend fortsetzen.' },
+} as const;
+export type ApiBudgetSperreCode = keyof typeof API_BUDGET_GRUENDE;
+export function istApiBudgetSperre(code: string | null | undefined): code is ApiBudgetSperreCode {
+  return typeof code === 'string' && Object.hasOwn(API_BUDGET_GRUENDE, code);
+}
+export function apiBudgetSperrhinweis(code: ApiBudgetSperreCode) {
+  return { code, ...API_BUDGET_GRUENDE[code] };
+}
+
 export type BudgetStufe = 'ok' | 'warnung' | 'kritisch' | 'gesperrt';
 export type BudgetZeitraum = 'tag' | 'woche' | 'monat';
 export interface AnbieterBudget { anbieter: string; grenze_usd: number; zeitraum: BudgetZeitraum; verbraucht_usd: number; prozent: number; stufe: BudgetStufe; beginn: string }
@@ -36,8 +49,8 @@ type Db = Pick<PoolClient, 'query'>;
 async function verbrauch(db: Db, anbieter: string, beginn: string): Promise<number> {
   const r = await db.query<{ usd: string }>(
     `SELECT COALESCE(SUM(CASE WHEN r.status='offen' THEN r.reserviert_usd ELSE r.usd END),0) AS usd
-       FROM api_agent_reservierungen r JOIN model_registry m ON m.alias = r.modell
-      WHERE m.provider = $1 AND r.erstellt_am >= $2::date AND r.status IN ('offen','gebucht','verfallen')`, [anbieter, beginn]);
+       FROM api_agent_reservierungen r LEFT JOIN model_registry m ON m.alias = r.modell
+      WHERE COALESCE(r.anbieter,m.provider) = $1 AND r.erstellt_am >= $2::date AND r.status IN ('offen','gebucht','verfallen')`, [anbieter, beginn]);
   return Number(r.rows[0]?.usd ?? 0);
 }
 
@@ -74,7 +87,10 @@ export async function pruefeAnbieterBudgetTx(c: Db, e: { anbieter: string; reser
   const b = await stand(c, z, e.reserve_usd);
   const gesperrt = b.verbraucht_usd > b.grenze_usd;
   void meldeStufe(gesperrt ? { ...b, stufe: 'gesperrt' } : b, melde).catch((err) => console.error('[anbindung-budget] Meldung fehlgeschlagen:', (err as Error).message));
-  if (gesperrt) fehler('anbieter_budget_erschoepft', { anbieter: b.anbieter, grenze_usd: b.grenze_usd, zeitraum: b.zeitraum, beginn: b.beginn, benoetigt_usd: e.reserve_usd });
+  if (gesperrt) fehler('anbieter_budget_erschoepft', { anbieter: b.anbieter, grenze_usd: b.grenze_usd, zeitraum: b.zeitraum, beginn: b.beginn, benoetigt_usd: e.reserve_usd,
+    rest_usd: Math.max(0, Math.round((b.grenze_usd - (b.verbraucht_usd - e.reserve_usd)) * 1e8) / 1e8),
+    grund: 'Das Restbudget dieses Anbieters reicht für den Aufruf nicht aus.',
+    loesung: 'Auf den nächsten Zeitraum warten oder das Budget dieses Anbieters unter Anbindungen prüfen lassen.' });
   return b;
 }
 

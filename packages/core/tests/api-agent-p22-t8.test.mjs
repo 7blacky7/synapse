@@ -167,7 +167,7 @@ try{
   const ok=zwei.filter(x=>x.status==='fulfilled');
   check(ok.length===1&&zwei.some(x=>x.status==='rejected'&&x.reason?.code==='budget_erschoepft'),'zwei Worker am letzten Rest: genau eine Reservierung, die andere budget_erschoepft');
   const fehl=zwei.find(x=>x.status==='rejected')?.reason?.details;
-  check(fehl&&nah(fehl.benoetigt_usd,0.6)&&fehl.rest_usd<0.6,'Fehlerdetails nennen benoetigt und Rest');
+  check(fehl&&nah(fehl.benoetigt_usd,0.6)&&fehl.rest_usd<0.6&&fehl.grund&&fehl.loesung,'P29-T7 Budgetfehler nennt Bedarf, Rest, Grund und Abhilfe');
   // verfallen zaehlt voll
   await pool.query("UPDATE api_agent_reservierungen SET frist_bis=NOW()-interval '1 minute' WHERE id=$1",[ok[0].value.reservierung_id]);
   const b=await C.leseApiBudget();
@@ -185,10 +185,14 @@ try{
  await section('E Abschluss und Buchung',async()=>{
   const r=await C.reserviereApiAufruf({identity_id:MAIN,project:HP,agent_id:'hauptagent',modell:'api-opus',eingabe_zeichen:300,max_tokens:100});
   const u={input_tokens:1000,output_tokens:50,cache_creation_input_tokens:200,cache_read_input_tokens:300};
-  const a=await C.schliesseApiAufrufAb({reservierung_id:r.reservierung_id,agent_id:'hauptagent',usage:u,stop_reason:'end_turn'});
+  await pool.query("UPDATE model_registry SET pricing_input_usd_per_mtok=40,provider='openrouter-api' WHERE alias='api-opus'");
+  let a;
+  try { a=await C.schliesseApiAufrufAb({reservierung_id:r.reservierung_id,agent_id:'hauptagent',usage:u,stop_reason:'end_turn'}); }
+  finally { await pool.query("UPDATE model_registry SET pricing_input_usd_per_mtok=4,provider='anthropic-api' WHERE alias='api-opus'"); }
   check(a.status==='gebucht'&&a.usd_quelle==='antwort'&&nah(a.usd,(1000*4+200*4*1.25+300*0.2+50*20)/1e6),'Kosten aus usage inkl. Cache ('+a.usd+')');
   check(nah(C.apiKostenAusUsage(u,{eingabe:4,ausgabe:20,cache_lesen:null},1.25),(1000*4+200*5+300*4+50*20)/1e6),'Cache-Lesen ohne Cachepreis = Eingabepreis');
   const v=(await pool.query("SELECT * FROM agent_verbrauch WHERE referenz=$1",['api-reservierung:'+r.reservierung_id])).rows;
+  check(v[0]?.runtime==='claude-api','P29-T7 Anbieter und Preis bleiben bis zur Buchung stabil');
   check(v.length===1&&v[0].zugang==='api'&&v[0].quelle==='api_worker'&&nah(Number(v[0].usd),a.usd)&&v[0].usd_quelle==='antwort'&&v[0].identity_id===MAIN&&v[0].modell==='claude-opus-5-5'&&Number(v[0].input_tokens)===1000,'agent_verbrauch: zugang api, USD, Tokens, Identitaet (ohne Schalter verbrauch)');
   const b=await C.schliesseApiAufrufAb({reservierung_id:r.reservierung_id,agent_id:'hauptagent',usage:{input_tokens:5,output_tokens:5}});
   check(nah(b.usd,a.usd)&&(await pool.query("SELECT count(*)::int n FROM agent_verbrauch WHERE referenz=$1",['api-reservierung:'+r.reservierung_id])).rows[0].n===1,'zweiter Abschluss idempotent');
@@ -219,6 +223,8 @@ try{
   const MA=akt(MAIN,HP,'main','hauptagent');
   for(const a of ['api_status','api_schalter','api_budget','api_einstellungen','api_kosten'])check(C.W1B_ADMIN_ACTIONS.includes(a),'W1B_ADMIN_ACTIONS enthaelt '+a);
   for(const p of ['api_zeitraum','erlaubte_modelle','api_einstellungen','einstellung_namen'])check(!!C.W1B_ADMIN_PARAMETER[p],'admin-Parameter '+p);
+  const budget=await adm('api_budget',{},USER);
+  check(budget.budget_hinweise?.schalter.aktiv===false&&budget.budget_hinweise?.schwellen_prozent.join(',')==='80,90,100','P29-T7 Warnhinweise explizit und im Budget-Debug sichtbar');
   const s=await adm('api_status',{},USER);
   check(s.success===true&&s.api_key_vorhanden===false&&s.modelle.some(m=>m.alias==='api-opus')&&!JSON.stringify(s).includes(KEY),'api_status User: Key nur ja/nein');
   check((await adm('api_status',{},MA)).success===true,'api_status Hauptagent selbst');
@@ -293,6 +299,27 @@ try{
   const scope=M.hauptagentIdentitaetScope(MAIN);
   check(M.mainScopePasst(scope,'POST','/api/agent-api/messages',{'x-synapse-agent-token':TOKEN})===true&&M.mainScopePasst(scope,'GET','/api/agent-api/rahmen',{'x-synapse-agent-token':TOKEN})===true,'Identitaets-Bearer darf den Transport (mit Ausweis)');
   check(M.mainScopePasst(scope,'POST','/api/agent-api/messages',{})===false&&M.mainScopePasst(scope,'GET','/api/main-agent/api',{'x-synapse-agent-token':TOKEN})===false,'ohne Ausweis bzw. User-Route: gesperrt');
+  await pool.query('DELETE FROM api_agent_reservierungen');
+  await C.setzeApiBudget(USER,{grenze_usd:0.02,zeitraum:'tag',erlaubte_modelle:['api-opus'],grund:'P29-T7 Warnschwellen'});
+  await C.setzeProfilProduktSchalter({ebene:'global',funktion:'api_budget_hinweise',aktiv:true,grund:'P29-T7 Warnungen'}, {system:'user'});
+  const anfrage={identity_id:MAIN,project:HP,agent_id:'hauptagent',modell:'api-opus',eingabe_zeichen:0,max_tokens:50};
+  check(await err(()=>C.reserviereApiAufruf({...anfrage,erwarteter_anbieter:'openrouter-api'}))==='modell_anbieter_geaendert','P29-T7 Anbieterwechsel sperrt vor der Reservierung');
+  for(const usd of [0.016,0.002,0.002]){
+   const reserve=await C.reserviereApiAufruf(anfrage);
+   await C.schliesseApiAufrufAb({reservierung_id:reserve.reservierung_id,agent_id:'hauptagent',usage:{kosten_usd:usd}});
+  }
+  const wart=(await import('node:timers/promises')).setTimeout;
+  let stufen=[];
+  for(let i=0;i<60&&stufen.length<3;i++){
+   stufen=(await pool.query("SELECT schluessel FROM anbindung_warnungen WHERE schluessel LIKE 'api-budget-global:%'")).rows;
+   if(stufen.length<3)await wart(50);
+  }
+  check(stufen.map(z=>Number(z.schluessel.split(':').at(-1))).sort((a,b)=>a-b).join(',')==='80,90,100','P29-T7 Warnung je Schwelle einmal');
+  const voll=await adm('api_budget',{},USER);
+  check(voll.budget_hinweise?.anteil_prozent===100&&voll.budget_hinweise?.stufe==='gesperrt','P29-T7 Budgetdebug bei 100 %');
+  await C.setzeProfilProduktSchalter({ebene:'global',funktion:'api_budget_hinweise',aktiv:false,grund:'P29-T7 Warnungen aus'}, {system:'user'});
+  r=await post();
+  check(r.json().error?.code==='budget_erschoepft'&&anfragen.length===n0,'P29-T7 100 % sperrt vor dem Provider auch bei ausgeschalteten Warnungen');
   delete process.env.SYNAPSE_ANTHROPIC_API_KEY;
  });
 
