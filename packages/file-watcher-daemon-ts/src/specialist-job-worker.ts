@@ -200,9 +200,9 @@ async function processJob(project: string): Promise<void> {
   if (spezialistGestoppt) return // V1: nach dem Stopp nichts mehr holen (auch nicht ueber den manuellen Durchlauf oder das Safety-Net)
   const job = await claimPendingSpecialistJob(project, DAEMON_ID, os.hostname())
   if (!job) return
+  const meldeStopp = () => completeSpecialistJob(job.id, { status: 'failed', error: 'daemon_stopp', message: 'nicht gestartet: Der Daemon wird beendet, bitte das Kommando erneut schicken' })
   if (spezialistGestoppt) {
-    // V1: der Claim kam erst nach dem Stopp: kein dispatchSpecialistAction, sofort ehrlich abschliessen.
-    await completeSpecialistJob(job.id, { status: 'failed', error: 'daemon_stopp', message: 'nicht gestartet: Der Daemon wird beendet, bitte das Kommando erneut schicken' })
+    await meldeStopp()
     return
   }
   meldeWorkerArbeit('specialist_jobs')
@@ -215,6 +215,12 @@ async function processJob(project: string): Promise<void> {
       const { leseRuntimeUeberwachungWerte } = await import('@synapse/core');
       const hierarchie = await leseRuntimeUeberwachungWerte().then((w: { runtime_pids_hierarchie: boolean }) => w.runtime_pids_hierarchie === true, () => false);
       if (hierarchie) runtimeJob.runtime_pids_hierarchie = true;
+    }
+    // Die Laufzeitoptionen werden asynchron gelesen. Den Stopp direkt vor
+    // der Übergabe erneut prüfen, auch wenn der Claim schon bestätigt ist.
+    if (spezialistGestoppt) {
+      await meldeStopp()
+      return
     }
     const result = await dispatchSpecialistAction(runtimeJob)
     const abschluss = specialistAbschluss(runtimeJob, result)
