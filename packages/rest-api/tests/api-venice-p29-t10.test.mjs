@@ -171,10 +171,11 @@ try{
   const ollama=importiert.importiert[0];
   const modelle=[google,ollama,venice];
   const budget=grenze_usd=>C.setzeApiBudget(USER,{grenze_usd,zeitraum:'tag',erlaubte_modelle:modelle,grund:'P29 Testbudget'});
-  await budget(100);
-  await C.setzeApiFreigabe(USER,{identity_id:W.identity_id,modelle,grund:'P29 API-Welle Fixture-Freigabe'});
+  await C.setzeApiBudget(USER,{grenze_usd:100,zeitraum:'tag',erlaubte_modelle:[venice],grund:'P29 Budget für bereits bepreistes Venice'});
   assert.equal(await err(()=>auswahl(google)),'preis_unbekannt');
   await C.setzeAnbindungModellpreis(USER,{modell:google,preis_ein:2,preis_aus:4,grund:'P29 synthetischer Google-Tarif'});
+  await budget(100);
+  await C.setzeApiFreigabe(USER,{identity_id:W.identity_id,modelle,grund:'P29 API-Welle Fixture-Freigabe'});
   assert.equal(await err(()=>auswahl(google)),'modell_nicht_erlaubt');
   await C.setzeAnbindungFreigabe(USER,{anbieter:'google-api',modell:google,frei:true,grund:'P29 Gemini-Modell bestätigt'});
   check((await auswahl(google)).vorschau.anbieter==='google-api','D Google-Katalogmodell ist nach Preis und Freigabe startbar');

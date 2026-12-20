@@ -9,7 +9,7 @@ import {
   leseHauptagentSchalter, hauptagentIdentitaetsId, leseMainLaufOptionen, runtimeDaemonAngemeldet, stelleMainLaufSicher,
   sendeMainTurn, MainLaufFehler, leseMainLauf, standardModellFuerRuntime, warteschlangeAktiv, type SpecialistZielRuntime,
   getPool, HAUPTAGENT_PROJEKT, apiProviderFuerModell, leseApiLaufSchalter, legeApiLaufAn, legeApiEingangAn, leseApiLaufWahl,
-  leseApiVerlaufHauptverlaufSchalter, AGY_MODELL_SCHLUESSEL, leseMainProfilModell,
+  leseApiVerlaufHauptverlaufSchalter, AGY_MODELL_SCHLUESSEL, leseMainProfilModell, istApiBudgetSperre, apiBudgetSperrhinweis,
 } from '@synapse/core';
 import type { MainAgentSession, RuntimeMessageResult, RuntimeStreamEvent } from './types.js';
 import { merkeMainTurnSession, vergissMainTurnSession } from './artifact-stream.js';
@@ -76,6 +76,13 @@ export async function apiLaufMainTurn(
   const vorher = await getPool().query<{ status: string; letzter_fehler: string | null }>(
     'SELECT status, letzter_fehler FROM api_agent_laeufe WHERE identity_id = $1', [identityId]).catch(() => null);
   const z = vorher?.rows[0];
+  const budgetsperre = (code: Parameters<typeof apiBudgetSperrhinweis>[0]) => {
+    const { grund, loesung } = apiBudgetSperrhinweis(code);
+    const meldung = grund + ' ' + loesung;
+    letzterFehler = { zeit:new Date().toISOString(), runtime:'api-lauf', code, meldung };
+    return Object.assign(new Error(meldung), { code, meldung });
+  };
+  if (z?.status === 'pausiert' && istApiBudgetSperre(z.letzter_fehler)) throw budgetsperre(z.letzter_fehler);
   if (wahl && (!z || ['gestoppt','pausiert','fehler'].includes(z.status)))
     throw Object.assign(new Error('api_lauf_nicht_bereit'),{code:'api_lauf_nicht_bereit'});
   if (z && z.status === 'gestoppt' && (z.letzter_fehler ?? '').startsWith('rueckfall_container:')) return null;
@@ -103,6 +110,7 @@ export async function apiLaufMainTurn(
     return null;
   }
   if (r.art === 'nicht_begonnen') {
+    if (istApiBudgetSperre(r.code)) throw budgetsperre(r.code);
     letzterFehler = { zeit: new Date().toISOString(), runtime: 'api-lauf', code: r.code, meldung: null };
     throw Object.assign(new Error('Hauptagent per API-Lauf nicht moeglich (' + r.code + ')'), { code: r.code, meldung: null });
   }
@@ -116,6 +124,7 @@ export async function apiLaufMainTurn(
     if (!(hauptAn && schreiber) && r.text) emit({ event: 'delta', data: { content: r.text } });
     emit({ event: 'usage', data: { inputTokens: r.input_tokens, outputTokens: r.output_tokens, kontextTokens: r.kontext_tokens,
       input_tokens: r.input_tokens, output_tokens: r.output_tokens, kosten_usd: r.kosten_usd, ende: r.ende } });
+    if (istApiBudgetSperre(r.ende)) throw budgetsperre(r.ende);
   }
   return { runtimeSessionId: session.runtimeSessionId, context: { ...(session.context ?? {}), hauptagent_weg: 'api_lauf' } };
   } finally {

@@ -122,22 +122,20 @@ try{
  await A.beendeApiAuswahl(id,'T202 User wechselt auf CLI',USER);
  check(await C.leseApiLaufWahl(id)===null,'CLI-Wahl nach abgeschlossenem API-Lauf freigegeben');
  check(await C.stelleApiLaufZu(P,{identity_id:id},'Neue CLI-Nachricht','inbox','user')===false,'Nach CLI-Wahl keine doppelte Zustellung in den alten API-Lauf');
- // P22-T202 / api-agent-lauf.ts: T183-Budgetfallback muss trotz expliziter API-Wahl
- // denselben Agenten kontrolliert an CLI uebergeben; Fake-Spawn prueft Lease und Handoff.
- await A.starteApiAuswahl({...anfrage,idempotenz_schluessel:randomUUID()},USER);
- let fallback=0;
+ // P29-T7: eine Budgetablehnung erhält die Laufwahl, Sitzung und offenen Aufträge.
+ const budgetStart=await A.starteApiAuswahl({...anfrage,idempotenz_schluessel:randomUUID()},USER);
  const f=new LaufVerwaltung({db:pool,liste:async()=>[],ausweis:async()=>W.token,
-   aufruf:async()=>({content:[{type:'text',text:'T202 Fallback Profil'}]}),
-   transport:async()=>{throw Object.assign(Error('Budget erschoepft'),{code:'budget_erschoepft'});},
-   rueckfall:async args=>{
-     fallback++;
-     const row=(await pool.query('SELECT lease_token FROM api_agent_laeufe WHERE identity_id=$1',[id])).rows[0];
-     check(await C.leseApiLaufWahl(id)===null&&row.lease_token===null,'Budgetfallback gibt API-Wahl und Lease vor CLI-Start frei',row);
-     check(args.task.includes(anfrage.auftrag),'Budgetfallback uebergibt Originalauftrag',args.task);
-     return {success:true,runtime:'claude'};
-   }});
+   aufruf:async()=>({content:[{type:'text',text:'T202 Profil bei Budgetpause'}]}),
+   transport:async()=>{throw Object.assign(Error('Budget erschöpft'),{code:'budget_erschoepft'});}});
  await f.takt();await f.warteAufTurns();await f.beende();
- check(fallback===1,'Budgetfallback genau ein kontrollierter CLI-Start',fallback);
+ const budgetLauf=(await pool.query('SELECT status,letzter_fehler,lease_token,sitzung::text AS sitzung FROM api_agent_laeufe WHERE identity_id=$1',[id])).rows[0];
+ check(budgetLauf.status==='pausiert'&&budgetLauf.letzter_fehler==='budget_erschoepft'&&budgetLauf.lease_token===null&&budgetLauf.sitzung===budgetStart.lauf.sitzung,
+   'P29-T7 Budgetpause erhält Sitzung und gibt die Lease frei',budgetLauf);
+ check((await C.leseApiLaufWahl(id)).modell===anfrage.modell,'P29-T7 API-Wahl bleibt aktiv');
+ check((await pool.query('SELECT erledigt_am FROM api_agent_eingang WHERE id=$1',[budgetStart.eingang.id])).rows[0].erledigt_am===null,
+   'P29-T7 nicht begonnener Auftrag bleibt offen');
+ check((await pool.query("SELECT 1 FROM specialist_jobs WHERE target_identity_id=$1 AND action='spawn'",[id])).rows.length===0,
+   'P29-T7 kein CLI-Ersatzstart');
  // P35-T36 (#48059/#48061): Abo-Limit wechselt wirklich über die bestehende Auswahl, Kontext bleibt beim CLI.
  const aboname='t202-abo', abo=await vor(aboname,'spezialist');
  const freigabe=await C.setzeApiFreigabe(USER,{identity_id:abo.identity_id,modelle:[anfrage.modell],grenze_usd:0.05,grund:'P35-T36 explizite API-Freigabe'});

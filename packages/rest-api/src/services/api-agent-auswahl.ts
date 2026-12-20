@@ -16,6 +16,7 @@ import {
   leseAboApiFallback, ABO_API_WECHSEL_AKTEUR, API_AGENT_ROLLEN, type SteuerAkteur, type ApiFreigabe,
   leseAboKette, leseFreeAboAusfuehrer, wechslePlattformAgentAbo, ABO_KETTE_PROVIDER, jobInhalt,
   laufendeCliWrapper, schreibeWechselZeile, leseRouter, pruefeAnbindungRecht, stufenName, type RouterStand,
+  istApiBudgetSperre, apiBudgetSperrhinweis,
 } from '@synapse/core';
 import { findeAboKandidaten, type AboKetteDienste, type AboKetteStand, type AboSignal } from './abo-kette.js';
 import { waehleFreiesAboModell, pruefeFreiesAboModell } from './abo-kette-free.js';
@@ -103,7 +104,9 @@ async function apiAuswahlStandFuerZiel(z: Awaited<ReturnType<typeof ziel>>) {
 }
 function pruefeModell(s: Awaited<ReturnType<typeof apiAuswahlStand>>, alias: string) {
   if (!s.schalter.aktiv) fehler('funktion_aus',{funktion:'api_agenten_auswahl'});
-  if (s.blocker?.length) fehler(s.blocker[0],{blocker:s.blocker,einstellungen:'API-Agenten'});
+  const blocker = s.blocker?.[0];
+  if (istApiBudgetSperre(blocker)) fehler(blocker, apiBudgetSperrhinweis(blocker));
+  if (blocker) fehler(blocker,{blocker:s.blocker,einstellungen:'API-Agenten'});
   const m = s.modelle.find(x=>x.alias===alias);
   if (!m) fehler('modell_unbekannt');
   if (m.anbieter === 'venice-api' && m.anbieter_fehlt_seit) fehler('modell_beim_anbieter_weggefallen', {
@@ -145,8 +148,8 @@ async function keineOffenenStarts(db: import('pg').PoolClient, id: string, proje
 type StartApiEingabe = { identity_id?: unknown; modell?: unknown; auftrag?: unknown; grund?: unknown;
   kosten_bestaetigt?: unknown; wechsel_bestaetigt?: unknown; idempotenz_schluessel?: unknown };
 
-export async function starteApiAuswahl(e: StartApiEingabe, akteur: SteuerAkteur | null, optionen?: { aktivenLaufErhalten?: boolean }) {
-  return wechsleAufApi(e, akteur, undefined, optionen?.aktivenLaufErhalten === true);
+export async function starteApiAuswahl(e: StartApiEingabe, akteur: SteuerAkteur | null, optionen?: { aktivenLaufErhalten?: boolean; autoRouter?: boolean }) {
+  return wechsleAufApi(e, akteur, undefined, optionen);
 }
 
 const API_ROUTER_ANLASS = {
@@ -162,12 +165,16 @@ export interface ApiRouterModellwechsel {
 /** Aufrufvertrag für eine gewählte Router-Stufe. Auslöser und Reihenfolge stammen aus der gespeicherten Router-Konfiguration. */
 export async function wechsleApiAuswahlFuerRouter(e: ApiRouterModellwechsel, akteur: SteuerAkteur) {
   if (!Object.hasOwn(API_ROUTER_ANLASS, e.anlass)) fehler('router_anlass_ungueltig');
+  const router = await leseRouter(akteur, e.identity_id);
+  if (router.budget_sperre) fehler(router.budget_sperre.code, router.budget_sperre);
+  if (e.anlass === 'budget') fehler('router_budget_bestaetigung_fehlt', {
+    grund:'Das Anbieter-Budget ist der Anlass für den Wechsel.', loesung:'Das Budget prüfen oder ein anderes Modell in der API-Laufwahl bestätigen.',
+  });
   const s = await apiAuswahlStand(e.identity_id, akteur);
   if (!s.identity || s.identity.rolle === 'main') fehler('router_ziel_ungueltig');
   await pruefeAnbindungRecht(akteur, true);
   const modell = pruefeModell(s, e.nach.modell);
   if (modell.anbieter !== e.nach.anbieter) fehler('modell_anbieter_geaendert');
-  const router = await leseRouter(akteur, e.identity_id);
   const quelle = router.kette.find((stufe: RouterStand['kette'][number]) => stufe.aktuell && stufe.modell === e.von.modell && stufe.anbieter === e.von.anbieter);
   const ziel = router.kette.find((stufe: RouterStand['kette'][number]) => !stufe.aktuell && stufe.sperrgrund === null);
   if (!router.schalter.aktiv || !router.aktiv || !router.regeln[e.anlass] || quelle?.sperrgrund !== e.anlass
@@ -187,7 +194,8 @@ async function wechsleAktivesApiModell(z: NonNullable<Awaited<ReturnType<typeof 
               lease_token IS NOT NULL AND lease_bis > NOW() AS aktiv
          FROM api_agent_laeufe WHERE identity_id=$1 FOR UPDATE`, [z.identity_id]);
     const lauf = r.rows[0];
-    const budgetPause = router?.anlass === 'budget' && lauf?.status === 'pausiert' && lauf.letzte_sperre?.includes('budget');
+    if (router && istApiBudgetSperre(lauf?.letzte_sperre)) fehler(lauf.letzte_sperre, apiBudgetSperrhinweis(lauf.letzte_sperre));
+    const budgetPause = !router && lauf?.status === 'pausiert' && istApiBudgetSperre(lauf.letzte_sperre);
     if (!lauf || (!['bereit', 'laeuft'].includes(lauf.status) && !budgetPause)) return null;
     const alt = (await db.query<{ wahl: ApiLaufWahl | null }>(
       `SELECT startrezept->'api_lauf_wahl' AS wahl FROM agent_identitaeten WHERE id=$1 AND status='aktiv' FOR UPDATE`, [z.identity_id])).rows[0];
@@ -216,6 +224,7 @@ async function wechsleAktivesApiModell(z: NonNullable<Awaited<ReturnType<typeof 
       if (router) await db.query(`INSERT INTO anbindung_router_protokoll (identity_id,von,nach,anlass,erfolg)
         VALUES ($1,$2,$3,$4,true)`, [z.identity_id,stufenName(lauf),stufenName(w),API_ROUTER_ANLASS[router.anlass]]);
     }
+    if (budgetPause && !gewechselt) await db.query("UPDATE api_agent_laeufe SET status='bereit', letzter_fehler=NULL, aktualisiert_am=NOW() WHERE identity_id=$1", [z.identity_id]);
     const eingang = auftrag ? await legeApiEingangAn({ identity_id:z.identity_id,text:auftrag,quelle:'auftrag',absender:w.wer },db) : null;
     const neueWahl: ApiLaufWahl = {...w,phase:'aktiv',...(eingang ? {eingang_id:eingang.id} : {})};
     await schreibeApiLaufWahl(db,z.identity_id,neueWahl);
@@ -223,12 +232,12 @@ async function wechsleAktivesApiModell(z: NonNullable<Awaited<ReturnType<typeof 
       [z.identity_id,w.wer,JSON.stringify({ modell:lauf.modell,anbieter:lauf.anbieter }),
         JSON.stringify({ modell:w.modell,anbieter:w.anbieter,sitzung:lauf.sitzung,eingang_id:eingang?.id ?? null,
           quelle:router ? 'auto-router' : 'modellwahl',kosten_bestaetigt:true }),w.grund]);
-    return { identity_id:z.identity_id, lauf:{ identity_id:z.identity_id,sitzung:lauf.sitzung,status:gewechselt ? 'bereit' : lauf.status,neu:false },
+    return { identity_id:z.identity_id, lauf:{ identity_id:z.identity_id,sitzung:lauf.sitzung,status:gewechselt || budgetPause ? 'bereit' : lauf.status,neu:false },
       wahl:neueWahl,eingang,hinweis:'Die API-Sitzung und ihr Verlauf bleiben erhalten.' };
   });
 }
 
-async function wechsleAufApi(e: StartApiEingabe, akteur: SteuerAkteur | null, abo?: { ziel: NonNullable<Awaited<ReturnType<typeof ziel>>>; resetMs: number; kostenlos?: true }, aktivenLaufErhalten = false) {
+async function wechsleAufApi(e: StartApiEingabe, akteur: SteuerAkteur | null, abo?: { ziel: NonNullable<Awaited<ReturnType<typeof ziel>>>; resetMs: number; kostenlos?: true }, optionen?: { aktivenLaufErhalten?: boolean; autoRouter?: boolean }) {
   const id = typeof e.identity_id === 'string' ? e.identity_id : '';
   const modell = typeof e.modell === 'string' ? e.modell.trim() : '';
   const grund = typeof e.grund === 'string' ? e.grund.trim() : '';
@@ -256,7 +265,7 @@ async function wechsleAufApi(e: StartApiEingabe, akteur: SteuerAkteur | null, ab
   const z = abo?.ziel ?? s!.identity!;
   const wer = abo ? ABO_API_WECHSEL_AKTEUR : await pruefeSteuerRecht(akteur,z.project);
   const w: ApiLaufWahl = { laufart:'api', modell, anbieter:m.anbieter, phase:'wechsel', grund, wer, am:new Date().toISOString(), ...(schluessel ? {idempotenz_schluessel:schluessel,auftrag_hash} : {}) };
-  if (aktivenLaufErhalten && !abo) {
+  if (optionen?.aktivenLaufErhalten && !abo) {
     const vorhanden = await wechsleAktivesApiModell(z,w,auftrag);
     if (vorhanden) return vorhanden;
   }
@@ -267,11 +276,13 @@ async function wechsleAufApi(e: StartApiEingabe, akteur: SteuerAkteur | null, ab
   // P29-T8 Stufe 6b (Schalter wechsel_uebergabe_agent, Std AUS): der laufende Agent schreibt zuerst seine Uebergabe (Frist 120 s), BEVOR der Lauf pausiert wird.
   const agentUe = abo ? { status: 'abo_limit', thought_id: null } : await fordereAgentUebergabeAn(z.identity_id, { anlass: 'Modellwechsel zu ' + modell });
   // A: serialisiert mit allen CLI-Starts; ein alter offener Start muss erst fertig sein.
-  await mitApiWahlSperre([z.identity_id],async db=>{
+  await mitApiWahlSperre([z.identity_id],async (db: PoolClient)=>{
     await keineOffenenStarts(db,z.identity_id,z.project,z.agent_id);
     const chats = await db.query("SELECT 1 FROM agent_runtime_sessions WHERE identity_id=$1 AND status='running' LIMIT 1",[z.identity_id]);
     if(chats.rows.length) fehler('main_chat_turn_aktiv');
-    const alt = await db.query<{aktiv:boolean;rest_s:number|null}>("SELECT (lease_token IS NOT NULL AND lease_bis>NOW()) AS aktiv, CEIL(GREATEST(0, EXTRACT(EPOCH FROM (lease_bis - NOW()))))::int AS rest_s FROM api_agent_laeufe WHERE identity_id=$1 FOR UPDATE",[z.identity_id]);
+    const alt = await db.query<{aktiv:boolean;rest_s:number|null;letzter_fehler:string|null}>("SELECT (lease_token IS NOT NULL AND lease_bis>NOW()) AS aktiv, CEIL(GREATEST(0, EXTRACT(EPOCH FROM (lease_bis - NOW()))))::int AS rest_s, letzter_fehler FROM api_agent_laeufe WHERE identity_id=$1 FOR UPDATE",[z.identity_id]);
+    const sperre = alt.rows[0]?.letzter_fehler;
+    if (optionen?.autoRouter && istApiBudgetSperre(sperre)) fehler(sperre, apiBudgetSperrhinweis(sperre));
     if (alt.rows[0]?.aktiv) fehler('lauf_turn_aktiv', { rest_s: alt.rows[0].rest_s, hinweis: 'Der bisherige API-Lauf wird noch beendet; nach Ablauf der Restzeit (Sekunden) erneut waehlen.' });
     const wahl = await db.query<{ phase: string | null; reset_ms: string | null }>(
       "SELECT startrezept->'api_lauf_wahl'->>'phase' AS phase, startrezept->'abo_limit'->>'reset_ms' AS reset_ms FROM agent_identitaeten WHERE id=$1", [z.identity_id]);
@@ -649,7 +660,7 @@ export async function fuehreAboApiWechselTakt(dienste?: AboKetteDienste): Promis
 }
 
 /** API stoppen, Lease-Abschluss abwarten lassen, dann CLI-Weg freigeben. Kein automatischer CLI-Spawn. */
-export async function beendeApiAuswahl(id: string, grund: string, akteur: SteuerAkteur | null) {
+export async function beendeApiAuswahl(id: string, grund: string, akteur: SteuerAkteur | null, optionen?: { autoRouter?: boolean }) {
   const z = await ziel(id,akteur);
   if(!z) fehler('identitaet_unbekannt');
   if(grund.trim().length<10) fehler('grund_fehlt');
@@ -658,6 +669,10 @@ export async function beendeApiAuswahl(id: string, grund: string, akteur: Steuer
   const ergebnis = await mitApiWahlSperre([z.identity_id],async (db: PoolClient)=>{
     const aktuell = await db.query<{phase:string}>("SELECT startrezept->'api_lauf_wahl'->>'phase' AS phase FROM agent_identitaeten WHERE id=$1",[z.identity_id]);
     if(aktuell.rows[0]?.phase==='wechsel') fehler('wechsel_laeuft');
+    if (optionen?.autoRouter) {
+      const status = (await db.query<{ letzter_fehler: string | null }>('SELECT letzter_fehler FROM api_agent_laeufe WHERE identity_id=$1 FOR UPDATE', [z.identity_id])).rows[0];
+      if (istApiBudgetSperre(status?.letzter_fehler)) fehler(status.letzter_fehler, apiBudgetSperrhinweis(status.letzter_fehler));
+    }
     await db.query("UPDATE api_agent_laeufe SET status='gestoppt',aktualisiert_am=NOW() WHERE identity_id=$1",[z.identity_id]);
     const aktiv = await db.query("SELECT 1 FROM api_agent_laeufe WHERE identity_id=$1 AND lease_token IS NOT NULL AND lease_bis>NOW()",[z.identity_id]);
     if(aktiv.rows.length) return {blocker:'lauf_turn_aktiv' as const};
