@@ -994,7 +994,8 @@ export * from './services/agent-meldungen.js';
 export { AGENT_MELDUNGEN_SCHEMA_SQL } from './db/agent-meldungen-schema.js';
 export * from './services/api-venice.js';
 export { VENICE_SCHEMA_SQL } from './db/venice-schema.js';
-export { API_ANBIETER_VENICE, API_ANBIETER_ENDPUNKT } from './services/api-agent-dienst.js';
+export { API_ANBIETER_VENICE, API_ANBIETER_ENDPUNKT, API_ANBIETER_GOOGLE, API_ANBIETER_OLLAMA, apiModellPreisBekannt } from './services/api-agent-dienst.js';
+export { API_GOOGLE_FUNKTION, GOOGLE_API_BASIS, GOOGLE_MODELL_ID, aktuellerGoogleKey, leseGoogleKeyStand, setzeGoogleKey, entferneGoogleKey, leseGoogleSchalter, ladeGoogleModelle } from './services/api-google.js';
 export * from './services/api-venice-schluessel.js';
 export { ANBINDUNG_ABGLEICH_SCHEMA_SQL } from './db/anbindung-abgleich-schema.js';
 // P22-T183: API-Agenten-Lauf im API-Prozess (Laeufe, PG-Verlauf, Eingang, Turns, Lauf-Einstellwerte, Preisstand), Schema 164.

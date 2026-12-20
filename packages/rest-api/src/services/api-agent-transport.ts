@@ -18,11 +18,13 @@
 import { randomUUID } from 'node:crypto';
 import Anthropic from '@anthropic-ai/sdk';
 import { anthropicWerkzeuge } from './api-anthropic-schema.js';
+import { antwortAusGoogle, googleBody, googleVerlauf } from './api-google-format.js';
 import { pruefeFreiesAboModell, rufeFreiesAboZiel } from './abo-kette-free.js';
 import {
   bucheAgentVerbrauch, reserviereApiAufruf, schliesseApiAufrufAb, leseApiModelle, aktuellerApiKey, ausweichApiKey, anthropicKopfzeilenAktuell, istWorkspaceFehlt, API_WORKSPACE_HINWEIS,
   API_ANBIETER, API_ANBIETER_OPENROUTER, API_ANBIETER_DEEPSEEK, API_DEEPSEEK_FUNKTION, leseDeepseekSchalter, API_ANBIETER_VENICE, API_VENICE_FUNKTION, API_ANBIETER_ENDPUNKT, endpunktZugang, EndpunktFehler, anfrageZusatz, leseVeniceSchalter, aktuellerVeniceKey, nachAnthropic, vonAnthropic, stopAusAnthropic, nachOpenAi, werkzeugeNachOpenAi, antwortAusOpenAi,
-  nutzungAusOpenAi,
+  nutzungAusOpenAi, API_ANBIETER_GOOGLE, API_ANBIETER_OLLAMA, GOOGLE_API_BASIS, GOOGLE_MODELL_ID,
+  aktuellerGoogleKey, leseGoogleSchalter, pruefeOllamaModell, belegeModell, gibModellFrei,
   type ApiAnbieter, type ApiNachricht, type ApiWerkzeugDef, type ApiAnbieterAntwort, type ApiUsage, type ApiNutzung,
 } from '@synapse/core';
 
@@ -211,7 +213,8 @@ export async function rufeApiTransport(a: TransportAnfrage): Promise<TransportEr
   if (anbieter === API_ANBIETER_OPENROUTER) return rufeOpenRouter(a);
   if (anbieter === API_ANBIETER_DEEPSEEK) return rufeDeepSeek(a);
   if (anbieter === API_ANBIETER_VENICE) return rufeVenice(a);
-  if (anbieter === API_ANBIETER_ENDPUNKT) return rufeEndpunkt(a);
+  if (anbieter === API_ANBIETER_GOOGLE) return rufeGoogle(a);
+  if (anbieter === API_ANBIETER_ENDPUNKT || anbieter === API_ANBIETER_OLLAMA) return rufeEndpunkt(a, anbieter);
   return rufeAnthropic(a);
 }
 
@@ -333,6 +336,7 @@ interface OpenAiZiel {
   name: string;
   key: string;
   url: string;
+  timeout_ms?: number;
   kopf: Record<string, string>;
   zusatz: Record<string, unknown>;
   /** DeepSeek Thinking-Modus: reasoning_content der laufenden Runde zuruecksenden (core nachOpenAi). */
@@ -403,26 +407,51 @@ async function rufeVenice(a: TransportAnfrage): Promise<TransportErgebnis> {
  * modell_endpunkte (core modell-endpunkte.ts endpunktZugang); derselbe OpenAI-Format-Ablauf wie DeepSeek/Venice. Ohne Schluessel
  * bleibt der Bearer leer (llama-server/Ollama/vLLM ohne Auth ignorieren ihn). Temperatur aus den Parametern, wenn gesetzt.
  */
-async function rufeEndpunkt(a: TransportAnfrage): Promise<TransportErgebnis> {
+async function rufeGoogle(a: TransportAnfrage): Promise<TransportErgebnis> {
+  if (a.anthropic) throw new TransportFehler('anbieter_nur_api_lauf', 400, 'Gemini als API-Lauf in synapse-api starten.');
+  const s = await leseGoogleSchalter(a.kontext.project);
+  if (!s.aktiv) throw new TransportFehler('google_aus', 409, 'Gemini-API unter Anbindungen einschalten.', { quelle: s.quelle });
+  const { key, fehler } = await aktuellerGoogleKey();
+  if (!key) throw new TransportFehler('api_zugang_fehlt', 503, 'Unter Anbindungen einen gültigen Gemini-API-Schlüssel hinterlegen.', { anbieter: API_ANBIETER_GOOGLE, fehler });
+  return rufeOpenAiFormat(a, {
+    anbieter: API_ANBIETER_GOOGLE, name: 'Google Gemini', key, url: GOOGLE_API_BASIS,
+    kopf: { 'x-goog-api-key': key }, zusatz: {}, reasoning_zurueck: false,
+    key_abgelehnt: () => 'Google hat den Gemini-API-Schlüssel abgelehnt. Schlüssel unter Anbindungen prüfen oder ersetzen.',
+  });
+}
+
+async function rufeEndpunkt(a: TransportAnfrage, anbieter: typeof API_ANBIETER_ENDPUNKT | typeof API_ANBIETER_OLLAMA): Promise<TransportErgebnis> {
   if (a.anthropic) {
     throw new TransportFehler('anbieter_nur_api_lauf', 400, 'Eigene Endpunkte laufen nur als API-Lauf in der synapse-api (P33), nicht ueber den Worker im Runtime-Container');
   }
   let z: Awaited<ReturnType<typeof endpunktZugang>>;
+  let belegung: string | null = null;
   try {
+    if (anbieter === API_ANBIETER_OLLAMA) await pruefeOllamaModell(a.modell, a.kontext.project, a.kontext.identity_id);
     z = await endpunktZugang(a.modell);
+    if (anbieter === API_ANBIETER_OLLAMA) {
+      const sekunden = Number(z.parameter.zeitlimit_s?.wert ?? 600);
+      belegung = await belegeModell(z.endpunkt_id, z.modell, a.kontext.project, a.kontext.identity_id, sekunden + 30);
+    }
   } catch (err) {
     if (err instanceof EndpunktFehler) {
-      throw new TransportFehler(err.code, err.code === 'funktion_aus' ? 503 : 409, `Eigener Endpunkt: ${err.code}`, err.details);
+      const hinweis = typeof err.details?.hinweis === 'string' ? err.details.hinweis : 'Konfiguration und Projektfreigabe unter Anbindungen prüfen.';
+      throw new TransportFehler(err.code, err.code === 'funktion_aus' ? 503 : 409, hinweis, err.details);
     }
     throw err;
   }
   // Sampling-Parameter (temperature, top_p, stop, reasoning_effort ...), freie Anfrage-Felder und Kopfzeilen aus den Endpunkt-Parametern.
   const zusatz = anfrageZusatz(z.parameter, z.unterstuetzt);
-  return rufeOpenAiFormat(a, {
-    anbieter: API_ANBIETER_ENDPUNKT, name: 'Endpunkt ' + z.name, key: z.key ?? '', url: `${z.basis}/chat/completions`,
-    kopf: zusatz.kopf, zusatz: { ...zusatz.body, stream: false }, reasoning_zurueck: false,
-    key_abgelehnt: (status, meldung) => `Endpunkt ${z.name} hat den Zugang abgelehnt (HTTP ${status}${meldung ? ': ' + meldung : ''}) - Schluessel unter Anbindungen pruefen`,
-  });
+  try {
+    return await rufeOpenAiFormat(a, {
+      anbieter, name: 'Endpunkt ' + z.name, key: z.key ?? '', url: z.basis + '/chat/completions',
+      timeout_ms: anbieter === API_ANBIETER_OLLAMA ? Number(z.parameter.zeitlimit_s?.wert ?? 600) * 1_000 : undefined,
+      kopf: zusatz.kopf, zusatz: { ...zusatz.body, stream: false }, reasoning_zurueck: false,
+      key_abgelehnt: (status, meldung) => `Endpunkt ${z.name} hat den Zugang abgelehnt (HTTP ${status}${meldung ? ': ' + meldung : ''}) - Schluessel unter Anbindungen pruefen`,
+    });
+  } finally {
+    if (belegung) await gibModellFrei(belegung).catch(() => undefined);
+  }
 }
 
 /**
@@ -437,11 +466,13 @@ export function maskiereAnbieterText(t: string, key: string | null): string {
 async function rufeOpenAiFormat(a: TransportAnfrage, z: OpenAiZiel): Promise<TransportErgebnis> {
   const { key } = z;
   const k = a.kontext;
-  const messages = nachOpenAi(a.system ?? '', a.verlauf ?? [], { reasoning_zurueck: z.reasoning_zurueck });
-  const tools = werkzeugeNachOpenAi(a.werkzeuge ?? []);
+  const google = z.anbieter === API_ANBIETER_GOOGLE;
+  const ollama = z.anbieter === API_ANBIETER_OLLAMA;
+  const messages = google ? googleVerlauf(a.verlauf ?? []) : nachOpenAi(a.system ?? '', a.verlauf ?? [], { reasoning_zurueck: z.reasoning_zurueck });
+  const tools = google ? (a.werkzeuge ?? []) : werkzeugeNachOpenAi(a.werkzeuge ?? []);
   let reservierung: Awaited<ReturnType<typeof reserviereApiAufruf>> | null = await reserviereApiAufruf({
     identity_id: k.identity_id, project: k.project, agent_id: k.agent_id, modell: a.modell,
-    eingabe_zeichen: eingabeZeichen({ messages, tools }), max_tokens: a.max_tokens, zugang: k.zugang,
+    eingabe_zeichen: eingabeZeichen({ messages, tools, ...(google ? { system: a.system } : {}) }), max_tokens: a.max_tokens, zugang: k.zugang,
     erwarteter_anbieter: z.anbieter,
   });
   const maske = (t: string): string => maskiereAnbieterText(t, key);
@@ -449,15 +480,22 @@ async function rufeOpenAiFormat(a: TransportAnfrage, z: OpenAiZiel): Promise<Tra
   try {
     let daten: Record<string, unknown>;
     try {
-      const signal = a.signal ? AbortSignal.any([a.signal, AbortSignal.timeout(ZEITLIMIT_MS)]) : AbortSignal.timeout(ZEITLIMIT_MS);
-      const antwort = await holen(z.url, {
+      const frist = AbortSignal.timeout(z.timeout_ms ?? ZEITLIMIT_MS);
+      const signal = a.signal ? AbortSignal.any([a.signal, frist]) : frist;
+      if (google && !GOOGLE_MODELL_ID.test(reservierung.anbieter_modell)) {
+        await schliesseApiAufrufAb({ reservierung_id: reservierung.reservierung_id, agent_id: k.agent_id, usage: null, nichts_berechnet: true });
+        reservierung = null;
+        throw new TransportFehler('modell_unbekannt', 400, 'Ein registriertes Gemini-Modell unter Anbindungen wählen.');
+      }
+      const url = google ? z.url + '/models/' + encodeURIComponent(reservierung.anbieter_modell) + ':generateContent' : z.url;
+      const body = google ? googleBody(a.system ?? '', messages as ReturnType<typeof googleVerlauf>, a.werkzeuge ?? [], reservierung.max_tokens)
+        : { model: reservierung.anbieter_modell, max_tokens: reservierung.max_tokens, messages,
+          ...(tools.length ? { tools } : {}), ...z.zusatz };
+      const antwort = await holen(url, {
         method: 'POST',
-        headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json', Accept: 'application/json', ...z.kopf },
-        body: JSON.stringify({
-          model: reservierung.anbieter_modell, max_tokens: reservierung.max_tokens, messages,
-          ...(tools.length ? { tools } : {}), ...z.zusatz,
-        }),
-        signal,
+        headers: { ...(!google && (!ollama || key) ? { Authorization: 'Bearer ' + key } : {}),
+          'Content-Type': 'application/json', Accept: 'application/json', ...z.kopf },
+        body: JSON.stringify(body), signal, ...(google || ollama ? { redirect: 'error' } : {}),
       });
       const text = await antwort.text();
       let roh: Record<string, unknown> = {};
@@ -472,6 +510,7 @@ async function rufeOpenAiFormat(a: TransportAnfrage, z: OpenAiZiel): Promise<Tra
         if (status === 401 || status === 403) throw new TransportFehler('api_zugang_ungueltig', 502, z.key_abgelehnt(status, meldung), { status });
         if (status === 402) throw new TransportFehler('anbieter_guthaben_fehlt', 402, `${z.name}: kein Guthaben fuer diesen Aufruf (HTTP 402)`);
         if (status === 429 || status >= 500) throw new TransportFehler('ueberlastet', 503, `${z.name} HTTP ${status}`, undefined, retryAfter(antwort.headers));
+        if (ollama && status === 404) throw new TransportFehler('ollama_modell_nicht_installiert', 409, 'Das lokale Modell auf dem Ollama-Rechner installieren und den Endpunkt unter Anbindungen erneut testen.');
         throw new TransportFehler('anfrage_abgelehnt', 400, meldung);
       }
       daten = roh;
@@ -484,20 +523,22 @@ async function rufeOpenAiFormat(a: TransportAnfrage, z: OpenAiZiel): Promise<Tra
       throw new TransportFehler('anbieter_nicht_erreichbar', 502, text);
     }
     const choice = Array.isArray(daten.choices) ? daten.choices[0] : undefined;
-    const nutzung = nutzungAusOpenAi(daten.usage);
+    const googleAntwort = google ? antwortAusGoogle(daten) : null;
+    const nutzung = googleAntwort ? googleAntwort.nutzung : nutzungAusOpenAi(daten.usage);
     const uRoh = (daten.usage && typeof daten.usage === 'object' ? daten.usage : null) as Record<string, unknown> | null;
     const usage: ApiUsage | null = nutzung ? {
       input_tokens: nutzung.input, output_tokens: nutzung.output, cache_read_input_tokens: nutzung.cache_read, cache_creation_input_tokens: 0,
-      kosten_usd: typeof uRoh?.cost === 'number' ? uRoh.cost : null,
+      kosten_usd: ollama ? 0 : !google && typeof uRoh?.cost === 'number' ? uRoh.cost : null,
     } : null;
-    const teil = antwortAusOpenAi(choice);
+    const teil = googleAntwort ?? antwortAusOpenAi(choice);
+    const vorhanden = googleAntwort?.vorhanden ?? !!choice;
     const abschluss = await schliesseApiAufrufAb({
       reservierung_id: reservierung.reservierung_id, agent_id: k.agent_id, usage, stop_reason: teil.stop_roh,
-      fehler: choice ? null : 'Antwort ohne choices',
+      fehler: vorhanden ? null : 'Antwort ohne Kandidat',
     });
     const rest = Math.max(0, Math.round((reservierung.rest_usd_vorher - abschluss.usd) * 1e8) / 1e8);
     reservierung = null;
-    if (!choice) throw new TransportFehler('anbieter_antwort_ungueltig', 502, `${z.name}-Antwort ohne choices`);
+    if (!vorhanden) throw new TransportFehler('anbieter_antwort_ungueltig', 502, `${z.name}-Antwort ohne verwertbaren Kandidaten`);
     return {
       anbieter: z.anbieter,
       anthropic_nachricht: null,

@@ -72,6 +72,7 @@ try{
  url.searchParams.set('options','-c search_path='+schema+',public');process.env.DATABASE_URL=url.href;
  C=await import('../../core/dist/index.js');pool=C.getPool();
  const A=await import('../dist/services/api-agent-auswahl.js'),T=await import('../dist/services/api-agent-transport.js'),L=await import('../dist/services/api-agent-lauf.js');
+ await pool.query(C.AGENT_API_BUDGET_SCHEMA_SQL);
  await pool.query(C.API_AGENT_LAUF_SCHEMA_SQL);
  await C.setzeProfilProduktSchalter({ebene:'global',funktion:'alle',aktiv:true,grund:'T278 Testbestand alle'},{system:'user'});
 

@@ -17,6 +17,16 @@ const koerper = (method: string, body: unknown): RequestInit => ({ method, heade
 
 export interface SchalterKurz { aktiv: boolean; quelle: string }
 export const ladeContainer = () => json<{ schalter: SchalterKurz; container_ansicht?: { aktiv: boolean; quelle: string }; container: AnbindungContainer[] }>('/api/anbindungen/container');
+export interface GoogleKeyStand {
+  vorhanden: boolean; gespeichert: boolean; quelle: 'webui' | null; letzte4: string | null;
+  schalter: { aktiv: boolean }; tresor: { vorhanden: boolean }; fehler: string | null;
+}
+export const ladeGoogleKey = () => json<{ google_key: GoogleKeyStand }>('/api/anbindungen/google-key');
+export const sendeGoogleKey = (methode: 'PUT' | 'DELETE', body: Record<string, unknown>) =>
+  json<{ google_key: GoogleKeyStand }>('/api/anbindungen/google-key', koerper(methode, { ...body, grund: 'Seite Anbindungen: Gemini-API-Schlüssel' }));
+export const testeGoogleKey = () => json<{ test: { ok: boolean; text: string } }>('/api/anbindungen/google-key/testen', koerper('POST', {}));
+export const setzeGoogleModellpreis = (modell: string, preis_ein: number, preis_aus: number) =>
+  json('/api/anbindungen/modelle/' + encodeURIComponent(modell) + '/preis', koerper('PUT', { preis_ein, preis_aus, grund: 'Geprüfter Gemini-API-Tarif' }));
 export const ladeModelle = () => json<{ schalter: SchalterKurz; anbieter: AnbindungAnbieter[] }>('/api/anbindungen/modelle');
 /** Schalter der Seite (Sidebar-Eintrag); Lesefehler = AUS. */
 export const ladeSeitenSchalter = (): Promise<boolean> =>

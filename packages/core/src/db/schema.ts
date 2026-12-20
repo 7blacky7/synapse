@@ -78,6 +78,7 @@ import { CLI_KATALOG_SCHEMA_SQL } from './cli-katalog-schema.js';
 import { RUNTIME_INSTANZ_SCHEMA_SQL } from './runtime-instanz-schema.js';
 import { RUNTIME_INSTANZ_CLAIM_SCHEMA_SQL } from './runtime-instanz-claim-schema.js';
 import { RUNTIME_INSTANZ_DAEMON_SCHEMA_SQL, RUNTIME_INSTANZ_DAEMON_HEARTBEAT_SCHEMA_SQL } from './runtime-instanz-daemon-schema.js';
+import { GOOGLE_OLLAMA_API_SCHEMA_SQL } from './google-ollama-api-schema.js';
 import { RUNTIME_INSTANZ_SHARE_SCHEMA_SQL } from './runtime-instanz-share-schema.js';
 import { RUNTIME_INSTANZ_PROVISION_SCHEMA_SQL } from './runtime-instanz-provision-schema.js';
 // P22-T287: Produkt-Schalter je Agent (182).
@@ -3540,6 +3541,7 @@ ${RUNTIME_INSTANZ_DAEMON_SCHEMA_SQL}
 ${RUNTIME_INSTANZ_SHARE_SCHEMA_SQL}
 ${RUNTIME_INSTANZ_PROVISION_SCHEMA_SQL}
 ${RUNTIME_INSTANZ_DAEMON_HEARTBEAT_SCHEMA_SQL}
+${GOOGLE_OLLAMA_API_SCHEMA_SQL}
 `;
 
 /** Fehlercodes, bei denen ein neuer Versuch sinnvoll ist: Deadlock, Sperre nicht zu bekommen, Serialisierung. */

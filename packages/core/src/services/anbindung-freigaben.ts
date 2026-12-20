@@ -28,7 +28,7 @@ export const ANBINDUNG_CLI_RUNTIMES = ['claude', 'codex'] as const;
 export const AGY_MODELL_PRAEFIX = 'agy/';
 /** Gueltiger agy-Freigabeschluessel: agy/ + id aus a-z0-9 . _ - (bis 80 Zeichen), wie der Parser in core agy-modelle.ts. */
 export const AGY_MODELL_SCHLUESSEL = /^agy\/[a-z0-9._-]{1,80}$/;
-export const ANBINDUNG_API_ANBIETER = ['anthropic-api', 'openrouter-api', 'deepseek-api', 'venice-api'] as const;
+export const ANBINDUNG_API_ANBIETER = ['anthropic-api', 'openrouter-api', 'deepseek-api', 'venice-api', 'google-api', 'ollama-api'] as const;
 export const ANBINDUNG_ALLE_MODELLE = '*';
 
 export interface AnbindungZeile { anbieter: string; modell: string; frei: boolean; grund: string; gesetzt_von: string; gesetzt_am: string }
@@ -130,7 +130,7 @@ export async function setzeAnbindungModellpreis(
     `WITH modell AS (
        UPDATE model_registry SET pricing_input_usd_per_mtok=$2, pricing_output_usd_per_mtok=$3,
          pricing_cache_usd_per_mtok=CASE WHEN $4::boolean THEN $5::numeric ELSE pricing_cache_usd_per_mtok END, updated_at=NOW()
-       WHERE alias=$1 AND provider=ANY($6::text[]) AND enabled RETURNING alias, provider, context_window
+       WHERE alias=$1 AND provider=ANY($6::text[]) AND provider <> 'ollama-api' AND enabled RETURNING alias, provider, context_window
      )
      INSERT INTO api_modell_preisstand (alias, quelle, eingabe_usd_mtok, ausgabe_usd_mtok, context_window, stand, letzter_manueller_grund)
        SELECT alias,$7,$2,$3,context_window,NOW(),$8 FROM modell
@@ -162,7 +162,8 @@ export async function setzeAnbindungFreigabe(
   const grund = pflichtText(e.grund, 'grund_fehlt');
   if (frei === true && modell !== ANBINDUNG_ALLE_MODELLE && (ANBINDUNG_API_ANBIETER as readonly string[]).includes(anbieter)) {
     const { rows } = await getPool().query<{ preis_bekannt: boolean | null }>(
-      `SELECT pricing_input_usd_per_mtok > 0 AND pricing_output_usd_per_mtok > 0 AS preis_bekannt
+      `SELECT CASE WHEN provider='ollama-api' THEN pricing_input_usd_per_mtok=0 AND pricing_output_usd_per_mtok=0
+                    ELSE pricing_input_usd_per_mtok > 0 AND pricing_output_usd_per_mtok > 0 END AS preis_bekannt
        FROM model_registry WHERE provider=$1 AND alias=$2 AND enabled`, [anbieter, modell]);
     if (!rows[0]) fehler('modell_unbekannt', { modell, anbieter });
     if (!rows[0].preis_bekannt) fehler('preis_unbekannt', { modell, anbieter,

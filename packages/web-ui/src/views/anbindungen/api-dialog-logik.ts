@@ -12,10 +12,11 @@ export const API_ANBIETER_INFO: Record<string, ApiAnbieterInfo> = {
   'anthropic-api': { id: 'anthropic-api', name: 'Anthropic API', art: 'oberflaeche', env: 'SYNAPSE_ANTHROPIC_API_KEY', platzhalter: 'sk-ant-…' },
   'venice-api': { id: 'venice-api', name: 'Venice', art: 'oberflaeche', env: 'SYNAPSE_VENICE_API_KEY', platzhalter: 'Venice-API-Schlüssel' },
   'openrouter-api': { id: 'openrouter-api', name: 'OpenRouter', art: 'umgebung', env: 'SYNAPSE_OPENROUTER_API_KEY', platzhalter: '' },
+  'google-api': { id: 'google-api', name: 'Google Gemini', art: 'oberflaeche', env: '', platzhalter: 'Gemini-API-Schlüssel' },
   'deepseek-api': { id: 'deepseek-api', name: 'DeepSeek', art: 'umgebung', env: 'SYNAPSE_DEEPSEEK_API_KEY', platzhalter: '' },
 };
 /** Feste Reihenfolge der Zeilen, unbekannte Anbieter danach. */
-export const API_REIHENFOLGE = ['anthropic-api', 'venice-api', 'openrouter-api', 'deepseek-api'];
+export const API_REIHENFOLGE = ['anthropic-api', 'venice-api', 'openrouter-api', 'deepseek-api', 'google-api'];
 
 export function sortiereApiAnbieter<T extends { id: string }>(liste: readonly T[]): T[] {
   const rang = (id: string) => { const i = API_REIHENFOLGE.indexOf(id); return i < 0 ? 99 : i; };

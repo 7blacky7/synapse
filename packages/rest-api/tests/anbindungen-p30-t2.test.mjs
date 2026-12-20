@@ -45,7 +45,7 @@ try{
  url.searchParams.set('options','-c search_path='+schema+',public');process.env.DATABASE_URL=url.href;
  core=await load('packages/core/dist/index.js');pool=core.getPool();
  for(const file of ['agent-identitaet-schema','agent-bezug-schema','agent-profil-schema','agent-ausweis-schema','agent-ausweis-nr-schema','agent-runtime-auftraege-schema','agenten-start-schema',
-  'agent-verbrauch-schema','agent-api-budget-schema','api-agent-freigaben-schema','anbindung-freigaben-schema']){
+  'agent-verbrauch-schema','agent-api-budget-schema','api-agent-freigaben-schema','anbindung-freigaben-schema','google-ollama-api-schema']){
   const module=await load('packages/core/dist/db/'+file+'.js');
   await pool.query(Object.values(module).find(v=>typeof v==='string'));
  }
@@ -209,7 +209,7 @@ try{
   const agyAus=(await app.inject({method:'GET',url:'/api/anbindungen/modelle?anbieter=agy'})).json().anbieter?.[0];
   check(agyAus?.agy_kontingent?.status==='funktion_aus'&&!agyAus.agy_kontingent.agy,'P29-T26 AUS blendet Messwerte aus',agyAus?.agy_kontingent);
   check(usageAufrufe===1,'P29-T26 Lesen startet keine Usage-Probe');
-  check(m.success&&m.anbieter.length===7&&m.anbieter.some(x=>x.id==='venice-api')&&m.anbieter.some(x=>x.id==='agy'&&x.art==='cli'&&x.name==='Antigravity')&&m.schalter.aktiv===true,'E modelle: sieben Anbieter (P29-T10 Venice, P29-T30 Antigravity agy als CLI-Anbieter ohne Driver), Schalterstand',m);
+  check(m.success&&m.anbieter.length===9&&m.anbieter.some(x=>x.id==='google-api')&&m.anbieter.some(x=>x.id==='ollama-api')&&m.anbieter.some(x=>x.id==='venice-api')&&m.anbieter.some(x=>x.id==='agy'&&x.art==='cli'&&x.name==='Antigravity')&&m.schalter.aktiv===true,'E modelle: neun Anbieter (P29-T10 Venice, P29-T30 Antigravity agy als CLI-Anbieter ohne Driver), Schalterstand',m);
   check(sonnet?.frei===true&&sonnet.quelle==='modell'&&sonnet.preis_ein===2,'E modelle: Freigabe mit Quelle und Preis',sonnet);
   check(sonnet?.grund_code==='api_zugang_fehlt'&&typeof sonnet.abhilfe==='string','E modelle: Sperrgrund mit Abhilfe',sonnet);
   const put=await app.inject({method:'PUT',url:'/api/anbindungen/freigaben',payload:{anbieter:'anthropic-api',modell:'api-sonnet',frei:false,grund:'Test P30 Route'}});

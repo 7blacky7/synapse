@@ -80,7 +80,7 @@ export const ENDPUNKT_PARAMETER: Readonly<Record<string, ParamDef>> = {
   anfrage_felder: { gruppe: 'frei', art: 'objekt', standard: null, max: 8192, beschreibung: 'Eigene Felder als JSON-Objekt, gehen unveraendert in jede Anfrage (model, messages, tools, max_tokens, stream sind gesperrt)' },
   kopfzeilen: { gruppe: 'frei', art: 'objekt', standard: null, max: 4096, beschreibung: 'Eigene HTTP-Kopfzeilen als JSON-Objekt {"Name":"Wert"} (Authorization ist gesperrt, dafuer das Schluesselfeld)' },
 };
-export const ENDPUNKT_TYPEN: readonly string[] = ['llm', 'embedding', '3d', 'bild', 'sprache', 'reranker', 'sonstig'];
+export const ENDPUNKT_TYPEN: readonly string[] = ['llm', 'ollama', 'embedding', '3d', 'bild', 'sprache', 'reranker', 'sonstig'];
 
 /** Rein, testbar: prueft und normalisiert gesetzte Parameter; unbekannte Schluessel -> Fehler, null = Wert entfernen. */
 export function normalisiereParameter(roh: unknown): Record<string, unknown> {
@@ -286,7 +286,7 @@ export async function speichereEndpunkt(e: EndpunktEingabe, von = 'user', konto?
   if (herkunft !== 'manuell' && herkunft !== 'tray') fehler('herkunft_ungueltig');
   if (alt && herkunft !== alt.herkunft) fehler('endpunkt_transport_fest');
   const tray = herkunft === 'tray';
-  const basis = e.basis_url === undefined && alt ? (tray ? alt.tray_basis_url ?? '' : alt.basis_url)
+  let basis = e.basis_url === undefined && alt ? (tray ? alt.tray_basis_url ?? '' : alt.basis_url)
     : typeof e.basis_url === 'string' ? basisNorm(e.basis_url) : '';
   let url: URL | null = null;
   try { url = new URL(basis); } catch { /* unten */ }
@@ -296,6 +296,18 @@ export async function speichereEndpunkt(e: EndpunktEingabe, von = 'user', konto?
   const typ = (e.typ === undefined && alt ? alt.typ : typeof e.typ === 'string' ? e.typ.trim().toLowerCase() : 'llm') as string;
   if (!/^[a-z0-9_-]{1,32}$/.test(typ)) fehler('typ_ungueltig', { beispiele: ENDPUNKT_TYPEN });
   const parameter = e.parameter === undefined && alt ? alt.parameter : normalisiereParameter(e.parameter);
+  if (alt && typ !== alt.typ && (typ === 'ollama' || alt.typ === 'ollama')) {
+    fehler('endpunkt_transport_fest', { hinweis: 'Für Ollama einen eigenen Modell-Endpunkt je Rechner anlegen.' });
+  }
+  if (typ === 'ollama') {
+    if (art !== 'lan' || tray || !url || url.username || url.password || url.search || url.hash
+        || !['', '/v1'].includes(basisNorm(url.pathname))) {
+      fehler('ollama_url_ungueltig', { hinweis: 'Die direkte Ollama-Adresse auf dem Rechner eintragen, z. B. http://localhost:11434 oder http://192.168.1.40:11434.' });
+    }
+    basis = url!.origin + '/v1';
+    if ((parameter.preis_ein ?? 0) !== 0 || (parameter.preis_aus ?? 0) !== 0)
+      fehler('ollama_preis_ungueltig', { hinweis: 'Lokale Ollama-Modelle werden mit 0 USD und tatsächlichen Tokens erfasst.' });
+  }
   const aktiv = e.aktiv === undefined ? (alt?.aktiv ?? true) : e.aktiv === true;
   const anzeige = e.anzeige_name === undefined ? (alt?.anzeige_name ?? null) : typeof e.anzeige_name === 'string' && e.anzeige_name.trim() ? e.anzeige_name.trim().slice(0, 80) : null;
   const rechner = e.rechner === undefined ? (alt?.rechner ?? null) : typeof e.rechner === 'string' && e.rechner.trim() ? e.rechner.trim().slice(0, 80) : null;
@@ -347,6 +359,7 @@ export async function speichereEndpunkt(e: EndpunktEingabe, von = 'user', konto?
           traySchluessel?.chiffre ?? null, traySchluessel?.schluessel_id ?? null, e.schluessel !== undefined])
       : alt
       ? await pool.query<Zeile>(`UPDATE modell_endpunkte SET name=$2, anzeige_name=$3, basis_url=$4, art=$5, typ=$6, rechner=$7, parameter=$8::jsonb, aktiv=$9,
+          letzter_test=CASE WHEN typ='ollama' AND basis_url<>$4 THEN NULL ELSE letzter_test END,
           geaendert_am=NOW() WHERE id=$1 RETURNING *`, [alt.id, name, anzeige, basis, art, typ, rechner, JSON.stringify(parameter), aktiv])
       : await pool.query<Zeile>(`INSERT INTO modell_endpunkte (name, anzeige_name, basis_url, art, typ, rechner, parameter, aktiv, erstellt_von, account_id)
           VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10) RETURNING *`, [name, anzeige, basis, art, typ, rechner, JSON.stringify(parameter), aktiv, von, konto ?? '00000000-0000-4000-8000-000000000001']);
@@ -396,6 +409,7 @@ export async function endpunktZugang(alias: string): Promise<{
   }
   const parameter = wirksameParameter(z.parameter ?? {}, (z.letzter_test?.ausgelesen ?? null) as Record<string, unknown> | null, z.art);
   const testModell = ((z.letzter_test?.modelle ?? []) as Array<{ id: string; parameter?: string[] | null }>).find((m) => m.id === z.modell_full_id);
+  if (z.typ === 'ollama' && (!z.letzter_test?.ok || !testModell)) fehler('ollama_modell_nicht_bestaetigt', { hinweis: 'Ollama-Endpunkt unter Anbindungen erneut testen und das Modell übernehmen.' });
   return { endpunkt_id: z.id, name: z.name, basis: basisNorm(z.basis_url), key, parameter, modell: z.modell_full_id,
     unterstuetzt: testModell?.parameter ?? null, regeln: (parameter.modell_regeln?.wert ?? {}) as Record<string, ModellRegel> };
 }
@@ -422,6 +436,16 @@ export function modelleAusAntwort(d: unknown): Array<{ id: string; kontext: numb
   }).filter((m) => m.id && m.id.length <= 200);
 }
 
+/** GET /api/tags kennzeichnet hochgestufte Cloud-Modelle; der lokale Adapter führt sie nicht zum Nulltarif. */
+export function lokaleOllamaModelle(d: unknown): ReturnType<typeof modelleAusAntwort> {
+  const modelle = (d as { models?: unknown } | null)?.models;
+  if (!Array.isArray(modelle)) throw new Error('ollama_katalog_format');
+  return modelleAusAntwort({ models: modelle.filter(m => {
+    const id = m?.model ?? m?.name;
+    return typeof id === 'string' && !m.remote_model && !m.remote_host && !/[:.-]cloud(?:[:.-]|$)/i.test(id);
+  }) });
+}
+
 export async function leseEndpunktTransport(id: string): Promise<'tray' | 'direkt'> {
   const z = await zeile(id);
   return z.herkunft === 'tray' ? 'tray' : 'direkt';
@@ -433,6 +457,7 @@ export async function testeEndpunkt(
   await schalterPflicht();
   const z = await zeile(id);
   const basis = basisNorm(z.basis_url);
+  const ollama = z.typ === 'ollama';
   let key: string | null = null;
   const tray = z.herkunft === 'tray';
   if (tray && !trayModelle) fehler('endpunkt_tray_test_weg_fehlt');
@@ -443,17 +468,19 @@ export async function testeEndpunkt(
   try {
     const r = tray
       ? await trayModelle!()
-      : await holen(basis + '/models', { headers: kopf, signal: AbortSignal.timeout(ZEITLIMIT_MS) });
+      : await holen(ollama ? basis.slice(0, -3) + '/api/tags' : basis + '/models', { headers: kopf, signal: AbortSignal.timeout(ZEITLIMIT_MS), ...(ollama ? { redirect: 'error' } : {}) });
     ergebnis.models_http = r.status;
     if (!r.ok) throw new Error('HTTP ' + r.status);
-    const modelle = modelleAusAntwort(await r.json());
+    const daten = await r.json();
+    const modelle = ollama ? lokaleOllamaModelle(daten) : modelleAusAntwort(daten);
     ergebnis.modelle = modelle;
     ergebnis.models_ms = Date.now() - start;
     const kontext = modelle.find((m) => m.kontext)?.kontext ?? null;
     ergebnis.ausgelesen = { ...(kontext ? { kontext_tokens: kontext } : {}) };
-    if (modelle[0] && z.typ === 'llm') {
+    if (ollama && !modelle.length) throw new Error('ollama_keine_lokalen_modelle: Installiere ein lokales Modell und teste die Verbindung erneut.');
+    if (modelle[0] && (z.typ === 'llm' || ollama)) {
       const t = Date.now();
-      const c = await holen(basis + '/chat/completions', { method: 'POST', headers: { ...kopf, 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(Math.max(ZEITLIMIT_MS, 60_000)),
+      const c = await holen(basis + '/chat/completions', { method: 'POST', headers: { ...kopf, 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(Math.max(ZEITLIMIT_MS, 60_000)), ...(ollama ? { redirect: 'error' } : {}),
         body: JSON.stringify({ model: modelle[0].id, messages: [{ role: 'user', content: 'Antworte nur mit: OK' }], max_tokens: 16, stream: false }) });
       ergebnis.chat_http = c.status;
       ergebnis.chat_ms = Date.now() - t;
@@ -461,13 +488,17 @@ export async function testeEndpunkt(
       const text = j?.choices?.[0]?.message?.content;
       ergebnis.chat_antwort = typeof text === 'string' ? text.slice(0, 200) : null;
     }
-    ergebnis.ok = (ergebnis.models_http === 200) && (z.typ !== 'llm' || ergebnis.chat_http === 200);
+    ergebnis.ok = (ergebnis.models_http === 200) && ((z.typ !== 'llm' && !ollama) || ergebnis.chat_http === 200);
   } catch (err) {
     ergebnis.ok = false;
     const t = err instanceof Error ? err.message : String(err);
     ergebnis.fehler = (key ? t.split(key).join('***') : t).slice(0, 300);
   }
-  await getPool().query('UPDATE modell_endpunkte SET letzter_test=$2::jsonb, geaendert_am=NOW() WHERE id=$1', [z.id, JSON.stringify(ergebnis)]);
+  const gespeichert = await getPool().query<Zeile>(
+    'UPDATE modell_endpunkte SET letzter_test=$2::jsonb, geaendert_am=NOW() WHERE id=$1 AND basis_url=$3 RETURNING *',
+    [z.id, JSON.stringify(ergebnis), z.basis_url]);
+  if (ollama && gespeichert.rows[0]) await zieheRegistryNach(gespeichert.rows[0]);
+  if (ollama && !gespeichert.rows[0]) fehler('ollama_url_geaendert', { hinweis: 'Die aktuelle Ollama-Adresse erneut testen.' });
   return ergebnis;
 }
 
@@ -481,16 +512,24 @@ export function endpunktAlias(endpunkt: string, modell: string): string {
 export async function importiereModelle(id: string, nur?: string[]): Promise<{ importiert: string[]; aktualisiert: string[] }> {
   await schalterPflicht();
   const z = await zeile(id);
+  if (z.typ === 'ollama' && !z.letzter_test?.ok) fehler('ollama_test_fehlt', { hinweis: 'Den Ollama-Endpunkt unter Anbindungen erfolgreich testen und die Modelle danach übernehmen.' });
   const modelle = ((z.letzter_test?.modelle ?? []) as Array<{ id: string; kontext: number | null }>).filter((m) => !nur?.length || nur.includes(m.id));
   if (!modelle.length) fehler('keine_modelle', { hinweis: 'Erst testen: POST /api/anbindungen/endpunkte/<id>/test' });
   const importiert: string[] = [], aktualisiert: string[] = [];
+  const provider = z.typ === 'ollama' ? 'ollama-api' : ENDPUNKT_ANBIETER;
   for (const m of modelle) {
     const alias = endpunktAlias(z.name, m.id);
     const r = await getPool().query<{ neu: boolean }>(
-      `INSERT INTO model_registry (alias, full_id, provider, runtime_binary, runtime_path, corridor_min, corridor_max, endpunkt_id, enabled)
-       VALUES ($1,$2,$3,'node','@synapse/agents/api-worker',73,88,$4,true)
-       ON CONFLICT (alias) DO UPDATE SET full_id=EXCLUDED.full_id, endpunkt_id=EXCLUDED.endpunkt_id, updated_at=NOW()
-       WHERE model_registry.provider = $3 RETURNING (xmax = 0) AS neu`, [alias, m.id, ENDPUNKT_ANBIETER, z.id]);
+      `WITH importiert AS (
+         INSERT INTO model_registry (alias, full_id, provider, runtime_binary, runtime_path, corridor_min, corridor_max, endpunkt_id, enabled)
+         VALUES ($1,$2,$3,'node','@synapse/agents/api-worker',73,88,$4,true)
+         ON CONFLICT (alias) DO UPDATE SET full_id=EXCLUDED.full_id, endpunkt_id=EXCLUDED.endpunkt_id, updated_at=NOW()
+         WHERE model_registry.provider = $3 AND model_registry.endpunkt_id = $4 RETURNING (xmax = 0) AS neu
+       ), sperre AS (
+         INSERT INTO anbindung_freigaben (anbieter,modell,frei,grund,gesetzt_von)
+         SELECT $3,$1,false,'Neu im Ollama-Katalog','endpunkt-import' FROM importiert WHERE neu AND $3='ollama-api'
+         ON CONFLICT DO NOTHING
+       ) SELECT neu FROM importiert`, [alias, m.id, provider, z.id]);
     if (!r.rows[0]) fehler('alias_belegt', { alias, hinweis: 'Alias gehoert einem anderen Anbieter' });
     (r.rows[0].neu ? importiert : aktualisiert).push(alias);
   }
@@ -509,6 +548,6 @@ async function zieheRegistryNach(z: Zeile): Promise<void> {
     await getPool().query(
       `UPDATE model_registry SET context_window=$2, output_limit=$3, corridor_min=$4, corridor_max=$5, pricing_input_usd_per_mtok=$6,
          pricing_output_usd_per_mtok=$7, enabled=$8, updated_at=NOW() WHERE alias=$1 AND provider=$9`,
-      [m.alias, kontext, zahl('max_ausgabe'), zahl('handoff_prozent') ?? 73, zahl('rotation_prozent') ?? 88, zahl('preis_ein'), zahl('preis_aus'), z.aktiv, ENDPUNKT_ANBIETER]);
+      [m.alias, kontext, zahl('max_ausgabe'), zahl('handoff_prozent') ?? 73, zahl('rotation_prozent') ?? 88, zahl('preis_ein'), zahl('preis_aus'), z.aktiv && (z.typ !== 'ollama' || (z.letzter_test?.ok === true && testModelle.some(t => t.id === m.full_id))), z.typ === 'ollama' ? 'ollama-api' : ENDPUNKT_ANBIETER]);
   }
 }

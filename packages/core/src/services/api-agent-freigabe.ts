@@ -138,12 +138,12 @@ export async function setzeApiFreigabe(
     fehler('erlaubte_modelle_fehlen', { grund: 'Liste der API-Modelle dieses Agenten (Aliase aus model_registry, provider anthropic-api)' });
   }
   const gewaehlt = [...new Set((e.modelle as string[]).map(m => m.trim()))];
-  const { leseApiModelle } = await import('./api-agent-dienst.js');
+  const { apiModellPreisBekannt, leseApiModelle } = await import('./api-agent-dienst.js');
   const modelle = await leseApiModelle();
   for (const alias of gewaehlt) {
     const m = modelle.find(x => x.alias === alias);
     if (!m) fehler('modell_unbekannt', { modell: alias, verfuegbar: modelle.map(x => x.alias) });
-    if (!(m.eingabe && m.ausgabe && m.eingabe > 0 && m.ausgabe > 0)) fehler('preis_unbekannt', { modell: alias });
+    if (!apiModellPreisBekannt(m)) fehler('preis_unbekannt', { modell: alias });
   }
   const grenze = e.grenze_usd === undefined || e.grenze_usd === null ? null : e.grenze_usd;
   if (grenze !== null && (typeof grenze !== 'number' || !Number.isFinite(grenze) || grenze <= 0)) fehler('grenze_ungueltig', { grund: 'grenze_usd muss eine Zahl > 0 sein (oder fehlen)' });

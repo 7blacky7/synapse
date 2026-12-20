@@ -15,13 +15,13 @@ export const FILTER_TEXT: Record<ModellFilter, string> = { alle: 'Alle', frei: '
 
 export const istWeggefallen = (m: AnbindungModell): boolean => !!m.anbieter_fehlt_seit;
 export const istNeu = (m: AnbindungModell): boolean => m.neu === true;
-/** Preislage eines API-Modells. Der Server sperrt jeden Preis ohne positiven Eingabe- UND Ausgabepreis (preis_unbekannt); 0 gilt also auch als gesperrt. */
+/** Preislage eines API-Modells. Für verifizierte lokale Ollama-Modelle ist der Nulltarif gültig. */
 export type PreisStatus = 'ok' | 'fehlt' | 'kostenlos' | 'unvollstaendig';
-export function preisStatus(m: AnbindungModell, art: 'cli' | 'api'): PreisStatus {
+export function preisStatus(m: AnbindungModell, art: 'cli' | 'api', anbieter?: string): PreisStatus {
   if (art !== 'api') return 'ok';
   const e = m.preis_ein, a = m.preis_aus;
   if (e === null || e === undefined || a === null || a === undefined) return 'fehlt';
-  if (e === 0 && a === 0) return 'kostenlos';
+  if (e === 0 && a === 0) return anbieter === 'ollama-api' ? 'ok' : 'kostenlos';
   return e > 0 && a > 0 ? 'ok' : 'unvollstaendig';
 }
 export const PREIS_MARKE: Record<Exclude<PreisStatus, 'ok'>, string> = { fehlt: 'Preis fehlt', kostenlos: 'kostenlos, gesperrt', unvollstaendig: 'Preis unvollständig' };

@@ -9,7 +9,7 @@ import { Switch } from '../../components/gemeinsam/Switch';
 import { AgentRuntimeControl } from '../../components/CodexRuntimeControl';
 import { ApiKeyFeld } from '../../components/ApiKeyFeld';
 import type { ApiBudgetStand, ApiKeyStand } from '../../components/api-budget-logik';
-import { ladeAbgleich, ladeApiStand, ladeCliContainerZustand, ladeContainer, ladeKosten, ladeLogs, ladeModelle, sendeApiKey, setzeFreigabe, starteAbgleich, starteNeu, ladeBudgets, setzeBudget, setzeSchwelle } from '../../api/anbindungen';
+import { ladeAbgleich, ladeApiStand, ladeCliContainerZustand, ladeContainer, ladeKosten, ladeLogs, ladeModelle, sendeApiKey, setzeGoogleModellpreis, setzeFreigabe, starteAbgleich, starteNeu, ladeBudgets, setzeBudget, setzeSchwelle } from '../../api/anbindungen';
 import {
   anbieterKosten, agyAnbindungAnzeige, anmeldungText, chipAn, dauerText, eingerichtet, gruppiereKarten, kennzahlen, kontextText, rechnerText, speicherAnteil, speicherText,
   startartText, statusText, usdText, abgleichHinweise, guthabenText, schwelleEingabe, aenderungText, zeitText, budgetEingabe, budgetZeileAnbieter, type AbgleichStand, type BudgetStandAnbieter, type AnbindungAnbieter, type AnbindungContainer, type AnbindungModell, type ApiKosten,
@@ -110,13 +110,25 @@ export function AnbindungenView({ project }: { project?: string }) {
 
   const umschalten = (a: AnbindungAnbieter, m: AnbindungModell) => {
     const an = chipAn(m, stand?.freigabenWirken === true);
-    const preis = preisStatus(m, a.art);
+    const preis = preisStatus(m, a.art, a.id);
     const frage = preis !== 'ok'
       ? m.modell + ' für den ganzen Account freischalten?\n' + PREIS_HINWEIS[preis] + '\nDie Freigabe wirkt erst, wenn ein Preis vorliegt.'
       : m.modell + ' für den ganzen Account freischalten?\nKostenpflichtig: '
         + usdText(m.preis_ein) + ' Eingabe / ' + usdText(m.preis_aus) + ' Ausgabe je 1 Mio. Tokens, begrenzt durch das API-Budget.';
-    if (!an && a.art === 'api' && !window.confirm(frage)) return;
+    if (!an && a.art === 'api' && a.id !== 'ollama-api' && !window.confirm(frage)) return;
     void tue(() => setzeFreigabe(a.id, m.modell, !an), m.name + (an ? ' gesperrt.' : ' freigeschaltet.'));
+  };
+  const googlePreis = (m: AnbindungModell) => {
+    const eingabe = window.prompt('Gemini-Eingabepreis in USD je 1 Mio. Tokens. Bei gestaffelten Tarifen die höchste einschlägige Stufe eintragen.', String(m.preis_ein ?? ''));
+    if (eingabe === null) return;
+    const ausgabe = window.prompt('Gemini-Ausgabepreis in USD je 1 Mio. Tokens einschließlich Thinking-Tokens.', String(m.preis_aus ?? ''));
+    if (ausgabe === null) return;
+    const [ein, aus] = [eingabe, ausgabe].map(wert => Number(wert.trim().replace(',', '.')));
+    if (![ein, aus].every(wert => Number.isFinite(wert) && wert >= 0.0001)) {
+      setMeldung('Für Gemini zwei positive Preise je 1 Mio. Tokens eingeben.');
+      return;
+    }
+    void tue(() => setzeGoogleModellpreis(m.modell, ein, aus), 'Gemini-Preise gespeichert.');
   };
   const logs = async (c: AnbindungContainer) => {
     if (!c.runtime) return;
@@ -179,19 +191,19 @@ export function AnbindungenView({ project }: { project?: string }) {
         <span className="an-kuerzel" aria-hidden="true">{KUERZEL[a.id] ?? a.name.slice(0, 2).toUpperCase()}</span>
         <div>
           <strong>{a.name}</strong>
-          <small>{a.modelle.filter((m) => chipAn(m, stand.freigabenWirken)).length} von {a.modelle.length} Modellen · {a.art === 'cli' ? (a.id === 'agy' ? agy.anmeldung : anmeldungText(a.anmeldung)) : a.anmeldung === 'authenticated' ? 'Schlüssel vorhanden' : 'kein Schlüssel'}</small>
+          <small>{a.modelle.filter((m) => chipAn(m, stand.freigabenWirken)).length} von {a.modelle.length} Modellen · {a.art === 'cli' ? (a.id === 'agy' ? agy.anmeldung : anmeldungText(a.anmeldung)) : a.id === 'ollama-api' ? 'lokaler Modell-Endpunkt' : a.anmeldung === 'authenticated' ? 'Schlüssel vorhanden' : 'kein Schlüssel'}</small>
           {a.modelle.length > 0 && <button type="button" className="an-link" aria-expanded={!!preise[a.id]} onClick={() => setPreise((p) => ({ ...p, [a.id]: !p[a.id] }))}>{preise[a.id] ? '▾ Preise ausblenden' : '▸ Preise je Modell'}</button>}
         </div>
         <div className="an-chips">
           <ModellListe anbieter={a} an={(m) => chipAn(m, stand.freigabenWirken)} busy={busy} umschalten={(m) => umschalten(a, m)} />
-          {!a.modelle.length && <small>{a.grund_code ? 'Keine Modellliste: ' + a.grund_code.replace(/_/g, ' ') + '.' : 'Keine Modelle.'}</small>}
+          {!a.modelle.length && <small>{a.id === 'ollama-api' ? 'Unter Modell-Endpunkte den Typ Ollama wählen, testen und Modelle übernehmen.' : a.grund_code ? 'Keine Modellliste: ' + a.grund_code.replace(/_/g, ' ') + '.' : 'Keine Modelle.'}</small>}
           {a.id === 'agy' && <small>{agyModelleHinweis(agyModelle, alterText)}</small>}
         </div>
         <div className="an-kosten">
           {a.art === 'cli' ? <><span>Im Abo</span><small>keine Einzelabrechnung</small>{(a.id === 'claude' || a.id === 'codex') && <KontingentWoche k={kontingent} runtime={a.id} />}{a.id === 'agy' && <KontingentWochen k={agy.kontingent} runtime="agy" />}</>
             : <><span><b>{usdText(verbraucht)}</b> diesen Monat</span><small>{stand.budget?.gesetzt ? 'Budget ' + usdText(stand.budget.grenze_usd) + ' je ' + (stand.budget.zeitraum === 'tag' ? 'Tag' : stand.budget.zeitraum === 'woche' ? 'Woche' : 'Monat') + ' (alle APIs)' : 'kein Budget: keine kostenpflichtigen Aufrufe'}</small>{guthabenText(stand.abgleich, a.id) && <small className={guthabenText(stand.abgleich, a.id)?.warnung ? 'an-warnung' : undefined}>{guthabenText(stand.abgleich, a.id)?.text}</small>}
               {eigenes && <><span className={'an-balken ' + eigenes.stufe}><i style={{ width: Math.min(100, eigenes.prozent) + '%' }} /></span><small>{budgetZeileAnbieter(eigenes, wirksam)}</small></>}
-              <button type="button" className="an-link" onClick={() => setDialog({ art: 'api', nur: a.id, name: a.name })}>Einstellungen</button>
+              {a.id !== 'ollama-api' && <button type="button" className="an-link" onClick={() => setDialog({ art: 'api', nur: a.id, name: a.name })}>Einstellungen</button>}
               {stand.anbieterBudgets && <button type="button" className="an-link" onClick={() => setDialog({ art: 'budget', anbieter: a.id, name: a.name, betrag: eigenes ? String(eigenes.grenze_usd).replace('.', ',') : '', zeitraum: eigenes?.zeitraum ?? 'monat' })}>{eigenes ? 'Anbieter-Budget ändern' : '+ Anbieter-Budget'}</button>}</>}
           {abgleichHinweise(stand.abgleich, a.id).map((h) => <small key={h} className="an-warnung">{h}</small>)}
         </div>
@@ -201,7 +213,7 @@ export function AnbindungenView({ project }: { project?: string }) {
       {preise[a.id] && <div className="an-preise">
         <div className="an-preiszeile kopf"><span>Modell</span><span>Eingabe</span><span>Ausgabe</span><span>Kontext</span><span>Seit letztem Abgleich</span><span>Status</span></div>
         {(preiseAlle[a.id] ? a.modelle : a.modelle.slice(0, 20)).map((m) => <div key={m.modell} className="an-preiszeile"><span><b>{m.modell}</b></span><span>{usdText(m.preis_ein)}</span><span>{usdText(m.preis_aus)}</span>
-          <span>{kontextText(m.kontext)}</span><span className={'an-' + aenderungText(stand.abgleich, a.id, m.modell).richtung}>{aenderungText(stand.abgleich, a.id, m.modell).text}</span><span>{chipAn(m, stand.freigabenWirken) ? <em>frei</em> : 'gesperrt'}</span></div>)}
+          <span>{kontextText(m.kontext)}</span><span className={'an-' + aenderungText(stand.abgleich, a.id, m.modell).richtung}>{aenderungText(stand.abgleich, a.id, m.modell).text}</span><span>{chipAn(m, stand.freigabenWirken) ? <em>frei</em> : 'gesperrt'}{a.id === 'google-api' && <button type="button" className="an-link" disabled={busy} onClick={() => googlePreis(m)}>Preis setzen</button>}</span></div>)}
         {!preiseAlle[a.id] && a.modelle.length > 20 && <button type="button" className="an-link" onClick={() => setPreiseAlle((p) => ({ ...p, [a.id]: true }))}>Alle {a.modelle.length} Modelle anzeigen</button>}
         <p>{a.art === 'cli' ? 'Im Abo ohne Einzelabrechnung; die CLI nennt keine Preise.' : 'Preise je 1 Mio. Tokens laut Modell-Registry. Abgerechnet wird über deinen Schlüssel.'}</p>
       </div>}
@@ -292,15 +304,16 @@ export function AnbindungenView({ project }: { project?: string }) {
               <AgentRuntimeControl runtime="claude" compact />
               <AgentRuntimeControl runtime="codex" compact />
             </>)}
-          {dialog.art === 'api' && stand.containerAnsicht && <ApiDialog anbieter={gruppe('api')} apiKey={stand.apiKey}
+          {dialog.art === 'api' && (stand.containerAnsicht || dialog.nur === 'google-api') && <ApiDialog anbieter={gruppe('api')} apiKey={stand.apiKey}
             modus={dialog.nur ? 'einstellungen' : 'hinzufuegen'} nur={dialog.nur}
             onFertig={(name) => { setDialog(null); setMeldung('API hinzugefügt: ' + name + '.'); void laden(); }}
             senden={sendeMitText} onGeaendert={() => void laden()} />}
-          {dialog.art === 'api' && !stand.containerAnsicht && <>
+          {dialog.art === 'api' && !stand.containerAnsicht && dialog.nur !== 'google-api' && <>
             <p>Die Schlüssel für Anthropic und Venice werden hier hinterlegt und verschlüsselt auf dem Server gespeichert, nie im Chat. OpenRouter und DeepSeek lesen ihren Schlüssel aus der Server-Umgebung (SYNAPSE_OPENROUTER_API_KEY, SYNAPSE_DEEPSEEK_API_KEY).</p>
             {gruppe('api').map((a) => <div key={a.id} className="an-apizeile"><span className="an-kuerzel">{KUERZEL[a.id]}</span><strong>{a.name}</strong><small>{a.anmeldung === 'authenticated' ? 'angebunden' : 'kein Schlüssel'}</small></div>)}
             {stand.apiKey && <ApiKeyFeld stand={stand.apiKey} grundOk busy={busy} senden={(pfad, methode, body, erfolg) => tue(() => sendeApiKey(pfad, methode, body), erfolg)} />}
             <VeniceKeyFeld onGeaendert={() => void laden()} />
+            <ApiDialog anbieter={gruppe('api')} apiKey={stand.apiKey} modus="einstellungen" nur="google-api" senden={sendeMitText} onGeaendert={() => void laden()} />
             {meldung && <p role="status">{meldung}</p>}
           </>}
           {dialog.art === 'logs' && <pre>{dialog.text}</pre>}

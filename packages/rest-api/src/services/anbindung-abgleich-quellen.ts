@@ -8,7 +8,7 @@
  */
 import {
   aktuellerApiKey, anthropicKopfzeilen, aktualisiereOpenRouterPreise, ladeOpenRouterKatalog, leseApiModelle, ANBINDUNG_CLI_RUNTIMES,
-  ladeVeniceModelle, aktualisiereVenicePreise, aktuellerVeniceKey,
+  ladeVeniceModelle, aktualisiereVenicePreise, aktuellerVeniceKey, ladeGoogleModelle, aktuellerGoogleKey, leseGoogleSchalter,
   type AbgleichAnbieter, type AbgleichQuellen, type AbgleichKataloge, type AbgleichKatalogModell,
 } from '@synapse/core';
 import { openRouterSchluessel, openRouterBasis, deepseekSchluessel, deepseekBasis, veniceBasis } from './api-agent-transport.js';
@@ -146,6 +146,19 @@ export async function pruefeAnbieter(o: AbgleichOptionen = {}, kataloge?: Abglei
     } catch (e) { return fehlschlag(z, e); }
   };
 
+  const google = async (): Promise<AbgleichAnbieter> => {
+    const z = { ...leer('google-api', 'api'), hinweis: 'Gemini-Preise nach Anbieter-Tarif unter Anbindungen hinterlegen.' };
+    try {
+      if (!(await leseGoogleSchalter(null)).aktiv) return { ...z, status: 'ohne_zugang', hinweis: 'Gemini-API ist ausgeschaltet.' };
+      const { key } = await aktuellerGoogleKey();
+      if (!key) return { ...z, status: 'ohne_zugang', hinweis: 'Gemini-API-Schlüssel unter Anbindungen hinterlegen.' };
+      const modelle = await ladeGoogleModelle(key, holen);
+      merke(z.anbieter, modelle.map(m => m.id));
+      if (kataloge && modelle.length) kataloge['google-api'] = modelle;
+      return vergleiche(z, modelle.map(m => m.id), registriert('google-api'), true);
+    } catch (e) { return fehlschlag(z, e); }
+  };
+
   // P29-T28 (MUSS ahorn): nur CLIs mit eigenem Driver; agy hat keinen manager.driver und lieferte sonst taeglich eine Fehlerzeile.
   const cli = o.manager ? await Promise.all(ANBINDUNG_CLI_RUNTIMES.map(async (rt): Promise<AbgleichAnbieter> => {
     const z = { ...leer(rt, 'cli'), hinweis: 'Abo: kein Kontingent in Prozent abrufbar.' };
@@ -158,7 +171,7 @@ export async function pruefeAnbieter(o: AbgleichOptionen = {}, kataloge?: Abglei
     } catch (e) { return fehlschlag(z, e); }
   })) : [];
 
-  return [...cli, ...(await Promise.all([anthropic(), openrouter(), deepseek(), venice()]))];
+  return [...cli, ...(await Promise.all([anthropic(), openrouter(), deepseek(), venice(), google()]))];
 }
 
 export const abgleichQuellen = (o: AbgleichOptionen = {}): AbgleichQuellen => ({

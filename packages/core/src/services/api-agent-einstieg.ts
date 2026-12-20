@@ -23,11 +23,14 @@ import { rolleFuerAgent } from './agent-rollen.js';
 import { leseProfilProduktSchalter } from './agent-profil-schalter.js';
 import { istVirtuellesProjekt } from './virtuelle-projekte.js';
 import { API_DEEPSEEK_FUNKTION, leseDeepseekSchalter } from './api-deepseek.js';
+import { aktuellerGoogleKey, leseGoogleSchalter, API_GOOGLE_FUNKTION } from './api-google.js';
+import { pruefeOllamaModell } from './modell-endpunkt-zugriff.js';
+import { EndpunktFehler } from './modell-endpunkte.js';
 import { leseApiLaufSchalter, legeApiLaufAn, legeApiEingangAn, RUECKFALL_MARKE_SQL, type ApiEingangQuelle } from './api-agent-lauf-dienst.js';
 import { mitApiWahlSperre, offeneCliStarts, laufendeCliWrapper } from './api-wahl-sperre.js';
 import { leseAnbindungSchalter, leseAnbindungZeilen, bewerteAnbindung } from './anbindung-freigaben.js';
 
-export const API_PROVIDER = ['anthropic-api', 'openrouter-api', 'deepseek-api'] as const;
+export const API_PROVIDER = ['anthropic-api', 'openrouter-api', 'deepseek-api', 'google-api', 'ollama-api'] as const;
 const TASK_MAX_ZEICHEN = 200_000;
 
 function fehler(code: string, details?: Record<string, unknown>): never { throw new ProfilVerwaltungFehler(code, details); }
@@ -100,9 +103,15 @@ export async function spawneAlsApiLauf(e: ApiSpawnEingabe, authentifiziert?: W1b
     if (anbieter === 'deepseek-api' && !(await leseDeepseekSchalter(e.project)).aktiv) {
       fehler('funktion_aus', { funktion: API_DEEPSEEK_FUNKTION, hinweis: 'DeepSeek direkt ist AUS (Standard); nur ausdruecklich einschalten.' });
     }
+    const model = String(e.model).trim();
+    if (anbieter === 'google-api') {
+      const s = await leseGoogleSchalter(e.project);
+      if (!s.aktiv) fehler('google_aus', { funktion: API_GOOGLE_FUNKTION, loesung: 'Gemini-API unter Anbindungen einschalten.' });
+      if (!(await aktuellerGoogleKey()).key) fehler('api_zugang_fehlt', { anbieter, loesung: 'Gemini-API-Schlüssel unter Anbindungen hinterlegen.' });
+    }
+    if (anbieter === 'ollama-api') await pruefeOllamaModell(model, e.project);
     const name = pflichtText(e.name, 'name_fehlt', 1, 128);
     if (typeof e.task !== 'string' || !e.task.trim()) fehler('task_fehlt');
-    const model = String(e.model).trim();
     const vorhanden = await getPool().query<{ id: string; status: string; rolle: string }>(
       'SELECT id, status, rolle FROM agent_identitaeten WHERE project = $1 AND agent_id = $2', [e.project, name]);
     let identity_id: string, rolle: string, neu = false;
@@ -154,7 +163,7 @@ export async function spawneAlsApiLauf(e: ApiSpawnEingabe, authentifiziert?: W1b
       schalter: schalter.debug,
     };
   } catch (err) {
-    if (err instanceof ProfilVerwaltungFehler) return { success: false, ort: 'api', error: err.code, message: err.code, ...(err.details ? { details: err.details } : {}) };
+    if (err instanceof ProfilVerwaltungFehler || err instanceof EndpunktFehler) return { success: false, ort: 'api', error: err.code, message: err.code, ...(err.details ? { details: err.details } : {}) };
     return { success: false, ort: 'api', error: 'api_lauf_spawn_fehler', message: err instanceof Error ? err.message.slice(0, 300) : String(err) };
   }
 }

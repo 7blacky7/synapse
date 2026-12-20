@@ -6,7 +6,8 @@ import { createHash } from 'node:crypto';
 import {
   getPool, HAUPTAGENT_PROJEKT, HAUPTAGENT_EXPERTISE, HAUPTAGENT_AUFGABE, hauptagentIdentitaetsId, stelleMainIdentitaetSicher,
   leseApiAuswahlSchalter, leseApiLaufWahl, mitApiWahlSperre, schreibeApiLaufWahl, type ApiLaufWahl,
-  leseApiModelle, leseApiBudget, leseApiSchalter, apiAgentenStand, leseApiAgentenSchalter,
+  leseApiModelle, leseApiBudget, leseApiSchalter, apiAgentenStand, leseApiAgentenSchalter, apiModellPreisBekannt,
+  aktuellerGoogleKey, leseGoogleSchalter, API_GOOGLE_FUNKTION, leseOllamaAliase, leseEndpunkteSchalter,
   leseApiLaufSchalter, leseApiLaufEinstellungen, legeApiLaufAn, legeApiEingangAn, steuereApiLauf,
   ladeSteuerZiel, pruefeSteuerRecht, listWrapperStatus, enqueueSpecialistJob, waitForSpecialistJob, jobErfolgreich,
   runtimeProjektPfad, leseRuntimeAgentenGrenzen, erzeugeVerlaufUebergabe, fordereAgentUebergabeAn, aktuellerApiKey, ProfilVerwaltungFehler, offeneCliStarts,
@@ -32,12 +33,15 @@ export async function apiAnbieterStand(project: string | null = null) {
   const a = await aktuellerApiKey(), o = openRouterSchluessel(), d = deepseekSchluessel();
   const ds = await leseDeepseekSchalter(project);
   const v = await aktuellerVeniceKey(), vs = await leseVeniceSchalter(project);
+  const [g, gs, os] = await Promise.all([aktuellerGoogleKey(), leseGoogleSchalter(project), leseEndpunkteSchalter()]);
   return { 'anthropic-api': { vorhanden: !!a.key, quelle: a.quelle },
     'openrouter-api': { vorhanden: !!o.key, quelle: o.quelle },
     // P22-T278: Key-Status (vorhanden/fehlt, nur Env-Name) getrennt vom Schalter; der Key selbst geht nie an die UI.
     'deepseek-api': { vorhanden: !!d.key, quelle: d.quelle, schalter_aktiv: ds.aktiv, schalter_quelle: ds.quelle },
     // P29-T10: Venice - Key-Status (nur Env-Name) und Schalter api_venice_direkt, der Key selbst geht nie an die UI.
-    'venice-api': { vorhanden: !!v.key, quelle: v.quelle, schalter_aktiv: vs.aktiv, schalter_quelle: vs.quelle } };
+    'venice-api': { vorhanden: !!v.key, quelle: v.quelle, schalter_aktiv: vs.aktiv, schalter_quelle: vs.quelle },
+    'google-api': { vorhanden: !!g.key, quelle: g.key ? 'webui' : null, schalter_aktiv: gs.aktiv, schalter_quelle: gs.quelle, fehler: g.fehler },
+    'ollama-api': { vorhanden: os.aktiv, quelle: 'modell_endpunkte', schalter_aktiv: os.aktiv, schalter_quelle: os.quelle } };
 }
 type FreigabeStand = ApiFreigabe & { rest_usd: number | null; api_agenten_aktiv: boolean };
 export async function apiAuswahlStand(id: string, akteur: SteuerAkteur | null) {
@@ -51,9 +55,12 @@ async function apiAuswahlStandFuerZiel(z: Awaited<ReturnType<typeof ziel>>) {
   const schalter = await leseApiAuswahlSchalter(project);
   if (!schalter.aktiv) return { schalter, identity: z, modelle: [] as Awaited<ReturnType<typeof leseApiModelle>>, wahl: z ? await leseApiLaufWahl(z.identity_id) : null,
     budget:null,freigabe:null,anbieter:null,blocker:['funktion_aus'],lauf_schalter:null,api_schalter:null,agent_schalter:null,debug:null };
-  const [modelle,budget,api,lauf,anbieter,wahl,grenzen] = await Promise.all([
+  const [alleModelle,budget,api,lauf,anbieter,wahl,grenzen] = await Promise.all([
     leseApiModelle(),leseApiBudget(),leseApiSchalter(),leseApiLaufSchalter(project),apiAnbieterStand(project),
     z ? leseApiLaufWahl(z.identity_id) : null,leseApiLaufEinstellungen()]);
+  const ollama = alleModelle.some(m => m.anbieter === 'ollama-api')
+    ? new Set(await leseOllamaAliase(project, z?.identity_id)) : new Set<string>();
+  const modelle = alleModelle.filter(m => m.anbieter !== 'ollama-api' || ollama.has(m.alias));
   const main = !z || z.rolle === 'main';
   // P22-T333 F3: gescheiterte Wahl sichtbar machen (nur mit Schalter api_laufwahl_robust), mit beiden Wiederherstellungswegen.
   const robust = await leseApiLaufwahlRobust(project);
@@ -97,12 +104,16 @@ function pruefeModell(s: Awaited<ReturnType<typeof apiAuswahlStand>>, alias: str
   if (s.blocker?.length) fehler(s.blocker[0],{blocker:s.blocker,einstellungen:'API-Agenten'});
   const m = s.modelle.find(x=>x.alias===alias);
   if (!m) fehler('modell_unbekannt');
-  if (!(m.eingabe !== null && m.ausgabe !== null && m.eingabe > 0 && m.ausgabe > 0)) fehler('preis_unbekannt');
+  if (!apiModellPreisBekannt(m)) fehler('preis_unbekannt', { loesung: 'Ein- und Ausgabepreise unter Anbindungen prüfen.' });
   if (!s.budget?.erlaubte_modelle.includes(alias)) fehler('modell_nicht_erlaubt');
   if (s.identity?.rolle !== 'main' && s.identity && !s.freigabe?.modelle.includes(alias)) fehler('modell_nicht_freigegeben');
   if (m.anbieter === 'deepseek-api' && !s.anbieter?.['deepseek-api']?.schalter_aktiv) fehler('deepseek_aus',{funktion:API_DEEPSEEK_FUNKTION});
   if (m.anbieter === 'venice-api' && !s.anbieter?.['venice-api']?.schalter_aktiv) fehler('venice_aus',{funktion:API_VENICE_FUNKTION});
-  if (!s.anbieter?.[m.anbieter as 'anthropic-api'|'openrouter-api'|'deepseek-api'|'venice-api']?.vorhanden) fehler('api_zugang_fehlt',{anbieter:m.anbieter});
+  if (m.anbieter === 'google-api' && !s.anbieter?.['google-api']?.schalter_aktiv) fehler('google_aus',{funktion:API_GOOGLE_FUNKTION, loesung:'Gemini-API unter Anbindungen einschalten.'});
+  if (m.anbieter === 'ollama-api' && !s.anbieter?.['ollama-api']?.schalter_aktiv) fehler('ollama_aus',{funktion:'modell_endpunkte', loesung:'Modell-Endpunkte einschalten und Ollama testen.'});
+  if (m.anbieter === 'endpunkt-api' || !s.anbieter?.[m.anbieter]?.vorhanden) fehler('api_zugang_fehlt',{
+    anbieter:m.anbieter, ...(m.anbieter === 'google-api' ? {loesung:'Gemini-API-Schlüssel unter Anbindungen hinterlegen.'} : {}),
+  });
   return m;
 }
 export async function pruefeApiLaufstart(e: { identity_id?: unknown; modell?: unknown; auftrag?: unknown }, akteur: SteuerAkteur | null) {

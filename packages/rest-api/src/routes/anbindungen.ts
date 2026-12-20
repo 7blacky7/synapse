@@ -17,6 +17,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import {
   ANBINDUNG_CLI_ANBIETER, ANBINDUNG_CLI_RUNTIMES, AGY_MODELL_PRAEFIX, ANBINDUNG_API_ANBIETER, ANBINDUNG_ALLE_MODELLE, ANBINDUNGEN_SEITE_FUNKTION, ANBINDUNGEN_CONTAINER_ANSICHT_FUNKTION, leseAssetPaket, setzeAssetPaket,
   leseAnbindungSchalter, leseAnbindungZeilen, bewerteAnbindung, setzeAnbindungFreigabe, setzeAnbindungModellpreis, pruefeAnbindungRecht, type AnbindungAkteur,
+  apiModellPreisBekannt, leseGoogleKeyStand, setzeGoogleKey, entferneGoogleKey, aktuellerGoogleKey, ladeGoogleModelle, leseOllamaAliase,
   leseApiModelle, leseApiBudget, synapseModellId, getPool, WRAPPER_ZIEL_SQL, maskiereShellAntwort, ProfilVerwaltungFehler,
   leseAbgleichStand, leseAbgleichSchalter, fuehreAbgleichAus, abgleichTakt, ANBINDUNGEN_ABGLEICH_FUNKTION, registriereWorker, workerPausiert, meldeWorkerArbeit,
   leseAnbieterBudgets, leseBudgetSchalter, setzeAnbieterBudget, leseGuthabenSchwelle, setzeGuthabenSchwelle,
@@ -57,7 +58,7 @@ export interface AnbindungenDeps {
   fehler: (reply: FastifyReply, error: unknown) => unknown;
 }
 
-const API_NAMEN: Record<string, string> = { 'anthropic-api': 'Anthropic API', 'openrouter-api': 'OpenRouter', 'deepseek-api': 'DeepSeek', 'venice-api': 'Venice' };
+const API_NAMEN: Record<string, string> = { 'anthropic-api': 'Anthropic API', 'openrouter-api': 'OpenRouter', 'deepseek-api': 'DeepSeek', 'venice-api': 'Venice', 'google-api': 'Google Gemini', 'ollama-api': 'Ollama' };
 export const ABHILFE: Record<string, string> = {
   gesperrt: 'Auf der Seite Anbindungen freischalten.',
   nicht_freigeschaltet: 'Auf der Seite Anbindungen freischalten.',
@@ -67,6 +68,9 @@ export const ABHILFE: Record<string, string> = {
   budget_erschoepft: 'API-Budget ist fuer den Zeitraum verbraucht.',
   deepseek_aus: 'Produkt-Schalter api_deepseek_direkt einschalten.',
   venice_aus: 'Produkt-Schalter api_venice_direkt einschalten.',
+  google_aus: 'Produkt-Schalter api_google_direkt einschalten.',
+  ollama_aus: 'Modell-Endpunkte einschalten und einen Ollama-Endpunkt je Rechner einrichten.',
+  ollama_keine_modelle: 'Unter Modell-Endpunkte einen Ollama-Rechner hinzufügen, testen und lokale Modelle übernehmen.',
   nicht_konfiguriert: 'Runtime einrichten.',
   cli_nicht_installiert: 'Runtime einrichten (CLI fehlt im Container).',
   nicht_angemeldet: 'Im Login-Terminal mit dem Abo anmelden.',
@@ -186,6 +190,33 @@ export async function anbindungenRoutes(fastify: FastifyInstance, deps: Anbindun
     try { await recht(request); return { success: true, test: await testeVeniceKey() }; } catch (error) { return deps.fehler(reply, error); }
   });
 
+  fastify.get('/api/anbindungen/google-key', async (request, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    try { await recht(request); return { success:true, google_key:await leseGoogleKeyStand() }; } catch (error) { return deps.fehler(reply, error); }
+  });
+  fastify.put<{ Body: { key?: unknown; grund?: unknown } }>('/api/anbindungen/google-key', async (request, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    try { return { success:true, google_key:await setzeGoogleKey(await deps.akteur(request), request.body?.key, request.body?.grund) }; } catch (error) { return deps.fehler(reply, error); }
+  });
+  fastify.delete<{ Body: { grund?: unknown } }>('/api/anbindungen/google-key', async (request, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    try { return { success:true, google_key:await entferneGoogleKey(await deps.akteur(request), request.body?.grund) }; } catch (error) { return deps.fehler(reply, error); }
+  });
+  fastify.post('/api/anbindungen/google-key/testen', async (request, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    try {
+      await recht(request);
+      const { key } = await aktuellerGoogleKey();
+      if (!key) return { success:true, test:{ok:false, text:'Gemini-API-Schlüssel hinterlegen.'} };
+      try {
+        const modelle = await ladeGoogleModelle(key);
+        return { success:true, test:{ok:true, text:modelle.length + ' Gemini-Chatmodelle gefunden. Über Abgleich in die Anbindungen übernehmen.'} };
+      } catch {
+        return { success:true, test:{ok:false, text:'Gemini-Katalog nicht lesbar. Schlüssel und Zugang in Google AI Studio prüfen.'} };
+      }
+    } catch (error) { return deps.fehler(reply, error); }
+  });
+
   // P30-T5: Budget je Anbieter.
   fastify.get('/api/anbindungen/budgets', async (request, reply) => {
     try {
@@ -283,16 +314,19 @@ export async function anbindungenRoutes(fastify: FastifyInstance, deps: Anbindun
           return { modell, name: m.name, kontext: null, preis_ein: null, preis_aus: null, ...f, ...zeile(f.frei ? null : 'gesperrt') };
         }),
       }] : [];
+      const ollamaModelle = apiModelle.some(m => m.anbieter === 'ollama-api') ? new Set(await leseOllamaAliase(null)) : new Set<string>();
       const api = ANBINDUNG_API_ANBIETER.filter(a => !nurAnbieter || nurAnbieter === a).map((anbieter) => {
         const z = zugang[anbieter] as { vorhanden: boolean; quelle: string | null; schalter_aktiv?: boolean };
         return {
           id: anbieter, art: 'api' as const, name: API_NAMEN[anbieter], eintrag: anbieterAn(anbieter), anmeldung: z.vorhanden ? 'authenticated' : 'not_authenticated',
-          grund_code: z.vorhanden ? null : 'api_zugang_fehlt', stand: null,
-          modelle: apiModelle.filter((m) => m.anbieter === anbieter).map((m) => {
+          grund_code: anbieter === 'ollama-api' ? (!z.schalter_aktiv ? 'ollama_aus' : !ollamaModelle.size ? 'ollama_keine_modelle' : null)
+            : z.vorhanden ? null : 'api_zugang_fehlt', stand: null,
+          modelle: apiModelle.filter(m => m.anbieter === anbieter && (anbieter !== 'ollama-api' || ollamaModelle.has(m.alias))).map((m) => {
             const f = bewerte(anbieter, m.alias, budget.erlaubte_modelle.includes(m.alias));
             const neu = zeilen.some(z => z.anbieter === anbieter && z.modell === m.alias && !z.frei && z.gesetzt_von === 'anbindung-abgleich');
-            const grund = !(m.eingabe && m.ausgabe) ? 'preis_unbekannt' : !f.frei ? 'nicht_freigeschaltet' : !z.vorhanden ? 'api_zugang_fehlt'
-              : anbieter === 'deepseek-api' && !z.schalter_aktiv ? 'deepseek_aus' : anbieter === 'venice-api' && !z.schalter_aktiv ? 'venice_aus' : !budget.gesetzt ? 'budget_fehlt' : budget.erschoepft ? 'budget_erschoepft' : null;
+            const grund = !apiModellPreisBekannt(m) ? 'preis_unbekannt' : !f.frei ? 'nicht_freigeschaltet' : !z.vorhanden ? 'api_zugang_fehlt'
+              : anbieter === 'deepseek-api' && !z.schalter_aktiv ? 'deepseek_aus' : anbieter === 'venice-api' && !z.schalter_aktiv ? 'venice_aus'
+              : anbieter === 'google-api' && !z.schalter_aktiv ? 'google_aus' : anbieter === 'ollama-api' && !z.schalter_aktiv ? 'ollama_aus' : !budget.gesetzt ? 'budget_fehlt' : budget.erschoepft ? 'budget_erschoepft' : null;
             return { modell: m.alias, name: m.anbieter_modell, kontext: m.context_window, preis_ein: m.eingabe, preis_aus: m.ausgabe,
               neu, anbieter_fehlt_seit: m.anbieter_fehlt_seit ?? null, ...f, ...zeile(grund) };
           }),

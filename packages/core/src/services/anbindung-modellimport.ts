@@ -14,7 +14,7 @@ export interface AbgleichKatalogModell {
 type Anbieter = typeof ANBINDUNG_API_ANBIETER[number];
 export type AbgleichKataloge = Partial<Record<Anbieter, AbgleichKatalogModell[]>>;
 
-const praefixe = { 'anthropic-api': 'api-', 'openrouter-api': 'or-', 'venice-api': 'vn-', 'deepseek-api': 'ds-' };
+const praefixe = { 'anthropic-api': 'api-', 'openrouter-api': 'or-', 'venice-api': 'vn-', 'deepseek-api': 'ds-', 'google-api': 'gg-', 'ollama-api': 'ollama-' };
 const preisQuellen: Partial<Record<Anbieter, string>> = { 'openrouter-api': 'openrouter-katalog:api-v1-models', 'venice-api': 'venice-katalog:models' };
 
 function aliasVorschlag(anbieter: Anbieter, id: string): string {

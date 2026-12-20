@@ -57,8 +57,10 @@ export const API_ANBIETER_DEEPSEEK = 'deepseek-api' as const;
 export const API_ANBIETER_VENICE = 'venice-api' as const;
 /** P33: eigene Modell-Endpunkte (OpenAI-Format, Basis-URL/Key je Endpunkt aus modell_endpunkte; modell-endpunkte.ts). Preis 0 zulaessig (LAN). */
 export const API_ANBIETER_ENDPUNKT = 'endpunkt-api' as const;
+export const API_ANBIETER_GOOGLE = 'google-api' as const;
+export const API_ANBIETER_OLLAMA = 'ollama-api' as const;
 /** P22-T183: alle Provider mit Budget, Freigabe und Reservierung (model_registry.provider). */
-export const API_ANBIETER_ALLE = [API_ANBIETER, API_ANBIETER_OPENROUTER, API_ANBIETER_DEEPSEEK, API_ANBIETER_VENICE, API_ANBIETER_ENDPUNKT] as const;
+export const API_ANBIETER_ALLE = [API_ANBIETER, API_ANBIETER_OPENROUTER, API_ANBIETER_DEEPSEEK, API_ANBIETER_VENICE, API_ANBIETER_ENDPUNKT, API_ANBIETER_GOOGLE, API_ANBIETER_OLLAMA] as const;
 export type ApiAnbieter = typeof API_ANBIETER_ALLE[number];
 export const API_ZEITRAEUME = ['tag', 'woche', 'monat'] as const;
 export type ApiZeitraum = typeof API_ZEITRAEUME[number];
@@ -228,8 +230,9 @@ export async function leseApiModelle(): Promise<ApiModellPreis[]> {
     eingabe: z.pi === null ? null : Number(z.pi), ausgabe: z.po === null ? null : Number(z.po), cache_lesen: z.pc === null ? null : Number(z.pc) }));
 }
 
-function preisBekannt(m: ApiModellPreis | undefined): m is ApiModellPreis & { eingabe: number; ausgabe: number } {
+export function apiModellPreisBekannt(m: ApiModellPreis | undefined): m is ApiModellPreis & { eingabe: number; ausgabe: number } {
   // P33: eigene Endpunkte duerfen kostenlos sein (LAN, Preis 0 gesetzt); alle anderen Anbieter brauchen einen Preis > 0.
+  if (m && m.anbieter === API_ANBIETER_OLLAMA) return m.eingabe === 0 && m.ausgabe === 0;
   if (m && m.anbieter === API_ANBIETER_ENDPUNKT) return m.eingabe !== null && m.ausgabe !== null && m.eingabe >= 0 && m.ausgabe >= 0;
   return !!m && m.eingabe !== null && m.ausgabe !== null && m.eingabe > 0 && m.ausgabe > 0;
 }
@@ -375,7 +378,7 @@ export async function setzeApiBudget(
   for (const alias of gewaehlt) {
     const m = modelle.find(x => x.alias === alias);
     if (!m) fehler('modell_unbekannt', { modell: alias, verfuegbar: modelle.map(x => x.alias) });
-    if (!preisBekannt(m)) fehler('preis_unbekannt', { modell: alias });
+    if (!apiModellPreisBekannt(m)) fehler('preis_unbekannt', { modell: alias });
   }
   const grund = pflichtText(e.grund, 'grund_fehlt');
   if (koordinator) {
@@ -447,7 +450,7 @@ export async function reserviereApiAufruf(e: ApiReservierungEingabe): Promise<Ap
   if (e.erwarteter_anbieter !== undefined && m.anbieter !== e.erwarteter_anbieter) {
     fehler('modell_anbieter_geaendert', { modell: e.modell, anbieter: m.anbieter, loesung: 'Modellverbindung prüfen und Auftrag erneut senden.' });
   }
-  if (!preisBekannt(m)) fehler('preis_unbekannt', { modell: e.modell, anbieter: m.anbieter,
+  if (!apiModellPreisBekannt(m)) fehler('preis_unbekannt', { modell: e.modell, anbieter: m.anbieter,
     grund: 'Ein- und Ausgabepreis fehlen oder sind für den kostenpflichtigen Transport nicht verwendbar.',
     loesung: 'Preise unter Anbindungen aktualisieren oder ein freigegebenes Modell mit bekannten Preisen wählen.' });
   // P30-T2: mit anbindungen_freigaben entscheidet die account-weite Freigabe, die Einzelfreigabe ist nur noch Limit/Verbot.
@@ -549,7 +552,7 @@ export async function schliesseApiAufrufAb(e: ApiAbschlussEingabe): Promise<ApiA
     }
     const modell = r.anbieter && r.preisbasis ? undefined : (await leseApiModelle()).find(x => x.alias === r.modell);
     const anbieter = r.anbieter ?? modell?.anbieter ?? null;
-    const preis = r.preisbasis ?? (preisBekannt(modell)
+    const preis = r.preisbasis ?? (apiModellPreisBekannt(modell)
       ? { ...modell, cache_faktor: (await leseApiEinstellungen(c)).cache_schreib_faktor.wert } : null);
     let usd: number;
     let quelle: 'antwort' | 'reservierung';

@@ -32,6 +32,7 @@ import { pruefeRuntimeInstanz, RuntimeInstanzFehler } from './runtime-instanz.js
 import { runtimeInstanzDaemonErreichbar, type RuntimeInstanzSpezialistZiel } from './runtime-instanz-daemon.js';
 import { AGY_MODELL_PRAEFIX, AGY_MODELL_SCHLUESSEL, bewerteAnbindung, leseAnbindungSchalter, leseAnbindungZeilen, pruefeCliAnbindung } from './anbindung-freigaben.js';
 import type { AgyModell } from './agy-modelle.js';
+import { leseOllamaAliase } from './modell-endpunkt-zugriff.js';
 
 export const SPEZIALISTEN_CONTAINER_FUNKTION = 'spezialisten_container' as const;
 export const SPAWN_ORTE = ['pc', 'container'] as const;
@@ -255,11 +256,13 @@ export async function leseSpawnOptionen(project: string, akteur: W1bAkteur, agyM
     }
   }
   const modelle = [...eintraege.values()];
+  const ollamaAliase = new Set(registry.some(m => m.provider === 'ollama-api') ? await leseOllamaAliase(project) : []);
   const verfuegbar = modelle.some(m => m.ort_container.bereit !== false);
   return { ...basis, orte: [{ id: 'container', verfuegbar, grund: verfuegbar ? null : sperre ?? agyGrund },
     { id: 'pc', verfuegbar: !!rechner.length, grund: rechner.length ? null : 'kein_pc_daemon' }], modelle, rechner, konto_rechner:kontoRechner,
     api: { verfuegbar: !apiGrund, grund: apiGrund,
-      modelle: registry.filter((m: { provider: string; alias: string }) => (API_PROVIDER as readonly string[]).includes(m.provider))
+      modelle: registry.filter(m => (API_PROVIDER as readonly string[]).includes(m.provider)
+        && (m.provider !== 'ollama-api' || ollamaAliase.has(m.alias)))
         .map((m: { provider: string; alias: string }) => ({ id: m.alias, name: m.alias, anbieter: m.provider })) },
   };
 }

@@ -8,7 +8,7 @@
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { apiFetch } from '../../api/auth';
-import { ladeVeniceKey, sendeVeniceKey, testeVeniceKey } from '../../api/anbindungen';
+import { ladeVeniceKey, sendeVeniceKey, testeVeniceKey, ladeGoogleKey, sendeGoogleKey, testeGoogleKey, type GoogleKeyStand } from '../../api/anbindungen';
 import { apiKeyFormOk, apiKeyTestText, type ApiKeyStand, type ApiKeyTest } from '../../components/api-budget-logik';
 import { veniceKeyFormOk, veniceKeyTestText, type VeniceKeyStand } from './venice-key-logik';
 import { API_ANBIETER_INFO, hinzufuegenListe, sortiereApiAnbieter, type AngebundenStand, type ApiAnbieterInfo } from './api-dialog-logik';
@@ -149,6 +149,10 @@ export function ApiDialog({ anbieter, apiKey, senden, onGeaendert, modus = 'hinz
   const [veniceFehler, setVeniceFehler] = useState(false);
   const ladeVenice = useCallback(async () => { try { setVenice((await ladeVeniceKey()).venice_key); setVeniceFehler(false); } catch { setVeniceFehler(true); } }, []);
   useEffect(() => { void ladeVenice(); }, [ladeVenice]);
+  const [google, setGoogle] = useState<GoogleKeyStand | null>(null);
+  const [googleFehler, setGoogleFehler] = useState(false);
+  const ladeGoogle = useCallback(async () => { try { setGoogle((await ladeGoogleKey()).google_key); setGoogleFehler(false); } catch { setGoogleFehler(true); } }, []);
+  useEffect(() => { void ladeGoogle(); }, [ladeGoogle]);
 
   /** senden() liefert null bei Erfolg, sonst den echten Fehlertext; der Bereich zeigt ihn direkt im Dialog. */
   const sende = (pfad: string, methode: string, body: Record<string, unknown>, erfolg: string): Promise<string | null> => senden(pfad, methode, body, erfolg);
@@ -156,6 +160,13 @@ export function ApiDialog({ anbieter, apiKey, senden, onGeaendert, modus = 'hinz
     try { await f(); await ladeVenice(); onGeaendert?.(); return null; } catch (e) { return text(e); }
   };
 
+  const googleTue = async (f: () => Promise<{ google_key: GoogleKeyStand }>): Promise<string | null> => {
+    try { setGoogle((await f()).google_key); setGoogleFehler(false); onGeaendert?.(); return null; } catch (e) { return text(e); }
+  };
+  const googleStand: Stand | null = google ? {
+    vorhanden: google.vorhanden, quelle: google.quelle, letzte4: google.letzte4,
+    eingabeAn: google.schalter.aktiv, tresorDa: google.tresor.vorhanden, gespeichert: google.gespeichert,
+  } : null;
   const anthropicStand: Stand | null = apiKey ? {
     vorhanden: apiKey.vorhanden, quelle: apiKey.quelle, letzte4: apiKey.letzte4 ?? apiKey.webui.letzte4 ?? apiKey.env.letzte4,
     eingabeAn: apiKey.schalter.aktiv, tresorDa: apiKey.tresor.vorhanden, gespeichert: apiKey.webui.gespeichert,
@@ -165,11 +176,12 @@ export function ApiDialog({ anbieter, apiKey, senden, onGeaendert, modus = 'hinz
     eingabeAn: venice.schalter.aktiv, tresorDa: venice.tresor.vorhanden, gespeichert: venice.webui.gespeichert,
   } : null;
   const eingabeSchalten = (an: boolean) => sende('/api/main-agent/api/key/schalter', 'PUT', { aktiv: an }, an ? 'Eingabe eingeschaltet.' : 'Eingabe ausgeschaltet.')
-    .then(async (r) => { await ladeVenice(); return r; });
+    .then(async (r) => { await Promise.all([ladeVenice(), ladeGoogle()]); return r; });
 
   const staende: Record<string, AngebundenStand> = {
     'anthropic-api': anthropicStand ? anthropicStand.vorhanden : 'fehler',
     'venice-api': veniceStand ? veniceStand.vorhanden : veniceFehler ? 'fehler' : 'laedt',
+    'google-api': googleStand ? googleStand.vorhanden : googleFehler ? 'fehler' : 'laedt',
   };
   const hinzu = hinzufuegenListe<AnbindungAnbieter>(anbieter, staende);
   const liste = modus === 'einstellungen' ? sortiereApiAnbieter(anbieter).filter((a) => a.id === nur) : hinzu.anbieter;
@@ -184,7 +196,7 @@ export function ApiDialog({ anbieter, apiKey, senden, onGeaendert, modus = 'hinz
     {modus === 'hinzufuegen' && hinzu.fehler.map((a) => <p key={'fehler-' + a.id} className="ad2-leer ad2-warn" role="alert">{API_ANBIETER_INFO[a.id]?.name ?? a.name}: Der Schlüsselstand konnte nicht gelesen werden.</p>)}
     {liste.map((a) => {
       const info = API_ANBIETER_INFO[a.id] ?? { id: a.id, name: a.name, art: 'umgebung' as const, env: '', platzhalter: '' };
-      const stand = a.id === 'anthropic-api' ? anthropicStand : a.id === 'venice-api' ? veniceStand : null;
+      const stand = a.id === 'anthropic-api' ? anthropicStand : a.id === 'venice-api' ? veniceStand : a.id === 'google-api' ? googleStand : null;
       const st = statusVon(info, stand, a.anmeldung);
       const auf = offen === a.id;
       return <section key={a.id} className={'ad2-anbieter' + (auf ? ' auf' : '')}>
@@ -213,7 +225,13 @@ export function ApiDialog({ anbieter, apiKey, senden, onGeaendert, modus = 'hinz
                     entfernen={() => veniceTue(() => sendeVeniceKey('DELETE', {}))}
                     testen={async () => { const t = (await testeVeniceKey()).test; return { ton: t.ok ? 'ok' : 'fehler', text: veniceKeyTestText(t) }; }}
                     eingabeSchalten={eingabeSchalten} />
-                : <Schluesselbereich info={info} stand={null} anmeldung={a.anmeldung} formOk={() => false}
+                : a.id === 'google-api'
+                  ? <Schluesselbereich info={info} stand={stand} anmeldung={a.anmeldung} ladefehler={googleFehler} formOk={v => /^[A-Za-z0-9_.-]{16,300}$/.test(v)}
+                      speichern={async key => fertig(info.name)(await googleTue(() => sendeGoogleKey('PUT', { key })))}
+                      entfernen={() => googleTue(() => sendeGoogleKey('DELETE', {}))}
+                      testen={async () => { const { test } = await testeGoogleKey(); return { ton: test.ok ? 'ok' : 'fehler', text: test.text }; }}
+                      eingabeSchalten={eingabeSchalten} />
+                  : <Schluesselbereich info={info} stand={null} anmeldung={a.anmeldung} formOk={() => false}
                     speichern={async () => null} entfernen={async () => null} testen={async () => ({ ton: 'ok', text: '' })} eingabeSchalten={async () => null} />)}
           </div>
         </div>

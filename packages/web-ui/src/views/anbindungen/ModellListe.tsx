@@ -22,7 +22,7 @@ export function ModellListe({ anbieter, an, busy, umschalten }: {
 
   const chip = (m: AnbindungModell) => {
     const aus = istWeggefallen(m);
-    const preis = preisStatus(m, anbieter.art);
+    const preis = preisStatus(m, anbieter.art, anbieter.id);
     const titel = aus ? weggefallenText(m) : preis !== 'ok' ? PREIS_HINWEIS[preis] : m.grund_code && m.abhilfe ? m.abhilfe : m.name;
     return <button key={m.modell} type="button" className={'an-chip' + (an(m) ? ' an' : '') + (aus ? ' weg' : '')} disabled={busy}
       aria-pressed={an(m)} title={titel} onClick={() => umschalten(m)}>

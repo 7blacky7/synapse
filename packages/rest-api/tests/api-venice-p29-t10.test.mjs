@@ -9,6 +9,7 @@ import {randomBytes,randomUUID} from 'node:crypto';
 import {createRequire} from 'node:module';
 import {dirname,resolve,join} from 'node:path';
 import {fileURLToPath,pathToFileURL} from 'node:url';
+import {readFile} from 'node:fs/promises';
 
 const repo=resolve(dirname(fileURLToPath(import.meta.url)),'../../..');
 const load=(...p)=>import(pathToFileURL(join(repo,...p)).href);
@@ -106,6 +107,15 @@ try{
   try{await aufruf(async()=>antwort(401,{error:{message:'invalid key vn-test-key-123456'}}));}catch(x){check(!String(x.message).includes('vn-test-key-123456'),'C Key steht nie in der Meldung',x.message);}
   check(await err(()=>aufruf(async()=>antwort(402,{error:{message:'x'}})))==='anbieter_guthaben_fehlt','C 402 = Guthaben fehlt');
   check(await err(()=>aufruf(async()=>antwort(429,{error:{message:'x'}})))==='ueberlastet','C 429 = ueberlastet');
+  await schalter('api_agenten_auswahl',true,'projekt',P);
+  await schalter('api_agenten_lauf_intern',true,'projekt',P);
+  const A=await load('packages/rest-api/dist/services/api-agent-auswahl.js');
+  const wunsch={identity_id:W.identity_id,modell:'vn-glm-5',auftrag:'Venice API-Start in einem Fixture'};
+  const vorschau=await A.pruefeApiLaufstart(wunsch,USER);
+  check(vorschau.vorschau.anbieter==='venice-api','P29-T10 Venice erscheint in der normalen Startvorschau',vorschau.vorschau);
+  const start=await A.starteApiAuswahl({...wunsch,grund:'P29-T10 ausdrücklich bestätigter Teststart',kosten_bestaetigt:true,wechsel_bestaetigt:true},USER);
+  check(start.lauf.neu&&start.wahl.anbieter==='venice-api'&&(await C.apiProviderFuerModell('vn-glm-5'))==='venice-api',
+   'P29-T10 Venice erhält einen echten API-Lauf',start);
   await C.setzeApiBudget(USER,{grenze_usd:0.01,zeitraum:'tag',erlaubte_modelle:['vn-glm-5'],grund:'P29-T7 Venice Vorab-Sperre'});
   await pool.query("UPDATE api_agent_reservierungen SET usd=0.01 WHERE id=(SELECT id FROM api_agent_reservierungen WHERE identity_id=$1 AND status='gebucht' AND usd>0 ORDER BY erstellt_am LIMIT 1)",[W.identity_id]);
   let netzNachSperre=0;
@@ -119,36 +129,90 @@ try{
   check(netzNachSperre===0,'P29-T7 Venice sendet bei erreichter Grenze keine Anfrage');
   delete process.env.SYNAPSE_VENICE_API_KEY;
  });
- await section('D P29-T7 Google- und Ollama-Preisbasis',async()=>{
+ await section('D P29-T5/T7 Katalog, Freigaben, Start und Kosten',async()=>{
+  for(const datei of ['193_auth_accounts.sql','201_modell_endpunkte.sql','202_modell_endpunkt_freigaben.sql','204_modell_endpunkt_freigabekette.sql','206_modell_endpunkt_tray.sql']){
+    await pool.query(await readFile(join(repo,'packages/core/src/db/schema-sql',datei),'utf8'));
+  }
+  await pool.query(C.ANBINDUNG_FREIGABEN_SCHEMA_SQL);
   process.env.SYNAPSE_AGENT_TOKEN_SCHLUESSEL=randomBytes(32).toString('hex');
-  await C.setzeApiKeySchalter(USER,{aktiv:true,grund:'P29-T7 Test-Schlüsselspeicher'});
+  await C.setzeApiKeySchalter(USER,{aktiv:true,grund:'P29 Test-Schlüsselspeicher'});
   await schalter('api_google_direkt',true);
-  await C.setzeGoogleKey(USER,'fixture-gemini-schluessel','P29-T7 synthetischer API-Schlüssel');
-  const W=await C.W12_DIENSTE.ausweis.agentVorbereiten({project:P,name:'p29-t7-modelle',rolle:'subagent',grund:'P29-T7 Preisfixture'},USER);
-  const aliasGoogle='gg-p29-t7', aliasOllama='ep-p29-t7';
-  await pool.query(`INSERT INTO model_registry(alias,full_id,provider,context_window,output_limit,corridor_min,corridor_max,pricing_input_usd_per_mtok,pricing_output_usd_per_mtok)
-    VALUES($1,'gemini-fixture','google-api',16000,200,70,88,2,4),($2,'qwen-fixture','ollama-api',16000,200,70,88,0,0)`,[aliasGoogle,aliasOllama]);
-  const modelle=[aliasGoogle,aliasOllama];
-  const budget=grenze_usd=>C.setzeApiBudget(USER,{grenze_usd,zeitraum:'tag',erlaubte_modelle:modelle,grund:'P29-T7 Testbudget für Google und Ollama'});
+  await schalter('modell_endpunkte',true);
+  await schalter('anbindungen_freigaben',true);
+  await C.setzeGoogleKey(USER,'fixture-gemini-schluessel','P29 synthetischer API-Schlüssel');
+  const W=await C.W12_DIENSTE.ausweis.agentVorbereiten({project:P,name:'p29-t7-modelle',rolle:'subagent',grund:'P29 Preisfixture'},USER);
+  const {synchronisiereAbgleichKatalog}=await load('packages/core/dist/services/anbindung-modellimport.js');
+  const katalog=await C.ladeGoogleModelle('fixture-gemini-schluessel',async(u,i)=>{
+    assert.match(String(u),/\/models\?/);
+    assert.equal(i.headers['x-goog-api-key'],'fixture-gemini-schluessel');
+    return antwort(200,{models:[
+      {name:'models/gemini-fixture',supportedGenerationMethods:['generateContent'],inputTokenLimit:16000,outputTokenLimit:200},
+      {name:'models/gemini-fixture-tts',supportedGenerationMethods:['generateContent']},
+    ]});
+  });
+  const client=await pool.connect();
+  try { await synchronisiereAbgleichKatalog(client,'google-api',katalog); } finally { client.release(); }
+  assert.equal(katalog.length,1);
+  const google='gg-gemini-fixture', venice='vn-glm-5';
+  const A=await load('packages/rest-api/dist/services/api-agent-auswahl.js');
+  const wunsch=modell=>({identity_id:W.identity_id,modell,auftrag:'API-Welle: ausdrücklich bestätigter Testauftrag'});
+  const auswahl=modell=>A.pruefeApiLaufstart(wunsch(modell),USER);
+  const start=modell=>A.starteApiAuswahl({...wunsch(modell),grund:'P29 bestätigter Teststart',kosten_bestaetigt:true,wechsel_bestaetigt:true},USER,{aktivenLaufErhalten:true});
+  const ep=await C.speichereEndpunkt({name:'p29-fixture-rechner',rechner:'fixture',art:'lan',typ:'ollama',basis_url:'http://ollama-fixture.invalid:11434'});
+  const lokal=async (u,i)=>{
+    if(String(u)==='http://ollama-fixture.invalid:11434/api/tags') return antwort(200,{models:[{model:'qwen-fixture:latest'},{model:'remote:cloud',remote_host:'cloud.invalid'}]});
+    assert.equal(String(u),'http://ollama-fixture.invalid:11434/v1/chat/completions');
+    assert.equal(i.body && JSON.parse(i.body).model,'qwen-fixture:latest');
+    return antwort(200,{choices:[{message:{content:'OK'},finish_reason:'stop'}],usage:{prompt_tokens:123,completion_tokens:45}});
+  };
+  check((await C.testeEndpunkt(ep.id,lokal)).ok,'D Ollama prüft den realen Modellweg über den Mock-Endpunkt');
+  const importiert=await C.importiereModelle(ep.id);
+  check(importiert.importiert.length===1,'D nur das lokale Modell wird aus dem Rechnerkatalog übernommen',importiert);
+  const ollama=importiert.importiert[0];
+  const modelle=[google,ollama,venice];
+  const budget=grenze_usd=>C.setzeApiBudget(USER,{grenze_usd,zeitraum:'tag',erlaubte_modelle:modelle,grund:'P29 Testbudget'});
   await budget(100);
-  await C.setzeApiFreigabe(USER,{identity_id:W.identity_id,modelle,grund:'P29-T7 beide Modelle ausdrücklich freigegeben'});
+  await C.setzeApiFreigabe(USER,{identity_id:W.identity_id,modelle,grund:'P29 API-Welle Fixture-Freigabe'});
+  assert.equal(await err(()=>auswahl(google)),'preis_unbekannt');
+  await C.setzeAnbindungModellpreis(USER,{modell:google,preis_ein:2,preis_aus:4,grund:'P29 synthetischer Google-Tarif'});
+  assert.equal(await err(()=>auswahl(google)),'modell_nicht_erlaubt');
+  await C.setzeAnbindungFreigabe(USER,{anbieter:'google-api',modell:google,frei:true,grund:'P29 Gemini-Modell bestätigt'});
+  check((await auswahl(google)).vorschau.anbieter==='google-api','D Google-Katalogmodell ist nach Preis und Freigabe startbar');
+  const vorher=await start(google);
+  check(vorher.lauf.neu&&vorher.wahl.anbieter==='google-api','D neuer API-Lauf für das echte Google-Katalogmodell');
   const T=await load('packages/rest-api/dist/services/api-agent-transport.js');
   const kontext={identity_id:W.identity_id,agent_id:W.agent_id,project:P,zugang:'agent'};
   let anfragen=0;
   const holen=async()=>{anfragen++;return antwort(200,{candidates:[{content:{parts:[{text:'Antwort'}]},finishReason:'STOP'}],
     usageMetadata:{promptTokenCount:200,candidatesTokenCount:50,thoughtsTokenCount:25}});};
-  const sende=()=>T.rufeApiTransport({kontext,modell:aliasGoogle,max_tokens:200,holen});
+  const sende=()=>T.rufeApiTransport({kontext,modell:google,max_tokens:200,holen});
   const ergebnis=await sende();
   check(ergebnis.anbieter==='google-api'&&ergebnis.antwort.nutzung.output===75&&Math.abs(ergebnis.kosten.usd-0.0007)<1e-8,
    'D Gemini bucht tatsächliche Eingabe- und Thinking-Tokens zum Registry-Tarif');
   await budget(0.01);
   check(await err(sende)==='budget_erschoepft'&&anfragen===1,'D Google wird am ausgeschöpften Budget vor dem zweiten HTTP-Aufruf gesperrt');
   await budget(100);
-  const r=await C.reserviereApiAufruf({...kontext,modell:aliasOllama,erwarteter_anbieter:'ollama-api',eingabe_zeichen:300,max_tokens:200});
-  const k=await C.schliesseApiAufrufAb({reservierung_id:r.reservierung_id,agent_id:W.agent_id,usage:{input_tokens:123,output_tokens:45}});
-  const z=(await pool.query('SELECT anbieter,input_tokens::int AS i,output_tokens::int AS o FROM api_agent_reservierungen WHERE id=$1',[r.reservierung_id])).rows[0];
-  check(r.reserviert_usd===0&&k.usd===0&&z.anbieter==='ollama-api'&&z.i===123&&z.o===45,
-   'D Ollama bucht gemessene Tokens bei verifiziertem Nulltarif',z);
+  await C.setzeAnbindungFreigabe(USER,{anbieter:'ollama-api',modell:ollama,frei:true,grund:'P29 Ollama-Modell bestätigt'});
+  assert.equal(await err(()=>auswahl(ollama)),'modell_unbekannt');
+  await C.gibProjektFrei({art:'user',account_id:null},{name:ep.name,project:P});
+  check((await auswahl(ollama)).vorschau.anbieter==='ollama-api','D Mock-Ollama erscheint erst mit Projektfreigabe in der Startauswahl');
+  const nachher=await start(ollama);
+  check(nachher.identity_id===vorher.identity_id&&nachher.lauf.sitzung===vorher.lauf.sitzung&&nachher.wahl.anbieter==='ollama-api',
+   'D Wechsel von Gemini zu Ollama erhält Kennung und Sitzung',nachher);
+  const lokalAntwort=await T.rufeApiTransport({kontext,modell:ollama,max_tokens:200,holen:lokal});
+  const z=(await pool.query('SELECT anbieter,input_tokens::int AS i,output_tokens::int AS o FROM api_agent_reservierungen WHERE identity_id=$1 AND anbieter=$2 ORDER BY erstellt_am DESC LIMIT 1',[W.identity_id,'ollama-api'])).rows[0];
+  check(lokalAntwort.kosten.usd===0&&z.i===123&&z.o===45,'D Ollama bucht gemessene Tokens bei verifiziertem Nulltarif',z);
+
+  if(process.argv.includes('--browser')){
+    process.env.SYNAPSE_VENICE_API_KEY='fixture-venice-schluessel';
+    await C.setzeAnbindungFreigabe(USER,{anbieter:'venice-api',modell:venice,frei:true,grund:'P29 Venice-Modell für Vorschau'});
+    await start(google);
+    await pool.query("UPDATE api_agent_laeufe SET status='pausiert',letzter_fehler='anbieter_budget_erschoepft' WHERE identity_id=$1",[W.identity_id]);
+    const stand=await A.apiAuswahlStand(W.identity_id,USER);
+    const {laeufe}=await C.apiLaeufeStand(USER,P);
+    const {pruefeApiWelleChromium}=await import('./api-welle-p29-browser-helfer.mjs');
+    await pruefeApiWelleChromium({stand,lauf:laeufe.find(l=>l.identity_id===W.identity_id),google,ollama,venice});
+  }
  });
 }catch(e){failures.push('Aufbau');console.error(e.stack);}
 finally{

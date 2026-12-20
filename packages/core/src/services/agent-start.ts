@@ -7,6 +7,8 @@ import type { W1bAkteur } from './agent-profil-vertrag.js';
 import { agentVorbereiten, AGENT_NAMENSREGEL } from './agent-ausweis-dienst.js';
 import { runtimeFuerModell, spawneImContainer } from './agent-container.js';
 import { apiProviderFuerModell, spawneAlsApiLauf } from './api-agent-einstieg.js';
+import { pruefeOllamaModell } from './modell-endpunkt-zugriff.js';
+import { EndpunktFehler } from './modell-endpunkte.js';
 import { daemonDesktopZiel } from './daemon-zielhost.js';
 import { AGY_MODELL_SCHLUESSEL } from './anbindung-freigaben.js';
 import { getModel } from './model-registry.js';
@@ -95,6 +97,10 @@ async function ermittleZiel(startart: Startart, model: string, project: string, 
   if (startart === 'api_agent') {
     const provider = await apiProviderFuerModell(model);
     if (!provider) fehler('api_modell_erforderlich');
+    if (provider === 'ollama-api') await pruefeOllamaModell(model, project).catch((err: unknown) => {
+      if (err instanceof EndpunktFehler) throw new ProfilVerwaltungFehler(err.code, err.details);
+      throw err;
+    });
     return { ziel: provider, pfad: '/projects/' + project };
   }
   if (await apiProviderFuerModell(model)) fehler('cli_modell_erforderlich');

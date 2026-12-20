@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { apiFetch } from '../api/auth';
 import { laufstartMitBestaetigung, wechsleHauptagentCli } from '../api/laufstart';
-import { getMainAgentModelle, wechsleAgentModellUi, type MainAgentModelle, type MainAgentModellRuntime } from '../api/agent-runtime';
+import { getMainAgentModelle, wechsleAgentModellUi, type CliModell, type MainAgentModelle, type MainAgentModellRuntime } from '../api/agent-runtime';
 import { useCliModelle } from './CliModellAuswahl';
 import { useLaufHerkunft } from './LaufHerkunftMarke';
 import { findeLaufHerkunft } from './lauf-herkunft-logik';
@@ -70,13 +70,16 @@ const standText = (s: string): string => (s === 'laeuft' ? 'läuft' : s);
 /** P22-T281: Gruppe aus dem CLI-Katalog fuer Identitaeten ausser dem Hauptagenten (gleiche Form wie GET /api/main-agent/modelle). */
 function katalogGruppe(runtime: 'claude' | 'codex', k: ReturnType<typeof useCliModelle>): MainAgentModellRuntime {
   const l = k.liste;
-  const standard = l?.modelle.find((m) => m.standard)?.id ?? null;
+  const gueltig = Array.isArray(l?.modelle) && l.modelle.every(m =>
+    typeof m?.id === 'string' && typeof m.name === 'string' && Array.isArray(m.effort_stufen));
+  const modelle: CliModell[] = gueltig ? l.modelle : [];
+  const standard = modelle.find((m) => m.standard)?.id ?? null;
   return {
-    runtime, label: CLI_GRUPPE[runtime], bereit: !!l && l.modelle.length > 0, zugewiesen: false,
-    grund: k.fehler || (l ? l.grund : KATALOG_LAEDT),
+    runtime, label: CLI_GRUPPE[runtime], bereit: modelle.length > 0, zugewiesen: false,
+    grund: k.fehler || (l === null ? KATALOG_LAEDT : gueltig ? l.grund : 'Katalog nicht verfügbar'),
     standard: { modell: standard, quelle: 'keins', grund: null, user_wahl: null }, user_wahl: null, pruefung: null,
     quelle: l?.quelle ?? null, quelle_detail: l?.quelle_detail ?? null, stand: l?.stand ?? null, cli_version: l?.cli_version ?? null, hinweise: l?.hinweise ?? [],
-    modelle: (l?.modelle ?? []).map((m) => ({ ...m, modell: m.id })),
+    modelle: modelle.map((m) => ({ ...m, modell: m.id })),
   };
 }
 
@@ -394,8 +397,9 @@ export function HauptagentModellChip({ kompakt = true, status: anzeige, identity
                   <em>{[aktiv ? 'läuft' : '', grund ?? ''].filter(Boolean).join(' · ')}</em>
                 </button>
                 {gewaehltHier && <div className="effort-leiste"><div className="efforts" role="group" aria-label={'API-Wechsel zu ' + m.alias + ' bestätigen'}>
-                  <small>Startet sofort einen kostenpflichtigen API-Lauf · {preisEtikett(m)} je 1 Mio Tokens (Ein / Aus){rt || apiAktuell ? ' · der bisherige Lauf wird kontrolliert gestoppt' : ''}</small>
-                  <button type="button" className="effort an" disabled={busy} onClick={() => void starteApi(m)}>{busy ? 'startet …' : 'kostenpflichtig starten'}</button>
+                  <small>{g.anbieter === 'ollama-api' ? 'Lokales Ollama-Modell · 0 USD an Anbietergebühren' : 'Kostenpflichtiger API-Aufruf · ' + preisEtikett(m) + ' je 1 Mio Tokens (Ein / Aus)'}
+                    {apiAktuell ? ' · Modellwechsel im API-Lauf' : rt ? ' · der CLI-Lauf wird kontrolliert beendet' : ''}</small>
+                  <button type="button" className="effort an" disabled={busy} onClick={() => void starteApi(m)}>{busy ? 'startet …' : g.anbieter === 'ollama-api' ? 'lokal starten' : 'kostenpflichtig starten'}</button>
                   <button type="button" className="effort" disabled={busy} onClick={() => setApiZiel(null)}>abbrechen</button>
                 </div></div>}
               </div>;

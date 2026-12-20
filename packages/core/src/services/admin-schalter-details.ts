@@ -120,6 +120,7 @@ export const SCHALTER_WIRKUNG: Readonly<Record<string, string>> = {
 
   anbindungen_abgleich: 'Takt (hoechstens alle 24 h) und Knopf: Modelle/Preise/Guthaben je Anbieter abfragen und mit Verlauf speichern (anbindung-abgleich.ts).',
   anbindungen_seite: 'Web-UI: Seite Anbindungen (Container, APIs, Modelle) und Routen fuer Container-Neustart/-Logs.',
+  api_google_direkt: 'Gemini Developer API. Google-Schlüssel und geprüfte Preise unter Anbindungen hinterlegen. Standard AUS.',
   api_venice_direkt: 'Venice.ai als API-Anbieter (venice-api, OpenAI-Format, Preise aus GET /models; api-venice.ts). AUS = Modelle sichtbar, aber nicht startbar.',
   anbindungen_waechter: 'Ablehnungen und Stillstand: Meldung an Koordinator, Channel und User, Aufgabe blockieren (agent-meldungen.ts).',
   anbindungen_router: 'Auto-Router je Agent: Takt und Tab im Agentenfenster; wechselt Modelle nach Kontingent, Preis, Budget (anbindung-router.ts).',

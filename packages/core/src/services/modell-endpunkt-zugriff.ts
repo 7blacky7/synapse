@@ -14,6 +14,8 @@
  */
 import { createHash, randomBytes } from 'node:crypto';
 import { getPool } from '../db/client.js';
+import { accountsErzwungen, aktuellerAccountZugang } from './auth-account.js';
+import { HAUPTAGENT_PROJEKT } from './virtuelle-projekte.js';
 import { entschluesseleAgentToken } from './agent-token-tresor.js';
 import { EndpunktFehler, leseEndpunkteSchalter, modellStartErlaubt, wirksameParameter, TRAY_ENDPUNKT_DATENHINWEIS, type ModellRegel, type ParamQuelle } from './modell-endpunkte.js';
 
@@ -334,6 +336,35 @@ export async function pruefeEndpunktKonto(endpunkt_id: string, konto: string | n
   const z = r.rows[0];
   if (!z || (!z.eigen && !z.geteilt)) fehler('endpunkt_unbekannt', { id: endpunkt_id });
   if (nurEigen && !z!.eigen) fehler('recht_fehlt', { grund: 'Geteilte Endpunkte aendert nur ihr Besitzer.' });
+}
+
+/** Sichtbare lokale Ollama-Modelle. API-Agenten brauchen zusätzlich eine aktive Projektfreigabe. */
+export async function leseOllamaAliase(project: string | null, identityId?: string): Promise<string[]> {
+  const konto = aktuellerAccountZugang()?.accountId ?? (accountsErzwungen() ? null : BESTANDS_KONTO);
+  const r = await getPool().query<{ alias: string }>(
+    `WITH zugang AS (
+       SELECT CASE WHEN $2::text IS NULL THEN $3::uuid ELSE (
+         SELECT COALESCE(i.account_id, $3::uuid) FROM agent_identitaeten i WHERE i.id::text=$2 AND i.project=$1 AND i.status='aktiv'
+       ) END AS konto
+     )
+     SELECT m.alias FROM model_registry m JOIN modell_endpunkte e ON e.id=m.endpunkt_id
+     JOIN zugang z ON z.konto IS NOT NULL JOIN auth_accounts a ON a.id=z.konto AND NOT a.gesperrt
+     WHERE m.provider='ollama-api' AND m.enabled AND e.aktiv AND e.typ='ollama' AND e.art='lan' AND e.herkunft='manuell'
+       AND (e.account_id=z.konto OR EXISTS (
+         SELECT 1 FROM modell_endpunkt_freigaben f WHERE f.endpunkt_id=e.id AND f.art='konto' AND f.account_id=z.konto AND f.entzogen_am IS NULL
+       ))
+       AND ($1::text IS NULL OR $1=$4 OR EXISTS (
+         SELECT 1 FROM modell_endpunkt_projektfreigaben_aktiv f WHERE f.endpunkt_id=e.id AND f.project=$1
+           AND (f.konto_freigabe_id IS NULL OR f.freigebendes_konto_id=z.konto)
+       ))`, [project, identityId ?? null, konto, HAUPTAGENT_PROJEKT]);
+  return r.rows.map(z => z.alias);
+}
+
+export async function pruefeOllamaModell(alias: string, project: string, identityId?: string): Promise<void> {
+  await schalterPflicht();
+  if (!(await leseOllamaAliase(project, identityId)).includes(alias)) fehler('ollama_endpunkt_freigabe_fehlt', {
+    hinweis: 'Unter Anbindungen den Ollama-Endpunkt testen, das lokale Modell übernehmen und den Endpunkt für das Projekt freigeben.',
+  });
 }
 
 /** NUR fuer die Durchleitung: echte Basis-URL und Schluessel eines Endpunkts. Nie in eine Antwort geben. */
