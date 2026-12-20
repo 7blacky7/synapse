@@ -5,6 +5,7 @@ import { CodexRuntimeDriver } from './codex-driver.js';
 import { ClaudeRuntimeDriver } from './claude-driver.js';
 import { FreeModelPoolDriver } from './free-pool-driver.js';
 import { TerminalSessionRegistry } from './terminal-sessions.js';
+import { istMainRuntimeDaemonFehler, mainRuntimeDaemonFehlt } from './dauerhafter-main.js';
 import { starteRuntimeKnotenVermittler } from '../runtime-knoten-vermittler.js';
 import type { AgentRuntimeDriver, MainAgentSession, RuntimeName, RuntimeStatus } from './types.js';
 import { leseHauptagentSchalter, stelleMainIdentitaetSicher, fuehreRuntimeWechselAus, fuehreZustellungAus, hauptagentIdentitaetsId, istMainLaufRuntime, CLI_CONTAINER_STANDARD, leseMainLauf, runtimeDaemonAngemeldet, AGY_MODELL_SCHLUESSEL, leseMainProfilModell, stelleMainLaufSicher, MainLaufFehler, type MainLaufStand } from '@synapse/core';
@@ -342,7 +343,7 @@ export class AgentRuntimeManager {
     } catch (error) {
       // P22-T73: mit Warteschlange darf der Chat auch ohne bereite Runtime beginnen (die erste Nachricht wartet dann).
       const hauptagent = await leseHauptagentSchalter().then((s) => s.aktiv, () => false);
-      if (!hauptagent || !(await warteschlangeAktiv())) throw error;
+      if (!hauptagent || (istMainRuntimeDaemonFehler(error) && error.details?.warteschlange === false) || !(await warteschlangeAktiv())) throw error;
     }
     // P22-T36: Schalter hauptagent EIN -> Erstkontakt legt die Main-Identitaet an bzw. findet sie (Akteur User: diese
     // Route ist nur fuer den interaktiven User offen). AUS -> unveraendert.
@@ -352,21 +353,42 @@ export class AgentRuntimeManager {
   }
 
   private async hauptagentFuerSession(runtime: RuntimeName): Promise<{ identityId: string | null; info?: MainAgentSession['hauptagent'] }> {
-    try {
-      if (!(await leseHauptagentSchalter()).aktiv) return { identityId: null };
-    } catch {
-      return { identityId: null };
+    const schalter = await leseHauptagentSchalter();
+    if (schalter.quelle === 'standard' && schalter.letzter_fehler) {
+      throw new MainLaufFehler('hauptagent_schalter_nicht_lesbar', {
+        grund: 'Der Zustand des Hauptagent-Schalters konnte nicht gelesen werden.',
+        abhilfe: 'Server-Verbindung prüfen und die Chat-Sitzung erneut öffnen.',
+      });
     }
-    // P1: nur der Claude-Treiber nutzt den Identitaetsweg; free-pool bleibt Altweg (benannter Rest).
-    // P22-T6b: Codex-Main laeuft ueber denselben dauerhaften Container-Weg (codex-runtime im Wrapper).
-    if (runtime !== 'claude' && runtime !== 'codex') return { identityId: null, info: { weg: 'altweg', fehler: 'runtime_nicht_umgestellt' } };
+    if (!schalter.aktiv) return { identityId: null };
+    if (!istMainLaufRuntime(runtime)) return { identityId: null, info: { weg: 'altweg', fehler: 'runtime_nicht_umgestellt' } };
     try {
       const cfg = await this.repository.get(runtime);
       const r = await stelleMainIdentitaetSicher({ art: 'user' }, { modell: cfg?.model ?? null, runtime });
       return { identityId: r.identity_id, info: { weg: 'identitaet', identity_id: r.identity_id, outcome: r.outcome } };
     } catch (error) {
-      const code = (error as { code?: unknown })?.code;
-      return { identityId: null, info: { weg: 'altweg', fehler: typeof code === 'string' ? code : 'hauptagent_fehler' } };
+      switch ((error as { code?: string })?.code) {
+        case 'ausweis_kern_aus':
+          throw new MainLaufFehler('ausweis_kern_aus', {
+            grund: 'Der Ausweis-Kern ist im virtuellen Projekt des Hauptagenten ausgeschaltet.',
+            abhilfe: 'Den Produkt-Schalter agenten_ausweis für synapse-hauptagent einschalten und die Chat-Sitzung erneut öffnen.',
+          });
+        case 'agent_bezug_modus_nicht_beide':
+          throw new MainLaufFehler('agent_bezug_modus_nicht_beide', {
+            grund: 'Der aktuelle Agent-Bezug erlaubt die Main-Ausweis-Anlage nicht.',
+            abhilfe: 'Den Agent-Bezug der Instanz prüfen. Für den Ausweis-Kern ist der Modus beide erforderlich.',
+          });
+        case 'identitaet_nicht_aktiv':
+          throw new MainLaufFehler('identitaet_nicht_aktiv', {
+            grund: 'Die vorhandene Hauptagent-Identität ist deaktiviert.',
+            abhilfe: 'Die Hauptagent-Identität reaktivieren und die Chat-Sitzung erneut öffnen.',
+          });
+        default:
+          throw new MainLaufFehler('hauptagent_ausweis_anlage_fehlgeschlagen', {
+            grund: 'Der Ausweis des Hauptagenten konnte nicht bereitgestellt werden.',
+            abhilfe: 'Hauptagent-Identität und Ausweisstatus prüfen. Bei einem vorübergehenden Fehler die Chat-Sitzung erneut öffnen.',
+          });
+      }
     }
   }
 
@@ -379,8 +401,9 @@ export class AgentRuntimeManager {
       const modell = id ? await leseMainProfilModell(id) : zielModell;
       if (modell && AGY_MODELL_SCHLUESSEL.test(modell)) {
         // Claude/Codex transportieren den Auftrag. Die Antigravity-Anmeldung prüft der vorhandene Runtime-Worker beim Start.
-        if (status.container.name !== CLI_CONTAINER_STANDARD || status.container.status !== 'running' || !await runtimeDaemonAngemeldet(runtime))
+        if (status.container.name !== CLI_CONTAINER_STANDARD || status.container.status !== 'running')
           throw new Error('agy_container_nicht_bereit: Starte den gemeinsamen CLI-Container und prüfe Antigravity unter Anbindungen.');
+        if (!await runtimeDaemonAngemeldet(runtime)) throw mainRuntimeDaemonFehlt(runtime);
         return { ...status, model: modell };
       }
     }

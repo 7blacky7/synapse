@@ -1,9 +1,9 @@
 /**
  * P22-T6 (W2c): Chat-Turn ueber den dauerhaften Hauptagenten im Runtime-Container (Container-Daemon -> Wrapper -> CLI-Kind,
  * wie ein lokaler Spezialist; core hauptagent-lauf.ts). Gemeinsam fuer den Claude- und den Codex-Treiber (P22-T6b).
- * Nur bei Schalter hauptagent EIN und einer Session der Main-Identitaet. Ohne angemeldeten Runtime-Daemon: Altweg des
- * Treibers (docker exec je Turn) mit sichtbarem Hinweis bzw. Fehler, je nach SYNAPSE_HAUPTAGENT_OHNE_DAEMON (O3).
- * Rueckgabe null = Altweg benutzen.
+ * Nur bei Schalter hauptagent EIN und einer Session der Main-Identitaet. Ein fehlender Runtime-Daemon
+ * liefert einen Fachfehler für Warteschlange oder strikten Fehler, je nach SYNAPSE_HAUPTAGENT_OHNE_DAEMON.
+ * Rückgabe null bedeutet, dass die Sitzung den dauerhaften Weg nicht nutzt.
  */
 import {
   leseHauptagentSchalter, hauptagentIdentitaetsId, leseMainLaufOptionen, runtimeDaemonAngemeldet, stelleMainLaufSicher,
@@ -133,6 +133,25 @@ export async function apiLaufMainTurn(
   }
 }
 
+export function istMainRuntimeDaemonFehler(error: unknown): error is Error & {
+  code: 'runtime_daemon_fehlt';
+  details?: { warteschlange?: boolean; meldung?: string; abhilfe?: string };
+} {
+  return error instanceof Error && 'code' in error && error.code === 'runtime_daemon_fehlt';
+}
+
+export function mainRuntimeDaemonFehlt(runtime: SpecialistZielRuntime, warteschlange = leseMainLaufOptionen().ohne_daemon === 'warteschlange'): MainLaufFehler {
+  const code = 'runtime_daemon_fehlt';
+  const meldung = 'Der Runtime-Daemon im CLI-Container ist nicht erreichbar.';
+  letzterFehler = { zeit: new Date().toISOString(), runtime, code, meldung };
+  return new MainLaufFehler(code, {
+    runtime,
+    warteschlange,
+    meldung,
+    abhilfe: 'CLI-Container und Runtime-Daemon unter Anbindungen prüfen.',
+  });
+}
+
 export async function dauerhafterMainTurn(
   runtime: SpecialistZielRuntime, session: MainAgentSession, message: string, modell: string,
   emit: (event: RuntimeStreamEvent) => void,
@@ -149,16 +168,7 @@ export async function dauerhafterMainTurn(
   const apiTurn = await apiLaufMainTurn(session, message, modell, emit, info);
   if (apiTurn) return apiTurn;
   const optionen = leseMainLaufOptionen();
-  if (!(await runtimeDaemonAngemeldet(runtime))) {
-    const profilModell = await leseMainProfilModell(session.identityId);
-    if (profilModell && AGY_MODELL_SCHLUESSEL.test(profilModell)) {
-      throw new MainLaufFehler('agy_container_nicht_bereit', { modell: profilModell, runtime,
-        meldung: 'Starte den gemeinsamen CLI-Container, damit Antigravity bereit ist.' });
-    }
-    if (optionen.ohne_daemon === 'fehler') throw new Error('Runtime-Daemon im Container ist nicht angemeldet (runtime_daemon_fehlt)');
-    emit({ event: 'runtime', data: { hauptagent: { weg: 'altweg', hinweis: 'runtime_daemon_fehlt' } } });
-    return null;
-  }
+  if (!(await runtimeDaemonAngemeldet(runtime))) throw mainRuntimeDaemonFehlt(runtime, optionen.ohne_daemon === 'warteschlange');
   try {
     emit({ event: 'runtime', data: { hauptagent: { weg: 'dauerhaft', identity_id: session.identityId, schritt: 'start_pruefen' } } });
     // P22-T278 P2-1: nach dem Rueckfall erst den Modellwechsel-Auftrag abwarten (er startet den Main mit dem Rueckfallmodell).

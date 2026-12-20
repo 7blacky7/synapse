@@ -182,7 +182,7 @@ try{
 
  await section('Chat-Turn ueber wake',async()=>{
   await wrapper('running');
-  const opt={antwort:'fertig',beschaeftigt:'inbox',ohne_daemon:'altweg',turn_warte_ms:10_000};
+  const opt={antwort:'fertig',beschaeftigt:'inbox',ohne_daemon:'warteschlange',turn_warte_ms:10_000};
   let seen=null;
   const d=fakeDaemon(C,'claude',async j=>{seen=j;
    if(j.args.message==='busy')return {status:'done',result:ergebnis({success:true,queued:true,message:'in Inbox'})};
@@ -200,7 +200,8 @@ try{
   await wrapper(null);
   check(await err(()=>C.sendeMainTurn({identity_id:MAIN,runtime:'claude',nachricht:'x',optionen:opt}))==='main_laeuft_nicht','kein Lauf -> main_laeuft_nicht');
   const o=C.leseMainLaufOptionen({SYNAPSE_HAUPTAGENT_BESCHAEFTIGT:'fehler',SYNAPSE_HAUPTAGENT_OHNE_DAEMON:'quatsch',SYNAPSE_HAUPTAGENT_TURN_MS:'1000'});
-  check(o.beschaeftigt==='fehler'&&o.ohne_daemon==='altweg'&&o.antwort==='fertig'&&o.turn_warte_ms===600_000,'O1-O3 per Env umschaltbar, ungueltig -> Standard');
+  check(o.beschaeftigt==='fehler'&&o.ohne_daemon==='warteschlange'&&o.antwort==='fertig'&&o.turn_warte_ms===600_000,'O1-O3 per Env umschaltbar, ungueltig -> Standard');
+  check(C.leseMainLaufOptionen({SYNAPSE_HAUPTAGENT_OHNE_DAEMON:'altweg'}).ohne_daemon==='warteschlange','alte Altweg-Vorgabe nutzt die Warteschlange');
  });
 
  await section('Runtime-Auftraege: Claim/ACK/Fence',async()=>{

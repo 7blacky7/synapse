@@ -15,7 +15,7 @@ import { leseApiLaufWahl, leseWirksameApiLaufWahl, verwalterKoordinator, protoko
 import { beendeApiAuswahl, starteApiAuswahl } from '../services/api-agent-auswahl.js';
 import { bestaetigeLaufstart, laufstartAufrufer, LaufstartFehler, laufstartVorschau } from '../services/laufstart-bestaetigung.js';
 import { leseAgyModelleStand } from '../services/agent-runtime/cli-agy-modelle.js';
-import { apiLaufMainTurn, type ApiMainTurnInfo } from '../services/agent-runtime/dauerhafter-main.js';
+import { apiLaufMainTurn, istMainRuntimeDaemonFehler, type ApiMainTurnInfo } from '../services/agent-runtime/dauerhafter-main.js';
 import { userInboxRoutes } from './user-inbox.js';
 import { anbindungenRoutes } from './anbindungen.js';
 import { quellenanmerkungenRoutes } from './quellenanmerkungen.js';
@@ -32,7 +32,7 @@ import {
   leseVerlaufSchalter, setzeVerlaufSchalter, legeVerlaufTurnAn, starteVerlaufAntwort, leseVerlauf, leereVerlauf, verlaufStatus, geraetAusUserAgent, rendereToolBild,
   leseVerlaufFuer, AGENT_VERLAUF_ALLE_FUNKTION, leseProfilProduktSchalter, getPool, leseToolKartenSchalter, toolKarteFuerStrom,
   leseToolKartenEinstellungen, setzeToolKartenEinstellungen, internToolAktiv,
-  warteschlangeAktiv, mainWechselOffen, stelleInWarteschlange, NICHT_ERREICHT_CODES, warteschlangeStatus, leseWarteschlangeSchalter, setzeWarteschlangeSchalter,
+  warteschlangeAktiv, mainWechselOffen, stelleInWarteschlange, NICHT_ERREICHT_CODES, warteschlangeStatus, leseWarteschlangeSchalter, setzeWarteschlangeSchalter, MainLaufFehler,
 } from '@synapse/core';
 import { leseRuntimeDaemonZugang, stelleRuntimeDaemonZugangAus, widerrufeRuntimeDaemonZugangKomplett } from '../services/agent-runtime/daemon-zugang.js';
 import { leseRuntimeUebersicht, leseRuntimeAgentLog, leseRuntimeProzesse, steuereRuntimeAgent, frageProzessAenderungAn, bestaetigeProzessAenderung, wechslePlattformAgentModell } from '@synapse/core';
@@ -103,7 +103,9 @@ function sendFachFehler(reply: FastifyReply, error: unknown): FastifyReply {
   const code = (error as { code?: unknown })?.code;
   if (typeof code === 'string' && /^[a-z][a-z0-9_]{2,80}$/.test(code)) {
     const details = (error as { details?: unknown }).details;
-    return reply.status(w1bFehlerStatus(code)).send({ success: false,
+    const status = ['runtime_daemon_fehlt', 'hauptagent_ausweis_anlage_fehlgeschlagen', 'hauptagent_schalter_nicht_lesbar'].includes(code)
+      ? 503 : w1bFehlerStatus(code);
+    return reply.status(status).send({ success: false,
       error: { code, message: code, ...(details && typeof details === 'object' ? { details } : {}) } });
   }
   return sendError(reply, error);
@@ -1547,6 +1549,7 @@ export async function agentRuntimeRoutes(fastify: FastifyInstance): Promise<void
       const session = await manager.createMainSession(request.body?.runtime);
       return { success: true, session };
     } catch (error) {
+      if (error instanceof MainLaufFehler) return sendFachFehler(reply, error);
       return sendError(reply, error, 400);
     }
   });
@@ -1567,7 +1570,7 @@ export async function agentRuntimeRoutes(fastify: FastifyInstance): Promise<void
     // abgelehnt; die Antwort kommt spaeter in dieselbe Antwortzeile (Live-Abgleich des Verlaufs).
     let runtime: RuntimeName;
     let warteschlange = false;
-    let nichtBereit: string | null = null;
+    let nichtBereit: { code: string; meldung: string | null } | null = null;
     try {
       session = await manager.getMainSession(request.params.sessionId);
       runtime = session.runtime;
@@ -1590,13 +1593,18 @@ export async function agentRuntimeRoutes(fastify: FastifyInstance): Promise<void
       try {
         modell = (await manager.assertMainRuntimeReady(runtime)).model;
       } catch (error) {
-        if (!warteschlange) throw error;
-        nichtBereit = 'runtime_nicht_bereit';
+        if (!warteschlange || (istMainRuntimeDaemonFehler(error) && error.details?.warteschlange === false)) throw error;
+        nichtBereit = istMainRuntimeDaemonFehler(error)
+          ? { code: error.code, meldung: typeof error.details?.meldung === 'string' ? error.details.meldung : null }
+          : { code: 'runtime_nicht_bereit', meldung: null };
       }
       }
-      if (warteschlange && !nichtBereit && session.identityId && await mainWechselOffen(session.identityId)) nichtBereit = 'wechsel_offen';
+      if (warteschlange && !nichtBereit && session.identityId && await mainWechselOffen(session.identityId)) {
+        nichtBereit = { code: 'wechsel_offen', meldung: null };
+      }
       await manager.markSessionRunning(session.id);
     } catch (error) {
+      if (error instanceof MainLaufFehler) return sendFachFehler(reply, error);
       return sendError(reply, error, 404);
     }
 
@@ -1638,7 +1646,7 @@ export async function agentRuntimeRoutes(fastify: FastifyInstance): Promise<void
       reply.raw.end();
       return true;
     };
-    if (nichtBereit && await einreihen(nichtBereit, null)) return;
+    if (nichtBereit && await einreihen(nichtBereit.code, nichtBereit.meldung)) return;
 
     // Artefakt-Zustellung: solange dieser Strom offen ist, kann das artefakt-Tool
     // Events in GENAU diese Session einspeisen (kein Broadcast, artifact-stream.ts).
@@ -1696,12 +1704,17 @@ export async function agentRuntimeRoutes(fastify: FastifyInstance): Promise<void
     } catch (error) {
       // P22-T73: hat die Nachricht den Main nicht erreicht (Start, Wechsel, Ausfall), wartet sie statt als Fehler zu enden.
       const code = (error as { code?: unknown })?.code;
-      if (typeof code === 'string' && NICHT_ERREICHT_CODES.includes(code)
-        && await einreihen(code, typeof (error as { meldung?: unknown }).meldung === 'string' ? (error as { meldung: string }).meldung : null)) return;
+      const daemonFehler = istMainRuntimeDaemonFehler(error) ? error : null;
+      const roh = daemonFehler?.details?.meldung ?? (error as { meldung?: unknown }).meldung;
+      const meldung = typeof roh === 'string' ? roh : null;
+      if (daemonFehler?.details?.warteschlange !== false && typeof code === 'string' && NICHT_ERREICHT_CODES.includes(code)
+        && await einreihen(code, meldung)) return;
       await manager.failSession(session.id, error instanceof Error ? error : new Error(String(error))).catch(() => undefined);
       await verlauf?.abschliessen(controller.signal.aborted ? 'abgebrochen' : 'fehler', { fehler: errorMessage(error) });
       if (!controller.signal.aborted) {
-        sse(reply, 'error', { message: errorMessage(error) });
+        sse(reply, 'error', daemonFehler
+          ? { code: daemonFehler.code, message: meldung ?? daemonFehler.code, abhilfe: daemonFehler.details?.abhilfe }
+          : { message: errorMessage(error) });
         reply.raw.end();
       }
     } finally {

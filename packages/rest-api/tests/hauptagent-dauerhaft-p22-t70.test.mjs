@@ -11,6 +11,7 @@
  */
 import { createHash } from 'node:crypto';
 import { randomUUID } from 'node:crypto';
+import { createRequire } from 'node:module';
 import { baueUmgebung, load } from './helfer-hauptagent-modelle.mjs';
 
 const U = await baueUmgebung('p22_t70');
@@ -190,6 +191,76 @@ await section('B User-Wahl haiku schlaegt Profil-Modell sonnet', async () => {
   const ohne = await C.stelleMainLaufSicher({ identity_id: MAIN, runtime: 'claude', modell: 'claude-haiku-5-5', warte_ms: 0 });
   const args = (await pool.query('SELECT args FROM specialist_jobs WHERE id=$1', [ohne.spawn_job_id])).rows[0]?.args;
   check(/sonnet/.test(args?.model ?? ''), 'stelleMainLaufSicher ohne modell_explizit: Profil-Modell geht weiter vor (unveraendert)', args?.model);
+});
+
+await section('P22-T6 Erstkontakt und fehlender Runtime-Daemon am HTTP-Vertrag', async () => {
+  const { agentRuntimeRoutes } = await load('packages/rest-api/dist/routes/agent-runtimes.js');
+  const { getAgentRuntimeManager } = await load('packages/rest-api/dist/services/agent-runtime/manager.js');
+  const Fastify = createRequire(import.meta.url)('fastify');
+  const app = Fastify({ logger: false });
+  const authVorher = process.env.SYNAPSE_AUTH_DISABLED;
+  const modusVorher = process.env.SYNAPSE_HAUPTAGENT_OHNE_DAEMON;
+  process.env.SYNAPSE_AUTH_DISABLED = '1';
+  const user = { art: 'user' };
+  const ausweisKern = (aktiv) => C.setzeProfilProduktSchalter({
+    ebene: 'projekt', project: HP, funktion: 'agenten_ausweis', aktiv, grund: 'P22-T6 HTTP-Test Ausweis',
+  }, { system: 'user' });
+  try {
+    await app.register(agentRuntimeRoutes);
+    const driver = getAgentRuntimeManager().driver('claude');
+    driver.status = async () => ({
+      installed: true, model: 'sonnet', container: { status: 'running' }, authentication: { status: 'authenticated' },
+    });
+    driver.sendMessage = (sitzung, nachricht, emit) => DM.dauerhafterMainTurn('claude', sitzung, nachricht, 'sonnet', emit);
+    const erstkontakt = () => app.inject({ method: 'POST', url: '/api/main-agent/sessions', payload: {} });
+    const anzahlSitzungen = async () => (await pool.query("SELECT count(*) AS n FROM agent_runtime_sessions WHERE agent_role='main'")).rows[0].n;
+
+    const davor = await anzahlSitzungen();
+    await ausweisKern(false);
+    const abgelehnt = await erstkontakt();
+    const fehler = abgelehnt.json().error;
+    check(abgelehnt.statusCode === 409 && fehler?.code === 'ausweis_kern_aus' &&
+      !!fehler.details?.grund && !!fehler.details?.abhilfe && await anzahlSitzungen() === davor,
+    'Fehlender Ausweis-Kern liefert Grund und Abhilfe und legt keine Altweg-Session an');
+
+    await ausweisKern(true);
+    await C.setzeVerlaufSchalter(user, { aktiv: true, grund: 'P22-T6 HTTP-Test Verlauf' });
+    await C.setzeWarteschlangeSchalter(user, { aktiv: true, grund: 'P22-T6 HTTP-Test Warteschlange' });
+    await pool.query("UPDATE auth_tokens SET last_used_at=NOW()-interval '10 minutes' WHERE token_hash=$1", [h]);
+    const start = await erstkontakt();
+    const sitzung = start.json().session;
+    check(start.statusCode === 200 && sitzung?.identityId === MAIN, 'Nach Freigabe ist die Session an die Main-Identität gebunden');
+    const nachricht = async (message) => {
+      const r = await app.inject({ method: 'POST', url: '/api/main-agent/sessions/' + sitzung.id + '/messages', payload: { message } });
+      check(r.statusCode === 200, 'Nachrichtenroute liefert SSE');
+      return [...r.body.matchAll(/event: ([^\n]+)\ndata: (.*)\n/g)].map(([, event, data]) => ({ event, data: JSON.parse(data) }));
+    };
+    process.env.SYNAPSE_HAUPTAGENT_OHNE_DAEMON = 'altweg';
+    const queue = await nachricht('P22-T6 wartet');
+    const wartet = queue.find(({ event }) => event === 'done')?.data?.wartet;
+    const eintrag = wartet?.antwort_id ? (await pool.query('SELECT status,meta FROM hauptagent_verlauf WHERE id=$1', [wartet.antwort_id])).rows[0] : null;
+    check(wartet?.grund === 'runtime_daemon_fehlt' && eintrag?.status === 'wartet' &&
+      eintrag.meta?.warteschlange?.grund === 'runtime_daemon_fehlt' && !queue.some(({ event }) => event === 'error'),
+    'Fehlender Daemon reiht dieselbe PG-Antwortzeile mit Queue-Code ein, auch bei alter Altweg-Vorgabe');
+
+    process.env.SYNAPSE_HAUPTAGENT_OHNE_DAEMON = 'fehler';
+    const strikt = await nachricht('P22-T6 strikt');
+    const striktFehler = strikt.find(({ event }) => event === 'error')?.data;
+    check(striktFehler?.code === 'runtime_daemon_fehlt' && !!striktFehler.abhilfe && !strikt.some(({ event }) => event === 'done'),
+      'Strikter Modus liefert bei weiterhin aktiver Queue einen typisierten Fehler');
+
+    delete process.env.SYNAPSE_HAUPTAGENT_OHNE_DAEMON;
+    await C.setzeWarteschlangeSchalter(user, { aktiv: false, grund: 'P22-T6 HTTP-Test ohne Warteschlange' });
+    const ohneQueue = await nachricht('P22-T6 keine Warteschlange');
+    check(ohneQueue.some(({ event, data }) => event === 'error' && data.code === 'runtime_daemon_fehlt') &&
+      !ohneQueue.some(({ event }) => event === 'done'), 'Bei ausgeschalteter Queue bleibt der Fehler typisiert');
+  } finally {
+    await app.close();
+    if (authVorher === undefined) delete process.env.SYNAPSE_AUTH_DISABLED;
+    else process.env.SYNAPSE_AUTH_DISABLED = authVorher;
+    if (modusVorher === undefined) delete process.env.SYNAPSE_HAUPTAGENT_OHNE_DAEMON;
+    else process.env.SYNAPSE_HAUPTAGENT_OHNE_DAEMON = modusVorher;
+  }
 });
 
 await U.ende('P22-T70');

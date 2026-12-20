@@ -12,7 +12,7 @@
  * UMSCHALTBAR OHNE UMBAU (offene User-Fragen O1-O3, thought 825fcb16), Env, Standard = Vorschlag:
  *   SYNAPSE_HAUPTAGENT_ANTWORT        fertig (Standard) | live   – live ist vorbereitet, liefert bis zum Delta-Weg 'fertig'
  *   SYNAPSE_HAUPTAGENT_BESCHAEFTIGT   inbox (Standard, wie lokal) | fehler
- *   SYNAPSE_HAUPTAGENT_OHNE_DAEMON    altweg (Standard: docker exec je Turn mit Hinweis) | fehler
+ *   SYNAPSE_HAUPTAGENT_OHNE_DAEMON    warteschlange (Standard, falls aktiv) | fehler
  *   SYNAPSE_HAUPTAGENT_TURN_MS        Wartezeit auf eine Antwort (Standard 10 Min)
  *
  * Heartbeat: Main-Spawn nutzt startrezept.heartbeat (P22-T7, hauptagentHeartbeatAusStartrezept), Standard AUS – still,
@@ -40,7 +40,7 @@ export class MainLaufFehler extends Error {
 export interface MainLaufOptionen {
   antwort: 'fertig' | 'live';
   beschaeftigt: 'inbox' | 'fehler';
-  ohne_daemon: 'altweg' | 'fehler';
+  ohne_daemon: 'warteschlange' | 'fehler';
   turn_warte_ms: number;
 }
 
@@ -53,7 +53,7 @@ export function leseMainLaufOptionen(env: NodeJS.ProcessEnv = process.env): Main
   return {
     antwort: wahl(env.SYNAPSE_HAUPTAGENT_ANTWORT, ['fertig', 'live'] as const, 'fertig'),
     beschaeftigt: wahl(env.SYNAPSE_HAUPTAGENT_BESCHAEFTIGT, ['inbox', 'fehler'] as const, 'inbox'),
-    ohne_daemon: wahl(env.SYNAPSE_HAUPTAGENT_OHNE_DAEMON, ['altweg', 'fehler'] as const, 'altweg'),
+    ohne_daemon: wahl(env.SYNAPSE_HAUPTAGENT_OHNE_DAEMON, ['warteschlange', 'fehler'] as const, 'warteschlange'),
     turn_warte_ms: Number.isFinite(ms) && ms >= 5_000 ? Math.min(ms, 60 * 60_000) : 10 * 60_000,
   };
 }
