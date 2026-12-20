@@ -178,6 +178,8 @@ export const RUNTIME_UEBERWACHUNG_EINSTELLUNGEN = {
   startort_zustell_takt_sekunden: { art: 'zahl', standard: 5, min: 1, max: 300 },
   startort_zustell_je_takt: { art: 'zahl', standard: 3, min: 1, max: 20 },
   startort_inbox_fifo: { art: 'bool', standard: false },
+  // P35-T31: geordneter Zustellweg für nachgewiesene Container-Wrapper, ohne Sprünge über aktuelle Nachrichten.
+  startort_zustellung_laufgebunden: { art: 'bool', standard: false },
   startort_inbox_neustart_buendeln: { art: 'bool', standard: false },
   startort_inbox_neustart_alter_sekunden: { art: 'zahl', standard: 0, min: 0, max: 604800 },
   // P22-T212: Vorpruefung der Mod-Inbox (Schalter mod_inbox_vorpruefung, mod-inbox.ts): Ruhezeit nach dem Turnende, bevor die Mod

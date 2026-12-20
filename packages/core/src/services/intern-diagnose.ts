@@ -580,10 +580,18 @@ export async function wrapperTakt(project: string | undefined): Promise<Record<s
     w.befund = befund;
     if (befund.some((b) => b.startsWith('VERDACHT') || b.startsWith('kein Lebenszeichen'))) verdacht.push(`${w.project}/${w.agent_name}`);
   }
+  const { letzterStartOrtZustellStand, leseStartOrtZustellWerte } = await import('./agent-startort-zustellung.js');
+  const laufgebunden = (await leseStartOrtZustellWerte()).laufgebunden === true;
+  const zustellTakt = laufgebunden ? letzterStartOrtZustellStand() : null;
   return {
     project: project ?? null,
     wrapper: rows,
     verdacht,
+    ...(laufgebunden ? { startort_zustellung: {
+      letzter_takt: zustellTakt?.am ?? null,
+      agenten: zustellTakt?.agenten.filter(a => !project || a.project === project)
+        .map(({ project, agent_id, weg, laufgebunden, ergebnis }) => ({ project, agent_id, weg, laufgebunden, ergebnis })) ?? [],
+    } } : {}),
     hinweis: 'Takt und naechster Poll leben nur im Wrapper-Prozess. last_activity schreibt ein eigener 90-s-Timer - frisch heisst NICHT, dass gepollt wird. Indiz fuer "taub" ist liegende Post. Vorschlag Welle 2: wrapper_status.letzter_poll/naechster_poll vom Wrapper schreiben lassen.',
   };
 }

@@ -743,7 +743,7 @@ export const MCP_TOOLS = [
         agent_id: { type: 'string', description: 'Eigene Agent-ID' },
         since: { type: 'string', description: 'ISO-Timestamp fuer Polling' },
         sender_id_filter: { type: 'string', description: 'Optional: Nur Nachrichten von diesem Absender' },
-        message_id: { type: 'number', description: 'Optional fuer get: einzelne Chat-Nachricht per ID lesen' },
+        message_id: { type: 'number', description: 'get: einzelne Chat-Nachricht lesen. inbox_check mit inbox_veraltet: exklusive obere ID für die nächste Seite.' },
         limit: { type: 'number', description: 'Max. Nachrichten (Standard: 50)' },
         from_agent: { type: 'string', description: 'Absender Agent-Name' },
         to_agent: {
@@ -754,6 +754,7 @@ export const MCP_TOOLS = [
           description: 'Empfaenger Agent-Name. Array erlaubt fuer: inbox_send (Multicast)',
         },
         agent_name: { type: 'string', description: 'Agent-Name (fuer inbox_check). NICHT agent_id verwenden — das ist eine andere Aktion-Param.' },
+        inbox_veraltet: { type: 'boolean', description: 'Bei inbox_check ältere Nachrichten nach einem Neustart lesend abrufen.' },
       },
       required: ['action'],
     },

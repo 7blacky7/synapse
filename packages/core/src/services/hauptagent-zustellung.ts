@@ -112,6 +112,7 @@ export interface ZustellOptionen {
   turn_warte_ms: number;
   inbox_fifo?: boolean;
   inbox_neustart_alter_sekunden?: number;
+  laufgebunden?: boolean;
 }
 
 export function leseZustellOptionen(env: NodeJS.ProcessEnv = process.env): ZustellOptionen {
@@ -154,6 +155,8 @@ export interface VersandZustellstatus {
   folge_id?: string;
   position?: number;
   bestaetigt_am?: string;
+  zustellphase?: 'gespeichert' | 'zustellung_laeuft' | 'bestaetigt' | 'fehlgeschlagen';
+  hinweis?: string;
 }
 
 interface VersandZeile {
@@ -165,7 +168,7 @@ interface VersandZeile {
 const UNBESTAETIGT = new Set(['uebergeben_wartet','daemon_neugestartet','daemon_nicht_mehr_aktiv']);
 const KURZE_GRUENDE = new Set(['socket_fehlt','cc_send_fehlgeschlagen','nicht_verbunden','beschaeftigt',
   'uebergeben_wartet','daemon_neugestartet','daemon_nicht_mehr_aktiv','daemon_nicht_erreichbar','zeitlimit',
-  'pc_daemon_ohne_wrapper','im_verlauf_belegt','sitzung_unbestaetigt','native_sitzung_fehlt','fehler']);
+  'pc_daemon_ohne_wrapper','im_verlauf_belegt','sitzung_unbestaetigt','native_sitzung_fehlt','zustelljob_wartet','fehler']);
 
 function versandStatus(z: VersandZeile, daemonAktiv?: boolean): VersandZustellstatus {
   if (z.folge_id && z.folgen_index !== null) {
@@ -197,6 +200,8 @@ function versandStatus(z: VersandZeile, daemonAktiv?: boolean): VersandZustellst
 export async function leseVersandZustellungen(
   project: string, weg: 'chat' | 'channel', messageId: number, absenderIdentityId?: string,
 ): Promise<VersandZustellstatus[]> {
+  const laufgebunden = weg === 'channel'
+    && (await (await import('./agent-startort-zustellung.js')).leseStartOrtZustellWerte()).laufgebunden === true;
   const quelle = weg === 'chat'
     ? `SELECT m.id,m.content AS inhalt,
          COALESCE(i.agent_id,m.recipient_id) AS agent_id,i.id AS identity_id,i.startrezept
@@ -228,7 +233,14 @@ export async function leseVersandZustellungen(
       z.identity_id && !z.folge_id && (z.status === null || z.status === 'pending') ? [z.identity_id] : []);
     const native = offeneIdentitaeten.length ? await leseGebundeneCliSitzungen(offeneIdentitaeten) : [];
     const daemonAktiv = new Map(native.map(z => [z.identity_id, z.aktiv]));
-    return empfaenger.map(z => versandStatus(z, z.identity_id ? daemonAktiv.get(z.identity_id) : undefined));
+    return empfaenger.map(z => {
+      const status = versandStatus(z, z.identity_id ? daemonAktiv.get(z.identity_id) : undefined);
+      if (!laufgebunden) return status;
+      if (status.zugestellt) return { ...status, zustellphase: 'bestaetigt' };
+      if (z.status === 'fehler') return { ...status, zustellphase: 'fehlgeschlagen' };
+      return { ...status, zustellphase: z.letzter_grund === 'zustelljob_wartet' ? 'zustellung_laeuft' : 'gespeichert',
+        hinweis: 'Channel-Nachricht gespeichert. Bestätigung über channel(get) abrufen.' };
+    });
   } catch {
     // Die Arbeit ist bereits gespeichert. Eine fehlende Statusabfrage darf niemanden zum Doppelsenden verleiten.
     return [];
@@ -238,7 +250,7 @@ export async function leseVersandZustellungen(
 // Meldungen an die Identität, die in der externen Claude-Sitzung einen Turn auslösen dürfen.
 const MOD_INBOX_EVENT_TYPEN = ['SHELL_JOB_DONE', 'WORK_STOP', 'CRITICAL_REVIEW', 'PLAN_READY', 'PLAN_WAITING'] as const;
 
-const ABFRAGEN: Record<ZustellWeg, { max: string; neu: (modus: ZustellOptionen['channel_modus'], adressiert: boolean) => string }> = {
+const ABFRAGEN: Record<ZustellWeg, { max: string; neu: (modus: ZustellOptionen['channel_modus'], adressiert: boolean, laufgebunden?: boolean) => string }> = {
   inbox: {
     max: 'SELECT COALESCE(MAX(id),0)::bigint AS m FROM specialist_inbox WHERE to_identity_id=$1',
     neu: () => `SELECT i.id, i.from_agent AS agent_id, i.from_identity_id AS identity_id, s.rolle, i.project, i.content AS inhalt,
@@ -247,9 +259,12 @@ const ABFRAGEN: Record<ZustellWeg, { max: string; neu: (modus: ZustellOptionen['
   },
   chat: {
     max: 'SELECT COALESCE(MAX(id),0)::bigint AS m FROM chat_messages WHERE recipient_identity_id=$1',
-    neu: () => `SELECT c.id, c.sender_id AS agent_id, c.sender_identity_id AS identity_id, s.rolle, c.project, c.content AS inhalt,
+    neu: (_modus, _adressiert, laufgebunden) => `SELECT c.id, c.sender_id AS agent_id, c.sender_identity_id AS identity_id, s.rolle, c.project, c.content AS inhalt,
         c.timestamp AS gesendet FROM chat_messages c LEFT JOIN agent_identitaeten s ON s.id=c.sender_identity_id
-       WHERE c.recipient_identity_id=$1 AND c.id>$2 AND c.timestamp >= NOW() - interval '${CHAT_CHANNEL_MAX_ALTER}' ORDER BY c.id LIMIT ${JE_WEG}`,
+       WHERE c.recipient_identity_id=$1 AND c.id>$2 AND c.timestamp >= NOW() - interval '${CHAT_CHANNEL_MAX_ALTER}'
+       ${laufgebunden ? `AND c.timestamp >= $3::timestamptz AND NOT EXISTS (SELECT 1 FROM agent_zustellungen z
+         WHERE z.identity_id=$1 AND z.weg='chat' AND z.message_id=c.id)` : ''}
+       ORDER BY c.id LIMIT ${JE_WEG}`,
   },
   event: {
     max: 'SELECT COALESCE(MAX(id),0)::bigint AS m FROM agent_events WHERE target_identity_id=$1',
@@ -267,13 +282,15 @@ const ABFRAGEN: Record<ZustellWeg, { max: string; neu: (modus: ZustellOptionen['
     max: `SELECT COALESCE(MAX(m.id),0)::bigint AS m FROM specialist_channel_messages m
             JOIN agent_identitaet_channel_mitglieder k ON k.channel_id=m.channel_id AND k.identity_id=$1
            WHERE m.created_at >= k.joined_at`,
-    neu: (modus, adressiert) => `SELECT m.id, m.sender AS agent_id, m.sender_identity_id AS identity_id, s.rolle, c.project, m.content AS inhalt,
+    neu: (modus, adressiert, laufgebunden) => `SELECT m.id, m.sender AS agent_id, m.sender_identity_id AS identity_id, s.rolle, c.project, m.content AS inhalt,
         m.created_at AS gesendet, c.name AS channel
        FROM specialist_channel_messages m JOIN specialist_channels c ON c.id=m.channel_id
        JOIN agent_identitaet_channel_mitglieder k ON k.channel_id=m.channel_id AND k.identity_id=$1
        LEFT JOIN agent_identitaeten s ON s.id=m.sender_identity_id
        WHERE m.id>$2 AND m.created_at >= k.joined_at AND m.created_at >= NOW() - interval '${CHAT_CHANNEL_MAX_ALTER}' AND m.sender_identity_id IS DISTINCT FROM $1
          ${adressiert ? 'AND m.content ~* $3' : modus === 'erwaehnung' ? `AND m.content ILIKE '%@${HAUPTAGENT_AGENT_ID}%'` : ''}
+       ${laufgebunden ? `AND m.created_at >= $4::timestamptz AND NOT EXISTS (SELECT 1 FROM agent_zustellungen z
+         WHERE z.identity_id=$1 AND z.weg='channel' AND z.message_id=m.id)` : ''}
        ORDER BY m.id LIMIT ${JE_WEG}`,
   },
 };
@@ -337,13 +354,21 @@ export async function sammleZustellungen(identityId: string, opt: ZustellOptione
   let neu = 0;
   await raeumeChannelVorBeitritt(identityId);
   await raeumeChatChannelZuAlt(identityId);
+  const lauf = opt.laufgebunden ? (await getPool().query<{ seit: Date }>(
+    "SELECT erstellt_am AS seit FROM agent_identitaet_laeufe WHERE identity_id=$1 AND status='aktiv' ORDER BY erstellt_am DESC LIMIT 1",
+    [identityId])).rows[0] : null;
   for (const weg of ZUSTELL_WEGE) {
-    const bis = await wasserstand(identityId, weg, verlustfrei);
-    const adressiert = opt.nur_adressiert === true;
-    const params: Array<string | number | readonly string[]> = [identityId, bis];
+    const laufgebunden = opt.laufgebunden === true && (weg === 'chat' || weg === 'channel');
+    if (laufgebunden && !lauf) continue;
+    // Eine PG-Sequenz-ID kann vor einer kleineren, noch uncommitteten ID sichtbar sein.
+    // Im aktiven Container-Lauf zählen die Mitgliedschaft und das Ledger, kein Vorwärtssprung der ID.
+    const bis = laufgebunden ? 0 : await wasserstand(identityId, weg, verlustfrei);
+    const adressiert = opt.nur_adressiert === true || (laufgebunden && weg === 'channel');
+    const params: Array<string | number | readonly string[] | Date> = [identityId, bis];
     if (adressiert && weg === 'channel') params.push(erwaehnungsMuster(empfaengerAgentId));
     if (adressiert && weg === 'event') params.push(MOD_INBOX_EVENT_TYPEN);
-    const r = await getPool().query<Roh>(ABFRAGEN[weg].neu(opt.channel_modus, adressiert), params);
+    if (laufgebunden && lauf) params.push(lauf.seit);
+    const r = await getPool().query<Roh>(ABFRAGEN[weg].neu(opt.channel_modus, adressiert, laufgebunden), params);
     if (!r.rows.length && weg !== 'channel') continue;
     for (const z of r.rows) {
       const zustellung: Zustellung = {
@@ -359,6 +384,7 @@ export async function sammleZustellungen(identityId: string, opt: ZustellOptione
          ON CONFLICT (identity_id,weg,message_id) DO NOTHING`, [identityId, weg, z.id, JSON.stringify(zustellung)]);
       neu += ins.rowCount ?? 0;
     }
+    if (laufgebunden) continue;
     // Wasserstand: bis zur hoechsten gesehenen ID. Bei Channel im Modus 'erwaehnung' auch ueber nicht erwaehnende hinweg.
     const hoechste = weg === 'channel'
       ? Number((await getPool().query<{ m: string }>(ABFRAGEN.channel.max, [identityId])).rows[0]?.m ?? bis)
@@ -393,7 +419,9 @@ async function quittiere(identityId: string, z: Zustellung): Promise<void> {
 export interface ZustellErgebnis {
   inbox_veraltet?: number; gesammelt: number; zugestellt: number; verschoben: number; fehler: number; unklar?: number; wartet?: number;
   /** P22-T328: Wiederholung uebersprungen, weil die Nachricht schon im Verlauf stand (Schalter zustellung_verlauf_beleg). */
-  verlauf_belegt?: number }
+  verlauf_belegt?: number;
+  zustelljob_wartet?: number;
+  inbox_bereits_gelesen?: number }
 
 /**
  * Ein Takt: sammeln und faellige Zustellungen nacheinander an den Container-Daemon geben. Laeuft der Wrapper nicht,
@@ -477,6 +505,7 @@ export async function fuehreIdentitaetsZustellungAus(o: IdentitaetsZustellauftra
   if (identitaetsZustellungLaeuft.has(o.identity_id)) return leer;
   identitaetsZustellungLaeuft.add(o.identity_id);
   try {
+    if (o.optionen?.laufgebunden && 'target_runtime' in o.ziel) return await stelleIdentitaetZu(o);
     const [native] = await leseGebundeneCliSitzungen(o.identity_id);
     if (!native) return await stelleIdentitaetZu(o);
     if (!native.aktiv) return leer;
@@ -497,6 +526,12 @@ async function stelleIdentitaetZu(o: IdentitaetsZustellauftrag, native?: CliSitz
     if (anzahl) erg.inbox_veraltet = anzahl;
   }
   erg.gesammelt = await sammleZustellungen(o.identity_id, opt, o.agent_id, true);
+  if (opt.laufgebunden) {
+    const gelesen = await getPool().query(`UPDATE agent_zustellungen z SET status='ausgeblendet', letzter_grund='inbox_bereits_gelesen'
+      FROM specialist_inbox i WHERE z.identity_id=$1 AND z.weg='inbox' AND z.status='pending'
+        AND i.id=z.message_id AND i.to_identity_id=z.identity_id AND i.processed=true`, [o.identity_id]);
+    if (gelesen.rowCount) erg.inbox_bereits_gelesen = gelesen.rowCount;
+  }
   // User 14.12.2026: Channel-Nachrichten wecken den Agenten NICHT einzeln. Nur wer ihn mit @Name anspricht, bekommt einen eigenen Turn;
   // alle anderen sieht er ueber die Hinweise in seinen Werkzeug-Antworten (bzw. channel feed). Nicht adressierte offene Channel-
   // Zustellungen -> 'ausgeblendet' (nichts geloescht, gleicher Status wie P22-T223).
@@ -506,8 +541,9 @@ async function stelleIdentitaetZu(o: IdentitaetsZustellauftrag, native?: CliSitz
     [o.identity_id, erwaehnungsMuster(o.agent_id)]);
   const mitQuittung = await inboxQuittungAktiv(o.project);
   const belegAn = await verlaufBelegAktiv(o.project);
-  const faellig = await getPool().query<{ id: string; zustellung: Zustellung; versuche: number; erstellt_am: Date; faellig: boolean }>(
-    `SELECT z.id, z.zustellung, z.versuche, z.erstellt_am, z.naechster_versuch<=NOW() AS faellig FROM agent_zustellungen z
+  const faellig = await getPool().query<{ id: string; zustellung: Zustellung; versuche: number; erstellt_am: Date; faellig: boolean; offener_job: string | null }>(
+    `SELECT z.id, z.zustellung, z.versuche, z.erstellt_am, z.naechster_versuch<=NOW() AS faellig,
+      CASE WHEN z.letzter_grund='zustelljob_wartet' THEN z.job_id END AS offener_job FROM agent_zustellungen z
       WHERE z.identity_id=$1 AND z.status='pending' AND ($6::boolean OR z.naechster_versuch<=NOW())
         AND (NOT $3::boolean OR z.weg IN ('inbox','chat')
           OR (z.weg='event' AND z.zustellung->>'event_typ'=ANY($5::text[]))
@@ -553,9 +589,20 @@ async function stelleIdentitaetZu(o: IdentitaetsZustellauftrag, native?: CliSitz
       const args = { name:o.agent_id,identity_id:o.identity_id,...o.ziel,
         ...(native ? {cc_send_sitzung:native} : o.cc_send_pid ? {cc_send_pid:o.cc_send_pid} : {}),zustellung };
       const desktopJob = native ? await enqueueDesktopKontoZustellung(o.project,o.identity_id,native.sitzungs_id,args) : null;
-      const job = desktopJob ?? await enqueueSpecialistJob({project:o.project,action:'zustellen',args});
-      jobId = job.id;
-      const r = await waitForSpecialistJob(job.id, opt.turn_warte_ms);
+      jobId = opt.laufgebunden ? z.offener_job : null;
+      if (!jobId) {
+        const job = desktopJob ?? await enqueueSpecialistJob({project:o.project,action:'zustellen',args});
+        jobId = job.id;
+        if (opt.laufgebunden) await getPool().query(
+          "UPDATE agent_zustellungen SET job_id=$2, letzter_grund='zustelljob_wartet' WHERE id=$1 AND status='pending'",
+          [z.id, jobId]);
+      }
+      if (!jobId) throw new Error('zustelljob_id_fehlt');
+      const r = await waitForSpecialistJob(jobId, opt.laufgebunden ? Math.min(opt.turn_warte_ms, 5_000) : opt.turn_warte_ms);
+      if (opt.laufgebunden && (r.status === 'pending' || r.status === 'running')) {
+        erg.zustelljob_wartet = (erg.zustelljob_wartet ?? 0) + 1;
+        break;
+      }
       const e = werkzeugErgebnis(r.result) ?? {};
       // Der Daemon meldet den Fehler als error 'specialist_exception' + message (Befund 45c236de); beide Felder lesen.
       jobMeldung = [r.error, r.message].filter((t): t is string => typeof t === 'string' && t !== '').join(' ') || null;
@@ -608,6 +655,10 @@ async function stelleIdentitaetZu(o: IdentitaetsZustellauftrag, native?: CliSitz
         continue;
       }
     } catch (err) {
+      if (opt.laufgebunden && jobId) {
+        erg.zustelljob_wartet = (erg.zustelljob_wartet ?? 0) + 1;
+        break;
+      }
       grund = (err as Error).message ?? 'fehler';
     }
     // Nach Jobannahme kann das PTY geschrieben worden sein, selbst wenn Worker oder Antwort ausfallen.
@@ -624,10 +675,12 @@ async function stelleIdentitaetZu(o: IdentitaetsZustellauftrag, native?: CliSitz
     grund = f.grund;
     const versuche = f.versuche;
     const endgueltig = f.endgueltig;
+    // Bei einem nachgewiesenen Container-Wrapper gilt der kurze Busy-Abstand statt des altersabhängigen Backoffs.
+    const wartetMs = opt.laufgebunden && grund === 'beschaeftigt' ? Math.min(BESCHAEFTIGT_WARTE_MS, f.wartet_ms) : f.wartet_ms;
     await getPool().query(
       `UPDATE agent_zustellungen SET versuche=$2, letzter_grund=$3, job_id=$4, status=$5,
          naechster_versuch=NOW() + ($6::integer * interval '1 millisecond') WHERE id=$1`,
-      [z.id, versuche, String(grund).slice(0, 200), jobId, endgueltig ? 'fehler' : 'pending', f.wartet_ms]);
+      [z.id, versuche, String(grund).slice(0, 200), jobId, endgueltig ? 'fehler' : 'pending', wartetMs]);
     if (endgueltig) erg.fehler++; else erg.verschoben++;
     if ((!endgueltig && opt.inbox_fifo) || grund === 'beschaeftigt' || grund === 'nicht_verbunden') break;
   }

@@ -28,15 +28,19 @@ try {
     );
     CREATE TABLE daemon_heartbeats(project text, hostname text, daemon_pid integer, last_seen timestamptz);
     CREATE TABLE daemon_host_heartbeats (LIKE daemon_heartbeats);
-    CREATE TABLE agent_identitaeten (id text PRIMARY KEY, agent_id text, startrezept jsonb, status text);
+    CREATE TABLE agent_identitaeten (id text PRIMARY KEY, agent_id text, startrezept jsonb, status text,
+      project text DEFAULT 'p', account_id uuid, start_ort text, start_ziel text);
     CREATE TABLE chat_messages (id bigint PRIMARY KEY, project text, content text, recipient_id text, recipient_identity_id text, sender_identity_id text);
     CREATE TABLE specialist_channels (id int PRIMARY KEY, project text);
     CREATE TABLE specialist_channel_messages (id bigint PRIMARY KEY, channel_id int, content text, sender_identity_id text, created_at timestamptz);
     CREATE TABLE agent_identitaet_channel_mitglieder (channel_id int, identity_id text, joined_at timestamptz);
-    CREATE TABLE agent_zustellungen (identity_id text, weg text, message_id bigint, status text, letzter_grund text, job_id text);
+    CREATE TABLE agent_zustellungen (identity_id text, weg text, message_id bigint, status text, letzter_grund text, job_id text,
+      zustellung jsonb NOT NULL DEFAULT '{}', zugestellt_am timestamptz);
   `);
 
-  await db.query(await readFile(new URL('../src/db/schema-sql/211_desktop_konto.sql',import.meta.url),'utf8'));
+  for (const migration of ['209_desktop_cli_start.sql','211_desktop_konto.sql']) {
+    await db.query(await readFile(new URL('../src/db/schema-sql/'+migration,import.meta.url),'utf8'));
+  }
   await db.query(`
     INSERT INTO agent_identitaeten VALUES ('a','agent-a',jsonb_build_object('cc_send',jsonb_build_object('am',now())), 'aktiv'),
       ('b','agent-a-extra','{}','aktiv'), ('c','agent.c','{}','aktiv');
@@ -106,7 +110,6 @@ try {
   assert.deepEqual([verwaist,lebend,jung,alt,ohne,ohnePid].map(id=>stati.get(id)),['failed','done','running','running','failed','running']);
 
   await db.query(`
-    ALTER TABLE agent_identitaeten ADD COLUMN account_id uuid, ADD COLUMN project text DEFAULT 'p';
     CREATE TABLE agent_identitaet_laeufe (id text PRIMARY KEY, identity_id text, status text);
     CREATE TABLE agent_zustell_wasserstaende (identity_id text, weg text, bis_id bigint, PRIMARY KEY(identity_id,weg));
   `);

@@ -140,7 +140,10 @@ try{
  check(await hb()===false,'Schalter AUS aendert den Heartbeat nicht');
 
  // P30-T13: Ein verlorenes PTY-ACK darf keinen zweiten Job auslösen.
- await pool.query(await readFile(new URL('../src/db/schema-sql/207_cli_sitzungen.sql', import.meta.url), 'utf8'));
+ // P35-T31: Die private Kopie von synapse_test kann vor dem konto-gebundenen Dispatch liegen.
+ for (const migration of ['207_cli_sitzungen.sql','209_desktop_cli_start.sql','211_desktop_konto.sql']) {
+  await pool.query(await readFile(new URL('../src/db/schema-sql/'+migration, import.meta.url), 'utf8'));
+ }
  const nativeId = randomUUID(), accountId = randomUUID(), laufId = randomUUID();
  const nativeAgent = 'native-test';
  await ident(nativeId,nativeAgent,'subagent');
@@ -235,9 +238,54 @@ try{
  await pnMitAck('Erste PN im neuen Lauf',mitHinweis('Erste PN im neuen Lauf'));
  assert.equal(await hinweisBelegt(neuerLauf),true);
 
+ // P35-T31 (#48385): drei aktuelle @Weckrufe trotz vorhandenem Kanal-Wasserstand und einer alten Desktop-Bindung.
+ await pool.query("UPDATE agent_identitaeten SET start_ort='container', start_ziel='claude' WHERE id=$1",[nativeId]);
+ await fuelle('agent_identitaet_wrapper_status',{identity_id:nativeId,project:P,agent_name:nativeAgent,status:'idle'});
+ await fuelle('specialist_channels',{project:P,name:'laufkanal',description:'P35-T31 Fixture',created_by:nativeAgent});
+ const kanal=(await pool.query("SELECT id FROM specialist_channels WHERE project=$1 AND name='laufkanal'",[P])).rows[0].id;
+ await fuelle('agent_identitaet_channel_mitglieder',{channel_id:kanal,identity_id:nativeId,joined_at:new Date(Date.now()-60_000)});
+ await fuelle('specialist_channel_messages',{channel_id:kanal,sender:'user',content:'@'+nativeAgent+' alter Weckruf',created_at:new Date(Date.now()-30_000)});
+ await fuelle('specialist_channel_messages',{channel_id:kanal,sender:'user',content:'nur allgemeine Nachricht'});
+ const wecktexte = ['eins','zwei','drei'].map(n=>'@'+nativeAgent+' Weckruf '+n);
+ for (const inhalt of wecktexte) await fuelle('specialist_channel_messages',{channel_id:kanal,sender:'user',content:inhalt});
+ await pool.query(`UPDATE agent_zustell_wasserstaende SET bis_id=(SELECT max(id) FROM specialist_channel_messages)
+  WHERE identity_id=$1 AND weg='channel'`,[nativeId]);
+ const ladeJobs=async()=>(await pool.query(`SELECT id,args FROM specialist_jobs WHERE target_identity_id=$1 AND action='zustellen'
+   AND args->'zustellung'->>'weg'='channel' ORDER BY created_at,id`,[nativeId])).rows;
+ const laufauftrag={...auftrag,ziel:{target_runtime:'claude'},
+  optionen:{...auftrag.optionen,laufgebunden:true,inbox_fifo:true,turn_warte_ms:30},max:3};
+ for (const [i, text] of wecktexte.entries()) {
+  const laufend=await C.fuehreIdentitaetsZustellungAus(laufauftrag);
+  assert.equal(laufend.zustelljob_wartet,1,'P35-T31 FIFO-Kopf behält den laufenden Zustelljob');
+  const jobs=await ladeJobs();
+  assert.equal(jobs.length,i+1,'P35-T31 nur ein neuer Job pro FIFO-Kopf');
+  const job=jobs.at(-1);
+  assert.equal(job.args.zustellung.inhalt,text,'P35-T31 drei Weckrufe bleiben in Eingangsreihenfolge');
+  assert.equal(job.args.target_runtime,'claude','P35-T31 nachgewiesener Containerweg vor alter Desktop-Bindung');
+  assert.equal(job.args.target_hostname,undefined);
+  await pool.query("UPDATE specialist_jobs SET status='running',claimed_by='runtime-claude-fixture' WHERE id=$1",[job.id]);
+  assert.equal((await C.fuehreIdentitaetsZustellungAus(laufauftrag)).zustelljob_wartet,1);
+  assert.equal((await ladeJobs()).length,i+1,'P35-T31 erneuter Takt startet weder doppelten Job noch hinteren Weckruf');
+  assert.equal(await C.completeSpecialistJob(job.id,{status:'done',result:{zugestellt:true}},'runtime-claude-fixture'),true);
+ }
+ assert.equal((await C.fuehreIdentitaetsZustellungAus(laufauftrag)).zugestellt,1);
+ assert.deepEqual((await ladeJobs()).map(j=>j.args.zustellung.inhalt),wecktexte,'P35-T31 keine Historie und keine unadressierte Nachricht als Wake');
+ assert.equal((await pool.query("SELECT count(*)::int AS n FROM agent_zustellungen WHERE identity_id=$1 AND weg='channel' AND status='zugestellt'",[nativeId])).rows[0].n,3);
+
  // Abnahme R6: Takt-Werte aus PG (runtime_ueberwachung-Katalog), ENV nur Rueckfall.
  const werte=await C.leseStartOrtZustellWerte(Date.now(),true);
- check(werte.quelle==='pg'&&werte.takt_ms===5000&&werte.je_takt===3,'Takt-Werte aus PG-Katalog (Standard 5 s / 3)',werte);
+ check(werte.laufgebunden===false&&werte.quelle==='pg'&&werte.takt_ms===5000&&werte.je_takt===3,'Takt-Werte aus PG-Katalog (Standard 5 s / 3)',werte);
+ await C.setzeRuntimeUeberwachungEinstellungen({art:'user'},P,{werte:{startort_zustellung_laufgebunden:true},grund:'P35-T31 Quittung im Fixture prüfen'});
+ await C.leseStartOrtZustellWerte(Date.now(),true);
+ const letztesPost=(await pool.query('SELECT id FROM specialist_channel_messages WHERE channel_id=$1 AND content=$2',[kanal,wecktexte[2]])).rows[0].id;
+ const [bestaetigt]=await C.leseVersandZustellungen(P,'channel',Number(letztesPost));
+ assert.equal(bestaetigt.zustellphase,'bestaetigt','P35-T31 #48391 Wiederabruf zeigt die bestätigte Zustellung');
+ await fuelle('specialist_channel_messages',{channel_id:kanal,sender:'user',content:'@'+nativeAgent+' noch nicht zugestellt'});
+ const offenesPost=(await pool.query('SELECT max(id) AS id FROM specialist_channel_messages WHERE channel_id=$1',[kanal])).rows[0].id;
+ const [gespeichert]=await C.leseVersandZustellungen(P,'channel',Number(offenesPost));
+ assert.equal(gespeichert.zustellphase,'gespeichert','P35-T31 #48391 unmittelbare Rückmeldung unterscheidet Post von Zustellbeleg');
+ assert.equal(gespeichert.zugestellt,false);
+ assert.match(gespeichert.hinweis,/channel\(get\)/);
 }catch(e){failures.push('Ausnahme '+(e?.stack||e));console.error(e);}
 finally{
  try{await pool?.end();}catch{}

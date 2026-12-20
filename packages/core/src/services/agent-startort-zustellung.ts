@@ -25,7 +25,7 @@ const laufend = new Set<string>();
 let letzterStart = 0;
 interface StartortWerte {
   takt_ms: number; je_takt: number; quelle: 'pg' | 'env' | 'standard';
-  inbox_fifo?: boolean; inbox_neustart_alter_sekunden?: number;
+  inbox_fifo?: boolean; inbox_neustart_alter_sekunden?: number; laufgebunden?: boolean;
 }
 let werteCache: (StartortWerte & { am: number }) | null = null;
 
@@ -38,6 +38,7 @@ export async function leseStartOrtZustellWerte(jetzt = Date.now(), frisch = fals
     werteCache = { am: jetzt, takt_ms: Number(w.startort_zustell_takt_sekunden ?? 5) * 1000,
       je_takt: Number(w.startort_zustell_je_takt ?? 3), quelle: 'pg',
       inbox_fifo: w.startort_inbox_fifo === true,
+      laufgebunden: w.startort_zustellung_laufgebunden === true,
       ...(w.startort_inbox_neustart_buendeln === true ? { inbox_neustart_alter_sekunden: Number(w.startort_inbox_neustart_alter_sekunden ?? 0) } : {}) };
   } catch {
     const env = Number(process.env.SYNAPSE_STARTORT_ZUSTELL_MS);
@@ -49,16 +50,17 @@ export async function leseStartOrtZustellWerte(jetzt = Date.now(), frisch = fals
 
 /** Ein verwalteter Wake geht ausschließlich über die persistente Inbox und den FIFO-Zusteller. */
 export async function geordneterWakeWeg(project: string, identityId: string): Promise<boolean> {
-  const { inbox_fifo } = await leseStartOrtZustellWerte();
-  if (!inbox_fifo || !await startOrtSchalterAktiv(project)) return false;
+  const { inbox_fifo, laufgebunden } = await leseStartOrtZustellWerte();
+  if ((!inbox_fifo && !laufgebunden) || !await startOrtSchalterAktiv(project)) return false;
   const stand = await leseStartOrt(identityId);
-  return !!stand && !!zielFuer(stand.start_ort, stand.start_ziel);
+  return !!stand && (inbox_fifo === true || stand.start_ort === 'container') && !!zielFuer(stand.start_ort, stand.start_ziel);
 }
 
 export interface StartOrtZustellAgent {
   identity_id: string; agent_id: string; project: string;
   weg: 'container_daemon' | 'pc_daemon' | 'bisheriger_weg' | 'laeuft_noch' | 'schalter_aus';
   ergebnis?: ZustellErgebnis; fehler?: string;
+  laufgebunden?: true;
 }
 export interface StartOrtZustellStand { am: string; werte: StartortWerte; kandidaten: number; agenten: StartOrtZustellAgent[] }
 let letzter: StartOrtZustellStand | null = null;
@@ -71,7 +73,7 @@ function zielFuer(start_ort: string | null, start_ziel: string | null): { target
   return null;
 }
 
-interface Kandidat { id: string; project: string; agent_id: string; start_ort: string | null; start_ziel: string | null; cc_pid: number | null; cc_host: string | null }
+interface Kandidat { id: string; project: string; agent_id: string; start_ort: string | null; start_ziel: string | null; cc_pid: number | null; cc_host: string | null; container_wrapper: boolean }
 
 /** Ein Takt. Wirft nie; wartet auf alle gestarteten Zustellungen (Aufrufer startet ihn ohne await). */
 export async function fuehreStartOrtZustellungenAus(jetzt = Date.now()): Promise<StartOrtZustellStand | null> {
@@ -82,6 +84,8 @@ export async function fuehreStartOrtZustellungenAus(jetzt = Date.now()): Promise
     const native = new Map((await leseGebundeneCliSitzungen()).filter(s => s.aktiv).map(s => [s.identity_id, s.host]));
     const r = await getPool().query<Kandidat>(
       `SELECT i.id, i.project, i.agent_id, i.start_ort, i.start_ziel,
+              i.start_ort='container' AND EXISTS (SELECT 1 FROM agent_identitaet_wrapper_status w
+                WHERE w.identity_id=i.id AND w.project=i.project AND w.status IN ('running','idle')) AS container_wrapper,
               CASE WHEN (i.startrezept->'cc_send'->>'am')::timestamptz > NOW() - interval '24 hours' THEN (i.startrezept->'cc_send'->>'pid')::int END AS cc_pid,
               CASE WHEN (i.startrezept->'cc_send'->>'am')::timestamptz > NOW() - interval '24 hours' THEN i.startrezept->'cc_send'->>'host' END AS cc_host
          FROM agent_identitaeten i
@@ -98,23 +102,26 @@ export async function fuehreStartOrtZustellungenAus(jetzt = Date.now()): Promise
     const agenten = await Promise.all(r.rows.map(async (z): Promise<StartOrtZustellAgent> => {
       const basis = { identity_id: z.id, agent_id: z.agent_id, project: z.project };
       if (!(await an(z.project))) return { ...basis, weg: 'schalter_aus' };
-      const ccSend = z.cc_pid && z.cc_host ? { pid: z.cc_pid, host: z.cc_host } : null;
-      const host = native.get(z.id) ?? ccSend?.host;
-      const ziel = host ? { target_hostname: host } : zielFuer(z.start_ort, z.start_ziel);
+      const startziel = zielFuer(z.start_ort, z.start_ziel);
+      const laufgebunden = werte.laufgebunden && z.container_wrapper && startziel && 'target_runtime' in startziel;
+      const ccSend = !laufgebunden && z.cc_pid && z.cc_host ? { pid: z.cc_pid, host: z.cc_host } : null;
+      const host = laufgebunden ? null : native.get(z.id) ?? ccSend?.host;
+      const ziel = host ? { target_hostname: host } : startziel;
       if (!ziel) return { ...basis, weg: 'bisheriger_weg' };
       const weg = 'target_runtime' in ziel ? 'container_daemon' as const : 'pc_daemon' as const;
       if (laufend.has(z.id)) return { ...basis, weg: 'laeuft_noch' };
       laufend.add(z.id);
       try {
-        const ergebnis = await fuehreIdentitaetsZustellungAus({ identity_id: z.id, project: z.project, agent_id: z.agent_id, ziel, optionen: opt, max: werte.je_takt, ...(ccSend ? { cc_send_pid: ccSend.pid } : {}) });
-        return { ...basis, weg, ergebnis };
+        const ergebnis = await fuehreIdentitaetsZustellungAus({ identity_id: z.id, project: z.project, agent_id: z.agent_id, ziel, optionen: laufgebunden ? { ...opt, laufgebunden: true, inbox_fifo: true } : opt, max: werte.je_takt, ...(ccSend ? { cc_send_pid: ccSend.pid } : {}) });
+        return { ...basis, weg, ergebnis, ...(laufgebunden ? { laufgebunden: true } : {}) };
       } catch (err) {
         return { ...basis, weg, fehler: ((err as Error).message ?? 'fehler').slice(0, 200) };
       } finally {
         laufend.delete(z.id);
       }
     }));
-    letzter = { am: new Date(jetzt).toISOString(), werte: { takt_ms: werte.takt_ms, je_takt: werte.je_takt, quelle: werte.quelle }, kandidaten: r.rows.length, agenten };
+    letzter = { am: new Date(jetzt).toISOString(), werte: { takt_ms: werte.takt_ms, je_takt: werte.je_takt, quelle: werte.quelle,
+      ...(werte.laufgebunden ? { laufgebunden: true } : {}) }, kandidaten: r.rows.length, agenten };
     return letzter;
   } catch (err) {
     console.error('[startort-zustellung] Takt:', (err as Error).message);
