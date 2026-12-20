@@ -24,7 +24,7 @@
 import { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { validateToken, type AuthTokenRow } from '../services/auth.js';
 import { merkeTrayLanAnfrage } from '../services/tray-lan-routes.js';
-import { accountPrincipal, accountRouteErlaubt, accountZugang, istAccountBootstrap, speichereAccountPrincipal } from '../services/account-autorisation.js';
+import { accountPrincipal, accountRouteErlaubt, accountZugang, istAccountBootstrap, speichereAccountPrincipal, pruefeRuntimeInstanzBearer } from '../services/account-autorisation.js';
 import { DAEMON_HOSTBINDUNG_PFAD, daemonHostFuerToken, istPcDaemonScope } from '../services/daemon-host-auth.js';
 import { merkeAuthScope, registriereAuthScopeBeobachtung } from './auth-scope-beobachtung.js';
 import { mainScopePasst, agentScopeAusweisPasst, merkeMcpUserAnfrage, loggeMcpHttpFehler } from '../services/agent-runtime/main-tool-profile.js';
@@ -271,7 +271,8 @@ export function registerAuthHook(fastify: FastifyInstance): void {
       if (!sseToken) {
         return send401(reply, request, pathname, 'SSE: sse_token oder Session-Cookie erforderlich');
       }
-      const row = await validateToken(sseToken);
+      const geprueft = await validateToken(sseToken);
+      const row = geprueft ? await pruefeRuntimeInstanzBearer(request,geprueft) : null;
       if (row) {
         merkeAuthScope(request, row);
         if (istPcDaemonScope(row.scope) && !(await daemonHostFuerToken(row.token_hash))) return sendDaemonHost403(reply);
@@ -294,7 +295,8 @@ export function registerAuthHook(fastify: FastifyInstance): void {
     if (!token) {
       return send401(reply, request, pathname, 'Bearer-Token fehlt');
     }
-    const row = await validateToken(token);
+    const geprueft = await validateToken(token);
+    const row = geprueft ? await pruefeRuntimeInstanzBearer(request,geprueft) : null;
     if (!row) {
       return send401(reply, request, pathname, 'Token ungueltig oder abgelaufen');
     }

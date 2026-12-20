@@ -20,6 +20,8 @@
 import { error as logReaperFehler } from 'node:console';
 import { stripVTControlCharacters } from 'node:util';
 import { getPool } from '../db/index.js';
+import { RUNTIME_INSTANZ_DAEMON_FRISCHE_SEKUNDEN, RUNTIME_INSTANZ_KONTROLLSTOPP_SEKUNDEN, reiheInstanzSpezialistenjobEin, type RuntimeInstanzSpezialistZiel } from './runtime-instanz-daemon.js';
+import { runtimeInstanzenAktiv } from './runtime-instanz.js';
 import { aktuelleAgentIdentityId, aktuellerAgentAufruf, leseAgentBezugModus, loeseAgentZiel } from './agent-bezug.js';
 import { WRAPPER_ZIEL_SQL, runtimeProjektPfad } from './runtime-daemon-zugang.js';
 import { daemonProjektZiel, DaemonZielhostFehler } from './daemon-zielhost.js';
@@ -120,7 +122,7 @@ function formatResult(row: SpecialistJobRow): SpecialistJobResult {
  * automatisch via Trigger.
  */
 // P22-T202: serialisiert gegen die explizite API-Wahl; Stop/Zustellung bleiben unveraendert.
-export async function enqueueSpecialistJob(args: { project: string; action: SpecialistAction; args: Record<string, unknown>; hostname?: unknown; startActorIdentityId?: string | null }): Promise<{ id: string; hostname?: string }> {
+export async function enqueueSpecialistJob(args: { project: string; action: SpecialistAction; args: Record<string, unknown>; hostname?: unknown; startActorIdentityId?: string | null; instanz?: RuntimeInstanzSpezialistZiel }): Promise<{ id: string; hostname?: string }> {
   const { mitCliStartSperre } = await import('./api-agent-auswahl.js');
   return mitCliStartSperre(args.project, args.action, args.args, () => reiheSpecialistJobEin(args));
 }
@@ -131,9 +133,12 @@ async function reiheSpecialistJobEin(args: {
   args: Record<string, unknown>;
   hostname?: unknown;
   startActorIdentityId?: string | null;
+  instanz?: RuntimeInstanzSpezialistZiel;
 }): Promise<{ id: string; hostname?: string }> {
   const pool = getPool();
-  let jobArgs = args.action === 'purge' ? { ...args.args, project: args.project } : args.args;
+  // Die Widerruf-Bindung entsteht ausschließlich beim Widerruf einer Konto-Freigabe.
+  const { runtime_instanz_widerruf: _widerruf, runtime_instanz_spawn_id: _spawn, ...oeffentlicheArgs } = args.args;
+  let jobArgs = args.action === 'purge' ? { ...oeffentlicheArgs, project: args.project } : oeffentlicheArgs;
   const bezug = aktuellerAgentAufruf()?.bezug ?? await leseAgentBezugModus();
   // P22-T82: stop eines Spezialisten im Runtime-Container per Name: Ziel ist sein Container (letzter Spawn-Job), nicht ein PC.
   const purgeOhneZiel = args.action === 'purge' && args.hostname === undefined && jobArgs.target_hostname === undefined;
@@ -192,6 +197,24 @@ async function reiheSpecialistJobEin(args: {
   const steuerung = ['stop', 'rotate', 'wake', 'zustellen', 'update_skill', 'purge'].includes(args.action);
   const zielAgent = steuerung ? { identityId: targetIdentity,
     name: typeof jobArgs.name === 'string' ? jobArgs.name : undefined } : undefined;
+  if (!args.instanz && (targetIdentity || (steuerung && typeof jobArgs.name==='string')) && await runtimeInstanzenAktiv()) {
+    const vorher = (await pool.query<{identity_id:string;id:string|null;generation:number;cli:string;konto:string;runtime:string}>(
+      `SELECT j.target_identity_id AS identity_id,a.instanz_id AS id,a.generation,a.cli,a.konto_id AS konto,j.args->>'target_runtime' AS runtime
+      FROM specialist_jobs j JOIN agent_identitaeten i ON i.id=j.target_identity_id AND i.project=j.project
+      LEFT JOIN runtime_instanz_spezialistenjobs a ON a.job_id=j.id
+      WHERE j.project=$1 AND (($2::text IS NOT NULL AND i.id=$2) OR ($2::text IS NULL AND i.agent_id=$3))
+        AND j.action='spawn' AND j.status IN ('running','done')
+      ORDER BY j.created_at DESC,j.id DESC LIMIT 1`,[args.project,targetIdentity,jobArgs.name ?? null])).rows[0];
+    if (vorher?.id && args.action === 'spawn') throw new Error('runtime_instanz_ziel_erforderlich');
+    if (vorher?.id && steuerung) {
+      if (args.hostname !== undefined || jobArgs.target_hostname !== undefined ||
+          (jobArgs.target_runtime !== undefined && jobArgs.target_runtime !== vorher.runtime))
+        throw new DaemonZielhostFehler('zielhost_widerspruch',400);
+      args = { ...args, instanz:{...vorher,id:vorher.id} };
+      targetIdentity = vorher.identity_id;
+      jobArgs = { ...jobArgs, identity_id:targetIdentity, target_runtime:vorher.runtime, project_path:runtimeProjektPfad(args.project) };
+    }
+  }
   const desktopCliAuftrag = args.action === 'desktop_cli_pruefen' || args.action === 'desktop_cli_installieren';
   const desktopHost = args.hostname ?? jobArgs.target_hostname;
   if (desktopCliAuftrag && (jobArgs.target_runtime !== undefined || typeof desktopHost !== 'string' || !desktopHost.trim())) {
@@ -209,6 +232,16 @@ async function reiheSpecialistJobEin(args: {
     throw new DaemonZielhostFehler('projekt_nicht_auf_diesem_host', 409);
   }
   const zielAntwort = ziel ? { hostname: ziel.hostname } : {};
+  if (args.instanz) {
+    if (!targetIdentity || typeof jobArgs.target_runtime !== 'string') throw new Error('runtime_instanz_startziel_ungueltig');
+    const instanz = args.instanz;
+    const boundArgs = { ...jobArgs, runtime_instanz_id:instanz.id, runtime_instanz_generation:instanz.generation };
+    const j = await reiheInstanzSpezialistenjobEin({project:args.project,action:args.action,args:boundArgs,
+      actor:args.startActorIdentityId === undefined ? aktuelleAgentIdentityId(args.project) : args.startActorIdentityId,
+      identityId:targetIdentity,ziel:instanz});
+    await merkeStartOrtAusJobSicher(args.project,args.action,boundArgs,null,'specialist_jobs:instanz');
+    return j;
+  }
   if (bezug.modus !== 'alt') {
     const res = await pool.query<{ id: string }>(
       'INSERT INTO specialist_jobs(project,action,args,actor_identity_id,target_identity_id) VALUES($1,$2,$3::jsonb,$4,$5) RETURNING id',
@@ -432,6 +465,7 @@ export async function claimPendingSpecialistJob(
        )
        SELECT j.* FROM specialist_jobs j CROSS JOIN ausfuehrer a
        WHERE j.project = $1 AND j.status = 'pending' AND j.desktop_konto_id IS NULL
+         AND NOT (j.args ? 'runtime_instanz_id')
          AND NOT ${entfernteDesktopCli}
          AND (($3::text IS NULL AND j.args->>'target_runtime' IS NULL
                AND ((j.args->>'target_hostname'=a.hostname AND EXISTS (SELECT 1 FROM lokale_hosts WHERE hostname=a.hostname))
@@ -511,6 +545,7 @@ export async function completeSpecialistJob(
   completion: SpecialistJobCompletion,
   daemonId?: string,
   desktopClaimToken?: string,
+  runtimeInstanzToken?: string,
 ): Promise<boolean> {
   const pool = getPool();
   if (desktopClaimToken) {
@@ -530,6 +565,10 @@ export async function completeSpecialistJob(
        WHERE id=$1 AND status='running' AND ($6::text IS NULL OR claimed_by=$6)
          AND ((desktop_konto_id IS NULL AND desktop_claim_token IS NULL) OR desktop_claim_token=$7)
          AND (action<>'desktop_debug' OR $6::text IS NOT NULL)
+         AND ${runtimeInstanzToken ? `EXISTS (SELECT 1 FROM runtime_instanz_spezialistenjobs a
+           JOIN runtime_instanz_daemon_zugaenge d ON d.instanz_id=a.instanz_id AND d.generation=a.generation AND d.token_hash=a.claim_token_hash
+           JOIN runtime_container_instanzen i ON i.id=d.instanz_id AND i.generation=d.generation
+           WHERE a.job_id=specialist_jobs.id AND a.claim_token_hash=$8)` : `NOT (args ? 'runtime_instanz_id')`}
        RETURNING id,project,action,args,target_identity_id,created_at,status,result,completed_at
      ), chat_folge AS (
        ${bucheChatFolgeAbschluss('job')}
@@ -565,6 +604,7 @@ export async function completeSpecialistJob(
       completion.message ?? null,
       daemonId ?? null,
       desktopClaimToken ?? null,
+      ...(runtimeInstanzToken ? [runtimeInstanzToken] : []),
     ],
   );
   // P22-T117 (R4): Modell erst nach bestaetigtem Start an die Laufgeneration binden (spawn/spawn_batch, auch Namensstarts). Wirft nie.
@@ -576,6 +616,18 @@ export async function completeSpecialistJob(
     } catch { /* Zusatzinformation, nie ein Abschlussfehler */ }
   }
   if (!row) return false;
+  if (row.action==='spawn' && typeof row.args.runtime_share_uebergabe_id==='string') {
+    await pool.query(`UPDATE runtime_instanz_share_uebergaben SET status=$2
+      WHERE start_job_id=$1 AND status='eingereiht'`,[id,completion.status==='done' && completion.result?.success!==false ? 'fertig' : 'fehlgeschlagen']);
+  }
+  if (row.action==='spawn' && completion.status==='done' && completion.result?.success!==false &&
+      row.target_identity_id && typeof row.args.runtime_instanz_id==='string') {
+    await pool.query(`UPDATE agent_identitaeten SET startrezept=jsonb_set(COALESCE(startrezept,'{}'::jsonb),
+      '{runtime_instanz}',$2::jsonb,true) WHERE id=$1`,[row.target_identity_id,JSON.stringify({
+      id:row.args.runtime_instanz_id,generation:row.args.runtime_instanz_generation,runtime:row.args.target_runtime,
+      share_revision:row.args.runtime_share_revision ?? null,
+    })]);
+  }
   await pool.query(`SELECT pg_notify($1, $2)`, [doneChannelForJob(id), completion.status]);
   return true;
 }
@@ -655,13 +707,16 @@ export async function expirePendingSpecialistJobs(maxAgeSec: number = 30): Promi
          completed_at=NOW(),updated_at=NOW()
        WHERE status='pending' AND (${entfernteDesktopCli} OR (
          NOT ${dauerhaftWartendeDesktopInstallation}
-         AND created_at < NOW() - (CASE WHEN ${chatFolgeAuftrag}
-           THEN ${chatFolgeWartezeit} ELSE $1::integer * interval '1 second' END)))
+         AND created_at < NOW() - (CASE
+           WHEN action='stop' AND args @> '{"runtime_instanz_widerruf":true}' AND EXISTS (
+             SELECT 1 FROM runtime_instanz_spezialistenjobs r WHERE r.job_id=specialist_jobs.id)
+             THEN make_interval(secs=>$2)
+           WHEN ${chatFolgeAuftrag} THEN ${chatFolgeWartezeit} ELSE $1::integer * interval '1 second' END)))
        RETURNING id,action,args,target_identity_id,status,result,completed_at
      ), chat_folge AS (
        ${bucheChatFolgeAbschluss('verfallen')}
      ) SELECT id FROM verfallen`,
-    [maxAgeSec],
+    [maxAgeSec,RUNTIME_INSTANZ_KONTROLLSTOPP_SEKUNDEN],
   );
   for (const row of res.rows) {
     await pool.query(`SELECT pg_notify($1, $2)`, [doneChannelForJob(row.id), 'rejected']);
@@ -679,12 +734,23 @@ export async function findeVerwaisteSpezialistenJobs(): Promise<number> {
        FROM daemon_heartbeats WHERE last_seen > NOW() - interval '30 seconds'
      ), verwaist AS (
        SELECT j.id FROM specialist_jobs j
+       LEFT JOIN runtime_instanz_spezialistenjobs a ON a.job_id=j.id
        WHERE j.status='running' AND COALESCE(j.claimed_at,j.updated_at) <
          NOW() - (CASE WHEN ${dauerhaftWartendeDesktopInstallation} THEN interval '4 minutes' ELSE interval '2 minutes' END)
          AND (j.claimed_by IS NULL OR j.claimed_by ~ '^daemon-.+-[0-9]+$')
-         AND NOT EXISTS (SELECT 1 FROM lebend l
+         AND CASE WHEN a.job_id IS NULL THEN NOT EXISTS (SELECT 1 FROM lebend l
            WHERE 'daemon-' || l.hostname = regexp_replace(j.claimed_by,'-[0-9]+$','')
              AND (l.daemon_pid IS NULL OR 'daemon-' || l.hostname || '-' || l.daemon_pid = j.claimed_by))
+         ELSE NOT EXISTS (
+           SELECT 1 FROM runtime_instanz_daemon_zugaenge z
+           JOIN runtime_container_instanzen i ON i.id=z.instanz_id AND i.generation=z.generation
+           JOIN auth_tokens t ON t.token_hash=z.token_hash AND t.kind='service' AND t.account_id=i.besitzer
+             AND t.scope='runtime-daemon:'||z.runtime||':instanz:'||z.instanz_id||':'||z.generation||':'||i.knoten_id
+           WHERE z.instanz_id=a.instanz_id AND z.generation=a.generation AND z.token_hash=a.claim_token_hash
+             AND z.runtime=j.args->>'target_runtime' AND z.daemon_id=j.claimed_by
+             AND z.zuletzt_gesehen>statement_timestamp()-make_interval(secs=>$1)
+             AND (t.expires_at IS NULL OR t.expires_at>statement_timestamp())
+         ) END
        ORDER BY j.claimed_at NULLS FIRST, j.id
        LIMIT 100 FOR UPDATE OF j SKIP LOCKED
      ), fehlgeschlagen AS (
@@ -697,6 +763,7 @@ export async function findeVerwaisteSpezialistenJobs(): Promise<number> {
        ${bucheChatFolgeAbschluss('fehlgeschlagen')}
      )
      SELECT pg_notify('specialist_job_done_' || replace(id::text,'-','_'),'failed') FROM fehlgeschlagen`,
+    [RUNTIME_INSTANZ_DAEMON_FRISCHE_SEKUNDEN],
   );
   return r.rowCount ?? 0;
 }

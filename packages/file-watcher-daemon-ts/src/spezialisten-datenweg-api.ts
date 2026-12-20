@@ -83,7 +83,10 @@ export const apiSpezialistenDatenweg: SpezialistenDatenweg = {
     if (typeof a.url !== 'string' || typeof a.bearer !== 'string' || !a.bearer) throw new Error('hauptagent_mcp: Antwort ohne url/bearer');
     // Alte API ohne Feld: nur der Main bekam einen Zugang -> main-synapse.
     const werkzeugprofil = a.werkzeugprofil === undefined ? 'main-synapse' : a.werkzeugprofil;
-    return { url: a.url, bearer: a.bearer, werkzeugprofil };
+    if (a.url !== '/') return { url:a.url, bearer:a.bearer, werkzeugprofil };
+    const basis=leseApiZugang().url?.replace(/\/+$/, '');
+    if (!basis) throw new Error('hauptagent_mcp: API-Basis fehlt');
+    return { url:basis+'/', bearer:a.bearer, werkzeugprofil };
   },
 };
 

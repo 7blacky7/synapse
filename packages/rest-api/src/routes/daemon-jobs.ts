@@ -114,7 +114,7 @@ import {
   leseHauptagentSchalter,
   HAUPTAGENT_PROJEKT,
   HAUPTAGENT_AGENT_ID,
-  type RuntimeDaemonBindung,
+  type RuntimeDaemonBindung, runtimeInstanzDaemonProjekte, meldeRuntimeInstanzDaemon, runtimeInstanzJobGehoertZuDaemon,
   // P22-T6: Claim-Filter target_runtime, Runtime-Auftraege, Main-Heartbeat beim Spawn
   istMainLaufRuntime,
   heartbeatBeimSpawnFuerZiel,
@@ -197,6 +197,13 @@ function erstellePruefer(o: DaemonJobsRoutesOptionen, mitRuntime = false): Pruef
       }
       if (typeof daemonId !== 'string' || !istGueltigeDaemonId(daemonId, bindung.host)) {
         reply.code(400).send({ success: false, error: 'daemon_id_ungueltig', message: 'daemon_id muss daemon-<host>-<pid> sein.' });
+        return null;
+      }
+      if (bindung.instanz && ![
+        '/api/daemon/projekte', '/api/daemon/heartbeat', '/api/daemon/specialist/jobs',
+        '/api/daemon/specialist/abschluss', '/api/daemon/specialist/daten',
+      ].includes(request.routeOptions.url ?? '')) {
+        reply.code(403).send({success:false,error:'runtime_instanz_route_nicht_freigegeben'});
         return null;
       }
       return { host: bindung.host, daemonId, runtime: bindung };
@@ -472,6 +479,10 @@ export async function daemonJobsRoutes(fastify: FastifyInstance, optionen: Daemo
       const d = await pruefeDaemonOderRuntime(request, reply, request.query.host, request.query.daemon_id);
       if (!d) return reply;
       // P22-T5: Projekte des Container-Hosts (wie unten) plus synapse-hauptagent fuer die Main-Runtime.
+      if (d.runtime?.instanz) {
+        const projekte = (await runtimeInstanzDaemonProjekte(d.runtime.instanz)).map(name => ({name,path:runtimeProjektPfad(name),enabled:true,setup_phase:null}));
+        return { success:true, host:d.host, runtime:d.runtime.runtime, projekte };
+      }
       if (d.runtime) return { success: true, host: d.host, runtime: d.runtime.runtime, projekte: await listeRuntimeProjekte(d.runtime.runtime) };
       const res = await getPool().query<{ name: string; path: string; enabled: boolean; setup_phase: string | null }>(
         `SELECT p.name, p.path, p.enabled, s.setup_phase
@@ -495,7 +506,9 @@ export async function daemonJobsRoutes(fastify: FastifyInstance, optionen: Daemo
       // P22-T5: kein daemon_heartbeats-Eintrag fuer den Container (PK project -> wuerde dem PC das shell-Routing nehmen).
       // Lebenszeichen ist auth_tokens.last_used_at des Zugangs (die Pruefung oben hat es beruehrt).
       if (d.runtime) {
-        const projekte = await projekteDerRuntime(leseProjektListe(body.projekte), d.runtime.runtime);
+        const projekte = d.runtime.instanz ? await runtimeInstanzDaemonProjekte(d.runtime.instanz)
+          : await projekteDerRuntime(leseProjektListe(body.projekte), d.runtime.runtime);
+        if (d.runtime.instanz && body.aktion === 'melden') await meldeRuntimeInstanzDaemon(d.runtime.instanz);
         if (body.aktion === 'melden') return { success: true, aktion: 'melden', projekte };
         if (body.aktion === 'loeschen') return { success: true, aktion: 'loeschen', projekte };
         return reply.code(400).send({ success: false, error: 'aktion_unbekannt', erlaubt: ['melden', 'loeschen'] });
@@ -549,8 +562,9 @@ export async function daemonJobsRoutes(fastify: FastifyInstance, optionen: Daemo
       const projekte = leseProjektListe(request.query.projekte);
       const desktop = request.query.desktop_konto === '1' && !runtime && d.accountId && d.tokenHash &&
         await meldeDesktopKontoAbruf(d.accountId,d.host,d.tokenHash) ? {accountId:d.accountId,tokenHash:d.tokenHash} : undefined;
+      if (d.runtime?.instanz) await meldeRuntimeInstanzDaemon(d.runtime.instanz);
       const jobs = await holeSpecialistJobsFuerDaemon({
-        desktop,
+        desktop, runtimeInstanz:d.runtime?.instanz,
         daemonId: d.daemonId,
         host: d.host,
         projekte: runtime ? await projekteDerRuntime(projekte, runtime) : projekte,
@@ -575,7 +589,9 @@ export async function daemonJobsRoutes(fastify: FastifyInstance, optionen: Daemo
       if (!a || typeof a !== 'object' || !(SHELL_STATUS as readonly string[]).includes(String(a.status))) {
         return reply.code(400).send({ success: false, error: 'abschluss_ungueltig' });
       }
-      const r = await schliesseSpecialistJobFuerDaemon(body.id, d.daemonId, a, d.tokenHash);
+      if (d.runtime?.instanz && !await runtimeInstanzJobGehoertZuDaemon(body.id,d.daemonId,d.runtime?.instanz))
+        return reply.code(403).send({success:false,error:'runtime_instanz_auftrag_fremd'});
+      const r = await schliesseSpecialistJobFuerDaemon(body.id, d.daemonId, a, d.tokenHash, d.runtime?.instanz?.tokenHash);
       if (!r.ok) return reply.code(r.error === 'job_unbekannt' ? 404 : 409).send({ success: false, ...r });
       return { success: true, ...r };
     },
@@ -709,7 +725,8 @@ export async function daemonJobsRoutes(fastify: FastifyInstance, optionen: Daemo
       return startAblehnung(400, 'project_fehlt');
     }
     // P22-T5: Container-Daemon: jedes bestehende aktive Projekt ohne Eintrag je Projekt (projekteDerRuntime), PC: projekteDesHosts.
-    const projektDesDaemons = async (): Promise<boolean> => d.runtime
+    const projektDesDaemons = async (): Promise<boolean> => d.runtime?.instanz
+      ? (await runtimeInstanzDaemonProjekte(d.runtime.instanz)).includes(project) : d.runtime
       ? (await projekteDerRuntime([project], d.runtime.runtime)).length === 1
       : (await projekteDesHosts([project], d.host)).length === 1;
     if (aktion === 'projektpfad') {
@@ -719,6 +736,9 @@ export async function daemonJobsRoutes(fastify: FastifyInstance, optionen: Daemo
     }
     const agent = aktion === 'wrapper_status' ? body.zeile?.agentName : aktion === 'inbox_post' ? body.to : body.agent;
     if (!istAgentName(agent)) return startAblehnung(400, 'agent_ungueltig');
+    if (d.runtime?.instanz && (typeof body.auftrag_id !== 'string' || !new RegExp(cliUuidSchema.pattern,'i').test(body.auftrag_id) ||
+      typeof body.identity_id !== 'string' || !await runtimeInstanzJobGehoertZuDaemon(body.auftrag_id,d.daemonId,d.runtime.instanz,true)))
+      return startAblehnung(403,'runtime_instanz_auftrag_fremd');
     const pcStart = istStart && !d.runtime;
     const desktopJob = pcStart && d.accountId && d.tokenHash && body.identity_id && typeof auftragId === 'string'
       && new RegExp(cliUuidSchema.pattern,'i').test(auftragId)
@@ -753,8 +773,8 @@ export async function daemonJobsRoutes(fastify: FastifyInstance, optionen: Daemo
       // Nur der ausführende Daemon eines laufenden ID-Auftrags darf dessen Zustand ändern.
       if (!body.auftrag_id) return startAblehnung(403, 'daemon_identity_auftrag_fehlt', 'identitaet_nicht_gebunden');
       const bindung = await getPool().query(
-        "SELECT j.actor_identity_id,i.agent_id AS actor_name,CASE WHEN j.action='spawn' THEN j.args END AS spawn_args, (j.action='purge' AND j.args->>'target_runtime'=$7 AND j.args->>'name'=$8) AS container_purge FROM specialist_jobs j LEFT JOIN agent_identitaeten i ON i.id=j.actor_identity_id AND i.project=j.project WHERE j.id=$1 AND j.project=$2 AND j.target_identity_id=$3 AND j.claimed_by=$4 AND j.status='running' AND (j.desktop_konto_id IS NULL OR (j.desktop_konto_id=$5 AND j.desktop_claim_token=$6))",
-        [body.auftrag_id, project, body.identity_id, d.daemonId, d.accountId ?? null, d.tokenHash ?? null, d.runtime?.runtime ?? null, agent]);
+        "SELECT j.actor_identity_id,i.agent_id AS actor_name,CASE WHEN j.action='spawn' THEN j.args END AS spawn_args, (j.action='purge' AND j.args->>'target_runtime'=$7 AND j.args->>'name'=$8) AS container_purge FROM specialist_jobs j LEFT JOIN agent_identitaeten i ON i.id=j.actor_identity_id AND i.project=j.project WHERE j.id=$1 AND j.project=$2 AND j.target_identity_id=$3 AND j.claimed_by=$4 AND j.status='running' AND (j.desktop_konto_id IS NULL OR (j.desktop_konto_id=$5 AND j.desktop_claim_token=$6)) AND (($9::text IS NULL AND NOT (j.args ? 'runtime_instanz_id')) OR ($9::text IS NOT NULL AND j.args ? 'runtime_instanz_id'))",
+        [body.auftrag_id, project, body.identity_id, d.daemonId, d.accountId ?? null, d.tokenHash ?? null, d.runtime?.runtime ?? null, agent, d.runtime?.instanz?.tokenHash ?? null]);
       // P22-T6: der Runtime-Daemon fuehrt auch Runtime-Auftraege (Neustart/Modellwechsel/Stop) ueber dieselben Tools aus;
       // gebunden ist dann der von ihm geclaimte Auftrag mit gueltiger Lease (Projekt der Runtime ist oben geprueft).
       if (!bindung.rows.length && d.runtime) {

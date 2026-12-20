@@ -72,9 +72,9 @@ export async function nutzlastPasst(ref: ApiObjektReferenz, opt: { jobId: string
 
 /** Gueltiger Lease des aufrufenden Knotens? Rueckgabe input_ref des Auftrags, sonst null. */
 export async function nutzlastLeaseGueltig(a: { jobId: string; nodeId: string; bootGeneration: string; authHash: string; claimToken: string },
-  db: Q = getPool() as unknown as Q): Promise<{ input_ref: ApiObjektReferenz } | null> {
-  const r = await db.query<{ input_ref: ApiObjektReferenz }>(
-    `SELECT input_ref FROM work_jobs WHERE id=$1::uuid AND owner_node=$2 AND boot_generation=$3::uuid AND owner_auth_hash=$4
+  db: Q = getPool() as unknown as Q): Promise<{ input_ref: ApiObjektReferenz; kind: string; scope: string } | null> {
+  const r = await db.query<{ input_ref: ApiObjektReferenz; kind: string; scope: string }>(
+    `SELECT input_ref,kind,scope FROM work_jobs WHERE id=$1::uuid AND owner_node=$2 AND boot_generation=$3::uuid AND owner_auth_hash=$4
        AND claim_token=$5::uuid AND state IN ('leased','staged') AND lease_until>clock_timestamp()`,
     [a.jobId, a.nodeId, a.bootGeneration, a.authHash, a.claimToken]);
   return r.rows[0] ?? null;

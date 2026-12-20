@@ -26,6 +26,7 @@ import { EventEmitter } from 'node:events';
 import { merkeTeilprojektVertrag } from './teilprojekt-freigabe.js';
 import type { Client } from 'pg';
 import { getPool, verbindeListenClient } from '../db/index.js';
+import { claimeRuntimeInstanzSpecialistJob, runtimeInstanzDaemonProjekte, type RuntimeInstanzDaemonBeleg } from './runtime-instanz-daemon.js';
 import {
   claimPendingShellJob,
   completeShellJob,
@@ -162,6 +163,7 @@ export interface DaemonAbrufOptionen {
    * dieser Runtime geprueft; geclaimt werden nur Jobs mit args.target_runtime = runtime. Ohne Wert: PC-Weg.
    */
   runtime?: SpecialistZielRuntime;
+  runtimeInstanz?: RuntimeInstanzDaemonBeleg;
 }
 
 // ── Shell-Jobs ──────────────────────────────────────────────────────────────
@@ -296,12 +298,14 @@ export async function holeSpecialistJobsFuerDaemon(o: DaemonAbrufOptionen): Prom
     // Host-Filter wie bei Shell-Jobs: nur Projekte dieses Hosts (zusaetzlich zu target_hostname).
     // P22-T82: der Container-Daemon fragt nur nach Projekten, die er kennt; Jobs an seine Runtime in anderen Projekten (Spawn
     // eines Spezialisten im Container) kommen ueber projekteMitRuntimeAgenten dazu, je Runde frisch.
-    const projekte = o.runtime
+    const projekte = o.runtimeInstanz ? await runtimeInstanzDaemonProjekte(o.runtimeInstanz) : o.runtime
       ? [...new Set([...o.projekte, ...await projekteDerRuntime(await projekteMitRuntimeAgenten(o.runtime).catch(() => []), o.runtime)])]
       : await projekteDesHosts(o.projekte, o.host);
     for (const projekt of projekte) {
       if (jobs.length >= DAEMON_JOB_MAX_JE_ABRUF || o.istGeschlossen()) break;
-      const job = await claimPendingSpecialistJob(projekt, o.daemonId, o.runtime ? undefined : o.host, o.runtime, o.desktop?.tokenHash);
+      const job = o.runtimeInstanz && o.runtime
+        ? await claimeRuntimeInstanzSpecialistJob(projekt,o.daemonId,o.runtime,o.runtimeInstanz)
+        : await claimPendingSpecialistJob(projekt, o.daemonId, o.runtime ? undefined : o.host, o.runtime, o.desktop?.tokenHash);
       if (job) jobs.push(job);
     }
     if (o.istGeschlossen()) {
@@ -328,8 +332,9 @@ export async function schliesseSpecialistJobFuerDaemon(
   daemonId: string,
   abschluss: SpecialistJobCompletion,
   desktopToken?: string,
+  runtimeInstanzToken?: string,
 ): Promise<DaemonAbschlussErgebnis> {
-  if (await completeSpecialistJob(id, abschluss, daemonId, desktopToken)) return { ok: true, status: abschluss.status };
+  if (await completeSpecialistJob(id, abschluss, daemonId, desktopToken, runtimeInstanzToken)) return { ok: true, status: abschluss.status };
   const { rows } = await getPool().query<{ status: string }>(
     'SELECT status FROM specialist_jobs WHERE id = $1', [id],
   );

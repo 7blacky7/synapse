@@ -19,7 +19,10 @@ import { Duplex } from 'node:stream';
 import {
   getPool, createWorkJobService, speichereNutzlast, verknuepfeNutzlast, leseNutzlast, nutzlastPasst, raeumeNutzlastAuf,
   knotenAuftragSchalter, registriereInternQuelle, computeResourceBinding, leseRuntimeUeberwachungWerte,
-  RUNTIME_KNOTEN_CAPABILITY, RUNTIME_KNOTEN_POLICY_SQL,
+  RUNTIME_KNOTEN_CAPABILITY, RUNTIME_KNOTEN_POLICY_SQL, RUNTIME_INSTANZ_JOB_KIND,
+  bindeRuntimeInstanzWorkJob, pruefeRuntimeInstanzWorkZiel, runtimeInstanzWorkJobErlaubt, runtimeInstanzWorkScope,
+  pruefeRuntimeInstanzProvision, runtimeInstanzProvisionJobErlaubt, runtimeInstanzProvisionScope, RUNTIME_INSTANZ_PROVISION_KIND,
+  type RuntimeInstanzWorkZiel, type WorkJobClient,
   type WorkJobHooks, type WorkJob, type WorkJobGrant,
 } from '@synapse/core';
 
@@ -107,16 +110,43 @@ export async function autorisiereRuntimeJob(
   }
   const cpu = Math.max(1, Number(node.cpu_cores) || 4);
   const ram = Math.max(1024, Number(node.system_memory_mb) || 8192);
-  // Reserve wie beim Pruefknoten, dazu Platz fuer einen Terminal-Auftrag neben den kurzen Operationen.
-  const reserve = Math.max(0, Math.trunc(Number(process.env.SYNAPSE_WORK_INTERACTIVE_RESERVE ?? 1)) || 0);
-  return { resourceDomain: knotenDomain(node.node_id), maxConcurrent: reserve + Math.trunc(envZahl('SYNAPSE_RUNTIME_KNOTEN_PARALLEL', 3)), budget: { cpu, ram, vram: 0, gpu: false } };
+  return runtimeKnotenGrant(node.node_id, cpu, ram);
 }
 
-const HOOKS: WorkJobHooks = {
-  resourceDomain: (nodeId) => knotenDomain(nodeId),
-  authorizeJob: async (node, job, client) => autorisiereRuntimeJob(node as unknown as KnotenZeile, job, client as unknown as Abfrage),
-  inputStillCurrent: async (job, client) => job.kind === RUNTIME_KIND && nutzlastPasst(job.inputRef, { jobId: job.id, richtung: 'eingabe' }, client),
-  outputIsStaged: async (job, out, client) => job.kind === RUNTIME_KIND && nutzlastPasst(out, { jobId: job.id, richtung: 'ausgabe' }, client),
+function runtimeKnotenGrant(nodeId: string, cpu: number, ram: number): WorkJobGrant {
+  // Reserve wie beim Pruefknoten, dazu Platz fuer einen Terminal-Auftrag neben den kurzen Operationen.
+  const reserve = Math.max(0, Math.trunc(Number(process.env.SYNAPSE_WORK_INTERACTIVE_RESERVE ?? 1)) || 0);
+  return { resourceDomain: knotenDomain(nodeId), maxConcurrent: reserve + Math.trunc(envZahl('SYNAPSE_RUNTIME_KNOTEN_PARALLEL', 3)), budget: { cpu, ram, vram: 0, gpu: false } };
+}
+
+async function runtimeInstanzWorkNochGueltig(job: WorkJob, client: WorkJobClient): Promise<boolean> {
+  if (job.kind === RUNTIME_KIND) return true;
+  if (!job.ownerNode) return false;
+  return job.kind === RUNTIME_INSTANZ_PROVISION_KIND
+    ? runtimeInstanzProvisionJobErlaubt(job.id,job.ownerNode,job.scope,client,true)
+    : job.kind === RUNTIME_INSTANZ_JOB_KIND && await runtimeInstanzWorkJobErlaubt(job.id, job.ownerNode, job.scope, client, true);
+}
+
+export const RUNTIME_KNOTEN_HOOKS: WorkJobHooks = {
+  resourceDomain: knotenDomain,
+  async authorizeJob(node, job, client) {
+    if (job.kind === RUNTIME_KIND) return autorisiereRuntimeJob(node as unknown as KnotenZeile, job, client as unknown as Abfrage);
+    if (job.capability !== RUNTIME_CAPABILITY) return null;
+    const erlaubt = job.kind === RUNTIME_INSTANZ_PROVISION_KIND
+      ? await runtimeInstanzProvisionJobErlaubt(job.id,node.node_id,job.scope,client,true)
+      : job.kind === RUNTIME_INSTANZ_JOB_KIND && await runtimeInstanzWorkJobErlaubt(job.id,node.node_id,job.scope,client,true);
+    if (!erlaubt) return null;
+    return runtimeKnotenGrant(node.node_id, Math.max(1, Number(node.cpu_cores) || 4), Math.max(1024, Number(node.system_memory_mb) || 8192));
+  },
+  async inputStillCurrent(job, client) {
+    // Beim Claim existiert noch kein Lease. authorizeJob hat die Knoten-/Instanzbindung im selben SQL-Lauf geprüft.
+    const aktuell = job.ownerNode ? await runtimeInstanzWorkNochGueltig(job, client)
+      : [RUNTIME_KIND,RUNTIME_INSTANZ_JOB_KIND,RUNTIME_INSTANZ_PROVISION_KIND].includes(job.kind);
+    return aktuell && nutzlastPasst(job.inputRef, { jobId: job.id, richtung: 'eingabe' }, client);
+  },
+  async outputIsStaged(job, out, client) {
+    return await runtimeInstanzWorkNochGueltig(job, client) && nutzlastPasst(out, { jobId: job.id, richtung: 'ausgabe' }, client);
+  },
 };
 
 /** Hooks anmelden (einmal je Prozess; Aufruf im AgentRuntimeManager und vor jedem Auftrag). */
@@ -125,7 +155,7 @@ export function starteRuntimeKnotenVermittler(): Promise<void> {
   hooksAnmeldung = (async () => {
     // Dynamisch: reverse-executor.ts ist gross; die Driver sollen ihn nicht schon beim Import laden.
     const { registriereWorkJobHooks } = await import('./reverse-executor.js');
-    hooksAbmelden = registriereWorkJobHooks(RUNTIME_CAPABILITY, HOOKS);
+    hooksAbmelden = registriereWorkJobHooks(RUNTIME_CAPABILITY, RUNTIME_KNOTEN_HOOKS);
     try { registriereInternQuelle('runtime_knoten_vermittler', () => runtimeKnotenVermittlerZustand()); } catch { /* Diagnose optional */ }
   })().catch((e) => { hooksAnmeldung = null; throw e; });
   return hooksAnmeldung;
@@ -138,6 +168,8 @@ export interface RuntimeAuftrag {
   nodeId: string;
   runtime: string;
   nachricht: Record<string, unknown>;
+  instanz?: RuntimeInstanzWorkZiel;
+  bereitstellung?: {konto:string};
   /** anlegen/pull: lange Frist (knoten_lange_op_frist_ms). */
   lang?: boolean;
   /** stdin-Inhalt: nur Prozessspeicher, Abruf einmalig mit dem claimToken. */
@@ -147,6 +179,55 @@ export interface RuntimeAuftrag {
 }
 
 const warte = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+async function enqueueRuntimeInstanzAuftrag(
+  a: RuntimeAuftrag, ziel: RuntimeInstanzWorkZiel,
+  basis: Pick<import('@synapse/core').WorkJobInput, 'capability' | 'project' | 'resourceNeed' | 'priority' | 'idempotencyKey' | 'deadline'>,
+  service: ReturnType<typeof createWorkJobService>,
+): Promise<WorkJob> {
+  const db = await getPool().connect();
+  let geheimnisJob: string | null = null;
+  try {
+    await db.query('BEGIN');
+    const b = await pruefeRuntimeInstanzWorkZiel(ziel, db, true);
+    if (!b || b.knoten_id !== a.nodeId || a.nachricht.name !== b.container_name)
+      throw new RuntimeKnotenFehler('runtime_instanz_verboten', 'Konto, Knoten oder Generation nicht berechtigt');
+    const ref = await speichereNutzlast({ typ: RUNTIME_INSTANZ_JOB_KIND, nachricht: {
+      ...a.nachricht, runtime: a.runtime, instanz: { id: b.id, generation: b.generation, docker_id: b.docker_id },
+    } }, { richtung: 'eingabe' }, db);
+    const job = await service.enqueue({ ...basis, kind: RUNTIME_INSTANZ_JOB_KIND, scope: runtimeInstanzWorkScope(b), inputRef: ref }, db);
+    await bindeRuntimeInstanzWorkJob(job.id, b, db);
+    await verknuepfeNutzlast(ref, job.id, db);
+    if (a.geheimnis) {
+      geheimnisJob = job.id;
+      legeRuntimeGeheimnisAb(job.id,a.geheimnis,Math.max(1_000,Date.parse(basis.deadline ?? '') - Date.now() - 30_000));
+    }
+    await db.query('COMMIT');
+    return job;
+  } catch (e) {
+    await db.query('ROLLBACK').catch(() => undefined);
+    if (geheimnisJob) geheimnisse.delete(geheimnisJob);
+    throw e;
+  } finally { db.release(); }
+}
+
+async function enqueueRuntimeInstanzProvision(a:RuntimeAuftrag,konto:string,frist:number,service:ReturnType<typeof createWorkJobService>) {
+  const db=await getPool().connect();
+  try {
+    await db.query('BEGIN');
+    if (!await pruefeRuntimeInstanzProvision(konto,a.nodeId,db,true))
+      throw new RuntimeKnotenFehler('runtime_instanz_provision_verboten','Konto oder Knoten-Policy lehnt Bereitstellung ab');
+    const ref=await speichereNutzlast({typ:RUNTIME_INSTANZ_PROVISION_KIND,nachricht:a.nachricht},{richtung:'eingabe'},db);
+    const job=await service.enqueue({kind:RUNTIME_INSTANZ_PROVISION_KIND,capability:RUNTIME_CAPABILITY,project:RUNTIME_PROJEKT,
+      scope:runtimeInstanzProvisionScope(a.nodeId),inputRef:ref,resourceNeed:{cpu:1,ram:64,vram:0,gpu:false},
+      priority:'interaktiv',idempotencyKey:'runtime-provision:'+randomUUID(),deadline:new Date(Date.now()+frist+30_000).toISOString()},db);
+    await db.query('INSERT INTO runtime_instanz_provision_auftraege(job_id,knoten_id,konto_id) VALUES ($1,$2,$3)',[job.id,a.nodeId,konto]);
+    await verknuepfeNutzlast(ref,job.id,db);
+    await db.query('COMMIT');
+    return job;
+  } catch(e) { await db.query('ROLLBACK').catch(()=>undefined); throw e; }
+  finally { db.release(); }
+}
 
 /** Ein Auftrag an genau einen Knoten; Rueckgabe = Ergebnis des Knotens ({ok, ...}). Wirft RuntimeKnotenFehler bei Transportproblemen. */
 export async function runtimeAuftrag(a: RuntimeAuftrag): Promise<Record<string, unknown>> {
@@ -162,14 +243,24 @@ export async function runtimeAuftrag(a: RuntimeAuftrag): Promise<Record<string, 
   const t0 = Date.now();
   void raeumeNutzlastAuf();
   const service = createWorkJobService();
-  const ref = await speichereNutzlast({ typ: 'runtime_auftrag', nachricht: { ...a.nachricht, runtime: a.runtime } }, { richtung: 'eingabe' });
-  const job = await service.enqueue({
-    kind: RUNTIME_KIND, capability: RUNTIME_CAPABILITY, project: RUNTIME_PROJEKT, scope: RUNTIME_SCOPE_PRAEFIX + a.nodeId, inputRef: ref,
-    resourceNeed: { cpu: 1, ram: 64, vram: 0, gpu: false }, priority: 'interaktiv', idempotencyKey: 'runtime:' + randomUUID(),
-    deadline: new Date(Date.now() + gesamtMs + 30_000).toISOString(),
-  });
-  await verknuepfeNutzlast(ref, job.id);
-  if (a.geheimnis) legeRuntimeGeheimnisAb(job.id, a.geheimnis, gesamtMs);
+  const job = a.instanz
+    ? await enqueueRuntimeInstanzAuftrag(a, a.instanz, {
+      capability: RUNTIME_CAPABILITY, project: RUNTIME_PROJEKT,
+      resourceNeed: { cpu: 1, ram: 64, vram: 0, gpu: false }, priority: 'interaktiv', idempotencyKey: 'runtime:' + randomUUID(),
+      deadline: new Date(Date.now() + gesamtMs + 30_000).toISOString(),
+    }, service)
+    : a.bereitstellung ? await enqueueRuntimeInstanzProvision(a,a.bereitstellung.konto,gesamtMs,service)
+    : await (async () => {
+      const ref = await speichereNutzlast({ typ: 'runtime_auftrag', nachricht: { ...a.nachricht, runtime: a.runtime } }, { richtung: 'eingabe' });
+      const job = await service.enqueue({
+        kind: RUNTIME_KIND, capability: RUNTIME_CAPABILITY, project: RUNTIME_PROJEKT, scope: RUNTIME_SCOPE_PRAEFIX + a.nodeId, inputRef: ref,
+        resourceNeed: { cpu: 1, ram: 64, vram: 0, gpu: false }, priority: 'interaktiv', idempotencyKey: 'runtime:' + randomUUID(),
+        deadline: new Date(Date.now() + gesamtMs + 30_000).toISOString(),
+      });
+      await verknuepfeNutzlast(ref, job.id);
+      return job;
+    })();
+  if (a.geheimnis && !a.instanz) legeRuntimeGeheimnisAb(job.id, a.geheimnis, gesamtMs);
   const op = String(a.nachricht.op ?? '?');
   try {
     for (;;) {

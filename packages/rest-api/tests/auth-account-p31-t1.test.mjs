@@ -24,6 +24,7 @@ test('P31-T1: Account-Prüfungen an HTTP, MCP, OAuth und Sitzungsverwaltung', { 
   const { authRoutes } = await import('../dist/routes/auth.js');
   const { agentRuntimeRoutes } = await import('../dist/routes/agent-runtimes.js');
   const { RUNTIME_INSTANZ_SCHEMA_SQL } = await import('../../core/dist/db/runtime-instanz-schema.js');
+  const { RUNTIME_INSTANZ_DAEMON_SCHEMA_SQL } = await import('../../core/dist/db/runtime-instanz-daemon-schema.js');
   const { oauthRoutes } = await import('../dist/routes/oauth.js');
   const { mcpRoutes } = await import('../dist/routes/mcp.js');
   const { rufeJev } = await import('../../core/dist/services/jev-client.js');
@@ -112,7 +113,11 @@ test('P31-T1: Account-Prüfungen an HTTP, MCP, OAuth und Sitzungsverwaltung', { 
     INSERT INTO agent_profil_schalter (ebene, funktion, aktiv) VALUES ('global', 'runtime_container_instanzen', true);
     CREATE TABLE embedding_knoten (node_id text, service_token_hash text, gesperrt_vom_user boolean, capabilities jsonb);
     CREATE TABLE compute_node_policy (node_id text, ausfuehrungsfreigabe boolean, modus text, usersperre jsonb, faehigkeit_schalter jsonb);`);
+    await pool.query(`ALTER TABLE agent_identitaeten ADD COLUMN project text, ADD COLUMN agent_id text;
+      CREATE TABLE specialist_jobs (LIKE public.specialist_jobs INCLUDING ALL);
+      CREATE TABLE agent_identitaet_wrapper_status (LIKE public.agent_identitaet_wrapper_status INCLUDING ALL);`);
     await pool.query(RUNTIME_INSTANZ_SCHEMA_SQL);
+    await pool.query(RUNTIME_INSTANZ_DAEMON_SCHEMA_SQL);
     const i = await core.registriereRuntimeInstanz(core.normalisiereInstanz('synapse-runtime-fixture'), zweitkonto, {
       zustand: 'bereit', clis: { codex: 'bereit' },
     });
@@ -130,7 +135,9 @@ test('P31-T1: Account-Prüfungen an HTTP, MCP, OAuth und Sitzungsverwaltung', { 
     assert.deepEqual((await app.inject({ url: freigaben, headers: bearer(b) })).json().freigaben.map(f => f.freigegeben_an),
       [core.BESTANDS_ACCOUNT_ID]);
     assert.equal((await mut('DELETE', a, core.BESTANDS_ACCOUNT_ID)).json().widerrufen, false);
-    assert.equal((await mut('DELETE', b, core.BESTANDS_ACCOUNT_ID)).json().widerrufen, true);
+    const widerruf=await mut('DELETE', b, core.BESTANDS_ACCOUNT_ID);
+    assert.equal(widerruf.statusCode,200,widerruf.body);
+    assert.deepEqual(widerruf.json(),{success:true,widerrufen:true,stop_auftraege:0});
     assert.deepEqual((await sicht(a)).json().instanzen, []);
   });
 

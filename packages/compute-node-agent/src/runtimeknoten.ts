@@ -26,6 +26,7 @@ import { createHash } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { exportiereRuntimeShare, importiereRuntimeShare } from './runtime-instanz-share.js';
 
 export const RUNTIME_KNOTEN_AN = process.env.SYNAPSE_RUNTIME_KNOTEN === '1';
 const zahl = (name: string, std: number): number => { const n = Number(process.env[name]); return Number.isFinite(n) && n > 0 ? n : std; };
@@ -36,6 +37,8 @@ const MAX_TMPFS = zahl('SYNAPSE_RUNTIME_KNOTEN_MAX_TMPFS_MB', 1024);
 export const RUNTIME_KNOTEN_ROOT = (process.env.SYNAPSE_RUNTIME_KNOTEN_ROOT?.trim() || join(homedir(), '.synapse', 'agent-runtime')).replace(/\/+$/, '');
 const NETZ = process.env.SYNAPSE_RUNTIME_KNOTEN_NETZ?.trim() || 'bridge';
 const KNOTEN_LABEL = 'synapse.runtime-knoten';
+const INSTANZ_JOB_KIND = 'runtime_instanz_auftrag';
+const INSTANZ_PROVISION_KIND = 'runtime_instanz_provision';
 export const KNOTEN_API_PLATZHALTER = '${SYNAPSE_KNOTEN_API_BASIS}';
 
 /** Nur das Agent-Runtime-Image (Registry-Praefix, Tag oder Digest erlaubt). */
@@ -175,8 +178,8 @@ export async function beobachte(docker: DockerAufruf = dockerCli): Promise<Recor
 // Operationen
 // ---------------------------------------------------------------------------------------------
 type Api = <T>(path: string, body: unknown) => Promise<T>;
-interface Claim { id: string; kind: string; capability: string; claimToken: string; inputRef: unknown }
-export interface OpKontext { docker: DockerAufruf; geheimnis: () => Promise<Buffer>; apiBasis: () => string }
+interface Claim { id: string; kind: string; capability: string; scope?: string; claimToken: string; inputRef: unknown }
+export interface OpKontext { docker: DockerAufruf; geheimnis: () => Promise<Buffer>; apiBasis: () => string; bereitstellung?: boolean }
 
 async function eigenerContainer(docker: DockerAufruf, name: string): Promise<Record<string, unknown>> {
   const i = await docker(['inspect', name], { zeitlimitMs: 20_000 });
@@ -205,6 +208,78 @@ export async function fuehreOpAus(n: Record<string, unknown>, k: OpKontext): Pro
       return { ok: true };
     }
     if (!nameErlaubt(name)) throw new Error('Containername nicht erlaubt');
+    if (op === 'bereitstellen') {
+      const p=n.parameter as AnlegeParameter | undefined;
+      if (!k.bereitstellung || name!=='synapse-runtime-cli' || p?.runtime!=='cli' || p.name!==name || !imageErlaubt(p.image))
+        throw new Error('Instanzbereitstellung ungültig');
+      const ps=await k.docker(['ps','-a','-q','--filter',`label=${KNOTEN_LABEL}=1`],{zeitlimitMs:15_000});
+      pruefe(ps,'Runtime-Inventar');
+      if (ps.stdout.trim()) throw new Error('Auf dem Knoten ist bereits ein Runtime-Container vorhanden');
+      const image=await k.docker(['image','inspect',p.image],{zeitlimitMs:20_000});
+      if (image.code!==0) throw new Error('Vorgesehenes Runtime-Image ist auf diesem Knoten nicht vorhanden');
+      for (const dir of ['home','projects','state','attachments']) mkdirSync(join(lokaleRoot('cli'),dir),{recursive:true,mode:0o700});
+      const c=await k.docker(anlegeArgs(p),{zeitlimitMs:120_000});
+      pruefe(c,'create');
+      const id=c.stdout.trim();
+      if (!/^[a-f0-9]{64}$/.test(id)) throw new Error('Runtime-Container-ID ungültig');
+      pruefe(await k.docker(['start',id],{zeitlimitMs:60_000}),'start');
+      return {ok:true,id};
+    }
+    if (n.instanz !== undefined) {
+      const b = n.instanz as { docker_id?: unknown } | null;
+      if (typeof b?.docker_id !== 'string' || !/^[0-9a-f]{64}$/.test(b.docker_id))
+        throw new Error('Instanzbindung ungültig');
+      if (!['zustand', 'starten', 'stoppen', 'daemon_zugang', 'cli_status', 'share_export', 'share_import'].includes(op)) throw new Error('Instanzoperation nicht freigegeben');
+      const info = await eigenerContainer(k.docker, b.docker_id);
+      if (info.Id !== b.docker_id || info.Name !== '/' + name) throw new Error('Physischer Container passt nicht zur Instanz');
+      if (op === 'zustand') return { ok:true, running:(info.State as { Running?: boolean } | undefined)?.Running === true };
+      if (op === 'share_export' || op === 'share_import') {
+        const runtime=(info.Config as {Labels?:Record<string,string>} | undefined)?.Labels?.['synapse.runtime'];
+        if (!runtimeErlaubt(runtime)) throw new Error('Share-Container hat keine Runtime-Bindung');
+        const root=join(lokaleRoot(runtime),'projects');
+        if (op === 'share_export') return {ok:true,...await exportiereRuntimeShare(root,n.projekt,n.agent)};
+        if (typeof n.revision !== 'string') throw new Error('Share-Revision fehlt');
+        const eingabe=await k.geheimnis();
+        if (eingabe.byteLength>3*1024*1024) throw new Error('Share zu groß');
+        const revision=await importiereRuntimeShare(root,n.projekt,n.agent,JSON.parse(eingabe.toString('utf8')),n.revision);
+        return {ok:true,revision};
+      }
+      if (op === 'cli_status') {
+        if (n.runtime !== 'claude' && n.runtime !== 'codex') throw new Error('Unbekannte Runtime');
+        const cmd = n.runtime === 'claude'
+          ? ['/usr/bin/env','-u','ANTHROPIC_API_KEY','claude','auth','status','--json']
+          : ['codex','login','status'];
+        const result = await k.docker(['exec',b.docker_id,'timeout','--kill-after=1s','6s',...cmd],{zeitlimitMs:10_000});
+        const text = (result.stdout || result.stderr).trim();
+        if (n.runtime === 'claude') {
+          try {
+            const auth = JSON.parse(text) as {loggedIn?:boolean};
+            if (auth.loggedIn === true) return {ok:true,stand:'bereit'};
+            if (auth.loggedIn === false) return {ok:true,stand:'nicht_angemeldet'};
+          } catch { /* unbekannt */ }
+        } else {
+          if (result.code === 0) return {ok:true,stand:'bereit'};
+          if (/not logged in|logged out|please log in/i.test(text)) return {ok:true,stand:'nicht_angemeldet'};
+        }
+        return {ok:true,stand:'fehler'};
+      }
+      if (op === 'daemon_zugang') {
+        if ((n.runtime !== 'claude' && n.runtime !== 'codex') || name !== 'synapse-runtime-cli' ||
+            typeof n.script !== 'string' || n.script.length > 2000) throw new Error('Daemon-Konfiguration ungültig');
+        const inhalt = await k.geheimnis();
+        const felder = JSON.parse(inhalt.toString('utf8')) as Record<string, unknown>;
+        if (felder.synapse_api_url !== KNOTEN_API_PLATZHALTER || typeof felder.synapse_api_token !== 'string')
+          throw new Error('Daemon-Zugang ungültig');
+        const eingabe = Buffer.from(JSON.stringify({synapse_api_url:k.apiBasis().replace(/\/+$/, ''),synapse_api_token:felder.synapse_api_token}));
+        const r = await k.docker(['exec','-i',b.docker_id,'node','-e',n.script,'/root/.synapse/file-watcher/' + n.runtime + '/config.json'],
+          { eingabe,zeitlimitMs:60_000 });
+        return r.code === 0 ? {ok:true} : {ok:false,fehler:'container_config_nicht_geschrieben'};
+      }
+      // Docker-ID statt Name, damit ein Ersatz zwischen inspect und Operation unberührt bleibt.
+      const cmd = op === 'starten' ? ['start', b.docker_id] : ['stop', '-t', '10', b.docker_id];
+      pruefe(await k.docker(cmd, { zeitlimitMs:60_000 }), op);
+      return { ok:true };
+    }
     if (op === 'anlegen') {
       const p = n.parameter as AnlegeParameter;
       if (!p || !runtimeErlaubt(p.runtime) || p.name !== name || !imageErlaubt(p.image) || typeof p.logische_root !== 'string') throw new Error('Anlege-Parameter ungueltig');
@@ -342,10 +417,16 @@ async function fuehreAus(api: Api, basis: string, bootId: string, job: Claim, k:
   try {
     const n = await api<{ inputRef: unknown; daten: { nachricht?: Record<string, unknown> } }>(`${pfad}/nutzlast/lesen`, lease);
     if (!n.daten?.nachricht) throw new Error('Nutzlast ohne nachricht');
+    if (job.kind === INSTANZ_JOB_KIND) {
+      const i = n.daten.nachricht.instanz as { id?: unknown; generation?: unknown } | null;
+      if (typeof i?.id !== 'string' || !Number.isSafeInteger(i.generation) ||
+          !job.scope?.endsWith(':runtime-instanz:' + i.id + ':' + i.generation)) throw new Error('Instanzbindung fehlt');
+    }
     const ergebnis = n.daten.nachricht.op === 'terminal'
       ? await fuehreTerminalAus(api, `${basis}/runtime-terminal/${encodeURIComponent(job.id)}`, lease, n.daten.nachricht, k.docker)
       : await fuehreOpAus(n.daten.nachricht, {
       ...k,
+      bereitstellung:job.kind === INSTANZ_PROVISION_KIND && job.scope?.endsWith(':runtime-provision'),
       geheimnis: async () => {
         const g = await api<{ inhalt_b64?: string }>(`${pfad}/geheimnis`, lease);
         if (typeof g.inhalt_b64 !== 'string') throw new Error('geheimnis_fehlt');
@@ -358,7 +439,7 @@ async function fuehreAus(api: Api, basis: string, bootId: string, job: Claim, k:
     const c = await api<{ completed?: boolean }>(`${pfad}/complete`, { ...lease, inputRef: n.inputRef });
     if (!c.completed) throw new Error('complete abgelehnt');
     // Heartbeat-Stand nach einer Aenderung gleich auffrischen.
-    if (['anlegen', 'starten', 'stoppen', 'neustart', 'entfernen'].includes(String(n.daten.nachricht.op))) void beobachte(k.docker).catch(() => undefined);
+    if (['anlegen', 'starten', 'stoppen', 'neustart', 'entfernen', 'bereitstellen'].includes(String(n.daten.nachricht.op))) void beobachte(k.docker).catch(() => undefined);
   } catch (err) {
     zaehler.fehler++;
     console.error(`[Runtime-Knoten] Auftrag ${job.id} gescheitert:`, err instanceof Error ? err.message : err);
@@ -392,13 +473,13 @@ export async function runtimeknotenLoop(o: {
     if (Date.now() >= naechsteBeobachtung) { naechsteBeobachtung = Date.now() + 30_000; void beobachte(docker).catch(() => undefined); }
     if (laufend >= MAX_GLEICHZEITIG) { await o.sleep(200); continue; }
     try {
-      const r = await o.api<{ claims?: Claim[] }>(`${basis}/work/claims`, { bootGeneration: o.bootId, limit: 1, leaseSeconds: 300, kinds: ['runtime_auftrag'] });
+      const r = await o.api<{ claims?: Claim[] }>(`${basis}/work/claims`, { bootGeneration: o.bootId, limit: 1, leaseSeconds: 300, kinds: ['runtime_auftrag', INSTANZ_JOB_KIND, INSTANZ_PROVISION_KIND] });
       letzterFehler = '';
       const claims = r.claims ?? [];
-      for (const j of claims.filter((x) => x.kind !== 'runtime_auftrag')) {
+      for (const j of claims.filter((x) => x.kind !== 'runtime_auftrag' && x.kind !== INSTANZ_JOB_KIND && x.kind !== INSTANZ_PROVISION_KIND)) {
         await o.api(`${basis}/work/jobs/${encodeURIComponent(j.id)}/release`, { bootGeneration: o.bootId, claimToken: j.claimToken }).catch(() => undefined);
       }
-      const job = claims.find((x) => x.kind === 'runtime_auftrag');
+      const job = claims.find((x) => x.kind === 'runtime_auftrag' || x.kind === INSTANZ_JOB_KIND || x.kind === INSTANZ_PROVISION_KIND);
       if (!job) { await o.sleep(zahl('SYNAPSE_RUNTIME_KNOTEN_TAKT_MS', 1000)); continue; }
       laufend++;
       void fuehreAus(o.api, basis, o.bootId, job, { docker, apiBasis: o.apiBasis }).finally(() => { laufend--; });

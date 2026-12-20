@@ -8,6 +8,10 @@ export { EDITOR_PLAN_STROM_FUNKTION, EDITOR_PLAN_STROM_GRENZEN, editorPlanZustan
 
 export * from './services/api-agent-auswahl.js';
 export * from './services/runtime-instanz.js';
+export * from './services/runtime-instanz-claim.js';
+export * from './services/runtime-instanz-daemon.js';
+export * from './services/runtime-instanz-share-vertrag.js';
+export * from './services/runtime-share-abbild.js';
 export { istSkillAgentName } from './services/specialist-skill-name.js';
 export { BESTANDS_ACCOUNT_ID, accountsErzwungen, aktuellerAccountZugang, mitAccountZugang, ausweisPasstZumAccount } from './services/auth-account.js';
 export type { AccountRolle, AccountZugang, Berechtigungsklasse } from './services/auth-account.js';
@@ -1035,7 +1039,7 @@ export { RUNTIME_KNOTEN_SCHEMA_SQL } from './db/runtime-knoten-schema.js';
 export { AGENT_RUNTIME_AUFTRAEGE_SCHEMA_SQL } from './db/agent-runtime-auftraege-schema.js';
 // P22-T5 (W2b): Runtime-Daemon-Zugang (Service-Token je Runtime, Hostbindung wie Tray), Projekte des Container-Hosts.
 export {
-  RUNTIME_DAEMON_SCOPE_PRAEFIX, RUNTIME_PROJEKTE_WURZEL, runtimeDaemonScope, runtimeAusScope, runtimeProjektPfad, loeseRuntimeDaemonZugang,
+  RUNTIME_DAEMON_SCOPE_PRAEFIX, RUNTIME_PROJEKTE_WURZEL, runtimeDaemonScope, runtimeInstanzDaemonScope, istRuntimeInstanzDaemonScope, runtimeAusScope, runtimeProjektPfad, loeseRuntimeDaemonZugang,
   projekteDerRuntime, listeRuntimeProjekte, runtimeDaemonZugangStatus, bindeRuntimeDaemonZugang, widerrufeRuntimeDaemonZugang,
   verwerfeRuntimeDaemonToken, wrapperRuntime, projekteMitRuntimeAgenten, WRAPPER_ZIEL_SQL,
 } from './services/runtime-daemon-zugang.js';

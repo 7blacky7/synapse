@@ -4,10 +4,11 @@ import {
   API_CONTRACT_HEADER, apiCapabilitiesForClient, computeResourceBinding,
   createWorkJobService, WorkJobError, validateWorkReference, validateWorkResources,
   knotenAuftragSchalter, embeddingAuftragWerte, leseNutzlast, speichereNutzlast, nutzlastLeaseGueltig, nutzlastMaxBytes, NutzlastFehler,
+  RUNTIME_INSTANZ_JOB_KIND, RUNTIME_INSTANZ_PROVISION_KIND, runtimeInstanzenAktiv, runtimeInstanzWorkJobErlaubt, runtimeInstanzProvisionJobErlaubt,
   type WorkJobService, type WorkJobInput, type WorkIdentity,
 } from '@synapse/core';
 import { validateToken, type AuthTokenRow } from '../services/auth.js';
-import { holeRuntimeGeheimnis, terminalAusgabe, terminalEingabe } from '../services/runtime-knoten-vermittler.js';
+import { RUNTIME_KIND, holeRuntimeGeheimnis, terminalAusgabe, terminalEingabe } from '../services/runtime-knoten-vermittler.js';
 import { istTrayEndpunktNutzlast, trayEndpunktLease, trayEndpunktStart, trayEndpunktAusgabe } from '../services/tray-endpunkt-vermittler.js';
 
 export interface WorkJobRouteDependencies {
@@ -75,6 +76,11 @@ export async function registerWorkJobRoutes(
     // Ausschließlich validierter API-Ausweis; ein authHash im Clientbody wird ignoriert.
     return {nodeId,bootGeneration:request.body.bootGeneration!,authHash:auth.token_hash};
   }
+  function runtimeLeaseAktuell(lease:{kind:string;scope:string},id:string,nodeId:string): Promise<boolean> | boolean {
+    if (lease.kind === RUNTIME_INSTANZ_JOB_KIND) return runtimeInstanzWorkJobErlaubt(id,nodeId,lease.scope);
+    if (lease.kind === RUNTIME_INSTANZ_PROVISION_KIND) return runtimeInstanzProvisionJobErlaubt(id,nodeId,lease.scope);
+    return true;
+  }
   function error(reply: FastifyReply,exception: unknown) {
     if (exception instanceof WorkJobError)
       return reply.code(exception.code === 'idempotency_conflict' ? 409 : 400)
@@ -84,6 +90,9 @@ export async function registerWorkJobRoutes(
   fastify.post<{Body:WorkJobInput}>('/api/embedding-nodes/work/jobs',async(request,reply)=>{
     if (!await admin(request,reply)) return;
     try {
+      if (request.body?.kind === RUNTIME_INSTANZ_JOB_KIND || request.body?.kind === RUNTIME_INSTANZ_PROVISION_KIND ||
+          (request.body?.kind === RUNTIME_KIND && await runtimeInstanzenAktiv()))
+        return reply.code(403).send({success:false,error:'runtime_interner_auftrag_erforderlich'});
       validateWorkReference(request.body?.inputRef);
       validateWorkResources(request.body?.resourceNeed);
       return reply.code(201).send({success:true,job:await service().enqueue(request.body)});
@@ -120,7 +129,8 @@ export async function registerWorkJobRoutes(
       const token=request.body?.claimToken??'';
       if (!UUID.test(token) || !UUID.test(request.params.jobId)) return reply.code(400).send({success:false,error:'invalid_work_lease'});
       const lease=await nutzlastLeaseGueltig({jobId:request.params.jobId,nodeId:who.nodeId,bootGeneration:who.bootGeneration,authHash:who.authHash,claimToken:token});
-      if (!lease) return reply.code(409).send({success:false,error:'lease_ungueltig'});
+      if (!lease || !await runtimeLeaseAktuell(lease,request.params.jobId,who.nodeId))
+        return reply.code(409).send({success:false,error:'lease_ungueltig'});
       if (istTrayEndpunktNutzlast(lease.input_ref)) {
         const a = await trayEndpunktLease(who, request.params.jobId, token);
         if (!a) return reply.code(409).send({success:false,error:'endpunkt_lease_ungueltig'});
@@ -136,7 +146,8 @@ export async function registerWorkJobRoutes(
       const token=request.body?.claimToken??'';
       if (!UUID.test(token) || !UUID.test(request.params.jobId)) return reply.code(400).send({success:false,error:'invalid_work_lease'});
       const lease=await nutzlastLeaseGueltig({jobId:request.params.jobId,nodeId:who.nodeId,bootGeneration:who.bootGeneration,authHash:who.authHash,claimToken:token});
-      if (!lease) return reply.code(409).send({success:false,error:'lease_ungueltig'});
+      if (!lease || !await runtimeLeaseAktuell(lease,request.params.jobId,who.nodeId))
+        return reply.code(409).send({success:false,error:'lease_ungueltig'});
       if (istTrayEndpunktNutzlast(lease.input_ref)) {
         const a = await trayEndpunktLease(who, request.params.jobId, token);
         if (!a) return reply.code(409).send({success:false,error:'endpunkt_lease_ungueltig'});
@@ -171,6 +182,8 @@ export async function registerWorkJobRoutes(
       if (!UUID.test(token) || !UUID.test(request.params.jobId)) return reply.code(400).send({success:false,error:'invalid_work_lease'});
       const lease=await nutzlastLeaseGueltig({jobId:request.params.jobId,nodeId:who.nodeId,bootGeneration:who.bootGeneration,authHash:who.authHash,claimToken:token});
       if (!lease) return reply.code(409).send({success:false,error:'lease_ungueltig'});
+      if (lease.kind === RUNTIME_INSTANZ_JOB_KIND && !await runtimeInstanzWorkJobErlaubt(request.params.jobId, who.nodeId, lease.scope))
+        return reply.code(409).send({success:false,error:'lease_ungueltig'});
       const inhalt=holeRuntimeGeheimnis(request.params.jobId);
       if (!inhalt) return reply.code(404).send({success:false,error:'geheimnis_fehlt'});
       return reply.send({success:true,inhalt_b64:inhalt.toString('base64')});
@@ -182,7 +195,7 @@ export async function registerWorkJobRoutes(
     const token=request.body?.claimToken??'';
     if (!UUID.test(token) || !UUID.test(request.params.jobId)) { reply.code(400).send({success:false,error:'invalid_work_lease'}); return false; }
     const lease=await nutzlastLeaseGueltig({jobId:request.params.jobId,nodeId:who.nodeId,bootGeneration:who.bootGeneration,authHash:who.authHash,claimToken:token});
-    if (!lease) { reply.code(409).send({success:false,error:'lease_ungueltig'}); return false; }
+    if (!lease || lease.kind === RUNTIME_INSTANZ_JOB_KIND || lease.kind === RUNTIME_INSTANZ_PROVISION_KIND) { reply.code(409).send({success:false,error:'lease_ungueltig'}); return false; }
     return true;
   }
   fastify.post<{Params:{nodeId:string;jobId:string};Body:LeaseBody&{daten_b64?:unknown;ende?:unknown}}>(

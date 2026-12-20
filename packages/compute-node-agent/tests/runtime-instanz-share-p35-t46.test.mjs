@@ -1,0 +1,44 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdir,mkdtemp,readFile,rm,symlink,writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { exportiereRuntimeShare, importiereRuntimeShare } from '../dist/runtime-instanz-share.js';
+import { RUNTIME_SHARE_DATEIEN, runtimeShareAbbild } from '@synapse/core';
+
+test('P35-T46 Share: sechs Dateien desselben Agenten mit Revision, keine Nachbarn/Credentials', async t => {
+  const basis = await mkdtemp(join(process.cwd(),'.p35-t46-share-'));
+  t.after(() => rm(basis,{recursive:true,force:true}));
+  const quelle=join(basis,'projektbind-a'), ziel=join(basis,'projektbind-b');
+  const source=join(quelle,'demo','.synapse','agents','probe');
+  const target=join(ziel,'demo','.synapse','agents','probe');
+  const nachbar=join(quelle,'demo','.synapse','agents','fremd');
+  await mkdir(source,{recursive:true});
+  await mkdir(target,{recursive:true});
+  await mkdir(nachbar,{recursive:true});
+  for (const datei of RUNTIME_SHARE_DATEIEN) await writeFile(join(source,datei),'Ananas '+datei);
+  await writeFile(join(source,'anderes.txt'),'nicht im Vertrag');
+  await writeFile(join(nachbar,'rules.md'),'anderer Account');
+  const b=await exportiereRuntimeShare(quelle,'demo','probe');
+  assert.deepEqual(Object.keys(b.dateien),RUNTIME_SHARE_DATEIEN);
+  assert.match(Buffer.from(b.dateien['rules.md'],'base64').toString(),/Ananas/);
+  assert.ok(!JSON.stringify(b).includes('anderes.txt'));
+  await writeFile(join(target,'anderes.txt'),'bleibt');
+  await assert.rejects(importiereRuntimeShare(ziel,'demo','probe',b.dateien,'0'.repeat(64)),/share_revision_falsch/);
+  await assert.rejects(readFile(join(target,'rules.md')), {code:'ENOENT'});
+  assert.equal(await importiereRuntimeShare(ziel,'demo','probe',b.dateien,b.revision),b.revision);
+  assert.deepEqual(await exportiereRuntimeShare(ziel,'demo','probe'),b);
+  assert.equal(await readFile(join(target,'anderes.txt'),'utf8'),'bleibt');
+
+  await rm(join(source,'rules.md'));
+  const ohne=await exportiereRuntimeShare(quelle,'demo','probe');
+  assert.equal(ohne.dateien['rules.md'],null);
+  await importiereRuntimeShare(ziel,'demo','probe',ohne.dateien,ohne.revision);
+  await assert.rejects(readFile(join(target,'rules.md')), {code:'ENOENT'});
+  await assert.rejects(exportiereRuntimeShare(quelle,'demo','../fremd'),/share_ziel_ungueltig/);
+  await symlink(join(nachbar,'rules.md'),join(source,'rules.md'));
+  await assert.rejects(exportiereRuntimeShare(quelle,'demo','probe'),/share_datei_ungueltig/);
+  await symlink(join(nachbar,'rules.md'),join(target,'rules.md'));
+  await assert.rejects(importiereRuntimeShare(ziel,'demo','probe',b.dateien,b.revision),/share_datei_ungueltig/);
+  assert.equal(await readFile(join(nachbar,'rules.md'),'utf8'),'anderer Account');
+  assert.throws(() => runtimeShareAbbild({...b.dateien,'anbieter.json':'YQ=='}),/share_dateien_ungueltig/);
+});

@@ -2,6 +2,7 @@
  * P22-T12: Der Daemon bezieht Start-Ausweise über seinen vorhandenen API-Ausweis.
  * Kein PG, keine lokale Token-Datei, kein Ausweis in Queue/Argumenten/Logs.
  */
+import { daemonAuftragIstInstanzStart } from './daemon-auftrag.js';
 import { spezialistenDatenApi } from './daemon-jobs-api.js';
 
 interface Freigabe { freigegeben: boolean; quelle: 'standard' | 'intern'; bis: string | null }
@@ -27,15 +28,18 @@ export function agentStartFreigegeben(): boolean {
   return wert.freigegeben;
 }
 export async function holeAgentStartApi(name: string, project: string): Promise<Record<string, string>> {
-  if (!agentStartFreigegeben()) return {};
+  if (!daemonAuftragIstInstanzStart() && !agentStartFreigegeben()) return {};
   // Server prüft Freigabe erneut sowie Daemon-Host und Projektzuordnung.
   const a = await spezialistenDatenApi<{ freigegeben?: boolean; token?: string; neuanmeldung?: boolean; legacy_start?: boolean; identity_id?: string; agent_bezug_modus?: string; projekt_wissensshare?: boolean; tool_ausgabe_env?: Record<string, string>; runtime_mod_env?: Record<string, string> }>('agent_start', { project, agent: name });
-  if (a.freigegeben !== true) return {};
+  if (a.freigegeben !== true) {
+    if (daemonAuftragIstInstanzStart()) throw new Error('agent_start: Instanzstart nicht freigegeben');
+    return {};
+  }
   if (a.token !== undefined && (typeof a.token !== 'string' || !/^sai_[a-z0-9]{1,64}$/.test(a.token))) {
     throw new Error('agent_start: ungültige API-Antwort');
   }
   if (!a.token) {
-    if (a.legacy_start === true || a.neuanmeldung === true) return { SYNAPSE_AGENT_TOKEN: '' };
+    if (!daemonAuftragIstInstanzStart() && (a.legacy_start === true || a.neuanmeldung === true)) return { SYNAPSE_AGENT_TOKEN: '' };
     throw new Error('agent_start: Anmeldung nicht geklärt');
   }
   // P22-T190: nur erlaubte, nicht geheime Startwerte; keine beliebigen Env-Namen aus einer Antwort uebernehmen.

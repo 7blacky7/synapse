@@ -17,10 +17,12 @@ import { createHash } from 'node:crypto';
 import {
   getPool, leseHauptagentSchalter, runtimeDaemonScope, bindeRuntimeDaemonZugang, widerrufeRuntimeDaemonZugang, runtimeDaemonZugangStatus,
   verwerfeRuntimeDaemonToken, ProfilVerwaltungFehler, type RuntimeDaemonZugangStatus,
+  RuntimeInstanzFehler, pruefeRuntimeInstanz, pruefeRuntimeInstanzWorkZiel, runtimeInstanzDaemonScope,
 } from '@synapse/core';
 import { issueServiceToken, SERVICE_TOKEN_TTL_MS } from '../auth.js';
 import { LokalDockerZugriff, runtimeZugriff, KNOTEN_API_PLATZHALTER, type RuntimeContainerZugriff } from './container-zugriff.js';
 import { CLI_CONTAINER_NAME } from './runtime-container-spez.js';
+import { runtimeAuftrag } from '../runtime-knoten-vermittler.js';
 
 /** Datei im Container, die der Daemon (config.ts loadConfig/leseApiZugang) liest. */
 export const RUNTIME_DAEMON_CONFIG_PFAD = '/root/.synapse/file-watcher/config.json';
@@ -121,6 +123,59 @@ export async function stelleRuntimeDaemonZugangAus(runtime: string, grund: unkno
   } catch (err) {
     await verwerfeRuntimeDaemonToken(runtime, hash).catch(() => undefined);
     throw err;
+  }
+}
+
+/** Schreibt den Container-Zugang ausschließlich in den authentifizierten Besitzer-Container. */
+export async function stelleRuntimeInstanzDaemonZugangAus(id:string,generation:number,runtime:'claude'|'codex',konto:string): Promise<void> {
+  const ziel={id,generation,konto,recht:'steuern' as const};
+  const pool=getPool();
+  const i=await pruefeRuntimeInstanz(konto,'steuern',ziel);
+  if (!i || i.besitzer!==konto || i.container_name!==CLI_CONTAINER_NAME) throw new RuntimeInstanzFehler('instanz_unbekannt');
+  const bound=await pruefeRuntimeInstanzWorkZiel(ziel,pool);
+  if (!bound) throw new RuntimeInstanzFehler('instanz_unbekannt');
+  const db=await pool.connect();
+  const lock='runtime-instanz-zugang:'+id+':'+runtime;
+  try {
+    await db.query('SELECT pg_advisory_lock(hashtext($1))',[lock]);
+    const standard=await db.query(`SELECT 1 FROM agent_runtime_instances
+      WHERE ort='knoten' AND knoten_id=$1 AND container_name=$2`,[bound.knoten_id,bound.container_name]);
+    if (standard.rows.length) throw new RuntimeInstanzFehler('runtime_instanz_ist_standard');
+    const alt=(await db.query<{token_hash:string;generation:number;scope:string;gueltig:boolean}>(`SELECT z.token_hash,z.generation,t.scope,
+      (t.expires_at IS NULL OR t.expires_at>statement_timestamp()) AS gueltig FROM runtime_instanz_daemon_zugaenge z
+      JOIN auth_tokens t ON t.token_hash=z.token_hash WHERE z.instanz_id=$1 AND z.runtime=$2`,[id,runtime])).rows[0];
+    const scope=runtimeInstanzDaemonScope(runtime,bound.id,bound.generation,bound.knoten_id);
+    const pruefeCli=async () => {
+      const probe = await runtimeAuftrag({nodeId:bound.knoten_id,runtime,instanz:ziel,
+        nachricht:{op:'cli_status',name:i.container_name}}).catch(()=>null);
+      const stand = probe?.stand === 'bereit' || probe?.stand === 'nicht_angemeldet' ? probe.stand : 'fehler';
+      await db.query(`UPDATE runtime_container_instanzen SET
+        clis=jsonb_set(clis,ARRAY[$4::text],to_jsonb($5::text)), geaendert_am=clock_timestamp()
+        WHERE id=$1 AND generation=$2 AND besitzer=$3 AND docker_id=$6`,[id,generation,konto,runtime,stand,bound.docker_id]).catch(()=>undefined);
+    };
+    if (alt?.generation===generation && alt.scope===scope && alt.gueltig) { await pruefeCli(); return; }
+    const neu=await issueServiceToken(scope,'runtime-instanz '+id+' '+runtime,SERVICE_TOKEN_TTL_MS,undefined,konto);
+    const hash=createHash('sha256').update(neu.token).digest('hex');
+    try {
+      const r=await runtimeAuftrag({nodeId:bound.knoten_id,runtime,instanz:ziel,
+        nachricht:{op:'daemon_zugang',name:i.container_name,script:CONFIG_SCHREIB_SKRIPT},
+        geheimnis:Buffer.from(JSON.stringify({synapse_api_url:KNOTEN_API_PLATZHALTER,synapse_api_token:neu.token}))});
+      if (r.ok!==true) throw new RuntimeInstanzFehler('container_config_nicht_geschrieben');
+      const eingefuegt=await db.query(`INSERT INTO runtime_instanz_daemon_zugaenge (instanz_id,generation,runtime,token_hash)
+          SELECT id,generation,$3,$4 FROM runtime_container_instanzen WHERE id=$1 AND generation=$2 AND besitzer=$5 AND docker_id=$6
+          ON CONFLICT (instanz_id,runtime) DO UPDATE SET generation=EXCLUDED.generation,token_hash=EXCLUDED.token_hash,zuletzt_gesehen=NULL
+          RETURNING instanz_id`,[id,generation,runtime,hash,konto,bound.docker_id]);
+      if (!eingefuegt.rows.length) throw new RuntimeInstanzFehler('instanz_unbekannt');
+      if (alt) await db.query("DELETE FROM auth_tokens WHERE token_hash=$1 AND kind='service'",[alt.token_hash]).catch(()=>undefined);
+      // Fehlende oder mehrdeutige Login-Antwort macht die CLI nicht zu einem Kandidaten.
+      await pruefeCli();
+    } catch (error) {
+      await db.query("DELETE FROM auth_tokens WHERE token_hash=$1 AND kind='service' AND scope=$2",[hash,scope]).catch(()=>undefined);
+      throw error;
+    }
+  } finally {
+    await db.query('SELECT pg_advisory_unlock(hashtext($1))',[lock]).catch(()=>undefined);
+    db.release();
   }
 }
 

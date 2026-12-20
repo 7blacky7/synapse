@@ -16,6 +16,8 @@
  * LEBENSZEICHEN: auth_tokens.last_used_at des Zugangs (validateToken beruehrt es bei jeder Anfrage); kein daemon_heartbeats.
  */
 import { getPool } from '../db/client.js';
+import { runtimeInstanzenAktiv } from './runtime-instanz.js';
+import { findeRuntimeInstanzDaemon, type RuntimeInstanzDaemonBeleg } from './runtime-instanz-daemon.js';
 import { HAUPTAGENT_PROJEKT, istVirtuellesProjekt } from './virtuelle-projekte.js';
 import { ProfilVerwaltungFehler, pflichtText } from './agent-profil-verwalter.js';
 import type { AusweisAkteur } from './agent-profil-vertrag.js';
@@ -33,8 +35,23 @@ export function runtimeDaemonScope(runtime: string): string {
   return RUNTIME_DAEMON_SCOPE_PRAEFIX + runtime;
 }
 
-/** Runtime aus einem Service-Scope 'runtime-daemon:<runtime>', sonst null (auch fuer daemon[:*]). */
+const INSTANZ_DAEMON_SCOPE = /^runtime-daemon:(claude|codex):instanz:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}:[1-9][0-9]{0,9}:[A-Za-z0-9][A-Za-z0-9._:@-]{0,119}$/;
+
+type RuntimeInstanzDaemonScope = `runtime-daemon:${'claude'|'codex'}:instanz:${string}`;
+
+export function istRuntimeInstanzDaemonScope(scope:unknown): scope is RuntimeInstanzDaemonScope {
+  return typeof scope==='string' && INSTANZ_DAEMON_SCOPE.test(scope);
+}
+
+export function runtimeInstanzDaemonScope(runtime:'claude'|'codex',id:string,generation:number,nodeId:string): string {
+  const scope=`runtime-daemon:${runtime}:instanz:${id}:${generation}:${nodeId}`;
+  if (!istRuntimeInstanzDaemonScope(scope)) return fehler('runtime_instanz_scope_ungueltig');
+  return scope;
+}
+
+/** Runtime aus einem Service-Scope, sonst null (auch für daemon[:*]). */
 export function runtimeAusScope(scope: unknown): string | null {
+  if (istRuntimeInstanzDaemonScope(scope)) return scope.split(':')[1];
   if (typeof scope !== 'string' || !scope.startsWith(RUNTIME_DAEMON_SCOPE_PRAEFIX)) return null;
   const r = scope.slice(RUNTIME_DAEMON_SCOPE_PRAEFIX.length);
   return RUNTIME_NAME.test(r) ? r : null;
@@ -51,6 +68,7 @@ export interface RuntimeDaemonBindung {
   host: string;
   container_name: string;
   assigned_to_main: boolean;
+  instanz?: RuntimeInstanzDaemonBeleg;
 }
 
 /**
@@ -60,6 +78,9 @@ export interface RuntimeDaemonBindung {
 export async function loeseRuntimeDaemonZugang(tokenHash: string, scope: unknown): Promise<RuntimeDaemonBindung | null> {
   const runtime = runtimeAusScope(scope);
   if (!runtime || typeof tokenHash !== 'string' || !/^[a-f0-9]{64}$/.test(tokenHash)) return null;
+  if (istRuntimeInstanzDaemonScope(scope)) {
+    return await runtimeInstanzenAktiv() ? findeRuntimeInstanzDaemon(tokenHash,scope) : null;
+  }
   const r = await getPool().query<{ hostname: string; container_name: string; assigned_to_main: boolean }>(
     `SELECT b.hostname, i.container_name, i.assigned_to_main
        FROM daemon_restore_host_bindings b

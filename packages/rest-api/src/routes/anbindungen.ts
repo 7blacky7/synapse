@@ -25,11 +25,17 @@ import {
   leseVeniceKeyStand, setzeVeniceKey, entferneVeniceKey,
   CliKatalogFehler, leseCliKatalogSchalter, stelleKatalogSicher, listeKatalog, leseAuswahl, setzeAuswahl, CLI_CONTAINER_STANDARD, normalisiereInstanz, gleicheInstanz, waehleInstanz,
   accountsErzwungen, BESTANDS_ACCOUNT_ID, RuntimeInstanzFehler, listeRuntimeInstanzen, listeRuntimeInstanzFreigaben,
-  setzeRuntimeInstanzFreigabe, widerrufeRuntimeInstanzFreigabe,
+  setzeRuntimeInstanzFreigabe, widerrufeRuntimeInstanzMitStopp, uebernehmeTrayRuntimeInstanz,
+  pruefeRuntimeInstanzWorkZiel, pruefeRuntimeInstanz, spawneImContainer, mitAccountZugang,
+  registriereProvisionierteRuntimeInstanz, pruefeRuntimeInstanzProvision, leseRuntimeUeberwachungWerte, leseCliContainerSchalter,
   aktuellerAccountZugang, pruefeEndpunktKonto, koordinatorSicht, gibProjektFrei, entzieheProjekt, sichtbareUserProjekte,
   EndpunktFehler, leseEndpunkteSchalter, listeEndpunkte, speichereEndpunkt, loescheEndpunkt, testeEndpunkt, importiereModelle, ENDPUNKT_PARAMETER, ENDPUNKT_TYPEN,
 } from '@synapse/core';
 import { trayEndpunktAuftrag, trayEndpunktKnoten } from '../services/tray-endpunkt-vermittler.js';
+import { uebergibRuntimeInstanzShare } from '../services/runtime-instanz-share.js';
+import { stelleRuntimeInstanzDaemonZugangAus } from '../services/agent-runtime/daemon-zugang.js';
+import { istAgentRuntimeImage } from '../services/agent-runtime/runtime-container-spez.js';
+import { runtimeAuftrag, RuntimeKnotenFehler } from '../services/runtime-knoten-vermittler.js';
 import { testeVeniceKey } from '../services/venice-key-test.js';
 import { accountPrincipal, RUNTIME_INSTANZEN_PFAD } from '../services/account-autorisation.js';
 import { routerDienste } from '../services/anbindung-router-wechsel.js';
@@ -500,6 +506,7 @@ export async function anbindungenRoutes(fastify: FastifyInstance, deps: Anbindun
     return konto ?? BESTANDS_ACCOUNT_ID;
   };
   const runtimeInstanzFehler = (reply: FastifyReply, error: unknown) => {
+    if (error instanceof RuntimeKnotenFehler) return reply.code(409).send({ success:false, error: { code:error.code, message:error.message } });
     if (!(error instanceof RuntimeInstanzFehler)) return deps.fehler(reply, error);
     const status = error.code === 'funktion_aus' ? 409
       : ['instanz_unbekannt', 'freigabe_abgelehnt'].includes(error.code) ? 404 : 400;
@@ -507,12 +514,103 @@ export async function anbindungenRoutes(fastify: FastifyInstance, deps: Anbindun
   };
 
   const instanzPfad = RUNTIME_INSTANZEN_PFAD;
-  fastify.get(instanzPfad, async (request, reply) => {
+  fastify.get<{ Querystring:{recht?:string} }>(instanzPfad, async (request, reply) => {
     reply.header('Cache-Control', 'no-store');
     try {
-      return { success: true, instanzen: await listeRuntimeInstanzen(runtimeInstanzKonto(request)) };
+      const recht=request.query.recht ?? 'einsehen';
+      if (recht!=='einsehen' && recht!=='nutzen') throw new RuntimeInstanzFehler('recht_ungueltig');
+      return { success: true, instanzen: await listeRuntimeInstanzen(runtimeInstanzKonto(request),recht) };
     } catch (error) { return runtimeInstanzFehler(reply, error); }
   });
+
+  fastify.post<{ Params: { knoten:string } }>(instanzPfad + '/knoten/:knoten/bereitstellen', async (request,reply) => {
+    reply.header('Cache-Control','no-store');
+    try {
+      const konto=runtimeInstanzKonto(request), nodeId=request.params.knoten, name=CLI_CONTAINER_STANDARD;
+      if (!(await leseCliContainerSchalter()).aktiv) throw new RuntimeInstanzFehler('funktion_aus');
+      if (!await pruefeRuntimeInstanzProvision(konto,nodeId,getPool())) throw new RuntimeInstanzFehler('registrierung_abgelehnt');
+      const image=(await getPool().query<{image:string}>(`SELECT image FROM agent_runtime_instances
+        WHERE container_name=$1 AND runtime IN ('claude','codex') ORDER BY runtime='claude' DESC LIMIT 1`,[name])).rows[0]?.image;
+      if (!image || !istAgentRuntimeImage(image)) throw new RuntimeInstanzFehler('runtime_image_unbekannt');
+      const w=await leseRuntimeUeberwachungWerte();
+      const r=await runtimeAuftrag({nodeId,runtime:'cli',bereitstellung:{konto},lang:true,
+        nachricht:{op:'bereitstellen',name,parameter:{name,image,runtime:'cli',logische_root:'runtime-instanz',
+          memory_mb:w.knoten_container_memory_mb || w.container_memory_mb_cli, cpu:w.knoten_container_cpu_kerne,
+          pids:w.container_pids_limit,tmpfs_mb:w.container_tmpfs_mb,cli_behalten:w.cli_behalten}}});
+      if (r.ok!==true || typeof r.id!=='string') throw new RuntimeInstanzFehler('runtime_instanz_provision_fehlgeschlagen');
+      return reply.code(201).send({success:true,instanz:await registriereProvisionierteRuntimeInstanz(konto,nodeId,r.id)});
+    } catch (error) { return runtimeInstanzFehler(reply,error); }
+  });
+
+  fastify.post<{ Params: { knoten: string }; Body: { container?: string } }>(instanzPfad + '/knoten/:knoten', async (request, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    try {
+      if (typeof request.body?.container !== 'string') throw new RuntimeInstanzFehler('container_ungueltig');
+      const instanz = await uebernehmeTrayRuntimeInstanz(runtimeInstanzKonto(request), request.params.knoten, request.body.container);
+      return { success: true, instanz };
+    } catch (error) { return runtimeInstanzFehler(reply, error); }
+  });
+
+  fastify.post<{ Params: { id: string }; Body: { generation?: number; aktion?: string } }>(
+    instanzPfad + '/:id/aktionen', async (request, reply) => {
+      reply.header('Cache-Control', 'no-store');
+      try {
+        const { generation, aktion } = request.body ?? {};
+        if (typeof generation !== 'number' || !Number.isInteger(generation) || generation < 1 ||
+            (aktion !== 'zustand' && aktion !== 'starten' && aktion !== 'stoppen'))
+          throw new RuntimeInstanzFehler('aktion_ungueltig');
+        const ziel = { id:request.params.id, generation, konto:runtimeInstanzKonto(request), recht:'steuern' as const };
+        const i = await pruefeRuntimeInstanzWorkZiel(ziel, getPool());
+        if (!i) throw new RuntimeInstanzFehler('instanz_unbekannt');
+        const ergebnis = await runtimeAuftrag({ nodeId:i.knoten_id, runtime:'cli', instanz:ziel,
+          nachricht:{ op:aktion, name:i.container_name } });
+        if (ergebnis.ok !== true) throw new RuntimeInstanzFehler('runtime_instanz_aktion_fehlgeschlagen');
+        const aktuell = await pruefeRuntimeInstanz(ziel.konto, ziel.recht, ziel);
+        if (!aktuell) throw new RuntimeInstanzFehler('instanz_unbekannt');
+        return { success:true, id:i.id, generation, aktion, ...(typeof ergebnis.running === 'boolean' ? { running:ergebnis.running } : {}) };
+      } catch (error) { return runtimeInstanzFehler(reply, error); }
+    });
+
+  fastify.post<{ Params: { id:string; runtime:string }; Body: { generation?:number } }>(
+    instanzPfad + '/:id/daemon/:runtime', async (request, reply) => {
+      reply.header('Cache-Control', 'no-store');
+      try {
+        const {id,runtime} = request.params;
+        const generation=request.body?.generation;
+        if ((runtime !== 'claude' && runtime !== 'codex') || typeof generation !== 'number' || !Number.isSafeInteger(generation) || generation<1)
+          throw new RuntimeInstanzFehler('aktion_ungueltig');
+        await stelleRuntimeInstanzDaemonZugangAus(id,generation,runtime,runtimeInstanzKonto(request));
+        return {success:true,id,generation,runtime};
+      } catch (error) { return runtimeInstanzFehler(reply,error); }
+    });
+
+  fastify.post<{ Params: { id:string }; Body: { generation?:number; project?:string; agent?:string } }>(
+    instanzPfad + '/:id/share-uebergabe', async (request,reply) => {
+      reply.header('Cache-Control','no-store');
+      try {
+        const { generation,project,agent }=request.body ?? {};
+        if (typeof project!=='string' || typeof agent!=='string' || typeof generation!=='number' || !Number.isSafeInteger(generation) || generation<1)
+          throw new RuntimeInstanzFehler('aktion_ungueltig');
+        return {success:true,...await uebergibRuntimeInstanzShare({
+          projekt:project,agent,konto:runtimeInstanzKonto(request),zielId:request.params.id,zielGeneration:generation,
+        })};
+      } catch (error) { return runtimeInstanzFehler(reply,error); }
+    });
+
+  fastify.post<{ Params: { id:string }; Body: { generation?:number; project:string; name:unknown; model:unknown; expertise:unknown; task:unknown; transfer_id?:string } }>(
+    instanzPfad + '/:id/start', async (request,reply) => {
+      reply.header('Cache-Control','no-store');
+      try {
+        const konto=runtimeInstanzKonto(request);
+        const {generation,project,name,model,expertise,task,transfer_id}=request.body ?? {};
+        if (typeof project !== 'string' || typeof generation !== 'number' || !Number.isSafeInteger(generation) || generation<1)
+          throw new RuntimeInstanzFehler('aktion_ungueltig');
+        const rolle=accountPrincipal(request)?.account_rolle ?? 'instanz_admin';
+        return await mitAccountZugang({accountId:konto,rolle}, () => spawneImContainer({
+          project,name,model,expertise,task,runtime_instanz_id:request.params.id,runtime_instanz_generation:generation,runtime_share_uebergabe_id:transfer_id,
+        },{art:'user'}));
+      } catch (error) { return runtimeInstanzFehler(reply,error); }
+    });
 
   fastify.get<{ Params: { id: string } }>(instanzPfad + '/:id/freigaben', async (request, reply) => {
     reply.header('Cache-Control', 'no-store');
@@ -537,8 +635,7 @@ export async function anbindungenRoutes(fastify: FastifyInstance, deps: Anbindun
     reply.header('Cache-Control', 'no-store');
     try {
       const { id, konto } = request.params;
-      const widerrufen = await widerrufeRuntimeInstanzFreigabe(id, runtimeInstanzKonto(request), konto);
-      return { success: true, widerrufen };
+      return { success:true,...await widerrufeRuntimeInstanzMitStopp(id,runtimeInstanzKonto(request),konto) };
     } catch (error) { return runtimeInstanzFehler(reply, error); }
   });
 

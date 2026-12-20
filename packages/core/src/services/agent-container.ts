@@ -27,6 +27,9 @@ import { WRAPPER_ZIEL_SQL, runtimeProjektPfad } from './runtime-daemon-zugang.js
 import { enqueueSpecialistJob, waitForSpecialistJob, type SpecialistZielRuntime } from './specialist-queue.js';
 import { baueSpawnJobArgs, pruefeSpawnEffort } from './specialist-spawn-args.js';
 import { istVirtuellesProjekt } from './virtuelle-projekte.js';
+import { aktuellerAccountZugang, accountsErzwungen, BESTANDS_ACCOUNT_ID } from './auth-account.js';
+import { pruefeRuntimeInstanz, RuntimeInstanzFehler } from './runtime-instanz.js';
+import { runtimeInstanzDaemonErreichbar, type RuntimeInstanzSpezialistZiel } from './runtime-instanz-daemon.js';
 
 export const SPEZIALISTEN_CONTAINER_FUNKTION = 'spezialisten_container' as const;
 export const SPAWN_ORTE = ['pc', 'container'] as const;
@@ -253,6 +256,9 @@ export interface ContainerSpawnEingabe {
   channel?: unknown; allowed_tools?: unknown; keep_alive?: unknown; effort?: unknown; cwd?: unknown;
   /** Nur fuer die Akteur-Ermittlung des Legacy-Koordinators (wie admin). */
   agent_id?: unknown;
+  runtime_instanz_id?: string;
+  runtime_instanz_generation?: number;
+  runtime_share_uebergabe_id?: string;
 }
 
 /**
@@ -345,15 +351,35 @@ async function spawneImContainerMit(e: ContainerSpawnEingabe, system: 'system' |
     if (erwarteteRuntime && runtime !== erwarteteRuntime) fehler('startziel_geaendert');
     if (!runtime) fehler('runtime_unbekannt', { model, hinweis: 'Container gibt es fuer Claude- (claude) und Codex-Modelle (codex).' });
     const { runtimeDaemonAngemeldet } = await import('./hauptagent-lauf.js');
-    if (!(await runtimeDaemonAngemeldet(runtime))) fehler('runtime_daemon_nicht_angemeldet', { runtime });
+    const cliId = agy ? 'agy' : runtime;
+    let instanz: RuntimeInstanzSpezialistZiel | undefined;
+    if (e.runtime_instanz_id !== undefined || e.runtime_instanz_generation !== undefined) {
+      const konto = aktuellerAccountZugang()?.accountId ?? (!accountsErzwungen() ? BESTANDS_ACCOUNT_ID : null);
+      const gen = e.runtime_instanz_generation;
+      if (!konto || typeof e.runtime_instanz_id !== 'string' || typeof gen !== 'number' || !Number.isSafeInteger(gen) || gen < 1)
+        return fehler('runtime_instanz_ziel_ungueltig');
+      const { desktopProjektImKonto } = await import('./desktop-konto.js');
+      if (!await desktopProjektImKonto(project,konto)) fehler('projekt_nicht_im_konto');
+      instanz = { id:e.runtime_instanz_id,generation:gen,konto,cli:cliId,shareId:e.runtime_share_uebergabe_id };
+      const i = await pruefeRuntimeInstanz(konto,'nutzen',instanz);
+      if (i?.ort !== 'knoten') fehler('runtime_instanz_freigabe_fehlt');
+      if (!await runtimeInstanzDaemonErreichbar(i.id,i.generation,runtime)) fehler('runtime_daemon_nicht_angemeldet', {runtime});
+    } else if (!(await runtimeDaemonAngemeldet(runtime))) fehler('runtime_daemon_nicht_angemeldet', { runtime });
     // Belegung bleibt sichtbar. CLI-Abo-Agenten haben keine Anzahlgrenze.
     const vorhanden = await getPool().query<{ id: string }>('SELECT id FROM agent_identitaeten WHERE project = $1 AND agent_id = $2', [project, name]);
     const kontingent = await leseContainerKontingent(project);
     const belegt = await belegteContainerAgenten(project, vorhanden.rows[0]?.id ?? null);
     const ident = akteur ? await identitaetFuer(project, name, model, akteur) : await vorhandeneIdentitaet(project, name);
-    const cliId = agy ? 'agy' : runtime;
-    const job = await enqueueSpecialistJob({ project, action: 'spawn',
-      args: { ...args, identity_id: ident.identity_id, target_runtime: runtime, ...(erwarteteRuntime ? { startart: 'container_cli' } : {}), cli_id: cliId } });
+    if (instanz) {
+      const quell = (await getPool().query<{ instanz_id: string | null; generation: number | null }>(
+        `SELECT z.instanz_id,z.generation FROM specialist_jobs j LEFT JOIN runtime_instanz_spezialistenjobs z ON z.job_id=j.id
+          WHERE j.project=$1 AND j.target_identity_id=$2 AND j.action='spawn' AND j.status IN ('running','done')
+          ORDER BY j.created_at DESC LIMIT 1`, [project,ident.identity_id])).rows[0];
+      if (quell && !instanz.shareId && quell.instanz_id !== instanz.id)
+        fehler('runtime_instanz_share_uebergabe_erforderlich');
+    }
+    const job = await enqueueSpecialistJob({ project, action: 'spawn', ...(instanz ? { instanz } : {}),
+      args: { ...args, identity_id: ident.identity_id, target_runtime: runtime, ...(erwarteteRuntime || instanz ? { startart: 'container_cli' } : {}), cli_id: cliId } });
     const r = await waitForSpecialistJob(job.id, CONTAINER_SPAWN_WARTE_MS);
     const basis = { ort: 'container' as const, runtime, cli_id: cliId, binary: cliId, model, identity_id: ident.identity_id, identitaet_neu: ident.neu, job_id: job.id,
       kontingent: { begrenzt: false, container_agenten_max: kontingent.container_agenten_max, belegt_vorher: belegt.length } };
@@ -367,6 +393,7 @@ async function spawneImContainerMit(e: ContainerSpawnEingabe, system: 'system' |
     return { success: false, status: r.status, error: r.error ?? 'container_spawn_fehlgeschlagen',
       message: r.message ?? 'Spawn im Container nicht bestaetigt (Daemon der Runtime pruefen: admin container_kontingent status).', ...basis };
   } catch (err) {
+    if (err instanceof RuntimeInstanzFehler) return { success:false, ort:'container', error:err.code, message:err.code };
     if (err instanceof ProfilVerwaltungFehler) {
       return { success: false, ort: 'container', error: err.code, message: err.code, ...(err.details ? { details: err.details } : {}) };
     }

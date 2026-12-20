@@ -15,7 +15,7 @@ export type RuntimeInstanzRecht = typeof RECHTE[number];
 type CliStand = 'bereit' | 'nicht_angemeldet' | 'fehler';
 type InstanzStand = 'bereit' | 'angehalten' | 'fehler';
 interface InstanzInventar { zustand: InstanzStand; clis: Readonly<Record<string, CliStand>> }
-export interface RuntimeInstanz extends InstanzInventar {
+export interface RuntimeInstanz extends InstanzInventar, Record<string, unknown> {
   id: string;
   ort: InstanzRef['ort'];
   knoten_id: string;
@@ -23,15 +23,17 @@ export interface RuntimeInstanz extends InstanzInventar {
   besitzer: string;
   generation: number;
 }
-interface RuntimeFreigabe {
+interface RuntimeFreigabe extends Record<string, unknown> {
   freigegeben_an: string;
   rechte: RuntimeInstanzRecht[];
   gueltig_bis: Date | null;
   widerrufen_am: Date | null;
 }
-type InstanzDb = Pick<ReturnType<typeof getPool>, 'query'>;
+type InstanzDb = Pick<import('./work-jobs.js').WorkJobClient, 'query'>;
 interface InstanzDeps {
   db?: InstanzDb;
+  /** Nur unter der Transaktion des Claims. */
+  sperren?: boolean;
   schalter?: (name: typeof RUNTIME_INSTANZEN_FUNKTION | 'runtime_knoten') => Promise<boolean>;
 }
 
@@ -43,6 +45,10 @@ const fehler = (code: string): never => { throw new RuntimeInstanzFehler(code); 
 async function schalter(name: typeof RUNTIME_INSTANZEN_FUNKTION | 'runtime_knoten'): Promise<boolean> {
   const z = await leseProfilProduktSchalter(name, null);
   return z.aktiv && !z.letzter_fehler;
+}
+
+export function runtimeInstanzenAktiv(name: typeof RUNTIME_INSTANZEN_FUNKTION | 'runtime_knoten' = RUNTIME_INSTANZEN_FUNKTION): Promise<boolean> {
+  return schalter(name);
 }
 
 async function registerDb(d: InstanzDeps): Promise<InstanzDb> {
@@ -114,18 +120,21 @@ async function sichtbareRuntimeInstanzen(konto: string, recht: RuntimeInstanzRec
       WHERE f.ressource_art = 'container' AND f.ressource_id = i.id AND f.freigegeben_an = a.id
         AND $2 = ANY(f.rechte) AND f.widerrufen_am IS NULL
         AND (f.gueltig_bis IS NULL OR f.gueltig_bis > statement_timestamp())
+      ${d.sperren ? 'FOR SHARE OF f' : ''}
     ))
     AND ($3::uuid IS NULL OR (i.id = $3 AND i.generation = $4))
     AND ($2 <> 'nutzen' OR (i.zustand = 'bereit' AND
       CASE WHEN $5::text IS NULL THEN EXISTS (SELECT 1 FROM jsonb_each_text(i.clis) c WHERE c.value = 'bereit')
         ELSE i.clis->>$5 = 'bereit' END))
-    AND ($2 = 'einsehen' OR i.ort = 'server' OR ($6 AND EXISTS (${KNOTEN_BESITZ_SQL}) AND EXISTS (
+    AND ($2 = 'einsehen' OR i.ort = 'server' OR ($6 AND EXISTS (${KNOTEN_BESITZ_SQL}${d.sperren ? ' FOR SHARE OF n, t' : ''}) AND EXISTS (
       SELECT 1 FROM embedding_knoten n JOIN compute_node_policy p ON p.node_id = n.node_id
       WHERE n.node_id = i.knoten_id AND NOT n.gesperrt_vom_user
         AND (n.capabilities::jsonb @> '[{"id":"${RUNTIME_KNOTEN_CAPABILITY}"}]'::jsonb)
         AND (${RUNTIME_KNOTEN_POLICY_SQL})
+      ${d.sperren ? 'FOR SHARE OF n, p' : ''}
     )))
-    ORDER BY i.ort = 'knoten', i.knoten_id, i.container_name`,
+    ORDER BY i.ort = 'knoten', i.knoten_id, i.container_name
+    ${d.sperren ? 'FOR SHARE OF i, b, a' : ''}`,
   [uuid(konto), recht, bindung ? uuid(bindung.id) : null, bindung?.generation ?? null, bindung?.cli ?? null, knotenAktiv]);
   return r.rows;
 }
