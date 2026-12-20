@@ -3,7 +3,13 @@ import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { werkzeugErgebnis } from '@synapse/core'
 
-export interface RuntimePids { current: number; max: number | 'max'; quelle: 'cgroup-v1' | 'cgroup-v2' }
+export interface RuntimePids {
+  current: number
+  max: number | 'max'
+  quelle: 'cgroup-v1' | 'cgroup-v2'
+  begrenzung?: 'eigene_cgroup' | 'uebergeordnete_cgroup'
+  sichtbare_ebenen?: number
+}
 
 const START_RESERVE = 32
 // Der Wrapper startet seinen ersten Modellturn erst nach dem MCP-Startfenster.
@@ -27,8 +33,34 @@ export function runtimePidsErschoepft(pids: RuntimePids | null): Record<string, 
     message: 'Runtime-Start abgelehnt: keine PID-/Threadplätze verfügbar' + belegung + '.', debug: { pids } }
 }
 
+async function lesePidsPaar(pfad: string, quelle: RuntimePids['quelle']): Promise<RuntimePids | null> {
+  const [aktuell, grenze] = await Promise.all(['pids.current', 'pids.max'].map(datei =>
+    readFile(join(pfad, datei), 'utf8').then((s: string) => s.trim()).catch(() => '')))
+  const current = zahl(aktuell)
+  const max = grenze === 'max' ? grenze : zahl(grenze)
+  return current !== null && max !== null ? { current, max, quelle } : null
+}
+
+function freieTasks(pids: RuntimePids): number {
+  return pids.max === 'max' ? Infinity : pids.max - pids.current
+}
+
+async function leseBegrenzendePids(eigene: RuntimePids | null, quelle: RuntimePids['quelle'], basis: string,
+  pfadteile: string[]): Promise<RuntimePids | null> {
+  const vorfahren = await Promise.all(pfadteile.map((_, i) => lesePidsPaar(join(basis, ...pfadteile.slice(0, i)), quelle)))
+  let begrenzung = eigene
+  let sichtbareEbenen = eigene ? 1 : 0
+  for (const stand of vorfahren) {
+    if (!stand) continue
+    sichtbareEbenen++
+    if (!begrenzung || freieTasks(stand) < freieTasks(begrenzung)) begrenzung = stand
+  }
+  return begrenzung ? { ...begrenzung, begrenzung: begrenzung === eigene ? 'eigene_cgroup' : 'uebergeordnete_cgroup',
+    sichtbare_ebenen: sichtbareEbenen } : null
+}
+
 /** cgroup v2 sowie der pids-Controller unter cgroup v1. Keine zusätzlichen Prozesse starten. */
-export async function leseRuntimePids(proc = '/proc/self/cgroup', wurzel = '/sys/fs/cgroup'): Promise<RuntimePids | null> {
+export async function leseRuntimePids(proc = '/proc/self/cgroup', wurzel = '/sys/fs/cgroup', hierarchie = false): Promise<RuntimePids | null> {
   const cgroups = (await readFile(proc, 'utf8').catch(() => '')).trim().split('\n')
   for (const zeile of cgroups) {
     const treffer = /^(\d+):([^:]*):(\/[^\n]*)$/.exec(zeile)
@@ -39,13 +71,17 @@ export async function leseRuntimePids(proc = '/proc/self/cgroup', wurzel = '/sys
     const pfadteile = gruppe.split('/').filter(Boolean)
     if (pfadteile.includes('..')) continue
     const basis = v2 ? wurzel : join(wurzel, 'pids')
-    const pfade = [...new Set([join(basis, ...pfadteile), basis])]
-    for (const pfad of pfade) {
-      const [aktuell, grenze] = await Promise.all(['pids.current', 'pids.max'].map(datei =>
-        readFile(join(pfad, datei), 'utf8').then((s: string) => s.trim()).catch(() => '')))
-      const current = zahl(aktuell)
-      const max = grenze === 'max' ? grenze : zahl(grenze)
-      if (current !== null && max !== null) return { current, max, quelle: v2 ? 'cgroup-v2' : 'cgroup-v1' }
+    const quelle = v2 ? 'cgroup-v2' : 'cgroup-v1'
+    const eigene = await lesePidsPaar(join(basis, ...pfadteile), quelle)
+    if (hierarchie) {
+      const begrenzung = await leseBegrenzendePids(eigene, quelle, basis, pfadteile)
+      if (begrenzung) return begrenzung
+    } else {
+      if (eigene) return eigene
+      if (pfadteile.length) {
+        const wurzelStand = await lesePidsPaar(basis, quelle)
+        if (wurzelStand) return wurzelStand
+      }
     }
   }
   return null

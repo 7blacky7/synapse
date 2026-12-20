@@ -573,6 +573,12 @@ export async function daemonJobsRoutes(fastify: FastifyInstance, optionen: Daemo
         ...(runtime && istMainLaufRuntime(runtime) ? { runtime } : {}),
       });
       if (geschlossen || reply.raw.destroyed) return reply;
+      // P35-T30: nur der authentifizierte Runtime-Claim erhält diesen Serverwert, getrennt von Job-Argumenten.
+      if (runtime && jobs.length > 0) {
+        const { leseRuntimeUeberwachungWerte } = await import('@synapse/core');
+        const hierarchie = await leseRuntimeUeberwachungWerte().then((w: { runtime_pids_hierarchie: boolean }) => w.runtime_pids_hierarchie === true, () => false);
+        if (hierarchie) return { success: true, jobs: jobs.map((job: (typeof jobs)[number]) => ({ ...job, runtime_pids_hierarchie: true })), server_zeit: new Date().toISOString() };
+      }
       return { success: true, jobs, server_zeit: new Date().toISOString() };
     },
   );

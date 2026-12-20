@@ -184,6 +184,16 @@ export async function startSpecialistJobWorker(
 /** V1 (codex 0284cf42 F1): PG-Weg der Spezialisten. Ab dem Stopp kein Claim und kein Dispatch; ein spaet vergebener Job wird ehrlich als daemon_stopp abgeschlossen. */
 let spezialistGestoppt = false
 
+type SpecialistRuntimeJob = SpecialistJobRow & { runtime_pids_hierarchie?: true };
+
+function specialistAbschluss(job: SpecialistRuntimeJob, result: Record<string, unknown>): SpecialistJobCompletion {
+  if (job.runtime_pids_hierarchie === true && job.action === 'spawn' && result.success === false
+    && (result.error === 'runtime_pids_erschoepft' || result.error === 'runtime_pid_reserve_fehlt' || result.error === 'runtime_pid_status_unbekannt')) {
+    return { status: 'failed', error: result.error, message: typeof result.message === 'string' ? result.message : result.error, result };
+  }
+  return { status: 'done', result };
+}
+
 async function processJob(project: string): Promise<void> {
   // P15-T12: pausiert -> nicht claimen, der Job bleibt pending.
   if (workerPausiert('specialist_jobs')) return
@@ -200,9 +210,17 @@ async function processJob(project: string): Promise<void> {
   console.error(`[specialist-worker] Job ${job.id} (${project}) gestartet: action=${job.action}`)
 
   try {
-    const result = await dispatchSpecialistAction(job)
-    await completeSpecialistJob(job.id, { status: 'done', result })
-    console.error(`[specialist-worker] Job ${job.id} done`)
+    const runtimeJob: SpecialistRuntimeJob = job
+    if (workerEnv.SYNAPSE_RUNTIME_NAME) {
+      const { leseRuntimeUeberwachungWerte } = await import('@synapse/core');
+      const hierarchie = await leseRuntimeUeberwachungWerte().then((w: { runtime_pids_hierarchie: boolean }) => w.runtime_pids_hierarchie === true, () => false);
+      if (hierarchie) runtimeJob.runtime_pids_hierarchie = true;
+    }
+    const result = await dispatchSpecialistAction(runtimeJob)
+    const abschluss = specialistAbschluss(runtimeJob, result)
+    if (await completeSpecialistJob(job.id, abschluss, DAEMON_ID)) {
+      console.error(`[specialist-worker] Job ${job.id} ${abschluss.status}${abschluss.error ? `: ${abschluss.error}` : ''}`)
+    }
   } catch (err: unknown) {
     const m = (err as Error).message ?? String(err)
     await completeSpecialistJob(job.id, {
@@ -222,7 +240,7 @@ async function processJob(project: string): Promise<void> {
 import { mitDaemonAuftrag } from './daemon-auftrag.js';
 import { holeAgentStartApi } from './agent-start-api.js';
 export async function dispatchSpecialistAction(
-  job: SpecialistJobRow,
+  job: SpecialistRuntimeJob,
   optionen: { lokalerProjektpfad?: string | null } = {},
 ): Promise<Record<string, unknown>> {
   // ID-Aufträge überschreiben nur ihren eigenen Datenweg, nie parallele Legacy-Jobs.
@@ -247,13 +265,16 @@ export async function dispatchSpecialistAction(
   });
 }
 async function dispatchSpecialistActionGebunden(
-  job: SpecialistJobRow,
+  job: SpecialistRuntimeJob,
   /** P9-T27: im API-Weg liefert die API den Projektpfad dieses Hosts mit (sonst PG-Lookup wie bisher). */
   optionen: { lokalerProjektpfad?: string | null } = {},
 ): Promise<Record<string, unknown>> {
   const args = job.args as Record<string, unknown>
   const tools = await import('@synapse/mcp-server/tools')
-  const starte = (lauf: () => Promise<Record<string, unknown>>) => workerEnv.SYNAPSE_RUNTIME_NAME ? mitRuntimePidReserve(lauf) : lauf()
+  const runtime = !!workerEnv.SYNAPSE_RUNTIME_NAME;
+  const pidHierarchie = runtime && job.runtime_pids_hierarchie === true;
+  const lesePids = () => leseRuntimePids(undefined, undefined, pidHierarchie);
+  const starte = (lauf: () => Promise<Record<string, unknown>>) => runtime ? mitRuntimePidReserve(lauf, lesePids) : lauf()
 
   switch (job.action) {
     case 'spawn': return starte(async () => {
@@ -285,7 +306,7 @@ async function dispatchSpecialistActionGebunden(
           });
         } catch (e) {
           const probe = e as {code?: unknown; killed?: boolean; pidLimit?: boolean};
-          if (probe.pidLimit || probe.code === 'EAGAIN') return runtimePidsErschoepft(await leseRuntimePids());
+          if (probe.pidLimit || probe.code === 'EAGAIN') return runtimePidsErschoepft(await lesePids());
           if (probe.code === 'ENOENT') throw new Error('agy_binary_fehlt');
           // P35-T28: login --status kann scheitern, waehrend ACP den vorhandenen Login nutzt.
           // Nur die Antwort auf den ACP-Start belegt, ob die Anmeldung fehlt.
@@ -507,7 +528,7 @@ async function dispatchSpecialistActionGebunden(
     }
     case 'prozesse': {
       const { leseProzessliste } = await import('./runtime-agenten-debug.js')
-      return await leseProzessliste(Number(args.ab_pid ?? 0), Number(args.max ?? 0))
+      return await leseProzessliste(Number(args.ab_pid ?? 0), Number(args.max ?? 0), pidHierarchie)
     }
     case 'prozess_signal': {
       const { sendeProzessSignal } = await import('./runtime-agenten-debug.js')

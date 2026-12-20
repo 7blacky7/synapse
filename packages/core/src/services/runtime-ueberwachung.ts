@@ -180,6 +180,8 @@ export const RUNTIME_UEBERWACHUNG_EINSTELLUNGEN = {
   startort_inbox_fifo: { art: 'bool', standard: false },
   // P35-T31: geordneter Zustellweg für nachgewiesene Container-Wrapper, ohne Sprünge über aktuelle Nachrichten.
   startort_zustellung_laufgebunden: { art: 'bool', standard: false },
+  // P35-T30: sichtbare Eltern-Cgroups zusätzlich auf verfügbare PID-/Threadplätze prüfen.
+  runtime_pids_hierarchie: { art: 'bool', standard: false },
   startort_inbox_neustart_buendeln: { art: 'bool', standard: false },
   startort_inbox_neustart_alter_sekunden: { art: 'zahl', standard: 0, min: 0, max: 604800 },
   // P22-T212: Vorpruefung der Mod-Inbox (Schalter mod_inbox_vorpruefung, mod-inbox.ts): Ruhezeit nach dem Turnende, bevor die Mod

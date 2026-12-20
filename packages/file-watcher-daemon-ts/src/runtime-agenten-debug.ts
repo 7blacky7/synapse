@@ -78,7 +78,7 @@ async function uptimeS(): Promise<number> {
 }
 
 /** Eine Seite der Prozessliste: PIDs >= abPid, hoechstens max (Standard/Obergrenze MAX_PROZESSE). Fortsetzung ueber naechste_ab_pid. */
-export async function leseProzessliste(abPid = 0, max = MAX_PROZESSE): Promise<Record<string, unknown>> {
+export async function leseProzessliste(abPid = 0, max = MAX_PROZESSE, pidHierarchie = false): Promise<Record<string, unknown>> {
   const uptime = await uptimeS()
   const grenze = Number.isSafeInteger(max) && max > 0 ? Math.min(max, MAX_PROZESSE) : MAX_PROZESSE
   const ab = Number.isSafeInteger(abPid) && abPid > 0 ? abPid : 0
@@ -91,7 +91,7 @@ export async function leseProzessliste(abPid = 0, max = MAX_PROZESSE): Promise<R
   }
   const gekappt = pids.length > grenze
   return { success: true, prozesse, anzahl: prozesse.length, gekappt, naechste_ab_pid: gekappt ? pids[grenze] : null,
-    eigene_pid: process.pid, gelesen_am: new Date().toISOString(), pids: await leseRuntimePids() }
+    eigene_pid: process.pid, gelesen_am: new Date().toISOString(), pids: await leseRuntimePids(undefined, undefined, pidHierarchie) }
 }
 
 /** Pin-Vergleich (rein): derselbe Prozess = gleiche start_ticks UND gleiches Kommando wie in der Vorschau. */

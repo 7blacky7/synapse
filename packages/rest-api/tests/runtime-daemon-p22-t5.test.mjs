@@ -359,10 +359,18 @@ try{
     const jobs=await abruf[ziel](project);
     check(jobs.length===1&&jobs[0].id===id,label+' erwartet genau diesen Job, erhalten '+JSON.stringify(jobs.map(j=>j.id)));
     check(jobs[0]?.lokaler_projektpfad===pfad,label+' erwartet '+pfad+', erhalten '+jobs[0]?.lokaler_projektpfad);
+    check(jobs[0] && !Object.hasOwn(jobs[0],'runtime_pids_hierarchie'),'P35-T30 #48409 Claim bei Standard AUS ohne neues Feld');
     const erneut=await abruf[ziel](project);
     check(erneut.length===0,label+' erwartet 0 beim zweiten Abruf, erhalten '+erneut.length);
    }
   }
+  const werte=await C.leseRuntimeUeberwachungWerte();
+  check(werte.container_pids_limit===1024 && werte.runtime_pids_hierarchie===false,'P35-T30 #48409 PG-Standard 1024, Hierarchie AUS');
+  await C.setzeRuntimeUeberwachungEinstellungen(USER,null,{werte:{runtime_pids_hierarchie:true},grund:'P35-T30 explizite Freigabe im Test'});
+  const job=await C.enqueueSpecialistJob({project:API,action:'prozesse',args:{target_runtime:'codex',project_path:'/projects/'+API}});
+  const prozesse=await abruf.codex(API);
+  check(prozesse.length===1 && prozesse[0].id===job.id && prozesse[0].runtime_pids_hierarchie===true,
+   'P35-T30 #48409 authentifizierter Runtime-Claim erhält die PG-Freigabe für Prozessdebug');
  });
  await app.close();
 

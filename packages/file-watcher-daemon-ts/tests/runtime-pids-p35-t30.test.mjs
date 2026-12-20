@@ -17,6 +17,24 @@ test('P35-T30: cgroup misst Tasks und parallele Starts belegen dieselbe Reserve'
     await writeFile(join(v2,'pids.max'), '256\n');
     const lese = () => leseRuntimePids(proc,cg);
     assert.deepEqual(await lese(), { current:210, max:256, quelle:'cgroup-v2' });
+    // P35-T30 #48409: Die eigene Cgroup hat noch 46 freie Plätze, die sichtbare Eltern-Cgroup nur 24.
+    await writeFile(join(cg,'pids.current'), '1000\n');
+    await writeFile(join(cg,'pids.max'), '1024\n');
+    const leseHierarchie = () => leseRuntimePids(proc,cg,true);
+    const elternGrenze = { current:1000, max:1024, quelle:'cgroup-v2',
+      begrenzung:'uebergeordnete_cgroup', sichtbare_ebenen:2 };
+    assert.deepEqual(await leseHierarchie(), elternGrenze);
+    assert.deepEqual(await lese(), { current:210, max:256, quelle:'cgroup-v2' });
+    const gesperrt = await mitRuntimePidReserve(async () => assert.fail('kein Spawn bei zu wenig Parent-Reserve'),
+      leseHierarchie, join(tmp, 'parent-reservierungen'));
+    assert.equal(gesperrt.error, 'runtime_pid_reserve_fehlt');
+    assert.deepEqual(gesperrt.debug.pids, elternGrenze);
+    await rm(join(v2,'pids.max'));
+    assert.deepEqual(await leseHierarchie(), { ...elternGrenze, sichtbare_ebenen:1 });
+    await writeFile(join(v2,'pids.max'), '256\n');
+    await writeFile(join(cg,'pids.current'), '960\n');
+    assert.deepEqual(await leseHierarchie(), { current:210, max:256, quelle:'cgroup-v2',
+      begrenzung:'eigene_cgroup', sichtbare_ebenen:2 });
     const reservierungen = join(tmp, 'reservierungen');
     let gestartet = 0;
     const start = () => mitRuntimePidReserve(async () => { gestartet++; return { success: true }; }, lese, reservierungen);

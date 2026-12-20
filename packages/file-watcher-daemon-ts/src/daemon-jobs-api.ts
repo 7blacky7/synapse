@@ -194,7 +194,7 @@ export async function shellWartungApi(aktion: 'reap' | 'expire' | 'eigene_laufen
 
 // ── Spezialisten ────────────────────────────────────────────────────────────
 
-export type SpecialistApiJob = SpecialistJobRow & { lokaler_projektpfad?: string | null };
+export type SpecialistApiJob = SpecialistJobRow & { lokaler_projektpfad?: string | null; runtime_pids_hierarchie?: true };
 
 export async function holeSpecialistJobsApi(o: { daemonId: string; projekte: string[]; warteS: number; signal?: AbortSignal }): Promise<SpecialistApiJob[]> {
   const pfad = `/api/daemon/specialist/jobs?${query({ host: DAEMON_HOST, daemon_id: o.daemonId, projekte: o.projekte.join(','), warte: o.warteS })}`;
