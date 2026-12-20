@@ -99,6 +99,57 @@ test('C Bedingung aus: nie automatisch, der Klick startet bei leerem Cache', asy
   assert.equal(z.aufrufe.length, 1);
 });
 
+test('C Runtime-Takt: Schalter und Aktivität abfragen, dann nur im laufenden lokalen Container lesen', async () => {
+  M.leereAgyModelleStand();
+  const z = zugriff(AUSGABE, 0, false, 40);
+  let containerLaeuft = false;
+  let ort = 'lokal';
+  let inspections = 0;
+  Object.assign(z, {
+    art: 'lokal',
+    aufloesen: async () => ort,
+    async inspiziere(name) {
+      inspections++;
+      assert.equal(name, 'synapse-runtime-cli');
+      return { State: { Running: containerLaeuft } };
+    },
+  });
+  const e = { ...basis(z), leseSchalter: async () => an };
+  await M.fuehreAgyModelleTaktAus(z, { ...e, leseSchalter: async () => ({ aktiv: false }) });
+  await M.fuehreAgyModelleTaktAus(z, { ...e, lage: async () => null });
+  assert.equal(inspections, 0);
+  ort = 'knoten';
+  await M.fuehreAgyModelleTaktAus(z, e);
+  assert.equal(inspections, 0);
+  ort = 'lokal';
+  await M.fuehreAgyModelleTaktAus(z, e);
+  assert.equal(inspections, 1);
+  assert.equal(z.aufrufe.length, 0);
+  containerLaeuft = true;
+  await Promise.all([M.fuehreAgyModelleTaktAus(z, e), M.ermittleAgyModelle(basis(z, { neu: true }))]);
+  assert.equal(z.aufrufe.length, 1);
+  assert.deepEqual(M.leseAgyModelleStand().modelle, []);
+  await warte();
+  assert.equal(M.leseAgyModelleStand().modelle.length, 2);
+});
+
+test('D CLI-Fehler und fehlender Exitcode werden auch mit parsebarer Ausgabe verworfen', async () => {
+  for (const exitCode of [7, null]) {
+    M.leereAgyModelleStand();
+    const stdout = 'ein-modell\tGröße';
+    const z = zugriff(stdout, exitCode);
+    await M.ermittleAgyModelle(basis(z, { neu: true }));
+    await warte();
+    const ergebnis = await M.ermittleAgyModelle(basis(z));
+    assert.deepEqual(ergebnis.modelle, []);
+    assert.deepEqual(M.leseAgyModelleStand().modelle, []);
+    assert.equal(ergebnis.grund, 'agy_models_exit_fehler');
+    assert.equal(ergebnis.debug.exit_code, exitCode);
+    assert.equal(ergebnis.debug.ausgabe_bytes, Buffer.byteLength(stdout));
+    assert.equal(ergebnis.debug.fehler, 'agy_models_exit_fehler');
+  }
+});
+
 test('D Fehler, leere Ausgabe, veraltet, Altstand bleibt bei Fehlschlag', async () => {
   M.leereAgyModelleStand();
   await M.ermittleAgyModelle(basis(zugriff('', 0, true), { neu: true })); await warte();

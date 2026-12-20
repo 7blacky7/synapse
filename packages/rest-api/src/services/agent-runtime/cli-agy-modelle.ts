@@ -7,8 +7,10 @@
  * Bedingung und Aktivfenster aus den usage-Einstellwerten (aus | immer | aktiver_agent), aber eigener Mindestabstand AGY_MODELLE_ABSTAND_MIN (Modelllisten aendern
  * sich selten); diese Lesung laeuft im Hintergrund (die Antwort wartet nie darauf) und hoechstens eine zugleich. Wirft nie; Fehler = 'nicht_gelesen' mit Grund.
  */
-import { CLI_CONTAINER_STANDARD, baueAgyModelleBefehl, parseAgyModelle, claudeUsageFaellig, leseRuntimeUeberwachungWerte, getPool, type AgyModell } from '@synapse/core';
+import { CLI_CONTAINER_STANDARD, baueAgyModelleBefehl, parseAgyModelle, claudeUsageFaellig, leseCliKontingentSchalter, leseRuntimeUeberwachungWerte, getPool, type AgyModell } from '@synapse/core';
 import type { KontingentZugriff } from './cli-kontingent-probe.js';
+import type { RuntimeContainerZugriff } from './container-zugriff.js';
+import { Buffer } from 'node:buffer';
 
 export const AGY_MODELLE_ZEITLIMIT_MS = 20_000;
 /** Mindestalter des Stands in Minuten, ab dem neu gelesen wird (24 h); bei leerem Cache sofort faellig. */
@@ -41,14 +43,18 @@ export function leereAgyModelleStand(): void { stand = null; laeuft = null; letz
 function lese(zugriff: KontingentZugriff, jetzt: number): Promise<void> {
   if (!laeuft) {
     const t0 = Date.now();
-    laeuft = zugriff.execCapture(CLI_CONTAINER_STANDARD, baueAgyModelleBefehl(), [], AGY_MODELLE_ZEITLIMIT_MS)
-      .then((r) => ({ stdout: r.stdout ?? '', exit: r.exitCode ?? null, fehler: null as string | null }), () => ({ stdout: '', exit: null, fehler: 'exec_fehlgeschlagen' }))
-      .then((r) => {
-        const erg = r.fehler ? { modelle: [] as AgyModell[], grund: r.fehler } : parseAgyModelle(r.stdout);
-        letztesDebug = { ausgabe_bytes: r.stdout.length, exit_code: r.exit, dauer_ms: Date.now() - t0, fehler: r.fehler };
-        if (erg.modelle.length) { stand = { zeit: jetzt, modelle: erg.modelle }; letzterGrund = null; } else letzterGrund = erg.grund;
+    laeuft = Promise.resolve()
+      .then(() => zugriff.execCapture(CLI_CONTAINER_STANDARD, baueAgyModelleBefehl(), [], AGY_MODELLE_ZEITLIMIT_MS))
+      .then(({ stdout = '', exitCode = null }) => {
+        const erg = exitCode === 0 ? parseAgyModelle(stdout) : { modelle: [], grund: 'agy_models_exit_fehler' };
+        letztesDebug = { ausgabe_bytes: Buffer.byteLength(stdout), exit_code: exitCode, dauer_ms: Date.now() - t0, fehler: erg.grund };
+        if (erg.modelle.length) stand = { zeit: jetzt, modelle: erg.modelle };
+        letzterGrund = erg.grund;
       })
-      .catch(() => { letzterGrund = 'lesen_fehlgeschlagen'; })
+      .catch(() => {
+        letzterGrund = 'exec_fehlgeschlagen';
+        letztesDebug = { ausgabe_bytes: 0, exit_code: null, dauer_ms: Date.now() - t0, fehler: letzterGrund };
+      })
       .finally(() => { laeuft = null; });
   }
   return laeuft;
@@ -88,24 +94,53 @@ export interface AgyModelleOptionen {
   lage?: () => Promise<number | null>;
 }
 
+type AgyModelleTaktOptionen = Pick<AgyModelleOptionen, 'jetzt' | 'einstellung' | 'lage'>;
+type AgyModelleTaktZugriff = KontingentZugriff & Pick<RuntimeContainerZugriff, 'art' | 'aufloesen' | 'inspiziere'>;
+
+function modellstandFaellig(jetzt: number): boolean {
+  return !stand || jetzt - stand.zeit >= AGY_MODELLE_ABSTAND_MIN * 60_000;
+}
+
+async function planeAgyLesung(zugriff: KontingentZugriff, jetzt: number,
+  e: AgyModelleTaktOptionen & { neu?: boolean }, pruefeContainer?: () => Promise<boolean>): Promise<void> {
+  if (laeuft || !modellstandFaellig(jetzt)) return;
+  const vorherigerVersuch = letzterVersuchMs;
+  try {
+    let faellig: boolean;
+    if (e.neu === true) {
+      faellig = letzterVersuchMs === null || jetzt - letzterVersuchMs >= AGY_MODELLE_KLICK_PAUSE_MS;
+    } else {
+      const w = await (e.einstellung ?? ladeEinstellung)();
+      const aktiv = await (e.lage ?? ladeLage)();
+      faellig = claudeUsageFaellig({ bedingung: w.bedingung, abstandMin: AGY_MODELLE_ABSTAND_MIN, aktivMin: w.aktivMin,
+        letzteMessungMs: stand?.zeit ?? null, letzteAktivitaetMs: aktiv, letzterVersuchMs, jetzt });
+    }
+    if (!faellig || (pruefeContainer && !await pruefeContainer())) return;
+    if (laeuft || letzterVersuchMs !== vorherigerVersuch || !modellstandFaellig(jetzt)) return;
+    letzterVersuchMs = jetzt;
+    void lese(zugriff, jetzt);
+  } catch { /* Einstellungs- oder Containerfehler lösen keine Probe aus. */ }
+}
+
+/** Runtime-Takt für den gemeinsamen Bestandscontainer auf demselben Docker-Host wie die API. */
+export async function fuehreAgyModelleTaktAus(zugriff: AgyModelleTaktZugriff | null,
+  e: AgyModelleTaktOptionen & { leseSchalter?: () => Promise<AgyModelleOptionen['schalter']> } = {}): Promise<void> {
+  const jetzt = (e.jetzt ?? Date.now)();
+  if (!zugriff || laeuft || !modellstandFaellig(jetzt)) return;
+  try {
+    const schalter = await (e.leseSchalter ?? (() => leseCliKontingentSchalter(null)))();
+    if (!schalter.aktiv) return;
+    await planeAgyLesung(zugriff, jetzt, e, async () => {
+      if ((await zugriff.aufloesen?.() ?? zugriff.art) !== 'lokal') return false;
+      return (await zugriff.inspiziere(CLI_CONTAINER_STANDARD)).State.Running === true;
+    });
+  } catch { /* Wie bei usage blockiert ein Fehler den Überwachungstakt nicht. */ }
+}
+
 export async function ermittleAgyModelle(e: AgyModelleOptionen): Promise<AgyModelleAntwort> {
   const jetzt = (e.jetzt ?? Date.now)();
   if (!e.schalter.aktiv) return { status: 'funktion_aus', modelle: [], gelesen_am: null, grund: null, debug: null };
-  if (e.containerLaeuft && e.zugriff) {
-    const alt = !stand || jetzt - stand.zeit >= AGY_MODELLE_ABSTAND_MIN * 60_000;
-    if (alt && !laeuft) {
-      let faellig = false;
-      try {
-        if (e.neu === true) faellig = letzterVersuchMs === null || jetzt - letzterVersuchMs >= AGY_MODELLE_KLICK_PAUSE_MS;
-        else {
-        const w = await (e.einstellung ?? ladeEinstellung)();
-        const aktiv = await (e.lage ?? ladeLage)();
-        faellig = claudeUsageFaellig({ bedingung: w.bedingung, abstandMin: AGY_MODELLE_ABSTAND_MIN, aktivMin: w.aktivMin, letzteMessungMs: stand?.zeit ?? null, letzteAktivitaetMs: aktiv, letzterVersuchMs, jetzt });
-        }
-      } catch { faellig = false; }
-      if (faellig) { letzterVersuchMs = jetzt; void lese(e.zugriff, jetzt).catch(() => undefined); }
-    }
-  }
+  if (e.containerLaeuft && e.zugriff) await planeAgyLesung(e.zugriff, jetzt, e);
   if (!stand) {
     const grund = laeuft ? 'wird_gelesen' : !e.containerLaeuft ? 'container_laeuft_nicht' : (letzterGrund ?? 'noch_nicht_gelesen');
     return { status: e.containerLaeuft ? 'nicht_gelesen' : 'unbekannt', modelle: [], gelesen_am: null, grund, debug: letztesDebug };

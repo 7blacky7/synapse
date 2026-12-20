@@ -141,6 +141,8 @@ export class AgentRuntimeManager {
       await fuehreClaudeUsageTaktAus(runtimeZugriff('claude') ?? null);
       // P29-T24: Antigravity im selben Container, gleiche Regel (wartet nie auf die Abfrage).
       await fuehreAgyUsageTaktAus(runtimeZugriff('claude') ?? null);
+      const { fuehreAgyModelleTaktAus } = await import('./cli-agy-modelle.js');
+      await fuehreAgyModelleTaktAus(runtimeZugriff('claude') ?? null);
       naechster = (await leseRuntimeUeberwachungWerte()).takt_sekunden * 1000;
     } catch (error) {
       console.error('[agent-runtime] Runtime-Ueberwachung:', (error as Error).message);

@@ -6,6 +6,7 @@
  * Ausgabe (Beleg lokal, agy 1.5.x): eine Zeile 'Fetching available models...' und je Modell '<id>\t<Anzeigename>', z. B. 'gemini-4-neon-high\tGemini 4 Neon (High)'.
  * Der Parser ist streng: nur Zeilen mit genau einer TAB-Trennung, id aus [a-z0-9._-], Name ohne Steuerzeichen; alles andere wird ignoriert. Ohne Netz und Datenbank (testbar).
  */
+import { Buffer } from 'node:buffer';
 import { AGY_STATUS_ENV, AGY_STATUS_PFAD } from './agy-status.js';
 
 export const AGY_MODELLE_MAX = 60;
@@ -21,7 +22,7 @@ export function baueAgyModelleBefehl(): string[] {
 
 /** Ausgabe von 'agy models' pruefen. Wirft nie. grund: ausgabe_zu_gross | keine_ausgabe | kein_modell (nur wenn modelle leer). */
 export function parseAgyModelle(stdout: string): { modelle: AgyModell[]; grund: string | null } {
-  if (stdout.length > AGY_MODELLE_AUSGABE_MAX) return { modelle: [], grund: 'ausgabe_zu_gross' };
+  if (Buffer.byteLength(stdout) > AGY_MODELLE_AUSGABE_MAX) return { modelle: [], grund: 'ausgabe_zu_gross' };
   if (!stdout.trim()) return { modelle: [], grund: 'keine_ausgabe' };
   const modelle: AgyModell[] = [];
   const gesehen = new Set<string>();
@@ -30,7 +31,7 @@ export function parseAgyModelle(stdout: string): { modelle: AgyModell[]; grund: 
     if (t.length !== 2) continue;
     const id = t[0].trim();
     const name = t[1].trim();
-    if (!/^[a-z0-9][a-z0-9._-]{1,80}$/.test(id) || !name || name.length > 80 || /[\u0000-\u001f\u007f]/.test(name) || gesehen.has(id)) continue;
+    if (!/^[a-z0-9][a-z0-9._-]{0,79}$/.test(id) || !name || name.length > 80 || /[\u0000-\u001f\u007f]/.test(name) || gesehen.has(id)) continue;
     gesehen.add(id);
     modelle.push({ id, name });
     if (modelle.length >= AGY_MODELLE_MAX) break;
