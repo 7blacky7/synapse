@@ -246,6 +246,16 @@ export async function dispatchSpecialistAction(
   // ID-Aufträge überschreiben nur ihren eigenen Datenweg, nie parallele Legacy-Jobs.
   return mitDaemonAuftrag(job, async () => {
     if (!job.target_identity_id) return dispatchSpecialistActionGebunden(job, optionen);
+    if (job.action === 'stop' && job.args.runtime_instanz_widerruf === true) {
+      if (typeof job.args.name !== 'string' || typeof job.args.runtime_instanz_id !== 'string') {
+        throw new Error('runtime_instanz_kontrollstopp_ungueltig');
+      }
+      const { mitAgentLaufUmgebung } = await import('@synapse/agents');
+      const { mitSpezialistenDatenweg } = await import('@synapse/mcp-server/tools');
+      const { apiSpezialistenDatenweg } = await import('./spezialisten-datenweg-api.js');
+      return mitAgentLaufUmgebung(String(job.args.name), job.project, { SYNAPSE_AGENT_IDENTITY_ID: job.target_identity_id }, () =>
+        mitSpezialistenDatenweg(apiSpezialistenDatenweg, () => dispatchSpecialistActionGebunden(job, optionen)));
+    }
     // P22-T134: Zustellung an eine interaktive Sitzung mit Mod-Inbox braucht keine Wrapper-Startumgebung (die Pruefung
     // unten gilt gestarteten Agenten; fuer Koordinator-CLI liefert sie eine andere Identitaet).
     if (job.action === 'zustellen') {
@@ -390,6 +400,12 @@ async function dispatchSpecialistActionGebunden(
         let kurz = text.slice(0, 300)
         try { const v = JSON.parse(text) as { success?: unknown; message?: unknown }; kurz = 'success=' + String(v.success) + ' ' + String(v.message ?? '') } catch { /* Rohtext */ }
         console.error('[specialist-worker] stop ' + names[0] + ' (' + job.project + ', Job ' + job.id + '): ' + kurz)
+        if (job.target_identity_id && args.runtime_instanz_widerruf === true) {
+          const nachweis = JSON.parse(text) as { success?: boolean; steps?: { prozess_beendet?: boolean } };
+          if (nachweis.success !== true || nachweis.steps?.prozess_beendet !== true) {
+            throw new Error('runtime_instanz_kontrollstopp_unbestaetigt');
+          }
+        }
         return ergebnis
       }
       const results: Array<Record<string, unknown>> = []

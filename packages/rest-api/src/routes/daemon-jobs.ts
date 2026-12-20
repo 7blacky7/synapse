@@ -128,6 +128,7 @@ import { validateToken, issueServiceToken, ACCESS_TTL_MS, type AuthTokenRow } fr
 import { hauptagentIdentitaetScope, agentIdentitaetScope, desktopMcpIdentitaetScope } from '../services/agent-runtime/main-tool-profile.js';
 // P9-T27 letzter Schritt: Datei-Sync, Projekt-Schalter, project-init, Tray (gleiche Vorpruefung)
 import { daemonSyncRoutes } from './daemon-sync.js';
+import { runtimeInstanzDaemonRoutePasst } from '../services/account-autorisation.js';
 
 const SHELL_STATUS = ['done', 'failed', 'rejected', 'timeout'] as const;
 
@@ -199,10 +200,7 @@ function erstellePruefer(o: DaemonJobsRoutesOptionen, mitRuntime = false): Pruef
         reply.code(400).send({ success: false, error: 'daemon_id_ungueltig', message: 'daemon_id muss daemon-<host>-<pid> sein.' });
         return null;
       }
-      if (bindung.instanz && ![
-        '/api/daemon/projekte', '/api/daemon/heartbeat', '/api/daemon/specialist/jobs',
-        '/api/daemon/specialist/abschluss', '/api/daemon/specialist/daten',
-      ].includes(request.routeOptions.url ?? '')) {
+      if (bindung.instanz && !runtimeInstanzDaemonRoutePasst(request.method,request.routeOptions.url ?? '')) {
         reply.code(403).send({success:false,error:'runtime_instanz_route_nicht_freigegeben'});
         return null;
       }
@@ -508,7 +506,7 @@ export async function daemonJobsRoutes(fastify: FastifyInstance, optionen: Daemo
       if (d.runtime) {
         const projekte = d.runtime.instanz ? await runtimeInstanzDaemonProjekte(d.runtime.instanz)
           : await projekteDerRuntime(leseProjektListe(body.projekte), d.runtime.runtime);
-        if (d.runtime.instanz && body.aktion === 'melden') await meldeRuntimeInstanzDaemon(d.runtime.instanz);
+        if (d.runtime.instanz && body.aktion === 'melden') await meldeRuntimeInstanzDaemon(d.runtime.instanz,d.daemonId);
         if (body.aktion === 'melden') return { success: true, aktion: 'melden', projekte };
         if (body.aktion === 'loeschen') return { success: true, aktion: 'loeschen', projekte };
         return reply.code(400).send({ success: false, error: 'aktion_unbekannt', erlaubt: ['melden', 'loeschen'] });
@@ -562,7 +560,7 @@ export async function daemonJobsRoutes(fastify: FastifyInstance, optionen: Daemo
       const projekte = leseProjektListe(request.query.projekte);
       const desktop = request.query.desktop_konto === '1' && !runtime && d.accountId && d.tokenHash &&
         await meldeDesktopKontoAbruf(d.accountId,d.host,d.tokenHash) ? {accountId:d.accountId,tokenHash:d.tokenHash} : undefined;
-      if (d.runtime?.instanz) await meldeRuntimeInstanzDaemon(d.runtime.instanz);
+      if (d.runtime?.instanz) await meldeRuntimeInstanzDaemon(d.runtime.instanz,d.daemonId);
       const jobs = await holeSpecialistJobsFuerDaemon({
         desktop, runtimeInstanz:d.runtime?.instanz,
         daemonId: d.daemonId,
@@ -743,7 +741,8 @@ export async function daemonJobsRoutes(fastify: FastifyInstance, optionen: Daemo
     const agent = aktion === 'wrapper_status' ? body.zeile?.agentName : aktion === 'inbox_post' ? body.to : body.agent;
     if (!istAgentName(agent)) return startAblehnung(400, 'agent_ungueltig');
     if (d.runtime?.instanz && (typeof body.auftrag_id !== 'string' || !new RegExp(cliUuidSchema.pattern,'i').test(body.auftrag_id) ||
-      typeof body.identity_id !== 'string' || !await runtimeInstanzJobGehoertZuDaemon(body.auftrag_id,d.daemonId,d.runtime.instanz,true)))
+      typeof body.identity_id !== 'string' || !await runtimeInstanzJobGehoertZuDaemon(
+        body.auftrag_id,d.daemonId,d.runtime.instanz,true,istStart || aktion==='hauptagent_mcp',aktion)))
       return startAblehnung(403,'runtime_instanz_auftrag_fremd');
     const pcStart = istStart && !d.runtime;
     const desktopJob = pcStart && d.accountId && d.tokenHash && body.identity_id && typeof auftragId === 'string'
@@ -823,7 +822,7 @@ export async function daemonJobsRoutes(fastify: FastifyInstance, optionen: Daemo
           // nie im Queue-Job, Completion, Wrapperstatus oder Projektordner.
           const { leseRuntimeToolAusgabe, toolAusgabeUmgebung, leseRuntimeSynapseMods, runtimeModsUmgebung, cacheWaechterSchalter, leseRuntimeUeberwachungWerte } = await import('@synapse/core');
           const projekt_wissensshare = !desktopJob && !!d.runtime && !istVirtuellesProjekt(project)
-            && (await leseRuntimeUeberwachungWerte()).container_projekt_wissensshare === true;
+            && (!!d.runtime.instanz || (await leseRuntimeUeberwachungWerte()).container_projekt_wissensshare === true);
           const tool_ausgabe_env = d.runtime ? toolAusgabeUmgebung(await leseRuntimeToolAusgabe(project, { identity_id: i.id })) : { SYNAPSE_TOOL_AUSGABE_AKTIV: '0' };
           const runtime_mod_env = runtimeModsUmgebung(await leseRuntimeSynapseMods(d.runtime?.runtime === 'claude' ? project : null));
           if (d.runtime?.runtime !== 'claude') runtime_mod_env.SYNAPSE_RUNTIME_SYNAPSE_MODS_STAND = '';
@@ -859,8 +858,10 @@ export async function daemonJobsRoutes(fastify: FastifyInstance, optionen: Daemo
           if (project === HAUPTAGENT_PROJEKT) return reply.code(403).send({ success: false, error: 'hauptagent_mcp_nicht_erlaubt' });
           const agentScope = agentIdentitaetScope(ziel.identity_id);
           await getPool().query("DELETE FROM auth_tokens WHERE kind='service' AND scope=$1 AND label='agent-identitaet-runtime'", [agentScope]);
-          const ausgestellt = await issueServiceToken(agentScope, 'agent-identitaet-runtime', 30 * 24 * 60 * 60 * 1000);
-          return { success: true, aktion, bearer: ausgestellt.token, url: process.env.SYNAPSE_HAUPTAGENT_MCP_URL || 'http://synapse-api:3456/', werkzeugprofil: null };
+          const konto=d.runtime.instanz ? (await getPool().query<{account_id:string}>('SELECT account_id FROM agent_identitaeten WHERE id=$1',[ziel.identity_id])).rows[0]?.account_id : undefined;
+          const ausgestellt = await issueServiceToken(agentScope, 'agent-identitaet-runtime', 30 * 24 * 60 * 60 * 1000,undefined,konto);
+          const url = d.runtime.instanz ? '/' : process.env.SYNAPSE_HAUPTAGENT_MCP_URL || 'http://synapse-api:3456/';
+          return { success:true, aktion, bearer:ausgestellt.token, url, werkzeugprofil:null };
         }
         const scope = hauptagentIdentitaetScope(ziel.identity_id);
         // Ein Bearer je Lauf: der neue Spawn beendet den alten Wrapper derselben Identitaet, dessen Bearer verfaellt hier.
