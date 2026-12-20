@@ -293,6 +293,8 @@ export interface MainStartEingabe {
   modell_explizit?: boolean;
   /** Beim Runtime-Wechsel entscheidet das bestätigte Ziel auch zwischen agy und einem CLI-Standard. */
   runtime_wechsel?: boolean;
+  /** Wiederanlauf nach einem Containerwechsel, gebunden an das beobachtete Lebenszeichen des abgestürzten Wrappers. */
+  absturz_letzte_aktivitaet?: string;
   /** P22-T71: letzter Ausweg, wenn ein Wrapper auf einer anderen Runtime sich nicht stoppen laesst (Container-Neustart). */
   erzwinge?: ((runtime: SpecialistZielRuntime) => Promise<void>) | null;
 }
@@ -307,6 +309,7 @@ export async function stelleMainLaufSicher(e: MainStartEingabe): Promise<{ zusta
   // Identitaet schrieben sonst abwechselnd dieselbe Statuszeile, und Turns gingen an den falschen.
   const vorab = await leseMainLauf(e.identity_id, e.runtime);
   if (vorab.andere_runtime) {
+    if (e.absturz_letzte_aktivitaet !== undefined) throw new MainLaufFehler('main_neustart_veraltet');
     await pruefeMainAgyFreigabe(e.runtime_wechsel ? e.modell : (await leseMainProfilModell(e.identity_id)) ?? e.modell);
     const b = await beendeMainLauf(e.identity_id, vorab.andere_runtime, { erzwinge: e.erzwinge ?? null });
     if (!b.beendet) throw new MainLaufFehler('main_laeuft_auf_anderer_runtime', { runtime: vorab.andere_runtime, job_id: b.job_id, meldung: b.grund });
@@ -321,6 +324,13 @@ export async function stelleMainLaufSicher(e: MainStartEingabe): Promise<{ zusta
     if (stand.andere_runtime) throw new MainLaufFehler('main_laeuft_auf_anderer_runtime', { runtime: stand.andere_runtime });
     jobId = stand.spawn_job_id;
     if (!jobId) {
+      if (e.absturz_letzte_aktivitaet !== undefined) {
+        const aktuell = await leseMainLauf(e.identity_id);
+        if (aktuell.zustand !== 'aus' || aktuell.wrapper?.status !== 'crashed' || aktuell.wrapper.runtime !== e.runtime ||
+            aktuell.wrapper.last_activity !== e.absturz_letzte_aktivitaet) {
+          throw new MainLaufFehler('main_neustart_veraltet');
+        }
+      }
       // Konfiguriertes Profil-Modell (modell_bestaetigt, nach completed modellwechsel nachgezogen) vor dem Runtime-Standard.
       const konfiguriert = await leseMainProfilModell(e.identity_id);
       // P22-T62: Schalter EIN -> Profil-Modell nur, wenn es in der Liste der Ziel-Runtime steht; ausdrueckliche Wahl geht vor.

@@ -47,7 +47,7 @@ export interface MainAgentRuntimeState {
   api_lauf?: { identity_id: string; wahl: { modell: string; anbieter: string; phase: string; am: string } };
   runtime: AgentRuntimeName | null;
   status: AgentRuntimeStatus | null;
-  container_wechsel?: { container_gestartet_am: string; wrapper_zuletzt_aktiv: string; daemon_bereit: boolean };
+  container_wechsel?: { container_gestartet_am: string; wrapper_zuletzt_aktiv: string; daemon_bereit: boolean; neustart_bereit?: boolean };
 }
 
 export interface MainAgentSession {
@@ -333,6 +333,18 @@ export async function getMainAgentRuntime(): Promise<MainAgentRuntimeState> {
   const payload = await jsonRequest<{ success: true } & MainAgentRuntimeState>('/api/main-agent/runtime');
   return { runtime: payload.runtime, status: payload.status, ...(payload.api_lauf ? {api_lauf:payload.api_lauf} : {}),
     ...(payload.container_wechsel ? { container_wechsel: payload.container_wechsel } : {}) };
+}
+
+export function starteMainAgentNachContainerwechsel(
+  runtime: 'claude' | 'codex',
+  wechsel: NonNullable<MainAgentRuntimeState['container_wechsel']>,
+) {
+  return jsonRequest<{ success: true; zustand: 'aus' | 'startet' | 'laeuft' }>('/api/main-agent/runtime/neu-starten', {
+    method: 'POST',
+    body: JSON.stringify({
+      runtime, container_gestartet_am: wechsel.container_gestartet_am, wrapper_zuletzt_aktiv: wechsel.wrapper_zuletzt_aktiv,
+    }),
+  });
 }
 
 export async function assignMainAgentRuntime(runtime: AgentRuntimeName | null): Promise<MainAgentRuntimeState> {

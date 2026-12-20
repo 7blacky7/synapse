@@ -7,7 +7,7 @@ import { FreeModelPoolDriver } from './free-pool-driver.js';
 import { TerminalSessionRegistry } from './terminal-sessions.js';
 import { starteRuntimeKnotenVermittler } from '../runtime-knoten-vermittler.js';
 import type { AgentRuntimeDriver, MainAgentSession, RuntimeName, RuntimeStatus } from './types.js';
-import { leseHauptagentSchalter, stelleMainIdentitaetSicher, fuehreRuntimeWechselAus, fuehreZustellungAus, hauptagentIdentitaetsId, istMainLaufRuntime, CLI_CONTAINER_STANDARD, leseMainLauf, runtimeDaemonAngemeldet, AGY_MODELL_SCHLUESSEL, leseMainProfilModell, type MainLaufStand } from '@synapse/core';
+import { leseHauptagentSchalter, stelleMainIdentitaetSicher, fuehreRuntimeWechselAus, fuehreZustellungAus, hauptagentIdentitaetsId, istMainLaufRuntime, CLI_CONTAINER_STANDARD, leseMainLauf, runtimeDaemonAngemeldet, AGY_MODELL_SCHLUESSEL, leseMainProfilModell, stelleMainLaufSicher, MainLaufFehler, type MainLaufStand } from '@synapse/core';
 import { fuehreMainWarteschlangeAus, warteschlangeAktiv } from '@synapse/core';
 import { fuehreStartOrtZustellungenAus, fuehreModInboxZustellungenAus, pruefeVerwaisteSpezialistenJobs } from '@synapse/core';
 import { registriereCliModellKatalog, standardModellFuerRuntime, type CliModellRuntime, type StandardModellWahl } from '@synapse/core';
@@ -277,7 +277,7 @@ export class AgentRuntimeManager {
   }
 
   async mainAssignment(): Promise<{ runtime: RuntimeName | null; status: RuntimeStatus | null; api_lauf?: { identity_id: string; wahl: ApiLaufWahl };
-    container_wechsel?: NonNullable<ReturnType<typeof mainContainerWechsel>> & { daemon_bereit: boolean } }> {
+    container_wechsel?: NonNullable<ReturnType<typeof mainContainerWechsel>> & { daemon_bereit: boolean; neustart_bereit: boolean } }> {
     const api = await this.mainApiWahl();
     if (api) return {runtime:null,status:null,api_lauf:api};
     const config = await this.repository.getAssignedMain();
@@ -291,7 +291,33 @@ export class AgentRuntimeManager {
     const id = await hauptagentIdentitaetsId().catch(() => null);
     const lauf = id ? await leseMainLauf(id).catch(() => null) : null;
     const wechsel = lauf ? mainContainerWechsel(status, lauf) : null;
-    return wechsel ? { ...ergebnis, container_wechsel: { ...wechsel, daemon_bereit: await runtimeDaemonAngemeldet(config.runtime) } } : ergebnis;
+    if (!wechsel || !id) return ergebnis;
+    const daemon_bereit = await runtimeDaemonAngemeldet(config.runtime);
+    const profil = await leseMainProfilModell(id).catch(() => null);
+    const cliBereit = !!(profil && AGY_MODELL_SCHLUESSEL.test(profil)) ||
+      (status.installed && status.authentication.status === 'authenticated');
+    return { ...ergebnis, container_wechsel: { ...wechsel, daemon_bereit, neustart_bereit: daemon_bereit && cliBereit } };
+  }
+
+  async starteMainNachContainerwechsel(e: { runtime: 'claude' | 'codex'; container_gestartet_am: string; wrapper_zuletzt_aktiv: string }) {
+    const id = await hauptagentIdentitaetsId();
+    const stand = await this.mainAssignment();
+    const wechsel = stand.container_wechsel;
+    if (!id || stand.runtime !== e.runtime || !wechsel ||
+        wechsel.container_gestartet_am !== e.container_gestartet_am || wechsel.wrapper_zuletzt_aktiv !== e.wrapper_zuletzt_aktiv) {
+      throw new MainLaufFehler('main_neustart_veraltet');
+    }
+    if (!wechsel.neustart_bereit) throw new MainLaufFehler('main_neustart_nicht_bereit');
+    const profil = await leseMainProfilModell(id);
+    const modell = profil && AGY_MODELL_SCHLUESSEL.test(profil) ? profil : (await this.standardModellWahl(e.runtime)).modell;
+    if (!modell) throw new MainLaufFehler('main_neustart_modell_fehlt');
+    if ((await this.repository.getAssignedMain())?.runtime !== e.runtime || await hauptagentIdentitaetsId() !== id) {
+      throw new MainLaufFehler('main_neustart_veraltet');
+    }
+    return stelleMainLaufSicher({
+      identity_id: id, runtime: e.runtime, modell, warte_ms: 0,
+      absturz_letzte_aktivitaet: wechsel.wrapper_zuletzt_aktiv,
+    });
   }
 
   async createMainSession(runtime?: RuntimeName): Promise<MainAgentSession> {

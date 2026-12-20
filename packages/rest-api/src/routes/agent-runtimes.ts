@@ -457,6 +457,21 @@ export async function agentRuntimeRoutes(fastify: FastifyInstance): Promise<void
     }
   });
 
+  fastify.post<{ Body: { runtime?: unknown; container_gestartet_am?: unknown; wrapper_zuletzt_aktiv?: unknown } }>(
+    '/api/main-agent/runtime/neu-starten', async (request, reply) => {
+      const { runtime, container_gestartet_am, wrapper_zuletzt_aktiv } = request.body ?? {};
+      if ((runtime !== 'claude' && runtime !== 'codex') ||
+          typeof container_gestartet_am !== 'string' || typeof wrapper_zuletzt_aktiv !== 'string') {
+        return reply.code(400).send({ success: false, error: 'main_neustart_stand_fehlt' });
+      }
+      try {
+        return { success: true, ...(await manager.starteMainNachContainerwechsel({ runtime, container_gestartet_am, wrapper_zuletzt_aktiv })) };
+      } catch (error) {
+        return sendFachFehler(reply, error);
+      }
+    },
+  );
+
   // P22-T36 (W2-P1): Hauptagent. Diese Routen sind nur fuer den interaktiven User offen (Guard oben) -> Akteur User.
   const USER = { art: 'user' } as const;
   fastify.get('/api/main-agent/schalter', async (_request, reply) => {
