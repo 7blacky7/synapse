@@ -74,6 +74,12 @@ export async function claimeRuntimeAuftraege(o: {
   let r: { rows: Zeile[] } = { rows: [] };
   try {
     await db.query('BEGIN');
+    let mainStartErlaubt = true;
+    if (o.projekte.includes(HAUPTAGENT_PROJEKT)) {
+      const { HAUPTAGENT_LAUF_SPERRE, leseHauptagentSchalter } = await import('./hauptagent-dienst.js');
+      const sperre = await db.query<{ frei: boolean }>('SELECT pg_try_advisory_xact_lock(hashtext($1)) AS frei', [HAUPTAGENT_LAUF_SPERRE]);
+      mainStartErlaubt = sperre.rows[0].frei && (await leseHauptagentSchalter(db)).aktiv;
+    }
     // P22-T202 P1 (Abnahme d317829a): Kandidaten zeilengesperrt holen, dann je Identitaet die Laufwahl-Sperre NICHT blockierend
     // nehmen (kein Deadlock mit Anlegen/API-Wahl; eine gerade gehaltene Identitaet kommt beim naechsten Abruf dran) und unter ihr
     // die API-Belegung pruefen. API-belegt: alte CLI-Auftraege (ausser stop) werden sichtbar abgelehnt statt ausgefuehrt.
@@ -81,11 +87,12 @@ export async function claimeRuntimeAuftraege(o: {
       `SELECT a.id::text AS id, a.identity_id::text AS identity_id, a.art, a.status = 'accepted' AS war_accepted
          FROM agent_runtime_auftraege a JOIN agent_identitaeten i ON i.id = a.identity_id
         WHERE i.project = ANY($1::text[]) AND i.status = 'aktiv' AND a.art = ANY($2::text[])
+          AND ($4::boolean OR i.project <> $5 OR a.art = 'stop' OR a.status = 'accepted')
           AND (a.status = 'pending' OR (a.status IN ('claimed','accepted') AND a.lease_bis < NOW()))
         ORDER BY a.erstellt_am
         LIMIT $3
         FOR UPDATE OF a SKIP LOCKED`,
-      [o.projekte, [...(o.arten ?? AUSFUEHRBARE_AUFTRAG_ARTEN)], max]);
+      [o.projekte, [...(o.arten ?? AUSFUEHRBARE_AUFTRAG_ARTEN)], max, mainStartErlaubt, HAUPTAGENT_PROJEKT]);
     const frei = new Set<string>();
     for (const id of [...new Set(k.rows.map(z => z.identity_id))].sort()) if (await versucheApiWahlSperre(db, id)) frei.add(id);
     const belegt = await apiBelegteIdentitaeten(db, [...frei]);

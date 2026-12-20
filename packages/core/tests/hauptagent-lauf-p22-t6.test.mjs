@@ -131,8 +131,24 @@ try{
   check(await err(()=>C.stelleMainLaufSicher(e))==='main_neustart_veraltet','ein bewusst gestoppter Hauptagent bleibt aus');
   await pool.query("UPDATE agent_identitaet_wrapper_status SET status='crashed' WHERE identity_id=$1",[MAIN]);
   check(await err(()=>C.stelleMainLaufSicher({...e,absturz_letzte_aktivitaet:'2000-01-01T00:00:00.000Z'}))==='main_neustart_veraltet','ein veralteter Absturz startet keinen Lauf');
+  await C.setzeHauptagentSchalter(USER,{aktiv:false,grund:'Test P22-T7 Start und Respawn aus'});
+  try {
+   const start={identity_id:MAIN,runtime:'claude',modell:'sonnet',warte_ms:0};
+   check(await err(()=>C.stelleMainLaufSicher(start))==='funktion_aus','AUS sperrt einen Start');
+   check(await err(()=>C.stelleMainLaufSicher(e))==='funktion_aus','AUS sperrt auch den belegten Absturz-Respawn');
+   const jobs=await pool.query("SELECT 1 FROM specialist_jobs WHERE target_identity_id=$1 AND action='spawn' AND status='pending'",[MAIN]);
+   check(jobs.rowCount===0,'AUS reiht keinen Spawn ein');
+  } finally {
+   await C.setzeHauptagentSchalter(USER,{aktiv:true,grund:'Test P22-T7 Start und Respawn ein'});
+  }
   const [a,b]=await Promise.all([C.stelleMainLaufSicher(e),C.stelleMainLaufSicher(e)]);
   check(a.spawn_job_id===b.spawn_job_id&&[a.neu,b.neu].filter(Boolean).length===1,'Doppelklick startet genau einen Lauf');
+  await C.setzeHauptagentSchalter(USER,{aktiv:false,grund:'Test P22-T7 aus vor Daemon-Claim'});
+  try {
+   check(await C.claimPendingSpecialistJob(HP,'p22-t7-daemon',undefined,'claude')===null,'AUS liefert keinen schon eingereihten Spawn an den Daemon');
+  } finally {
+   await C.setzeHauptagentSchalter(USER,{aktiv:true,grund:'Test P22-T7 ein nach Daemon-Claim'});
+  }
   await pool.query("UPDATE specialist_jobs SET status='done' WHERE target_identity_id=$1 AND status='pending'",[MAIN]);
   await wrapper(null);
  });

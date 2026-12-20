@@ -46,6 +46,7 @@ import { leseAgentVerbrauch } from './agent-verbrauch.js';
 import type { AusweisAkteur, W1bAkteur } from './agent-profil-vertrag.js';
 
 export const HAUPTAGENT_FUNKTION = 'hauptagent' as const;
+export const HAUPTAGENT_LAUF_SPERRE = 'synapse-hauptagent-lauf';
 export const HAUPTAGENT_AGENT_ID = 'hauptagent';
 export const HAUPTAGENT_ROLLE = 'main';
 export const AUFTRAG_ARTEN = ['neustart', 'update', 'modellwechsel', 'runtime_wechsel', 'stop'] as const;
@@ -75,14 +76,14 @@ export const MAIN_SYNAPSE_MAPPING = 'hauptagent AUS: Altweg unveraendert, Werkze
   + 'hauptagent EIN: Identitaetsweg (Kennung + Profil, Bearer-Scope hauptagent:identitaet:<id>); main_synapse wird dort nicht ausgewertet.';
 
 /** Frisch je Aufruf (kein Cache), damit Ablauf/Loeschen eines Overrides sofort wirkt. Lesefehler -> Produktionsstandard. */
-export async function leseHauptagentSchalter(): Promise<HauptagentSchalterStand> {
+export async function leseHauptagentSchalter(db: Pick<ReturnType<typeof getPool>, 'query'> = getPool()): Promise<HauptagentSchalterStand> {
   const standard = process.env.SYNAPSE_HAUPTAGENT === '1';
   const basis: HauptagentSchalterStand = { aktiv: standard, quelle: 'standard', standard, bis: null, gesetzt_von: null,
     gesetzt_am: null, grund: null, letzter_fehler: null, main_synapse_mapping: MAIN_SYNAPSE_MAPPING };
   let letzter: string | null = null;
   if (internToolAktiv()) {
     try {
-      const r = await getPool().query<{ aktiv: boolean; bis: Date | null }>({
+      const r = await db.query<{ aktiv: boolean; bis: Date | null }>({
         text: `SELECT aktiv, bis FROM intern_schalter WHERE name = $1 AND modus = 'freigegeben' AND (bis IS NULL OR bis > NOW())`,
         values: [HAUPTAGENT_FUNKTION], query_timeout: 2000,
       } as Q);
@@ -91,7 +92,7 @@ export async function leseHauptagentSchalter(): Promise<HauptagentSchalterStand>
     } catch { letzter = 'schalter_nicht_erreichbar'; }
   }
   try {
-    const r = await getPool().query<{ aktiv: boolean; grund: string | null; gesetzt_von: string; gesetzt_am: Date }>({
+    const r = await db.query<{ aktiv: boolean; grund: string | null; gesetzt_von: string; gesetzt_am: Date }>({
       text: `SELECT aktiv, grund, gesetzt_von, gesetzt_am FROM agent_profil_schalter
         WHERE ebene = 'global' AND project IS NULL AND funktion = $1`,
       values: [HAUPTAGENT_FUNKTION], query_timeout: 2000,
@@ -103,17 +104,34 @@ export async function leseHauptagentSchalter(): Promise<HauptagentSchalterStand>
   return { ...basis, letzter_fehler: letzter };
 }
 
-/** Nur der User (authentifizierter User-Eingang). Schreibt die globale Zeile funktion 'hauptagent'. */
+/** Nur der authentifizierte User. Schalterwert und Verlauf werden atomar geschrieben. */
 export async function setzeHauptagentSchalter(akteur: AusweisAkteur | null, e: { aktiv: unknown; grund: unknown }): Promise<HauptagentSchalterStand> {
-  if (!akteur || akteur.art !== 'user') fehler('recht_fehlt', { grund: 'Schalter hauptagent setzt nur der User' });
+  if (akteur?.art !== 'user') fehler('recht_fehlt', { grund: 'Schalter hauptagent setzt nur der User' });
   if (typeof e.aktiv !== 'boolean') fehler('aktiv_fehlt');
   const grund = pflichtText(e.grund, 'grund_fehlt');
-  await getPool().query(
-    `INSERT INTO agent_profil_schalter (ebene, project, funktion, aktiv, grund, gesetzt_von, setter_identity_id, gesetzt_am)
-     VALUES ('global', NULL, $1, $2, $3, 'user', NULL, NOW())
-     ON CONFLICT (ebene, (COALESCE(project, '')), funktion) DO UPDATE SET aktiv=EXCLUDED.aktiv, grund=EXCLUDED.grund,
-       gesetzt_von=EXCLUDED.gesetzt_von, setter_identity_id=NULL, gesetzt_am=EXCLUDED.gesetzt_am`,
-    [HAUPTAGENT_FUNKTION, e.aktiv, grund]);
+  const client = await getPool().connect();
+  try {
+    await client.query('BEGIN');
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [HAUPTAGENT_LAUF_SPERRE]);
+    const alt = await client.query<{ aktiv: boolean }>(
+      "SELECT aktiv FROM agent_profil_schalter WHERE ebene='global' AND project IS NULL AND funktion=$1", [HAUPTAGENT_FUNKTION]);
+    await client.query(
+      `INSERT INTO agent_profil_schalter (ebene, project, funktion, aktiv, grund, gesetzt_von, setter_identity_id, gesetzt_am)
+       VALUES ('global', NULL, $1, $2, $3, 'user', NULL, NOW())
+       ON CONFLICT (ebene, (COALESCE(project, '')), funktion) DO UPDATE SET aktiv=EXCLUDED.aktiv, grund=EXCLUDED.grund,
+         gesetzt_von=EXCLUDED.gesetzt_von, setter_identity_id=NULL, gesetzt_am=EXCLUDED.gesetzt_am`,
+      [HAUPTAGENT_FUNKTION, e.aktiv, grund]);
+    await client.query(
+      `INSERT INTO agent_profil_schalter_ziel_verlauf (ebene, project, ziel, funktion, alt, neu, grund, gesetzt_von, herkunft)
+       VALUES ('global', '', '-', $1, $2, $3, $4, 'user', 'user')`,
+      [HAUPTAGENT_FUNKTION, alt.rows[0]?.aktiv ?? null, e.aktiv, grund]);
+    await client.query('COMMIT');
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    throw error;
+  } finally {
+    client.release();
+  }
   return leseHauptagentSchalter();
 }
 
@@ -632,7 +650,7 @@ export async function setzeHauptagentHeartbeat(
 // ---------------------------------------------------------------------------------------------
 export const HAUPTAGENT_ADMIN_ACTIONS = ['hauptagent_status', 'hauptagent_auftrag', 'hauptagent_auftraege', 'hauptagent_auftrag_abbrechen',
   // P22-T7: Heartbeat des Hauptagenten (ohne aktiv lesen, mit aktiv setzen - nur User) und Verbrauch je Agent/Projekt/Monat.
-  'hauptagent_heartbeat', 'agent_verbrauch'] as const;
+  'hauptagent_schalter', 'hauptagent_heartbeat', 'agent_verbrauch'] as const;
 export type HauptagentAdminAction = typeof HAUPTAGENT_ADMIN_ACTIONS[number];
 export const HAUPTAGENT_ADMIN_PARAMETER: Record<string, Record<string, unknown>> = {
   auftrag_art: { type: 'string', enum: [...AUFTRAG_ARTEN], description: 'hauptagent_auftrag: neustart|update|modellwechsel|runtime_wechsel|stop (stop nur User)' },
@@ -668,6 +686,11 @@ export async function fuehreHauptagentAdminAus(
         return { success: true, action, ...(await listeRuntimeAuftraege(akteur, { identity_id: zid })) };
       case 'hauptagent_auftrag_abbrechen':
         return { success: true, action, ...(await brecheRuntimeAuftragAb(akteur, { auftrag_id: args.auftrag_id, grund: args.grund })) };
+      case 'hauptagent_schalter':
+        if (akteur?.art !== 'user') fehler('recht_fehlt', { grund: 'Schalter hauptagent verwaltet nur der User' });
+        return { success: true, action, schalter: args.aktiv === undefined
+          ? await leseHauptagentSchalter()
+          : await setzeHauptagentSchalter(akteur, { aktiv: args.aktiv, grund: args.grund }) };
       case 'hauptagent_heartbeat':
         return { success: true, action, ...(args.aktiv === undefined
           ? await leseHauptagentHeartbeat(akteur)

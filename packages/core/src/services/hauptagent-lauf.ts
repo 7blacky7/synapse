@@ -21,7 +21,7 @@
  */
 import { getPool } from '../db/client.js';
 import { HAUPTAGENT_PROJEKT } from './virtuelle-projekte.js';
-import { HAUPTAGENT_AGENT_ID, hauptagentHeartbeatAusStartrezept } from './hauptagent-dienst.js';
+import { HAUPTAGENT_AGENT_ID, HAUPTAGENT_LAUF_SPERRE, hauptagentHeartbeatAusStartrezept, leseHauptagentSchalter } from './hauptagent-dienst.js';
 import { enqueueSpecialistJob, waitForSpecialistJob, SPECIALIST_ZIEL_RUNTIMES, type SpecialistZielRuntime } from './specialist-queue.js';
 import { runtimeProjektPfad, runtimeDaemonZugangStatus, wrapperRuntime, WRAPPER_ZIEL_SQL } from './runtime-daemon-zugang.js';
 import { setzeHeartbeatKonfiguration, type HeartbeatKonfiguration } from './wrapper-status.js';
@@ -305,6 +305,8 @@ export interface MainStartEingabe {
  */
 export async function stelleMainLaufSicher(e: MainStartEingabe): Promise<{ zustand: MainLaufStand['zustand']; spawn_job_id: string | null; neu: boolean }> {
   if (!istMainLaufRuntime(e.runtime)) throw new MainLaufFehler('runtime_nicht_unterstuetzt', { runtime: e.runtime });
+  const schalter = await leseHauptagentSchalter();
+  if (!schalter.aktiv) throw new MainLaufFehler('funktion_aus', { funktion: 'hauptagent', quelle: schalter.quelle });
   // P22-T71: lebt der Main noch auf einer anderen Runtime (halber Wechsel), erst dort beenden – zwei Wrapper derselben
   // Identitaet schrieben sonst abwechselnd dieselbe Statuszeile, und Turns gingen an den falschen.
   const vorab = await leseMainLauf(e.identity_id, e.runtime);
@@ -318,7 +320,9 @@ export async function stelleMainLaufSicher(e: MainStartEingabe): Promise<{ zusta
   let jobId: string | null = null;
   let neu = false;
   try {
-    await sperre.query('SELECT pg_advisory_lock(hashtext($1))', ['synapse-hauptagent-lauf']);
+    await sperre.query('SELECT pg_advisory_lock(hashtext($1))', [HAUPTAGENT_LAUF_SPERRE]);
+    const aktuell = await leseHauptagentSchalter(sperre);
+    if (!aktuell.aktiv) throw new MainLaufFehler('funktion_aus', { funktion: 'hauptagent', quelle: aktuell.quelle });
     const stand = await leseMainLauf(e.identity_id, e.runtime);
     if (stand.zustand === 'laeuft') return { zustand: 'laeuft', spawn_job_id: null, neu: false };
     if (stand.andere_runtime) throw new MainLaufFehler('main_laeuft_auf_anderer_runtime', { runtime: stand.andere_runtime });
@@ -365,7 +369,7 @@ export async function stelleMainLaufSicher(e: MainStartEingabe): Promise<{ zusta
       neu = true;
     }
   } finally {
-    await sperre.query('SELECT pg_advisory_unlock(hashtext($1))', ['synapse-hauptagent-lauf']).catch(() => undefined);
+    await sperre.query('SELECT pg_advisory_unlock(hashtext($1))', [HAUPTAGENT_LAUF_SPERRE]).catch(() => undefined);
     sperre.release();
   }
   const warte = e.warte_ms ?? 90_000;

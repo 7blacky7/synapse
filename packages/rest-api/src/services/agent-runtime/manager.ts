@@ -300,6 +300,8 @@ export class AgentRuntimeManager {
   }
 
   async starteMainNachContainerwechsel(e: { runtime: 'claude' | 'codex'; container_gestartet_am: string; wrapper_zuletzt_aktiv: string }) {
+    const schalter = await leseHauptagentSchalter();
+    if (!schalter.aktiv) throw new MainLaufFehler('funktion_aus', { funktion: 'hauptagent', quelle: schalter.quelle });
     const id = await hauptagentIdentitaetsId();
     const stand = await this.mainAssignment();
     const wechsel = stand.container_wechsel;

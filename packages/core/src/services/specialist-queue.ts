@@ -26,6 +26,7 @@ import { aktuelleAgentIdentityId, aktuellerAgentAufruf, leseAgentBezugModus, loe
 import { WRAPPER_ZIEL_SQL, runtimeProjektPfad } from './runtime-daemon-zugang.js';
 import { daemonProjektZiel, DaemonZielhostFehler } from './daemon-zielhost.js';
 import { accountsErzwungen } from './auth-account.js';
+import { HAUPTAGENT_PROJEKT } from './virtuelle-projekte.js';
 
 export type SpecialistAction =
   | 'spawn'
@@ -452,6 +453,12 @@ export async function claimPendingSpecialistJob(
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+    let mainStartErlaubt = true;
+    if (project === HAUPTAGENT_PROJEKT) {
+      const { HAUPTAGENT_LAUF_SPERRE, leseHauptagentSchalter } = await import('./hauptagent-dienst.js');
+      const sperre = await client.query<{ frei: boolean }>('SELECT pg_try_advisory_xact_lock(hashtext($1)) AS frei', [HAUPTAGENT_LAUF_SPERRE]);
+      mainStartErlaubt = sperre.rows[0].frei && (await leseHauptagentSchalter(client)).aktiv;
+    }
     if (hostname && !runtime) {
       await client.query("SELECT pg_advisory_xact_lock(hashtext('desktop_cli_installieren'),hashtext($1))", [hostname]);
     }
@@ -465,6 +472,7 @@ export async function claimPendingSpecialistJob(
        )
        SELECT j.* FROM specialist_jobs j CROSS JOIN ausfuehrer a
        WHERE j.project = $1 AND j.status = 'pending' AND j.desktop_konto_id IS NULL
+         AND ($5::boolean OR j.action NOT IN ('spawn','spawn_batch'))
          AND NOT (j.args ? 'runtime_instanz_id')
          AND NOT ${entfernteDesktopCli}
          AND (($3::text IS NULL AND j.args->>'target_runtime' IS NULL
@@ -477,7 +485,7 @@ export async function claimPendingSpecialistJob(
        ORDER BY j.created_at ASC, j.id
        LIMIT 1
        FOR UPDATE OF j SKIP LOCKED`,
-      [project, hostname ?? null, runtime ?? null, accountsErzwungen()],
+      [project, hostname ?? null, runtime ?? null, accountsErzwungen(), mainStartErlaubt],
     );
     if (res.rows.length === 0) {
       await client.query('ROLLBACK');

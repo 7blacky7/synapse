@@ -77,8 +77,18 @@ try{
   // profil_schalter 'alle' global (User) schaltet hauptagent NICHT
   await C.setzeProfilProduktSchalter({ebene:'global',funktion:'alle',aktiv:true,grund:'Test T36 alle'},{system:'user'});
   check((await C.leseHauptagentSchalter()).aktiv===false,'profil_schalter alle EIN wirkt nicht auf hauptagent');
-  const s=await C.setzeHauptagentSchalter(USER,{aktiv:true,grund:'Test T36 User EIN'});
-  check(s.aktiv===true&&s.quelle==='produkt-schalter'&&s.gesetzt_von==='user','User setzt EIN (produkt-schalter)');
+  check((await adm('hauptagent_schalter',{},USER)).schalter?.aktiv===false,'Tool liest den bestehenden Schalter');
+  check((await adm('hauptagent_schalter',{aktiv:true,grund:'Test T36 Koord'},KO)).error==='recht_fehlt','Tool setzt nicht als Koordinator');
+  check((await adm('hauptagent_schalter',{aktiv:true,grund:'Test T36 Subagent'},SU)).error==='recht_fehlt','Tool setzt nicht als Subagent');
+  check((await adm('hauptagent_schalter',{aktiv:true},USER)).error==='grund_fehlt','Tool braucht einen Grund');
+  const s=(await adm('hauptagent_schalter',{aktiv:true,grund:'Test T36 User EIN'},USER)).schalter;
+  check(s?.aktiv===true&&s.quelle==='produkt-schalter'&&s.gesetzt_von==='user','User setzt EIN (produkt-schalter)');
+  const aus=await C.setzeHauptagentSchalter(USER,{aktiv:false,grund:'Test T36 User AUS'});
+  check(aus.aktiv===false,'API-Setter und Tool nutzen denselben Wert');
+  const audit=(await pool.query("SELECT alt,neu,grund,gesetzt_von,herkunft FROM agent_profil_schalter_ziel_verlauf WHERE funktion='hauptagent' ORDER BY id")).rows;
+  check(audit.length===2&&audit[0].alt===null&&audit[0].neu===true&&audit[1].alt===true&&audit[1].neu===false&&
+   audit[1].grund==='Test T36 User AUS'&&audit[1].gesetzt_von==='user'&&audit[1].herkunft==='user','Änderungshistorie enthält beide Werte, Grund und Akteur');
+  await C.setzeHauptagentSchalter(USER,{aktiv:true,grund:'Test T36 wieder EIN'});
   check(typeof s.main_synapse_mapping==='string'&&s.main_synapse_mapping.includes('main_synapse'),'Mapping main_synapse dokumentiert');
  });
 
