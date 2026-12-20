@@ -4,7 +4,7 @@
  * oeffnet dessen Details (Akkordeon, immer nur EIN Container offen, Esc oder erneuter Klick schliesst). Ein gemeinsamer Container ist
  * EINE Karte mit seinen CLIs; genau eine Aktionsleiste. Daten und Aktionen: vorhandene Runtime-Routen (api/agent-runtime.ts).
  */
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   assignMainAgentRuntime, configureAgentRuntime, controlAgentRuntime, getAgentRuntimeStatus,
   type AgentRuntimeName, type AgentRuntimeStatus,
@@ -20,13 +20,14 @@ import {
 import { CliContainerZeile } from './CliContainerZeile';
 // P29-T17: Kontingent je CLI unter der CLI-Zeile (nur gemeinsamer Container, Schalter cli_kontingent_anzeige).
 import { KontingentZeile } from './KontingentZeile';
-import { CLI_CONTAINER_NAME, agyZeile, type CliLadeStand } from './cli-container-logik';
+import { CLI_CONTAINER_NAME, agyZeile, stumm, type CliLadeStand } from './cli-container-logik';
 // P29-T15: Login-Terminal je CLI (Claude Code, Codex CLI, Antigravity) im Container; Titel und Login-Kommando je CLI, agy ueber das claude-Runtime-Terminal.
 import { LOGIN_AUSWAHL, TERMINAL_TRANSPORT, agyAnsicht, ersteOffeneAnmeldung, geprueftText, loginKnopf, terminalGehoert, terminalTitel, type TerminalCli } from '../../components/cli-terminal-logik';
 import './api-dialog.css';
 import './container-dialog.css';
 
 const RUNTIMES: AgentRuntimeName[] = ['claude', 'codex'];
+const CLI_LEER: CliLadeStand = { antwort: null, fehler: null, laedt: false };
 const text = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
 export function ContainerDialog({ onGeaendert, project }: { onGeaendert?: () => void; project?: string }) {
@@ -39,16 +40,31 @@ export function ContainerDialog({ onGeaendert, project }: { onGeaendert?: () => 
   /** Akkordeon: Name des offenen Containers (immer nur einer). */
   const [offen, setOffen] = useState<string | null>(null);
   /** P29-T12: Zustand des gemeinsamen CLI-Containers (Server liest, nichts wird abgeleitet). */
-  const [cli, setCli] = useState<CliLadeStand>({ antwort: null, fehler: null, laedt: false });
+  const [cliStand, setCliStand] = useState<CliLadeStand & { project?: string; manuellFehlgeschlagen?: boolean }>(CLI_LEER);
+  const anfrage = useRef<{ project?: string; neu: boolean } | null>(null);
+  const cli = cliStand.project === project ? cliStand : CLI_LEER;
   const ladeCli = useCallback(async (neu = false) => {
-    setCli((v) => ({ ...v, laedt: true }));
+    const laufend = anfrage.current;
+    if (laufend && laufend.project === project && (!neu || laufend.neu)) return;
+    const abruf = { project, neu };
+    anfrage.current = abruf;
+    setCliStand(v => {
+      const bisher = v.project === project ? v : CLI_LEER;
+      return { ...bisher, project, laedt: neu || !bisher.antwort, manuellFehlgeschlagen: false };
+    });
     const r = await ladeCliContainerZustand(project ?? '', neu);
-    setCli({ antwort: r.antwort, fehler: r.fehler, laedt: false });
+    // Ein überholter Hintergrundabruf darf den Stand eines manuellen Abrufs nicht überschreiben.
+    if (anfrage.current !== abruf) return;
+    anfrage.current = null;
+    setCliStand(v => ({
+      project, antwort: r.antwort ?? (r.fehler && !stumm(r.fehler) && v.project === project ? v.antwort : null),
+      fehler: r.fehler, laedt: false, manuellFehlgeschlagen: neu && !!r.fehler && !stumm(r.fehler),
+    }));
   }, [project]);
   useEffect(() => {
     void ladeCli();
     const t = window.setInterval(() => void ladeCli(), 15000);
-    return () => window.clearInterval(t);
+    return () => { window.clearInterval(t); anfrage.current = null; };
   }, [ladeCli]);
 
   const laden = useCallback(async () => {
@@ -153,7 +169,7 @@ export function ContainerDialog({ onGeaendert, project }: { onGeaendert?: () => 
                 return <div key={s.runtime} className="ad2-reihe cd2-cli">
                   <span><b>{CLI_NAME[s.runtime]}</b><br /><small>{CLI_KONTO[s.runtime]} · {cliMeta(s)}{s.assignedToMain ? ' · Main-Agent' : ''} · <span className={'cd-anm ' + st.ton}>{st.text}</span></small>{g.name === CLI_CONTAINER_NAME && (s.runtime === 'claude' || s.runtime === 'codex') && <KontingentZeile k={cli.antwort?.kontingent} runtime={s.runtime} debug={s.runtime === 'codex'} />}</span>
                   <span className="ad2-knoepfe">
-                    {g.name === CLI_CONTAINER_NAME && (s.runtime === 'claude' || s.runtime === 'codex') && cli.antwort?.kontingent?.status === 'aktiv' && <button type="button" className="ad2-zweit" data-aktualisieren={s.runtime} disabled={!!arbeitet || cli.laedt} title="Liest das Kontingent live neu (Claude: /usage im Container). Die Abfrage gilt für beide CLIs." onClick={() => void ladeCli(true)}>{cli.laedt ? 'Prüft …' : 'Aktualisieren'}</button>}
+                    {g.name === CLI_CONTAINER_NAME && (s.runtime === 'claude' || s.runtime === 'codex') && cli.antwort?.kontingent?.status === 'aktiv' && <button type="button" className="ad2-zweit" data-aktualisieren={s.runtime} disabled={!!arbeitet || cli.laedt} aria-label={'Kontingent für ' + CLI_NAME[s.runtime] + ' aktualisieren'} title="Liest die Kontingente im gemeinsamen CLI-Container erneut." onClick={() => void ladeCli(true)}>{cli.laedt ? 'Prüft …' : 'Aktualisieren'}</button>}
                     {(() => {
                       const lk = loginKnopf(s.installed, s.authentication.status, z);
                       return lk.sichtbar && <button type="button" className={lk.primaer ? 'ad2-primaer' : 'ad2-zweit'} disabled={!!arbeitet || !lk.aktiv || !!runtimeTerminalBlockReason(s, '')} title={lk.hinweis ?? undefined} onClick={() => setTerminal(s.runtime)}>{lk.text}</button>;
@@ -192,6 +208,8 @@ export function ContainerDialog({ onGeaendert, project }: { onGeaendert?: () => 
         </div></div>
       </section>;
     })}
+    {cliStand.project === project && cliStand.manuellFehlgeschlagen && gruppen.some(g => g.name === CLI_CONTAINER_NAME) &&
+      <p className="ad2-rueck fehler" role="alert">Kontingent konnte nicht aktualisiert werden. Bitte erneut versuchen.</p>}
     {(fehler || meldung) && <p className={'ad2-rueck ' + (fehler ? 'fehler' : 'ok')} role={fehler ? 'alert' : 'status'}>{fehler || meldung}</p>}
   </div>;
 }

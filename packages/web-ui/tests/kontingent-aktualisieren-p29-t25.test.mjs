@@ -22,5 +22,8 @@ ok(knopf.includes("cli.antwort?.kontingent?.status === 'aktiv'"), 'P29-T25 nur b
 ok(knopf.includes('onClick={() => void ladeCli(true)}'), 'P29-T25 ruft die vorhandene Probe mit neu');
 ok(knopf.includes('disabled={!!arbeitet || cli.laedt}'), 'P29-T25 gesperrt waehrend einer Abfrage oder Aktion');
 ok(!/agent/i.test(knopf.replace(/data-aktualisieren/g, '')), 'P29-T25 kein Wort Agent im sichtbaren Text');
+ok(knopf.includes("aria-label={'Kontingent für ' + CLI_NAME[s.runtime]"), 'P29-T25 Bedienelement benennt die jeweilige CLI');
+ok(quelle.includes('if (anfrage.current !== abruf) return;'), 'P29-T25 überholter Poll darf die Benutzerprobe nicht überschreiben');
+ok(quelle.includes('manuellFehlgeschlagen') && quelle.includes('Kontingent konnte nicht aktualisiert werden.'), 'P29-T25 UI meldet fehlgeschlagene Benutzerprobe');
 
 console.log('TEST_GRUEN P29-T25 Aktualisieren-Knopf checks=' + n);
