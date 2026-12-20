@@ -18,7 +18,9 @@ import { bewerteCliContainer, bewerteAgyAnmeldung, agyCacheNutzen, waehleCliImag
 let agyCache: { zeit: number; wert: AgyAnmeldung } | null = null;
 let agyLaeuft: Promise<AgyAnmeldung> | null = null;
 /** P29-T30 (C2): gespeicherter Stand der agy-Anmeldeprobe nur LESEN (keine Probe) fuer die Anbieterzeile Antigravity unter /api/anbindungen/modelle. */
-export function leseAgyAnmeldungStand(): AgyAnmeldung | null { return agyCache?.wert ?? null; }
+export function leseAgyAnmeldungStand(): { agy_anmeldung: AgyAnmeldung; agy_anmeldung_geprueft_am: string } | null {
+  return agyCache ? { agy_anmeldung: agyCache.wert, agy_anmeldung_geprueft_am: new Date(agyCache.zeit).toISOString() } : null;
+}
 
 /**
  * Eine Probe fuer alle gleichzeitigen Aufrufe (h1, ahorn). Wirft nie: Fehler/Zeitlimit = 'unbekannt'. Env-Liste bewusst leer: docker exec erbt das

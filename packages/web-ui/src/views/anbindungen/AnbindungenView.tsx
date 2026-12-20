@@ -3,7 +3,7 @@
  * (Sidebar-Eintrag, Neustart, Logs). Modellfreigaben wirken mit anbindungen_freigaben; AUS wird angezeigt.
  * Abgleich-Leiste und Preisaenderungen: P30-T4 (anbindungen_abgleich). Noch nicht enthalten (kein Backend): Verschieben auf einen anderen Rechner.
  */
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { PageHeader } from '../../components/gemeinsam/PageHeader';
 import { Switch } from '../../components/gemeinsam/Switch';
 import { AgentRuntimeControl } from '../../components/CodexRuntimeControl';
@@ -11,7 +11,7 @@ import { ApiKeyFeld } from '../../components/ApiKeyFeld';
 import type { ApiBudgetStand, ApiKeyStand } from '../../components/api-budget-logik';
 import { ladeAbgleich, ladeApiStand, ladeCliContainerZustand, ladeContainer, ladeKosten, ladeLogs, ladeModelle, sendeApiKey, setzeFreigabe, starteAbgleich, starteNeu, ladeBudgets, setzeBudget, setzeSchwelle } from '../../api/anbindungen';
 import {
-  anbieterKosten, agyAnmeldungText, anmeldungText, chipAn, dauerText, eingerichtet, gruppiereKarten, kennzahlen, kontextText, rechnerText, speicherAnteil, speicherText,
+  anbieterKosten, agyAnbindungAnzeige, anmeldungText, chipAn, dauerText, eingerichtet, gruppiereKarten, kennzahlen, kontextText, rechnerText, speicherAnteil, speicherText,
   startartText, statusText, usdText, abgleichHinweise, guthabenText, schwelleEingabe, aenderungText, zeitText, budgetEingabe, budgetZeileAnbieter, type AbgleichStand, type BudgetStandAnbieter, type AnbindungAnbieter, type AnbindungContainer, type AnbindungModell, type ApiKosten,
 } from './anbindungen-logik';
 import { VeniceKeyFeld } from './VeniceKeyFeld';
@@ -20,8 +20,9 @@ import { EndpunktAbschnitt } from './EndpunktAbschnitt';
 import { ContainerDialog } from './ContainerDialog';
 import { KontingentWoche } from './KontingentWoche';
 import { KontingentWochen } from './KontingentWochen';
-import { alterText, type KontingentAntwort } from './kontingent-logik';
-import { agyModelleHinweis, gruppiereAgyModelle, type AgyModelleAntwort } from './agy-modelle-logik';
+import { alterText, kontingentDebugText } from './kontingent-logik';
+import type { CliLadeErgebnis } from './cli-container-logik';
+import { agyModelleHinweis, gruppiereAgyModelle } from './agy-modelle-logik';
 import { ApiDialog } from './ApiDialog';
 import { ModellListe } from './ModellListe';
 import { PREIS_HINWEIS, preisStatus } from './modell-liste-logik';
@@ -47,24 +48,21 @@ export function AnbindungenView({ project }: { project?: string }) {
   const [endpunktNeu, setEndpunktNeu] = useState(0);
   const [preise, setPreise] = useState<Record<string, boolean>>({});
   const [preiseAlle, setPreiseAlle] = useState<Record<string, boolean>>({});
-  const [kontingent, setKontingent] = useState<KontingentAntwort | null>(null);
-  /** P29-T26: Anmeldestatus von Antigravity aus demselben Stand (cli-container-zustand); null = noch nicht geladen, dann keine Zeile. */
-  const [agyText, setAgyText] = useState<string | null>(null);
-  /** P29-T27: Modellliste von Antigravity aus demselben Stand (nur Anzeige als Chips, keine Freigabe). */
-  const [agyModelle, setAgyModelle] = useState<AgyModelleAntwort | null>(null);
+  const [cliStand, setCliStand] = useState<(CliLadeErgebnis & { project: string }) | null>(null);
+  const anfragenNr = useRef(0);
+  const cli = cliStand?.project === project ? cliStand : null;
+  const kontingent = cli?.antwort?.kontingent ?? null;
+  const agyModelle = cli?.antwort?.agy_modelle ?? null;
 
   /**
    * P29-T23: Wochenlimit je CLI aus dem vorhandenen Stand (cli-container-zustand, Feld kontingent, dieselbe Quelle wie die Kontingent-Zeile im Container-Dialog).
    * Nur lesen, nie mit 'neu' (keine neue Messung): einmal beim Oeffnen und nach dem Schliessen eines Dialogs, nicht im 30-s-Takt der Seite.
    */
   const ladeKontingent = useCallback(async () => {
+    const nr = ++anfragenNr.current;
     if (!project) return;
-    try {
-      const r = await ladeCliContainerZustand(project);
-      setKontingent(r.antwort?.kontingent ?? null);
-      setAgyText(r.antwort ? agyAnmeldungText(r.antwort.agy_anmeldung) : null);
-      setAgyModelle(r.antwort?.agy_modelle ?? null);
-    } catch { setKontingent(null); setAgyText(null); setAgyModelle(null); }
+    const r = await ladeCliContainerZustand(project);
+    if (nr === anfragenNr.current) setCliStand({ ...r, project });
   }, [project]);
   useEffect(() => { void ladeKontingent(); }, [ladeKontingent]);
   // P29-T27: laeuft die Lesung der Modellliste gerade im Hintergrund, einmal spaeter nachsehen (endet, sobald sie fertig oder fehlgeschlagen ist).
@@ -150,17 +148,23 @@ export function AnbindungenView({ project }: { project?: string }) {
   const hatCli = container.some((c) => c.art === 'cli');
   const gruppe = (art: 'cli' | 'api') => stand.anbieter.filter((a) => a.art === art);
 
+  const agyAnbieter = gruppe('cli').find((a) => a.id === 'agy');
+  const agy = agyAnbindungAnzeige(!!project, cli?.antwort ?? null, agyAnbieter);
+  const agyDebug = [
+    agy.geprueftAm ? 'Anmeldung geprüft ' + zeitText(agy.geprueftAm) : 'Kein Zeitpunkt der Anmeldeprüfung',
+    kontingentDebugText(agy.kontingent, 'agy') ?? (cli?.fehler ? 'Kontingent ' + cli.fehler.code : 'Kontingentstand fehlt'),
+  ].join(' · ');
   const zeile = (a: AnbindungAnbieter) => {
     const an = a.eintrag !== false;
     const verbraucht = a.art === 'api' ? anbieterKosten(a, stand.kosten) : null;
     const eigenes = stand.anbieterBudgets?.budgets.find((x) => x.anbieter === a.id) ?? null;
     const wirksam = stand.anbieterBudgets?.schalter.aktiv === true;
     return <div key={a.id}>
-      <div className={'an-anbieter' + (an ? '' : ' aus')} data-anbieter={a.id}>
+      <div className={'an-anbieter' + (an ? '' : ' aus')} data-anbieter={a.id} title={a.id === 'agy' ? agyDebug : undefined}>
         <span className="an-kuerzel" aria-hidden="true">{KUERZEL[a.id] ?? a.name.slice(0, 2).toUpperCase()}</span>
         <div>
           <strong>{a.name}</strong>
-          <small>{a.modelle.filter((m) => chipAn(m, stand.freigabenWirken)).length} von {a.modelle.length} Modellen · {a.art === 'cli' ? anmeldungText(a.anmeldung) : a.anmeldung === 'authenticated' ? 'Schlüssel vorhanden' : 'kein Schlüssel'}</small>
+          <small>{a.modelle.filter((m) => chipAn(m, stand.freigabenWirken)).length} von {a.modelle.length} Modellen · {a.art === 'cli' ? (a.id === 'agy' ? agy.anmeldung : anmeldungText(a.anmeldung)) : a.anmeldung === 'authenticated' ? 'Schlüssel vorhanden' : 'kein Schlüssel'}</small>
           {a.modelle.length > 0 && <button type="button" className="an-link" aria-expanded={!!preise[a.id]} onClick={() => setPreise((p) => ({ ...p, [a.id]: !p[a.id] }))}>{preise[a.id] ? '▾ Preise ausblenden' : '▸ Preise je Modell'}</button>}
         </div>
         <div className="an-chips">
@@ -169,7 +173,7 @@ export function AnbindungenView({ project }: { project?: string }) {
           {a.id === 'agy' && <small>{agyModelleHinweis(agyModelle, alterText)}</small>}
         </div>
         <div className="an-kosten">
-          {a.art === 'cli' ? <><span>Im Abo</span><small>keine Einzelabrechnung</small>{(a.id === 'claude' || a.id === 'codex') && <KontingentWoche k={kontingent} runtime={a.id} />}{a.id === 'agy' && <KontingentWochen k={kontingent} runtime="agy" />}</>
+          {a.art === 'cli' ? <><span>Im Abo</span><small>keine Einzelabrechnung</small>{(a.id === 'claude' || a.id === 'codex') && <KontingentWoche k={kontingent} runtime={a.id} />}{a.id === 'agy' && <KontingentWochen k={agy.kontingent} runtime="agy" />}</>
             : <><span><b>{usdText(verbraucht)}</b> diesen Monat</span><small>{stand.budget?.gesetzt ? 'Budget ' + usdText(stand.budget.grenze_usd) + ' je ' + (stand.budget.zeitraum === 'tag' ? 'Tag' : stand.budget.zeitraum === 'woche' ? 'Woche' : 'Monat') + ' (alle APIs)' : 'kein Budget: keine kostenpflichtigen Aufrufe'}</small>{guthabenText(stand.abgleich, a.id) && <small className={guthabenText(stand.abgleich, a.id)?.warnung ? 'an-warnung' : undefined}>{guthabenText(stand.abgleich, a.id)?.text}</small>}
               {eigenes && <><span className={'an-balken ' + eigenes.stufe}><i style={{ width: Math.min(100, eigenes.prozent) + '%' }} /></span><small>{budgetZeileAnbieter(eigenes, wirksam)}</small></>}
               <button type="button" className="an-link" onClick={() => setDialog({ art: 'api', nur: a.id, name: a.name })}>Einstellungen</button>
@@ -244,14 +248,14 @@ export function AnbindungenView({ project }: { project?: string }) {
 
     <div className="an-abschnitt"><div><h2>Modelle in den CLI-Containern</h2><p>Kommen aus deinen Abos. Ein Klick auf ein Modell schaltet es frei oder sperrt es.</p></div></div>
     <div className="an-liste">{gruppe('cli').map(zeile)}
-      {agyText !== null && !stand.anbieter.some((x) => x.id === 'agy') && <div className="an-anbieter" data-anbieter="antigravity">
+      {cli?.antwort && !agyAnbieter && <div className="an-anbieter" data-anbieter="antigravity" title={agyDebug}>
         <span className="an-kuerzel" aria-hidden="true">AG</span>
-        <div><strong>Antigravity</strong><small>{agyText}</small></div>
+        <div><strong>Antigravity</strong><small>{agy.anmeldung}</small></div>
         <div className="an-chips">
           {gruppiereAgyModelle(agyModelle?.modelle ?? []).map((g) => <span key={g.name} className="an-chip-lesen" data-agy-modell={g.ids[0]} title={g.varianten.length ? 'Varianten: ' + g.varianten.join(' · ') : undefined}>{g.name}</span>)}
           <small>{agyModelleHinweis(agyModelle, alterText)}</small>
         </div>
-        <div className="an-kosten"><span>Im Abo</span><small>keine Einzelabrechnung</small><KontingentWochen k={kontingent} runtime="agy" /></div>
+        <div className="an-kosten"><span>Im Abo</span><small>keine Einzelabrechnung</small><KontingentWochen k={agy.kontingent} runtime="agy" /></div>
         <span className="switch an-schalter-platz" aria-hidden="true" />
       </div>}
     </div>
@@ -260,7 +264,7 @@ export function AnbindungenView({ project }: { project?: string }) {
     <EndpunktAbschnitt neu={endpunktNeu} onSchalter={setEndpunkteAn} />
     <CliKatalogAbschnitt />
 
-    {dialog && <div className="an-schleier" onPointerDown={(e) => { if (e.target === e.currentTarget) setDialog(null); }}>
+    {dialog && <div className="an-schleier" onPointerDown={(e) => { if (e.target === e.currentTarget) { setDialog(null); if (dialog.art === 'container') { void laden(); void ladeKontingent(); } } }}>
       <div className={'an-dialog' + (dialog.art === 'logs' ? ' breit' : '')} role="dialog" aria-modal="true"
         aria-label={dialogTitel}>
         <header><strong>{dialogTitel}</strong>

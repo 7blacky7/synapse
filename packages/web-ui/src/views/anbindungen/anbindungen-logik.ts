@@ -2,6 +2,9 @@
  * P30-T3: reine Logik der Seite „Anbindungen“ (ohne React und DOM), Vertraege aus rest-api routes/anbindungen.ts.
  * Fehlende Werte bleiben sichtbar fehlend („–“), nichts wird geschaetzt.
  */
+import type { CliContainerAntwort } from './cli-container-logik';
+import type { KontingentAntwort } from './kontingent-logik';
+
 export interface AnbindungContainer {
   art: 'cli' | 'api'; runtime: string | null; name: string; ort: string; rechner: string | null; status: string; image: string | null;
   gestartet_am: string | null; laufzeit_s: number | null; ram_bytes: number | null; ram_grenze_bytes: number | null; messung_grund: string | null;
@@ -18,6 +21,9 @@ export interface AnbindungModell {
 export interface AnbindungAnbieter {
   id: string; art: 'cli' | 'api'; name: string; eintrag: boolean | null; anmeldung: string; grund_code: string | null; stand: string | null;
   modelle: AnbindungModell[];
+  agy_anmeldung?: CliContainerAntwort['agy_anmeldung'];
+  agy_anmeldung_geprueft_am?: string | null;
+  agy_kontingent?: KontingentAntwort;
 }
 export interface ApiKosten { gesamt: { usd: number }; je_modell: Array<{ modell: string; usd: number }> }
 
@@ -42,6 +48,15 @@ export const statusText = (s: string): string => STATUS[s] ?? s;
 export const anmeldungText = (s: string): string => (s === 'authenticated' ? 'angemeldet' : s === 'not_authenticated' ? 'nicht angemeldet' : 'nicht geprüft');
 /** P29-T26: Anmeldestatus von Antigravity (Feld agy_anmeldung aus cli-container-zustand); fehlendes Feld = nicht geprueft. */
 export const agyAnmeldungText = (a: string | null | undefined): string => (a === 'ja' ? 'angemeldet' : a === 'nein' ? 'nicht angemeldet' : a === 'binary_fehlt' ? 'nicht installiert' : 'nicht geprüft');
+/** Der Projekt-Schalter entscheidet in der Projektsicht; die accountweite Sicht liest denselben Messcache über den globalen Schalter. */
+export function agyAnbindungAnzeige(projektAktiv: boolean, projekt: CliContainerAntwort | null, anbieter?: AnbindungAnbieter) {
+  const quelle = projektAktiv ? projekt : anbieter;
+  return {
+    anmeldung: quelle?.agy_anmeldung ? agyAnmeldungText(quelle.agy_anmeldung) : anmeldungText(anbieter?.anmeldung ?? 'unknown'),
+    geprueftAm: quelle?.agy_anmeldung_geprueft_am ?? null,
+    kontingent: (projektAktiv ? projekt?.kontingent : anbieter?.agy_kontingent) ?? null,
+  };
+}
 export const rechnerText = (c: AnbindungContainer): string => (c.ort === 'knoten' ? 'Tray-Knoten ' + (c.rechner ?? 'unbekannt') : 'Server');
 export const startartText = (c: AnbindungContainer): string =>
   c.art === 'api' ? 'Teil der Synapse-API' : c.ort === 'knoten' ? 'Docker über den Tray' : 'Docker auf dem Server';

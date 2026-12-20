@@ -180,12 +180,13 @@ export function kontingentSchalterText(k: KontingentAntwort | null | undefined, 
 }
 
 /** Debug-Zeile wie bei den anderen neuen Funktionen (Schalter mit Quelle, Zustand der Probe, Dauer, Fehler). */
-export function kontingentDebugText(k: KontingentAntwort | null | undefined): string | null {
+export function kontingentDebugText(k: KontingentAntwort | null | undefined, runtime: 'codex' | 'agy' = 'codex'): string | null {
   if (!k) return null;
   const s = 'Schalter cli_kontingent_anzeige ' + (k.schalter.an ? 'AN' : 'AUS') + (k.schalter.quelle ? ' (' + k.schalter.quelle + ')' : '');
   if (k.status !== 'aktiv') return 'Debug: ' + s + '.';
-  const c = k.codex, d = c?.debug;
-  const geprueft = k.geprueft_am ? new Date(k.geprueft_am).toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' }) : null;
-  return 'Debug: ' + s + ', Codex ' + (c?.status ?? '–') + (c?.grund ? ' (' + c.grund + ')' : '')
+  const c = k[runtime], d = c?.debug;
+  const zeitpunkt = runtime === 'agy' ? c?.gemessen_am : k.geprueft_am;
+  const geprueft = zeitpunkt ? new Date(zeitpunkt).toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' }) : null;
+  return 'Debug: ' + s + ', ' + anbieterName[runtime] + ' ' + (c?.status ?? '–') + (c?.grund ? ' (' + c.grund + ')' : '')
     + (d ? ', ' + d.ausgabe_bytes + ' B, ' + (d.dauer_ms ?? '–') + ' ms' + (d.fehler ? ', Fehler ' + d.fehler : '') : '') + (geprueft ? ', geprüft ' + geprueft : '') + '.';
 }

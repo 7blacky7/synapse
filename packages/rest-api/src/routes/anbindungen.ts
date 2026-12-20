@@ -27,7 +27,7 @@ import {
   accountsErzwungen, BESTANDS_ACCOUNT_ID, RuntimeInstanzFehler, listeRuntimeInstanzen, listeRuntimeInstanzFreigaben,
   setzeRuntimeInstanzFreigabe, widerrufeRuntimeInstanzMitStopp, uebernehmeTrayRuntimeInstanz,
   pruefeRuntimeInstanzWorkZiel, pruefeRuntimeInstanz, spawneImContainer, mitAccountZugang,
-  registriereProvisionierteRuntimeInstanz, pruefeRuntimeInstanzProvision, leseRuntimeUeberwachungWerte, leseCliContainerSchalter,
+  registriereProvisionierteRuntimeInstanz, pruefeRuntimeInstanzProvision, leseRuntimeUeberwachungWerte, leseCliContainerSchalter, leseCliKontingentSchalter, baueKontingentAntwort,
   aktuellerAccountZugang, pruefeEndpunktKonto, koordinatorSicht, gibProjektFrei, entzieheProjekt, sichtbareUserProjekte,
   EndpunktFehler, leseEndpunkteSchalter, listeEndpunkte, speichereEndpunkt, loescheEndpunkt, testeEndpunkt, importiereModelle, ENDPUNKT_PARAMETER, ENDPUNKT_TYPEN,
 } from '@synapse/core';
@@ -47,6 +47,7 @@ import { apiAnbieterStand } from '../services/api-agent-auswahl.js';
 import { fuehreKatalogAktionAus } from '../services/agent-runtime/cli-katalog-ausfuehrung.js';
 import { leseAgyModelleStand } from '../services/agent-runtime/cli-agy-modelle.js';
 import { leseAgyAnmeldungStand } from '../services/agent-runtime/cli-container-zustand.js';
+import { leseAgyStand } from '../services/agent-runtime/cli-kontingent-probe.js';
 
 // P29-T30: CliRuntime = CLIs mit eigenem Driver/Status im Manager (claude, codex); Antigravity (agy) ist Anbieter, aber keine Runtime.
 type CliRuntime = (typeof ANBINDUNG_CLI_RUNTIMES)[number];
@@ -264,10 +265,18 @@ export async function anbindungenRoutes(fastify: FastifyInstance, deps: Anbindun
       // keine Probe); die Freigabe je Modell wird wie bei den anderen mit dem Schluessel agy/<id> bewertet; Preise gibt es nicht (Abo-CLI).
       const agyAnm = leseAgyAnmeldungStand();
       const agyStand = leseAgyModelleStand();
-      const agyAnmeldung = agyAnm === 'ja' ? 'authenticated' : agyAnm === 'nein' ? 'not_authenticated' : 'unknown';
+      const agyAnmeldung = agyAnm?.agy_anmeldung === 'ja' ? 'authenticated' : agyAnm?.agy_anmeldung === 'nein' ? 'not_authenticated' : 'unknown';
       const agyGrund = agyAnmeldung === 'not_authenticated' ? 'nicht_angemeldet' : agyStand.modelle.length ? null : 'keine_modelle';
-      const agyListe = !nurAnbieter || nurAnbieter === 'agy' ? [{
+      const mitAgy = !nurAnbieter || nurAnbieter === 'agy';
+      // Der vorhandene Messcache gehört zum gemeinsamen Bestandscontainer.
+      const darfAgyStandLesen = !accountsErzwungen() || accountPrincipal(request)?.account_id === BESTANDS_ACCOUNT_ID;
+      const agyKontingent = mitAgy && darfAgyStandLesen ? await leseCliKontingentSchalter() : null;
+      const agyStandFuerSeite = agyKontingent ? baueKontingentAntwort({ schalter: agyKontingent,
+        agy: agyKontingent.aktiv ? leseAgyStand() : null, codex: null, geprueftAm: null, containerLaeuft: false }) : null;
+      const agyListe = mitAgy ? [{
         id: 'agy', art: 'cli' as const, name: 'Antigravity', eintrag: anbieterAn('agy'), anmeldung: agyAnmeldung, grund_code: agyGrund, stand: agyStand.gelesen_am,
+        ...(darfAgyStandLesen && agyAnm ? agyAnm : {}),
+        ...(agyStandFuerSeite ? { agy_kontingent: { schalter: agyStandFuerSeite.schalter, status: agyStandFuerSeite.status, agy: agyStandFuerSeite.agy } } : {}),
         modelle: agyStand.modelle.map((m) => {
           const modell = AGY_MODELL_PRAEFIX + m.id;
           const f = bewerte('agy', modell, true);

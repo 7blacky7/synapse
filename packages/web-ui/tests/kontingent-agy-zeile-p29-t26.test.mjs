@@ -42,7 +42,15 @@ ok(A.agyAnmeldungText('ja') === 'angemeldet' && A.agyAnmeldungText('nein') === '
 
 // D
 const view = lies('packages/web-ui/src/views/anbindungen/AnbindungenView.tsx');
-ok(view.includes('{agyText !== null && !stand.anbieter.some(') && view.includes('<KontingentWochen k={kontingent} runtime="agy" />'), 'P29-T26 D Zeile nur mit geladenem Stand, zeigt beide Wochenfenster');
+const account = { anmeldung: 'unknown', agy_anmeldung: 'binary_fehlt', agy_anmeldung_geprueft_am: agy.gemessen_am, agy_kontingent: k(agy) };
+const sichtbar = A.agyAnbindungAnzeige(false, null, account);
+ok(sichtbar.anmeldung === 'nicht installiert' && sichtbar.geprueftAm === agy.gemessen_am && K.kontingentWochen(sichtbar.kontingent, 'agy').length === 2, 'P29-T26 D kanonische Zeile ohne Projekt mit exaktem Loginstatus und beiden Wochenfenstern');
+const aus = { schalter: { an: false, quelle: 'projekt' }, status: 'funktion_aus' };
+const projektAus = A.agyAnbindungAnzeige(true, { agy_anmeldung: 'nein', kontingent: aus }, account);
+ok(projektAus.anmeldung === 'nicht angemeldet' && projektAus.kontingent === aus && K.kontingentWochen(aus, 'agy').length === 0, 'P29-T26 D Projekt-AUS bleibt verbindlich trotz globalem Messstand');
+ok(A.agyAnbindungAnzeige(true, null, account).kontingent === null, 'P29-T26 D fehlender Projektstand gibt den globalen Cache nicht frei');
+ok(K.kontingentDebugText(k(agy), 'agy').includes('Antigravity gemessen') && K.kontingentDebugText(aus, 'agy').includes('AUS (projekt)'), 'P29-T26 D Debug zeigt Messstatus und Schalterquelle');
+ok(view.includes('!agyAnbieter &&') && view.includes('<KontingentWochen k={agy.kontingent} runtime="agy" />'), 'P29-T26 D Fallback ohne doppelte Zeile nutzt denselben Wochenstand');
 ok(view.includes('ladeCliContainerZustand(project)') && !view.includes('ladeCliContainerZustand(project, true)'), 'P29-T26 D weiter ohne neu (keine neue Messung)');
 const komp = lies('packages/web-ui/src/views/anbindungen/KontingentWochen.tsx').replace(/\/\*[\s\S]*?\*\//g, '').replace(/^import .*$/gm, '');
 ok(!/agent/i.test(komp), 'P29-T26 D kein sichtbarer Text mit „Agent“ in der Komponente');

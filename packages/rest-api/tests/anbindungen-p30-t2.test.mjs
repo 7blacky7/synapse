@@ -124,6 +124,21 @@ try{
   app=requireApi('fastify')({logger:false});await app.register(agentRuntimeRoutes);
   const m=(await app.inject({method:'GET',url:'/api/anbindungen/modelle'})).json();
   const an=m.anbieter?.find(a=>a.id==='anthropic-api'),sonnet=an?.modelle.find(x=>x.modell==='api-sonnet');
+  const {fuehreAgyUsageAus}=await load('packages/rest-api/dist/services/agent-runtime/cli-kontingent-probe.js');
+  let usageAufrufe=0;
+  await fuehreAgyUsageAus({async execCapture(){
+    usageAufrufe++;
+    return {exitCode:0,stdout:'Gemini Models\tWeekly Limit Remaining\t80%\t\nClaude and GPT models\tWeekly Limit Remaining\t30%\t\n'};
+  }});
+  await schalter('cli_kontingent_anzeige',true);
+  const agy=(await app.inject({method:'GET',url:'/api/anbindungen/modelle?anbieter=agy'})).json().anbieter?.[0];
+  const fenster=agy?.agy_kontingent?.agy?.fenster;
+  check(agy?.id==='agy'&&agy.agy_kontingent.schalter.an===true&&fenster?.map(f=>f.label+':'+f.prozent).join(',')==='Woche (Gemini):20,Woche (Claude/GPT):70',
+    'P29-T26 accountweite Route liefert beide gespeicherten Wochenfenster',fenster);
+  await schalter('cli_kontingent_anzeige',false);
+  const agyAus=(await app.inject({method:'GET',url:'/api/anbindungen/modelle?anbieter=agy'})).json().anbieter?.[0];
+  check(agyAus?.agy_kontingent?.status==='funktion_aus'&&!agyAus.agy_kontingent.agy,'P29-T26 AUS blendet Messwerte aus',agyAus?.agy_kontingent);
+  check(usageAufrufe===1,'P29-T26 Lesen startet keine Usage-Probe');
   check(m.success&&m.anbieter.length===7&&m.anbieter.some(x=>x.id==='venice-api')&&m.anbieter.some(x=>x.id==='agy'&&x.art==='cli'&&x.name==='Antigravity')&&m.schalter.aktiv===true,'E modelle: sieben Anbieter (P29-T10 Venice, P29-T30 Antigravity agy als CLI-Anbieter ohne Driver), Schalterstand',m);
   check(sonnet?.frei===true&&sonnet.quelle==='modell'&&sonnet.preis_ein===2,'E modelle: Freigabe mit Quelle und Preis',sonnet);
   check(sonnet?.grund_code==='api_zugang_fehlt'&&typeof sonnet.abhilfe==='string','E modelle: Sperrgrund mit Abhilfe',sonnet);
