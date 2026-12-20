@@ -131,7 +131,37 @@ try{
     return {exitCode:0,stdout:'Gemini Models\tWeekly Limit Remaining\t80%\t\nClaude and GPT models\tWeekly Limit Remaining\t30%\t\n'};
   }});
   await schalter('cli_kontingent_anzeige',true);
-  const agy=(await app.inject({method:'GET',url:'/api/anbindungen/modelle?anbieter=agy'})).json().anbieter?.[0];
+  const {leseAgyModelleFuerAbo}=await load('packages/rest-api/dist/services/agent-runtime/cli-agy-modelle.js');
+  let modellProben=0;
+  await leseAgyModelleFuerAbo({async execCapture(){
+    modellProben++;
+    return {exitCode:0,stdout:'gemini-4-neon-high\tGemini 4 Neon (High)\nclaude-opus-5-5-low\tClaude Opus 5.5 (Low)\n'};
+  }});
+  const agyKatalog=async(filter='alle')=>(await app.inject({method:'GET',url:'/api/anbindungen/modelle?anbieter=agy&filter='+filter})).json();
+  const agy=(await agyKatalog()).anbieter?.[0];
+  const gemini='agy/gemini-4-neon-high',opus='agy/claude-opus-5-5-low';
+  check(agy?.modelle.map(x=>x.modell).join(',')===[gemini,opus].join(',')&&agy?.modelle.every(x=>x.frei&&x.preis_ein===null&&x.preis_aus===null),
+    'P29-T30 CLI-Katalog liefert kanonische IDs ohne Einzelpreise',agy);
+  const agyFreigabe=(frei)=>app.inject({method:'PUT',url:'/api/anbindungen/freigaben',payload:{anbieter:'agy',modell:gemini,frei,grund:'Test P29-T30 Antigravity-Chip'}});
+  const sperre=await agyFreigabe(false);
+  check(sperre.statusCode===200&&sperre.json().freigabe.frei===false,'P29-T30 Chip-Sperre kann gespeichert werden',sperre.json());
+  const gesperrt=(await agyKatalog('gesperrt')).anbieter?.[0]?.modelle;
+  check(gesperrt?.length===1&&gesperrt[0].modell===gemini&&!gesperrt[0].frei&&gesperrt[0].eintrag===false&&gesperrt[0].quelle==='modell',
+    'P29-T30 nur der gesperrte Chip erscheint im Sperrfilter',gesperrt);
+  const wiederFrei=await agyFreigabe(true);
+  check(wiederFrei.statusCode===200&&wiederFrei.json().freigabe.frei===true&&(await agyKatalog('frei')).anbieter?.[0]?.modelle.length===2,
+    'P29-T30 Freigabe schaltet den Chip wieder frei',wiederFrei.json());
+  await schalter('anbindungen_freigaben',false);
+  try {
+    const vorgemerkt=await agyFreigabe(false);
+    const aus=await agyKatalog();
+    const chip=aus.anbieter?.[0]?.modelle.find(x=>x.modell===gemini);
+    check(vorgemerkt.statusCode===200&&aus.schalter.aktiv===false&&chip?.frei===true&&chip.eintrag===false,
+      'P29-T30 bei AUS ist die Sperre gespeichert und noch unwirksam',chip);
+  } finally {
+    await schalter('anbindungen_freigaben',true);
+  }
+  check(modellProben===1,'P29-T30 die Katalogroute liest nur den gespeicherten Stand');
   const fenster=agy?.agy_kontingent?.agy?.fenster;
   check(agy?.id==='agy'&&agy.agy_kontingent.schalter.an===true&&fenster?.map(f=>f.label+':'+f.prozent).join(',')==='Woche (Gemini):20,Woche (Claude/GPT):70',
     'P29-T26 accountweite Route liefert beide gespeicherten Wochenfenster',fenster);

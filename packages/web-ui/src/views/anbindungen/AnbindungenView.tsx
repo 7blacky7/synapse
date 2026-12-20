@@ -30,7 +30,7 @@ import './anbindungen.css';
 
 type Dialog = { art: 'container' } | { art: 'api'; nur?: string; name?: string } | { art: 'logs'; name: string; text: string } | { art: 'budget'; anbieter: string; name: string; betrag: string; zeitraum: string } | null;
 interface Stand {
-  container: AnbindungContainer[]; anbieter: AnbindungAnbieter[]; freigabenWirken: boolean; aktionenAn: boolean; containerAnsicht: boolean;
+  container: AnbindungContainer[]; anbieter: AnbindungAnbieter[]; freigabenWirken: boolean; freigabenQuelle: string; aktionenAn: boolean; containerAnsicht: boolean;
   kosten: ApiKosten | null; budget: ApiBudgetStand | null; apiKey: ApiKeyStand | null; abgleich: AbgleichStand | null; anbieterBudgets: BudgetStandAnbieter | null;
 }
 
@@ -50,6 +50,9 @@ export function AnbindungenView({ project }: { project?: string }) {
   const [preiseAlle, setPreiseAlle] = useState<Record<string, boolean>>({});
   const [cliStand, setCliStand] = useState<(CliLadeErgebnis & { project: string }) | null>(null);
   const anfragenNr = useRef(0);
+  const seitenAnfragenNr = useRef(0);
+  const letzteAktualisierung = useRef<string | null>(null);
+  const agyAnbieter = stand?.anbieter.find((a) => a.art === 'cli' && a.id === 'agy');
   const cli = cliStand?.project === project ? cliStand : null;
   const kontingent = cli?.antwort?.kontingent ?? null;
   const agyModelle = cli?.antwort?.agy_modelle ?? null;
@@ -73,18 +76,29 @@ export function AnbindungenView({ project }: { project?: string }) {
   }, [agyModelle, ladeKontingent]);
 
   const laden = useCallback(async () => {
+    const nr = ++seitenAnfragenNr.current;
     try {
       const [c, m, kosten, api, abgleich, anbieterBudgets] = await Promise.all([ladeContainer(), ladeModelle(), ladeKosten().catch(() => null), ladeApiStand().catch(() => null), ladeAbgleich().catch(() => null), ladeBudgets().catch(() => null)]);
-      setStand({ container: c.container, anbieter: m.anbieter, freigabenWirken: m.schalter.aktiv, aktionenAn: c.schalter.aktiv, containerAnsicht: c.container_ansicht?.aktiv === true,
+      if (nr !== seitenAnfragenNr.current) return;
+      setStand({ container: c.container, anbieter: m.anbieter, freigabenWirken: m.schalter.aktiv, freigabenQuelle: m.schalter.quelle, aktionenAn: c.schalter.aktiv, containerAnsicht: c.container_ansicht?.aktiv === true,
         kosten, budget: api?.budget ?? null, apiKey: api?.api_key ?? null, abgleich, anbieterBudgets });
       setFehler('');
-    } catch (e) { setFehler(text(e)); }
+    } catch (e) { if (nr === seitenAnfragenNr.current) setFehler(text(e)); }
   }, []);
   useEffect(() => {
     void laden();
     const t = window.setInterval(() => { if (document.visibilityState === 'visible') void laden(); }, 30_000);
     return () => window.clearInterval(t);
   }, [laden]);
+
+  // Die Kontingentroute kennt den neuen Messzeitpunkt. Die Chips samt Freigaben kommen weiterhin aus dem accountweiten Katalog.
+  const agyGelesenAm = agyModelle?.gelesen_am;
+  useEffect(() => {
+    if (!agyGelesenAm || !agyAnbieter || letzteAktualisierung.current === agyGelesenAm) return;
+    if (agyAnbieter.stand && agyAnbieter.stand >= agyGelesenAm) return;
+    letzteAktualisierung.current = agyGelesenAm;
+    void laden();
+  }, [agyGelesenAm, agyAnbieter, laden]);
 
   const tue = async (aktion: () => Promise<unknown>, erfolg: string): Promise<boolean> => {
     setBusy(true);
@@ -148,9 +162,10 @@ export function AnbindungenView({ project }: { project?: string }) {
   const hatCli = container.some((c) => c.art === 'cli');
   const gruppe = (art: 'cli' | 'api') => stand.anbieter.filter((a) => a.art === art);
 
-  const agyAnbieter = gruppe('cli').find((a) => a.id === 'agy');
   const agy = agyAnbindungAnzeige(!!project, cli?.antwort ?? null, agyAnbieter);
   const agyDebug = [
+    'anbindungen_freigaben ' + (stand.freigabenWirken ? 'AN' : 'AUS') + ' (' + stand.freigabenQuelle + ')',
+    agyAnbieter?.stand ? 'Modellkatalog ' + zeitText(agyAnbieter.stand) : 'Kein Zeitpunkt im Modellkatalog',
     agy.geprueftAm ? 'Anmeldung geprüft ' + zeitText(agy.geprueftAm) : 'Kein Zeitpunkt der Anmeldeprüfung',
     kontingentDebugText(agy.kontingent, 'agy') ?? (cli?.fehler ? 'Kontingent ' + cli.fehler.code : 'Kontingentstand fehlt'),
   ].join(' · ');

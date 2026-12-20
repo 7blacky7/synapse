@@ -21,3 +21,30 @@ test('P30-T25: bestehende Zusammenfassung zeigt das bestätigte Serverziel und d
   assert.ok(zusammenfassung(basis,opt,v).includes('Ort: claude'));
   assert.ok(zusammenfassung(basis,opt,v).includes('Fall-Skill fall-agent-start-startart'));
 });
+
+// P29-T30 #48628: Modell- und Bereitschaftsvertrag aus T28, GET specialists/spawn-optionen.
+test('Antigravity-Modell aus dem Katalog auswählen und unverändert als Container-Modell senden', () => {
+  const frei = 'agy/testmodell-42-high';
+  const gesperrt = 'agy/testmodell-42-low';
+  const katalogausschnitt = {
+    ...opt,
+    modelle: [
+      { id: frei, name: 'Testmodell (High)', ort_container: { bereit: null }, ort_pc: { bereit: false, grund: 'agy_nur_cli_container' }, rechner: [] },
+      { id: gesperrt, name: 'Testmodell (Low)', ort_container: { bereit: false, grund: 'modell_nicht_erlaubt' } },
+    ],
+  };
+
+  const [high, low] = modellOptionen(katalogausschnitt, 'container');
+  assert.equal(high.name, 'Testmodell (High)');
+  assert.equal(high.waehlbar, true);
+  assert.equal(low.waehlbar, false);
+  assert.match(low.hinweis, /modell_nicht_erlaubt/);
+  assert.equal(modellOptionen(katalogausschnitt, 'pc')[0].waehlbar, false);
+
+  const entwurf = { ...basis, modell: frei };
+  assert.equal(pruefeEingabe(entwurf, katalogausschnitt), null);
+  assert.ok(pruefeEingabe({ ...entwurf, modell: gesperrt }, katalogausschnitt));
+  assert.deepEqual(spawnKoerper(entwurf), {
+    name: 'a', model: frei, expertise: 'Tests', task: 'Testauftrag', startart: 'container_cli',
+  });
+});

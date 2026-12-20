@@ -55,7 +55,15 @@ test('B Klick: nach 24 h wieder faellig, nach einem Fehlversuch 5 min Pause', as
   await M.ermittleAgyModelle(basis(gut, { neu: true })); await warte();
   await M.ermittleAgyModelle(basis(gut, { neu: true, jetzt: () => HEUTE + 23 * STUNDE })); await warte();
   assert.equal(gut.aufrufe.length, 1, 'nach 23 h noch nicht');
-  await M.ermittleAgyModelle(basis(gut, { neu: true, jetzt: () => HEUTE + 25 * STUNDE })); await warte();
+  const spaeter = basis(gut, { neu: true, jetzt: () => HEUTE + 25 * STUNDE });
+  const waehrenddessen = await M.ermittleAgyModelle(spaeter);
+  assert.equal(waehrenddessen.grund, 'wird_gelesen');
+  assert.equal(waehrenddessen.gelesen_am, new Date(HEUTE).toISOString());
+  assert.equal(waehrenddessen.modelle.length, 2);
+  await warte();
+  const aktualisiert = await M.ermittleAgyModelle(spaeter);
+  assert.equal(aktualisiert.grund, null);
+  assert.equal(aktualisiert.gelesen_am, new Date(HEUTE + 25 * STUNDE).toISOString());
   assert.equal(gut.aufrufe.length, 2, 'nach 25 h ja');
   M.leereAgyModelleStand();
   const kaputt = zugriff('', 0, true);

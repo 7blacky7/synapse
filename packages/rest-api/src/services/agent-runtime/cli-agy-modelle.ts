@@ -111,5 +111,5 @@ export async function ermittleAgyModelle(e: AgyModelleOptionen): Promise<AgyMode
     return { status: e.containerLaeuft ? 'nicht_gelesen' : 'unbekannt', modelle: [], gelesen_am: null, grund, debug: letztesDebug };
   }
   const veraltet = jetzt - stand.zeit > AGY_MODELLE_VERALTET_MS;
-  return { status: veraltet ? 'veraltet' : 'gelesen', modelle: stand.modelle, gelesen_am: new Date(stand.zeit).toISOString(), grund: null, debug: letztesDebug };
+  return { status: veraltet ? 'veraltet' : 'gelesen', modelle: stand.modelle, gelesen_am: new Date(stand.zeit).toISOString(), grund: laeuft ? 'wird_gelesen' : null, debug: letztesDebug };
 }
